@@ -966,10 +966,16 @@ unsafe extern "C-unwind" fn amgetbitmap(scan: pg_sys::IndexScanDesc, tbm: *mut p
 #[pg_guard]
 unsafe extern "C-unwind" fn amendscan(_scan: pg_sys::IndexScanDesc) {}
 
-/// Runs `f` on an open proven index named by oid; an error for anything else.
+/// Runs `f` on an open proven index named by oid; an error for anything else, and for a caller
+/// who may not SELECT from the index's table.
 fn with_index<R>(index: pg_sys::Oid, f: impl FnOnce(pg_sys::Relation) -> R) -> R {
     // SAFETY: index_open errors for an oid that is not an index; the lock is released at close.
     unsafe {
+        let heap = pg_sys::IndexGetRelation(index, false);
+        let acl = pg_sys::pg_class_aclcheck(heap, pg_sys::GetUserId(), pg_sys::ACL_SELECT as pg_sys::AclMode);
+        if acl != pg_sys::AclResult::ACLCHECK_OK {
+            pg_sys::aclcheck_error(acl, pg_sys::ObjectType::OBJECT_TABLE, pg_sys::get_rel_name(heap));
+        }
         let rel = pg_sys::index_open(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
         if (*(*rel).rd_rel).relam != pg_sys::get_index_am_oid(c"proven".as_ptr(), false) {
             let name = std::ffi::CStr::from_ptr((*(*rel).rd_rel).relname.data.as_ptr()).to_string_lossy().into_owned();

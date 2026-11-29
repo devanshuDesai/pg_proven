@@ -112,5 +112,22 @@ DO $$ BEGIN
 EXCEPTION WHEN internal_error OR raise_exception THEN
   IF SQLERRM NOT LIKE '%not something a vector query can say%' AND SQLERRM NOT LIKE '%no embedding for%' THEN RAISE; END IF;
 END $$;
+-- A query nested past the parser's cap is an error, not a crash.
+DO $$ BEGIN
+  PERFORM 1 FROM proven_photos WHERE faces ==> vquery(repeat('(', 100000) || 'p3' || repeat(')', 100000), 'pg_temp.people', 0.1);
+  RAISE EXCEPTION 'deep nesting was not refused';
+EXCEPTION WHEN internal_error OR raise_exception THEN
+  IF SQLERRM NOT LIKE '%nests deeper than%' THEN RAISE; END IF;
+END $$;
+-- The index's functions need SELECT on its table.
+CREATE ROLE proven_check_reader;
+SET ROLE proven_check_reader;
+DO $$ BEGIN
+  PERFORM proven_recall('proven_photos_cosine'::regclass);
+  RAISE EXCEPTION 'proven_recall ran without SELECT on the table';
+EXCEPTION WHEN insufficient_privilege THEN NULL;
+END $$;
+RESET ROLE;
+DROP ROLE proven_check_reader;
 DROP TABLE proven_photos;
 

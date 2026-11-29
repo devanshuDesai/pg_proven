@@ -60,9 +60,12 @@ fn tokens(text: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+const MAX_DEPTH: usize = 64;
+
 struct Parser<'a> {
     tokens: Vec<String>,
     at: usize,
+    depth: usize,
     names: &'a [String],
 }
 
@@ -115,7 +118,18 @@ impl Parser<'_> {
         }
         if items.is_empty() { Err("an empty list".into()) } else { Ok(items) }
     }
+    // Nesting is capped so that a deep query is an error, not a stack overflow in the parser or in
+    // the recursive `matches` and `rows` over the tree it makes.
     fn one(&mut self) -> Result<Node, String> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(format!("the query nests deeper than {MAX_DEPTH}"));
+        }
+        let node = self.term();
+        self.depth -= 1;
+        node
+    }
+    fn term(&mut self) -> Result<Node, String> {
         let Some(token) = self.peek().map(str::to_owned) else { return Err("the query ends where a term should be".into()) };
         self.at += 1;
         match token.as_str() {
@@ -155,7 +169,7 @@ impl Parser<'_> {
 }
 
 pub(crate) fn parse(text: &str, names: &[String]) -> Result<Node, String> {
-    let mut p = Parser { tokens: tokens(text)?, at: 0, names };
+    let mut p = Parser { tokens: tokens(text)?, at: 0, depth: 0, names };
     let root = p.either()?;
     match p.peek() {
         None => Ok(root),
