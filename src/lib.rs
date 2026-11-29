@@ -1,0 +1,89 @@
+//! pg_proven: an index access method for pgvector columns whose nearest-neighbour results are
+//! exact, on the `proven` engine.
+//!
+//! ```sql
+//! CREATE EXTENSION vector; CREATE EXTENSION pg_proven;
+//! CREATE INDEX ON items USING proven (embedding vector_cosine_ops);
+//! SELECT id FROM items ORDER BY embedding <=> $1 LIMIT 10;   -- the same rows a sequential scan gives
+//! SET proven.recall = 0.95;                                   -- or: about 95% of them, faster
+//! SET proven.probes = 40;                                     -- or: exactly the 40 nearest lists
+//! ```
+
+use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
+use pgrx::prelude::*;
+
+mod am;
+mod store;
+mod vquery;
+
+::pgrx::pg_module_magic!(name, version);
+
+/// Lists a search scans, nearest first; 0 scans them all, which makes the result exact.
+pub(crate) static PROBES: GucSetting<i32> = GucSetting::<i32>::new(0);
+/// The share of the true nearest rows a scan should find; 1 means all of them, exactly.
+pub(crate) static RECALL: GucSetting<f64> = GucSetting::<f64>::new(1.0);
+/// How much of its worst case the unread part of a row is weighed at when only some lists are read.
+pub(crate) static TAIL: GucSetting<f64> = GucSetting::<f64>::new(0.5);
+/// Rows the first search of a scan aims for; 0 takes the query's LIMIT as the planner saw it.
+pub(crate) static K: GucSetting<i32> = GucSetting::<i32>::new(0);
+
+static mut RELOPT_KIND: pg_sys::relopt_kind::Type = 0;
+
+pub(crate) fn relopt_kind() -> pg_sys::relopt_kind::Type {
+    // SAFETY: written once in _PG_init, before any index of ours is opened.
+    unsafe { RELOPT_KIND }
+}
+
+#[pg_guard]
+pub extern "C-unwind" fn _PG_init() {
+    GucRegistry::define_int_guc(
+        c"proven.probes",
+        c"Lists a proven index scan searches, nearest first; 0 searches all of them.",
+        c"With 0 the rows returned are exactly the nearest ones. A positive number searches only that many lists: faster, and rows in the other lists are missed.",
+        &PROBES,
+        0,
+        i32::MAX,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_float_guc(
+        c"proven.recall",
+        c"The share of the true nearest rows a proven index scan should find; 1 finds them all.",
+        c"Below 1, a scan searches the fewest lists that found this share of the true 10 nearest when the index was built (measured on its own rows). Rows added since, and queries unlike the rows, can do worse. proven.probes, if set, takes precedence.",
+        &RECALL,
+        0.0,
+        1.0,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_float_guc(
+        c"proven.tail",
+        c"In a search of only some lists, the weight given to the part of a row not yet read; 1 is its worst case.",
+        c"A search of every list always proves each row it drops. A search of some lists has already given up rows, so it drops a row once the part not yet read, at this share of its worst case, cannot bring it into the result. What that costs in rows found is part of what proven.recall was measured with.",
+        &TAIL,
+        0.05,
+        1.0,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"proven.k",
+        c"Rows a proven index scan prepares for at first; 0 uses the query's LIMIT.",
+        c"With 0, a scan prepares for the LIMIT the planner saw (10 if it saw none, as with a LIMIT given as a parameter). A scan that is asked for more rows than it prepared searches again for four times as many.",
+        &K,
+        0,
+        1_000_000,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    // SAFETY: _PG_init runs once per backend.
+    unsafe { RELOPT_KIND = pg_sys::add_reloption_kind() };
+}
+
+#[cfg(test)]
+pub mod pg_test {
+    pub fn setup(_options: Vec<&str>) {}
+    pub fn postgresql_conf_options() -> Vec<&'static str> {
+        vec![]
+    }
+}

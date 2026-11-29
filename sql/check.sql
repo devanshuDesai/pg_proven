@@ -1,0 +1,116 @@
+-- pg_proven against a sequential scan, through a row's whole life. Every line of output should
+-- say "0 of N queries differ". Run it with psql against a server that has vector and pg_proven:
+--   psql -X -v ON_ERROR_STOP=1 -f engine/pg/sql/check.sql
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS pg_proven;
+DROP TABLE IF EXISTS proven_check;
+SELECT setseed(0.42);
+CREATE FUNCTION pg_temp.vec(i int) RETURNS vector LANGUAGE sql VOLATILE AS
+  $$ SELECT array_agg((random() - 0.5) / (1 + j * 0.1) + (i % 17) * 0.05 * (j % 3))::vector(64) FROM generate_series(1, 64) j $$;
+CREATE TABLE proven_check AS SELECT i AS id, pg_temp.vec(i) AS embedding FROM generate_series(1, 20000) i;
+
+-- Index scans against sequential scans for 40 queries, unfiltered and filtered, for one operator.
+CREATE FUNCTION pg_temp.differing(step text, op text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE q vector; a int[]; b int[]; bad int := 0; n int := 0; w text; plan text;
+BEGIN
+  FOR q IN SELECT embedding FROM proven_check WHERE id % 487 = 3 ORDER BY id LIMIT 40 LOOP
+    FOREACH w IN ARRAY ARRAY['', 'WHERE id % 100 = 7 ', 'WHERE id % 100 = 7 AND id >= 2000 AND id < 15000 '] LOOP
+      PERFORM set_config('enable_indexscan', 'on', true);
+      EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM proven_check %s ORDER BY embedding %s %L LIMIT 10', w, op, q) INTO plan;
+      IF plan NOT LIKE '%"Index Name": "proven_check_%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
+      EXECUTE format('SELECT array_agg(id) FROM (SELECT id FROM proven_check %s ORDER BY embedding %s %L LIMIT 10) s', w, op, q) INTO a;
+      PERFORM set_config('enable_indexscan', 'off', true);
+      EXECUTE format('SELECT array_agg(id) FROM (SELECT id FROM proven_check %s ORDER BY embedding %s %L LIMIT 10) s', w, op, q) INTO b;
+      n := n + 1;
+      IF a IS DISTINCT FROM b THEN bad := bad + 1; END IF;
+    END LOOP;
+  END LOOP;
+  PERFORM set_config('enable_indexscan', 'on', true);
+  RETURN format('%s (%s): %s of %s queries differ from the sequential scan', step, op, bad, n);
+END $$;
+
+CREATE INDEX proven_check_l2 ON proven_check USING proven (embedding vector_l2_ops, (id % 100), id);
+CREATE INDEX proven_check_cos ON proven_check USING proven (embedding vector_cosine_ops, (id % 100), id);
+ANALYZE proven_check;
+SELECT pg_temp.differing('after build', op) FROM unnest(ARRAY['<->', '<=>']) op;
+INSERT INTO proven_check SELECT 100000 + i, pg_temp.vec(i) FROM generate_series(1, 700) i;
+SELECT pg_temp.differing('after 700 inserts', op) FROM unnest(ARRAY['<->', '<=>']) op;
+UPDATE proven_check SET embedding = pg_temp.vec(id + 1) WHERE id % 50 = 1;
+DELETE FROM proven_check WHERE id % 9 = 4;
+SELECT pg_temp.differing('after updates and deletes', op) FROM unnest(ARRAY['<->', '<=>']) op;
+VACUUM proven_check;
+SELECT pg_temp.differing('after vacuum', op) FROM unnest(ARRAY['<->', '<=>']) op;
+INSERT INTO proven_check SELECT 200000 + i, pg_temp.vec(i) FROM generate_series(1, 3000) i;
+SELECT pg_temp.differing('after 3000 inserts into freed space', op) FROM unnest(ARRAY['<->', '<=>']) op;
+DELETE FROM proven_check WHERE id > 200000 AND id % 2 = 0;
+VACUUM proven_check;
+SELECT pg_temp.differing('after deleting and vacuuming added rows', op) FROM unnest(ARRAY['<->', '<=>']) op;
+REINDEX TABLE proven_check;
+SELECT pg_temp.differing('after reindex', op) FROM unnest(ARRAY['<->', '<=>']) op;
+-- An index made before any row exists.
+CREATE TABLE pg_temp.late (id int, embedding vector(8));
+CREATE INDEX ON pg_temp.late USING proven (embedding vector_l2_ops);
+INSERT INTO pg_temp.late SELECT i, ARRAY[i, i * 2, 1, 0, 0, 0, 0, 0]::vector(8) FROM generate_series(1, 50) i;
+SET enable_seqscan = off;
+SELECT array_agg(id) = ARRAY[7, 6, 8] AS empty_index_then_inserts FROM (SELECT id FROM pg_temp.late ORDER BY embedding <-> '[7,14,1,0,0,0,0,0]' LIMIT 3) s;
+DROP TABLE proven_check;
+
+-- Sets of vectors and TIN-like queries (==>): photos holding the faces of some of 40 people.
+-- Every line should again say 0 differ; the index's answer is compared with the heap's.
+RESET enable_seqscan;
+CREATE TABLE pg_temp.people AS SELECT 'p' || p AS name, (SELECT array_agg(sin(p * 37 + j * j) + cos(p * j))::vector(24) FROM generate_series(1, 24) j) AS embedding FROM generate_series(0, 39) p;
+CREATE FUNCTION pg_temp.face(p int, seed int) RETURNS vector LANGUAGE sql AS
+  $$ SELECT (SELECT array_agg(e + 0.25 * sin(seed * 13 + j * 7) / (1 + (seed + j) % 3)) FROM unnest(embedding::real[]) WITH ORDINALITY u(e, j))::vector(24) FROM pg_temp.people WHERE name = 'p' || p $$;
+DROP TABLE IF EXISTS proven_photos;
+CREATE TABLE proven_photos AS
+  SELECT i AS id, ARRAY(SELECT pg_temp.face((i * 7 + j * j * 13) % 40, i * 31 + j) FROM generate_series(1, 1 + i % 4) j) AS faces FROM generate_series(1, 4000) i;
+CREATE FUNCTION pg_temp.photos_differing(step text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE q text; m text; f text; r float8; a int[]; b int[]; bad int := 0; n int := 0; plan text; total int := 0;
+BEGIN
+  FOREACH m IN ARRAY ARRAY['cosine', 'l2'] LOOP
+    r := CASE m WHEN 'cosine' THEN 0.02 ELSE 0.9 END;
+    f := CASE m WHEN 'cosine' THEN 'vquery' ELSE 'vquery_l2' END;
+    FOREACH q IN ARRAY ARRAY['p3', 'p3 AND p16', 'p3 p16', 'p5 OR p9', 'p3 AND NOT p16', '(p1 OR p2) AND p14', 'AT LEAST 2 OF [p3, p16, p29, p2]',
+                             'ALL OF [p3 p16] OR [p7, p8]', 'p1 AND NOT (p14 OR p27)', 'CONTAINS p30'] LOOP
+      -- (the query's type says how it measures, so only the index that measures the same way can answer)
+      PERFORM set_config('enable_seqscan', 'off', true);
+      EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM proven_photos WHERE faces ==> %s(%L, ''pg_temp.people'', %s)', f, q, r) INTO plan;
+      IF plan NOT LIKE '%"Index Name": "proven_photos_' || m || '"%' THEN RAISE EXCEPTION 'the % index was not used for %: %', m, q, plan; END IF;
+      EXECUTE format('SELECT array_agg(id ORDER BY id) FROM proven_photos WHERE faces ==> %s(%L, ''pg_temp.people'', %s)', f, q, r) INTO a;
+      PERFORM set_config('enable_seqscan', 'on', true);
+      PERFORM set_config('enable_indexscan', 'off', true);
+      PERFORM set_config('enable_bitmapscan', 'off', true);
+      EXECUTE format('SELECT array_agg(id ORDER BY id) FROM proven_photos WHERE faces ==> %s(%L, ''pg_temp.people'', %s)', f, q, r) INTO b;
+      PERFORM set_config('enable_indexscan', 'on', true);
+      PERFORM set_config('enable_bitmapscan', 'on', true);
+      n := n + 1;
+      total := total + coalesce(array_length(b, 1), 0);
+      IF a IS DISTINCT FROM b THEN bad := bad + 1; END IF;
+    END LOOP;
+  END LOOP;
+  IF total < 200 THEN RAISE EXCEPTION 'the queries match too few rows (%) to test anything', total; END IF;
+  RETURN format('%s: %s of %s ==> queries differ from the heap''s answer (%s rows matched in all)', step, bad, n, total);
+END $$;
+CREATE INDEX proven_photos_cosine ON proven_photos USING proven (faces vector_set_cosine_ops);
+CREATE INDEX proven_photos_l2 ON proven_photos USING proven (faces vector_set_l2_ops);
+ANALYZE proven_photos;
+SELECT pg_temp.photos_differing('sets after build');
+INSERT INTO proven_photos SELECT 10000 + i, ARRAY(SELECT pg_temp.face((i * 11 + j * 5) % 40, i * 17 + j) FROM generate_series(1, 1 + i % 3) j) FROM generate_series(1, 600) i;
+DELETE FROM proven_photos WHERE id % 7 = 2;
+SELECT pg_temp.photos_differing('sets after inserts and deletes');
+VACUUM proven_photos;
+SELECT pg_temp.photos_differing('sets after vacuum');
+-- Nearest by a set's nearest member, against a sort.
+SELECT (SELECT array_agg(id) FROM (SELECT id FROM proven_photos ORDER BY faces <=> (SELECT embedding FROM pg_temp.people WHERE name = 'p7'), id LIMIT 15) s)
+     = (SELECT array_agg(id) FROM (SELECT id FROM proven_photos ORDER BY proven_set_cosine_distance(faces, (SELECT embedding FROM pg_temp.people WHERE name = 'p7')), id LIMIT 15) s) AS nearest_by_set_member;
+-- A single-vector column answers ==> too, and TIN's other constructs are refused by name.
+CREATE INDEX ON pg_temp.people USING proven (embedding vector_cosine_ops);
+SELECT array_agg(name ORDER BY name) = ARRAY['p3', 'p7'] AS one_vector_a_row FROM pg_temp.people WHERE embedding ==> vquery('p3 OR p7', 'pg_temp.people', 0.001);
+DO $$ BEGIN
+  PERFORM 1 FROM proven_photos WHERE faces ==> vquery('p3 NEAR/3 p4', 'pg_temp.people', 0.1);
+  RAISE EXCEPTION 'NEAR was not refused';
+EXCEPTION WHEN internal_error OR raise_exception THEN
+  IF SQLERRM NOT LIKE '%not something a vector query can say%' AND SQLERRM NOT LIKE '%no embedding for%' THEN RAISE; END IF;
+END $$;
+DROP TABLE proven_photos;
+

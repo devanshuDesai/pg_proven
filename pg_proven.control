@@ -1,0 +1,7 @@
+comment = 'proven: an index for pgvector columns whose nearest-neighbour results are exact'
+default_version = '@CARGO_VERSION@'
+module_pathname = 'pg_proven'
+relocatable = false
+superuser = true
+trusted = false
+requires = 'vector'
