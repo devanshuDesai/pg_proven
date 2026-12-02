@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Exact nearest-neighbour search for pgvector types: an index access method on the proven engine"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/devanshuDesai/pg_proven"
 publish = false
 
 [lib]
@@ -16,7 +17,7 @@ pg18 = ["pgrx/pg18", "pgrx-tests/pg18"]
 pg_test = []
 
 [dependencies]
-proven = { path = ".." }
+proven = { git = "https://github.com/devanshuDesai/proven", rev = "475a5a16c2e6f531bff5f34f8388f99575f66421" }
 memmap2 = "0.9.12"
 pgrx = "=0.20.1"
 

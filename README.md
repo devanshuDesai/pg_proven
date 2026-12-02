@@ -1,0 +1,126 @@
+# pg_proven
+
+A Postgres index access method for pgvector columns on the [`proven`](https://github.com/devanshuDesai/proven)
+kernel, whose answers come with bounds. With the default settings an index scan is meant to
+return the rows `ORDER BY embedding <-> $1 LIMIT k` returns without an index, and did on every
+query tested, much faster than the sequential scan; a setting trades some of them for speed. (NULL
+vectors and, under cosine, zero vectors are not indexed, so a LIMIT larger than the indexed rows
+returns fewer; rows at equal distance may come back in another order.) Measurements, and what it
+does worse than other indexes, are in the benchmark repository's [`research/vec/REPORT.md`](https://github.com/devanshuDesai/open-search-bench/blob/main/research/vec/REPORT.md) (private for now).
+
+```sql
+CREATE EXTENSION vector;
+CREATE EXTENSION pg_proven;
+CREATE INDEX ON items USING proven (embedding vector_cosine_ops, tenant_id, created_day);
+
+SELECT id FROM items ORDER BY embedding <=> $1 LIMIT 10;                     -- exact
+SELECT id FROM items WHERE tenant_id = 7 ORDER BY embedding <=> $1 LIMIT 10; -- exact, filtered in the index
+SET proven.recall = 0.95;   -- about 95% of the true nearest, faster
+SET proven.probes = 128;    -- or name the number of lists to search (there is one for every 64 rows)
+SET proven.k = 100;         -- rows a scan prepares for (default 0: the query's LIMIT, or 10 if the planner saw none)
+
+-- Rows that hold sets of vectors, and queries over named vectors in TIN's words:
+CREATE INDEX ON photos USING proven (faces vector_set_cosine_ops);             -- faces vector(512)[]
+SELECT id FROM photos WHERE faces ==> vquery('"Person A" AND "Person B"', 'people', 0.4);
+SELECT id FROM photos WHERE faces ==> vquery('ann AND NOT bob', ARRAY['ann', 'bob'], ARRAY[$1, $2], 0.4);
+SELECT id FROM photos ORDER BY faces <=> $1 LIMIT 10;                          -- by each photo's nearest face
+```
+
+## Install
+
+Postgres 17 or 18 with pgvector, and cargo-pgrx 0.20.1:
+
+```bash
+cargo install --locked cargo-pgrx --version 0.20.1
+cargo pgrx init --pg18 $(which pg_config)
+cargo pgrx install --release --pg-config $(which pg_config)
+```
+
+The kernel is a Git dependency pinned to a revision (`Cargo.toml`). How the kernel bounds a row is
+in its [README](https://github.com/devanshuDesai/proven#how-it-works).
+
+## How it works in Postgres
+
+`pg_proven` uses the protocol Postgres has for lossy ordered index scans: the scan returns each
+ctid with a *lower bound* of the ORDER BY value and sets `xs_recheckorderby`, and the executor
+computes the real distance with the query's own operator and reorders. So the rows come out in the
+order a sort would give, and the index needs no copy of the vectors. The bounds are widened by what
+pgvector's float4 sums can be off by, so they hold for the value the executor computes.
+
+- **Storage.** The build writes the segment into a cache file under `$PGDATA/pg_proven/`, and
+  from there to the index's pages through Postgres's bulk writer, so it is logged, replicated and
+  backed up like any index. Searches do not read those pages: they read the cache, which every
+  backend maps. A cache is derived data, made again from the pages by a node that has none (a
+  standby, a restored backup). So the index takes its size twice on disk, and once in memory.
+- **Filter columns.** Columns after the vector (`int4`, `int8`) are stored beside the codes. Their
+  comparisons in WHERE become a bitmap of rows, and the search only considers those rows, so a
+  filtered query is exact too and costs less the fewer rows pass.
+- **Inserts.** A row added after the build is encoded with the segment's basis, filed under its
+  nearest list and appended to a delta in the index's pages (generic WAL). Each backend lays out
+  the rows not yet folded in batches, each at most half the size of the one before, so a backend
+  that queries between inserts lays out only the newest rows again; a scan reads them list by
+  list beside the segment's, under the same proof. A *fold* writes a new cache: each list's rows
+  followed by the rows added to it, with sketches. Vacuum folds (in its cleanup, and whenever it
+  removes rows); an insert folds when the unfolded rows pass both 10,000 and a sixteenth of the
+  folded ones (that insert waits for it); `SELECT proven_fold('idx'::regclass)` folds now. The
+  lists stay the build's: on Cohere, an index built on 200k rows and grown to 400k this way was 7
+  to 8% slower at equal recall than the same rows indexed afresh, and its exact search faster.
+  `REINDEX` is for when that matters, or the data has drifted from what the basis was made on.
+- **Deletes.** Vacuum marks dead rows (a bit per built row, a tombstone per delta record) and folds,
+  so no cache holds a row whose ctid may since belong to another.
+- **Recall.** At build, up to 200 indexed rows are used as queries to measure what share of the
+  true 10 nearest each number of lists finds; `proven.recall` picks from that table
+  (`SELECT * FROM proven_recall('idx'::regclass)` shows it). It is a measurement on the index's own
+  rows, not a guarantee: queries unlike the rows, and rows added later, can do worse.
+- **Store the vectors inline.** The executor checks about a dozen candidates a query against the
+  heap, and Postgres TOASTs a vector of more than about 500 floats by default, which makes each
+  check a TOAST index lookup and several chunk fetches. `ALTER TABLE t ALTER COLUMN embedding SET
+  STORAGE PLAIN` before loading keeps a vector of up to about 2,000 floats in its row: on 100k
+  Cohere embeddings an approximate query went from 0.192 to 0.160 ms.
+- **LIMIT.** No LIMIT reaches an index scan, so the scan prepares for the LIMIT the planner saw
+  (`proven.k` overrides it) and searches again for four times as many rows if asked for more.
+
+- **Sets and `==>`.** A `vector[]` column is indexed member by member, each under its row's
+  ctid. `column ==> vquery(text, ...)` asks which rows have which named vectors, a row having a
+  name when one of its vectors is within the query's radius of the name's vector; names combine
+  as in the TIN query language (juxtaposition and `AND`, `OR`, `AND NOT`, `[a, b]`, `ALL OF [...]`,
+  `AT LEAST n OF [...]`; quotes make a name of several words; TIN's other constructs are refused).
+  `vquery` measures the radius as `<=>` does, `vquery_l2` as `<->` does. Each name is one search
+  by radius in the kernel, in which every dropped row is dropped with proof; rows whose upper
+  bound is inside the radius are returned as sure, the others are checked on the heap by the
+  function a sequential scan would run. So a query has one meaning, with the index or without.
+  It runs as an index scan or as a bitmap that Postgres can combine with other indexes.
+
+
+`sql/check.sql` runs index scans against sequential scans through a row's whole life
+(build, inserts, folds, updates, deletes, vacuum, reindex; both operators; with and without
+filters), and `==>` queries over sets against the heap's own answer:
+
+```bash
+psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
+```
+
+## Not yet
+
+- A filter on a column the index was not given is applied by the executor after the scan, which
+  then has to search again for more rows: still exact, several times slower.
+- `SELECT ctid ... ORDER BY ... LIMIT` returns invalid ctids for rows that passed through the
+  executor's reorder queue: a Postgres quirk that affects every index using this protocol.
+- Inner product (`<#>`), `halfvec` and `sparsevec`.
+- Building within `maintenance_work_mem`: the vectors (a Postgres temporary file) and the index
+  being made (its cache file) are maps of files, so they cost page cache, but about 170 bytes a
+  row of working data (the rows' leading coordinates as int8, their lists and places) and some
+  200 MB of buffers are held in memory whatever the setting says.
+- Folding in the background: the insert that crosses the line folds (about 0.1 s at 50k rows,
+  more as the index grows: a fold writes the whole cache). Concurrent inserts take turns on the
+  metapage (eight clients: 10,000 to 15,000 rows a second).
+- A node that makes a folded cache again reads every folded record into memory at once.
+- An index built on an empty table keeps the rows added to it as vectors, scored one by one,
+  until a `REINDEX`: it has no basis to encode them with, and nothing to fold them into.
+- Filter columns of other types, and `IN` lists.
+- For `==>`: a selectivity estimate (the planner assumes few rows match); narrowing an ORDER BY
+  scan to the rows that match (they are checked one by one on the heap); per-name radii.
+
+## License
+
+MIT OR Apache-2.0.
