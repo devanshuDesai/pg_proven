@@ -263,7 +263,7 @@ unsafe extern "C-unwind" fn build_row(_index: pg_sys::Relation, tid: pg_sys::Ite
 /// How much of the true top 10 a search of only the nearest lists finds, for a ladder of list
 /// counts: measured on up to 200 of the indexed rows used as queries (each row's own match set
 /// aside), against the exact answer the same index gives. This is what `proven.recall` consults.
-fn measure_recall(seg: &Segment, vectors: &[f32], d: usize, ids: &[u64], row_of: &std::collections::HashMap<u64, usize>, tail: f64) -> [(u32, f32); 16] {
+fn measure_recall(seg: &Segment, vectors: &[f32], d: usize, ids: &[u64], row_of: &dyn Fn(u64) -> usize, tail: f64) -> [(u32, f32); 16] {
     // The squared distance the index ranks by: between the vectors, or between their directions.
     let unit = |v: &[f32]| match seg.metric() {
         Metric::L2 => 1.0,
@@ -284,7 +284,7 @@ fn measure_recall(seg: &Segment, vectors: &[f32], d: usize, ids: &[u64], row_of:
             .search_with(query, K + 1, probes, Tolerance::default(), None, if probes == 0 { 1.0 } else { tail }, &mut scratch)
             .iter()
             .filter(|h| h.id != ids[q])
-            .map(|h| (distance(&vectors[row_of[&h.id] * d..][..d], query), h.id))
+            .map(|h| (distance(&vectors[row_of(h.id) * d..][..d], query), h.id))
             .collect();
         scored.sort_by(|a, b| a.partial_cmp(b).unwrap());
         scored.truncate(K);
@@ -309,8 +309,9 @@ fn measure_recall(seg: &Segment, vectors: &[f32], d: usize, ids: &[u64], row_of:
 unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relation, info: *mut pg_sys::IndexInfo) -> *mut pg_sys::IndexBuildResult {
     // SAFETY: the index being built, open for us; the result is palloc0'd for the caller.
     unsafe {
-        // ponytail: the engine's working set (the index being made, and the rows' leading
-        // coordinates) is held in memory whatever maintenance_work_mem says; the vectors are not.
+        // ponytail: the engine's working set (about 200 bytes a row: the rows' leading coordinates
+        // as int8, their lists and places, ids) is held in memory whatever maintenance_work_mem
+        // says; the vectors and the index being made are in files, so they cost page cache.
         let filter_columns = (*(*index).rd_index).indnkeyatts as usize - 1;
         let mut state = BuildState { index, is_set: is_set(index), metric: metric_of(index), d: 0, file: pg_sys::OpenTemporaryFile(false), written: 0, pending: Vec::new(), ids: Vec::new(), filters: vec![Vec::new(); filter_columns] };
         let am = (*heap).rd_tableam;
@@ -331,52 +332,51 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
         // (The mapping outlives whatever Postgres does with the descriptor; it is dropped before the file is closed.)
         let map = (state.written > 0).then(|| memmap2::MmapOptions::new().len(state.written * 4).map(pg_sys::FileGetRawDesc(state.file)).unwrap_or_else(|e| error!("proven: could not map the build's temporary file: {e}")));
         let vectors: &[f32] = map.as_ref().map_or(&[], |m| std::slice::from_raw_parts(m.as_ptr().cast::<f32>(), state.written));
-        let bytes = if state.ids.is_empty() {
-            Vec::new()
-        } else {
+        let n = state.ids.len();
+        // The segment is built straight into its cache file, then the filter columns after it, in
+        // the segment's row order: the build's memory is its working data, not the index it makes.
+        let generation = store::new_generation();
+        let (path, tmp) = store::cache_paths(index, generation);
+        let (mut made, mut segment_bytes) = (None, 0);
+        let (mut recall, mut shape) = ([(0u32, 0f32); 16], (0, 0, 0));
+        if n > 0 {
             let mut o = BuildOptions::default();
             o.metric = state.metric;
-            proven::build(vectors, state.d, &state.ids, &o).unwrap_or_else(|e| error!("proven: {e}"))
-        };
-        let (mut recall, mut levels) = ([(0u32, 0f32); 16], 0);
-        let (bytes, segment_bytes) = if bytes.is_empty() {
-            (bytes, 0)
-        } else {
-            // The filter columns, in the segment's row order. (Reading the segment back needs it
-            // 8-aligned: an allocation of this size is, with the allocators Postgres runs on; a
-            // copy is made if not.)
-            let mut words = Vec::new();
-            let aligned: &[u8] = if bytes.as_ptr() as usize % 8 == 0 {
-                &bytes
-            } else {
-                words = vec![0u64; bytes.len().div_ceil(8)];
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast::<u8>(), bytes.len());
-                std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), bytes.len())
-            };
-            let seg = Segment::from_bytes(aligned).unwrap_or_else(|e| error!("proven: {e}"));
-            levels = seg.shape().0;
-            let row_of: std::collections::HashMap<u64, usize> = state.ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+            let words = n.div_ceil(64);
+            let mut out = proven::build_to(vectors, state.d, &state.ids, &o, |len| {
+                segment_bytes = len.next_multiple_of(8);
+                store::create_mapped(&tmp, segment_bytes + filter_columns * 8 * (n + words))
+            })
+            .unwrap_or_else(|e| error!("proven: {e}"));
+            // (a map is page-aligned, as reading the segment back needs)
+            let (seg_part, columns) = out.split_at_mut(segment_bytes);
+            let seg = Segment::from_bytes(seg_part).unwrap_or_else(|e| error!("proven: {e}"));
+            shape = (seg.shape().0, seg.shape().1, seg.sketch_bytes());
+            // Rows by id, for the build's own lookups (a sort, not a map: 4 bytes a row).
+            let mut by_id: Vec<u32> = (0..n as u32).collect();
+            by_id.sort_unstable_by_key(|&i| state.ids[i as usize]);
+            let row_of = |id: u64| by_id[by_id.partition_point(|&i| state.ids[i as usize] < id)] as usize;
             // (Not for sets: several indexed rows share a ctid, and the measurement names rows by it.)
             if !state.is_set {
                 recall = measure_recall(&seg, vectors, state.d, &state.ids, &row_of, crate::TAIL.get());
             }
-            let columns: Vec<(Vec<i64>, Vec<u64>)> = state
-                .filters
-                .iter()
-                .map(|column| {
-                    let mut nulls = vec![0u64; seg.rows().div_ceil(64)];
-                    let values = seg.ids().iter().enumerate().map(|(r, id)| column[row_of[id]].unwrap_or_else(|| { nulls[r / 64] |= 1 << (r % 64); 0 })).collect();
-                    (values, nulls)
-                })
-                .collect();
-            drop(words);
-            store::pack(bytes, &columns)
-        };
+            let (values, nulls) = columns.split_at_mut(filter_columns * 8 * n);
+            for (c, column) in state.filters.iter().enumerate() {
+                for (r, id) in seg.ids().iter().enumerate() {
+                    match column[row_of(*id)] {
+                        Some(v) => values[8 * (c * n + r)..][..8].copy_from_slice(&v.to_le_bytes()),
+                        None => nulls[8 * (c * words + r / 64) + (r % 64) / 8] |= 1 << (r % 8),
+                    }
+                }
+            }
+            made = Some(out);
+        }
         drop(map);
         pg_sys::FileClose(state.file);
-        let meta = store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &bytes, segment_bytes, filter_columns, state.ids.len(), state.d, levels, state.metric, recall);
-        if !bytes.is_empty() {
-            store::save_cache(index, &meta, &bytes);
+        let bytes: &[u8] = made.as_deref().unwrap_or(&[]);
+        store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, bytes, segment_bytes as u64, filter_columns, n, state.d, shape, state.metric, recall, generation);
+        if let Some(map) = made {
+            store::finish_cache(map, &tmp, &path).unwrap_or_else(|e| warning!("proven: could not write cache file {}: {e}", path.display()));
         }
         let mut result = PgBox::<pg_sys::IndexBuildResult>::alloc0();
         (result.heap_tuples, result.index_tuples) = (heap_tuples, state.ids.len() as f64);
@@ -388,7 +388,7 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
 #[pg_guard]
 unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
     // SAFETY: the init fork of an index being created.
-    unsafe { store::write_new(index, pg_sys::ForkNumber::INIT_FORKNUM, &[], 0, (*(*index).rd_index).indnkeyatts as usize - 1, 0, 0, 0, metric_of(index), [(0, 0.0); 16]) };
+    unsafe { store::write_new(index, pg_sys::ForkNumber::INIT_FORKNUM, &[], 0, (*(*index).rd_index).indnkeyatts as usize - 1, 0, 0, (0, 0, 0), metric_of(index), [(0, 0.0); 16], store::new_generation()) };
 }
 
 /// A row added after the build goes to the delta: its ctid, filter values and vector, as they are.
@@ -413,7 +413,9 @@ unsafe extern "C-unwind" fn aminsert(
         // scan then reads it as any other row. An index built empty has nothing to encode with and
         // keeps the vector.
         let meta = store::read_meta(index);
-        let seg = if meta.levels > 0 { store::mapped(index, &meta).map(|m| &m.seg) } else { None };
+        let mapped = if meta.levels > 0 { store::mapped(index, &meta) } else { None };
+        let seg = mapped.as_ref().map(|m| &m.seg);
+        let mut now = meta;
         crate::vquery::each_vector(*values, is_set(index), |vector| {
             let dim = vector.len();
             if metric == Metric::Cosine {
@@ -422,7 +424,8 @@ unsafe extern "C-unwind" fn aminsert(
                 }
                 check_norm(vector);
             }
-            let mut record = Vec::with_capacity(store::record_len(dim, filter_columns, meta.levels as usize));
+            let size = { let mut m = meta; m.dim = dim as u32; m.record_len() };
+            let mut record = Vec::with_capacity(size);
             record.extend_from_slice(&pack(*tid).to_le_bytes());
             let nulls = (0..filter_columns).fold(0u64, |m, c| m | (*isnull.add(c + 1) as u64) << c);
             record.extend_from_slice(&nulls.to_le_bytes());
@@ -438,16 +441,24 @@ unsafe extern "C-unwind" fn aminsert(
                     let Some(row) = seg.encode(vector) else {
                         ereport!(ERROR, PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "proven: cannot index a vector that is not finite or lies more than 1e12 from the others");
                     };
-                    record.extend_from_slice(&row.list.to_le_bytes());
-                    record.extend_from_slice(&row.norm.to_bits().to_le_bytes());
-                    record.extend(row.codes.iter().map(|&c| c as u8));
-                    row.numbers.iter().for_each(|x| record.extend_from_slice(&x.to_le_bytes()));
+                    store::encoded_record(&mut record, &row);
                 }
                 None => vector.iter().for_each(|x| record.extend_from_slice(&x.to_le_bytes())),
             }
-            record.resize(store::record_len(dim, filter_columns, meta.levels as usize), 0);
-            store::append(index, &record, dim);
+            record.resize(size, 0);
+            now = store::append(index, &record, dim);
         });
+        // Too many rows unfolded, and no fold under way: fold them now (as an insert into a GIN
+        // index flushes its pending list).
+        // ponytail: the insert that crosses the line waits for the fold (0.1 s at 50k rows, and it
+        // grows with the index: a fold writes the whole cache); a background worker if that tail
+        // matters more than the simplicity.
+        if let Some(m) = &mapped {
+            if now.unfolded() >= FOLD_ROWS.max(m.seg.rows() / 16) && pg_sys::ConditionalLockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) {
+                store::fold(index, None);
+                pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+            }
+        }
         false
     }
 }
@@ -464,7 +475,10 @@ unsafe extern "C-unwind" fn ambulkdelete(
     // SAFETY: vacuum's arguments; the callback takes a ctid and its own state.
     unsafe {
         let callback = callback.expect("vacuum passes a callback");
-        let (removed, left) = store::vacuum((*info).index, |id| callback(&mut unpack(id), state));
+        let index = (*info).index;
+        pg_sys::LockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+        let (removed, left) = store::fold(index, Some(&mut |id| callback(&mut unpack(id), state)));
+        pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
         let stats = if stats.is_null() { pg_sys::palloc0(size_of::<pg_sys::IndexBulkDeleteResult>()).cast::<pg_sys::IndexBulkDeleteResult>() } else { stats };
         (*stats).tuples_removed += removed;
         (*stats).num_index_tuples = left;
@@ -472,9 +486,22 @@ unsafe extern "C-unwind" fn ambulkdelete(
     }
 }
 
+/// After vacuum, whatever is left unfolded is folded.
 #[pg_guard]
-unsafe extern "C-unwind" fn amvacuumcleanup(_info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_sys::IndexBulkDeleteResult) -> *mut pg_sys::IndexBulkDeleteResult {
-    stats
+unsafe extern "C-unwind" fn amvacuumcleanup(info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_sys::IndexBulkDeleteResult) -> *mut pg_sys::IndexBulkDeleteResult {
+    // SAFETY: vacuum's arguments.
+    unsafe {
+        let index = (*info).index;
+        if (*info).analyze_only || store::read_meta(index).unfolded() == 0 {
+            return stats;
+        }
+        pg_sys::LockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+        let (_, left) = store::fold(index, None);
+        pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+        let stats = if stats.is_null() { pg_sys::palloc0(size_of::<pg_sys::IndexBulkDeleteResult>()).cast::<pg_sys::IndexBulkDeleteResult>() } else { stats };
+        (*stats).num_index_tuples = left;
+        stats
+    }
 }
 
 #[pg_guard]
@@ -539,6 +566,9 @@ unsafe extern "C-unwind" fn amvalidate(_opclass: pg_sys::Oid) -> bool {
     true
 }
 
+/// Unfolded rows at which an insert folds them, if they are also a sixteenth of the folded ones.
+const FOLD_ROWS: usize = 10_000;
+
 thread_local! {
     /// The LIMIT the planner last costed a scan of an index under: (index, rows; negative if unknown).
     static PLANNED_LIMIT: std::cell::Cell<(pg_sys::Oid, f64)> = const { std::cell::Cell::new((pg_sys::InvalidOid, -1.0)) };
@@ -557,15 +587,27 @@ fn keeps(strategy: u16, v: i64, x: i64) -> bool {
     }
 }
 
+/// Is a delta record's row one a search may return: not removed by vacuum, and kept by the quals?
+fn record_kept(quals: &[Qual], record: &[u8]) -> bool {
+    let nulls = store::word(record, 1);
+    store::word(record, 0) != store::GONE && quals.iter().all(|&(c, strategy, x)| nulls >> c & 1 == 0 && keeps(strategy, store::word(record, 2 + c) as i64, x))
+}
+
+/// The batches of encoded delta rows, with the bits of those a search may return.
+fn also<'a>(live: &'a Option<std::rc::Rc<store::Live>>, added: &'a [Option<Vec<u64>>]) -> Vec<(&'a proven::Extra, Option<&'a [u64]>)> {
+    live.as_ref().map_or(Vec::new(), |l| l.batches.iter().zip(added).map(|((_, e), bits)| (&**e, bits.as_deref())).collect())
+}
+
 struct ScanState {
     active: bool,
     probes: usize, // lists to search; 0 for all
-    seg: Option<&'static Segment<'static>>,
+    mapped: Option<std::rc::Rc<store::Mapped>>,
     live: Option<std::rc::Rc<store::Live>>,
+    size: usize, // bytes of a delta record
     metric: Metric,
     filter_columns: usize,
     quals: Vec<Qual>,
-    include: Option<Vec<u64>>, // the segment rows a search may return: those the quals keep and vacuum has not removed
+    include: Option<Vec<u64>>, // the segment rows a search may return: those the quals keep
     query: Vec<f32>,
     tol: Tolerance,
     k: usize,
@@ -576,7 +618,7 @@ struct ScanState {
     last: f64, // the last ORDER BY value handed out; they never go down
     searches: usize, // made by this scan so far
     levels: usize,   // how the delta's rows are kept: 0 as vectors, else encoded (see store::Meta)
-    added: Option<Vec<u64>>, // a bit per encoded delta row a search may return (None: all of them)
+    added: Vec<Option<Vec<u64>>>, // per batch of encoded delta rows, a bit per row a search may return (None: all of them)
     asked: Option<crate::vquery::Query>, // the ==> query, if the scan has one
     matching: Option<Vec<(u64, bool)>>,  // a scan with no ORDER BY: the rows that may match, in ctid order, and whether each surely does
     guessed: bool,   // did a search drop rows without proof (some lists only, proven.tail below 1)?
@@ -584,6 +626,10 @@ struct ScanState {
 }
 
 impl ScanState {
+    fn keeps(&self, record: &[u8]) -> bool {
+        record_kept(&self.quals, record)
+    }
+
     /// The delta's rows the quals keep, scored exactly: both bounds are the distance, widened by
     /// what the executor's arithmetic may differ by.
     fn delta_hits(&self) -> Vec<Hit> {
@@ -596,12 +642,11 @@ impl ScanState {
         let q: Vec<f64> = self.query.iter().map(|&x| x as f64).collect();
         let qs = unit(&q);
         let mut hits = Vec::new();
-        for record in live.delta.chunks_exact(store::record_len(d, f, 0)) {
-            let word = |i: usize| u64::from_le_bytes(record[8 * i..8 * i + 8].try_into().unwrap());
-            let (id, nulls) = (word(0), word(1));
-            if id == store::GONE || !self.quals.iter().all(|&(c, strategy, x)| nulls >> c & 1 == 0 && keeps(strategy, word(2 + c) as i64, x)) {
+        for record in live.delta.chunks_exact(self.size) {
+            if !self.keeps(record) {
                 continue;
             }
+            let id = store::word(record, 0);
             let v: Vec<f64> = record[16 + 8 * f..][..4 * d].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()) as f64).collect();
             let vs = unit(&v);
             let dist: f64 = q.iter().zip(&v).map(|(a, b)| (a * qs - b * vs) * (a * qs - b * vs)).sum();
@@ -620,14 +665,9 @@ impl ScanState {
             // No ==> query: the planner wants the rows the filter columns' quals keep, and nothing
             // else is known to cost more through this index. Correct all the same.
             let kept = |r: usize| self.include.as_ref().is_none_or(|b| b[r / 64] >> (r % 64) & 1 == 1);
-            let mut rows: Vec<u64> = self.seg.map_or(Vec::new(), |seg| seg.ids().iter().enumerate().filter(|&(r, _)| kept(r)).map(|(_, &id)| id).collect());
+            let mut rows: Vec<u64> = self.mapped.as_ref().map_or(Vec::new(), |m| m.seg.ids().iter().enumerate().filter(|&(r, _)| kept(r)).map(|(_, &id)| id).collect());
             if let Some(live) = &self.live {
-                for record in live.delta.chunks_exact(store::record_len(d, f, self.levels)) {
-                    let word = |i: usize| u64::from_le_bytes(record[8 * i..8 * i + 8].try_into().unwrap());
-                    if word(0) != store::GONE && self.quals.iter().all(|&(c, strategy, x)| word(1) >> c & 1 == 0 && keeps(strategy, word(2 + c) as i64, x)) {
-                        rows.push(word(0));
-                    }
-                }
+                rows.extend(live.delta.chunks_exact(self.size).filter(|r| self.keeps(r)).map(|r| store::word(r, 0)));
             }
             rows.sort_unstable();
             rows.dedup();
@@ -638,11 +678,9 @@ impl ScanState {
         let (mut may, mut sure) = (Vec::with_capacity(asked.vectors.len()), Vec::with_capacity(asked.vectors.len()));
         for term in &asked.vectors {
             let (mut rows, mut inside): (HashSet<u64>, HashSet<u64>) = (HashSet::new(), HashSet::new());
-            if let Some(seg) = self.seg {
-                let hits = match self.live.as_ref().and_then(|l| l.extra.as_ref()) {
-                    Some(extra) => seg.within_also(term, asked.r2, tol, self.include.as_deref(), (extra, self.added.as_deref()), &mut self.scratch),
-                    None => seg.within(term, asked.r2, tol, self.include.as_deref(), &mut self.scratch),
-                };
+            if let Some(m) = &self.mapped {
+                let also = also(&self.live, &self.added);
+                let hits = m.seg.within_also(term, asked.r2, tol, self.include.as_deref(), &also, &mut self.scratch);
                 for h in hits {
                     rows.insert(h.id);
                     if h.upper <= asked.r2 {
@@ -652,12 +690,11 @@ impl ScanState {
             }
             if let Some(live) = self.live.as_ref().filter(|_| self.levels == 0) {
                 let mut v = vec![0f32; d];
-                for record in live.delta.chunks_exact(store::record_len(d, f, 0)) {
-                    let word = |i: usize| u64::from_le_bytes(record[8 * i..8 * i + 8].try_into().unwrap());
-                    let (id, nulls) = (word(0), word(1));
-                    if id == store::GONE || !self.quals.iter().all(|&(c, strategy, x)| nulls >> c & 1 == 0 && keeps(strategy, word(2 + c) as i64, x)) {
+                for record in live.delta.chunks_exact(self.size) {
+                    if !self.keeps(record) {
                         continue;
                     }
+                    let id = store::word(record, 0);
                     v.iter_mut().zip(record[16 + 8 * f..][..4 * d].chunks_exact(4)).for_each(|(o, b)| *o = f32::from_le_bytes(b.try_into().unwrap()));
                     // (measured as the heap check measures; a hair inside the radius counts as unsure)
                     let dist = crate::vquery::distance(asked.metric, &v, term);
@@ -681,16 +718,14 @@ impl ScanState {
 
     /// Searches for `k` rows: the segment by its bounds, the delta exactly, merged nearest lower bound first.
     fn search(&mut self, k: usize, probes: usize) {
-        let mut hits = match self.seg {
-            Some(seg) => {
+        let mut hits = match &self.mapped {
+            Some(m) => {
                 // Every list: each row dropped is dropped with proof. Some lists: by proven.tail.
-                let tail = if probes == 0 || probes >= seg.lists() { 1.0 } else { crate::TAIL.get() };
+                let tail = if probes == 0 || probes >= m.seg.lists() { 1.0 } else { crate::TAIL.get() };
                 self.guessed |= tail < 1.0;
-                match self.live.as_ref().and_then(|l| l.extra.as_ref()) {
-                    // rows added since the build, encoded: read beside the segment's own, list by list
-                    Some(extra) => seg.search_also(&self.query, k, probes, self.tol, self.include.as_deref(), tail, (extra, self.added.as_deref()), &mut self.scratch),
-                    None => seg.search_with(&self.query, k, probes, self.tol, self.include.as_deref(), tail, &mut self.scratch),
-                }
+                // (rows added since the last fold, encoded: read beside the segment's own, list by list)
+                let also = also(&self.live, &self.added);
+                m.seg.search_also(&self.query, k, probes, self.tol, self.include.as_deref(), tail, &also, &mut self.scratch)
             }
             None => Vec::new(),
         };
@@ -712,7 +747,7 @@ impl ScanState {
                 }
             }
         }
-        let rows = self.seg.map_or(0, |s| s.rows()) + self.live.as_ref().map_or(0, |l| l.delta.len() / store::record_len(self.query.len(), self.filter_columns, self.levels));
+        let rows = self.mapped.as_ref().map_or(0, |m| m.seg.rows()) + self.live.as_ref().map_or(0, |l| l.delta.len() / self.size);
         (self.hits, self.at, self.k, self.done) = (hits, 0, k, k >= rows);
         self.searches += 1;
     }
@@ -727,7 +762,8 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
         let state = ScanState {
             active: false,
             probes: 0,
-            seg: None,
+            mapped: None,
+            size: 0,
             live: None,
             metric: Metric::L2,
             filter_columns: 0,
@@ -744,7 +780,7 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             searches: 0,
             guessed: false,
             levels: 0,
-            added: None,
+            added: Vec::new(),
             asked: None,
             matching: None,
             scratch: Scratch::default(),
@@ -770,8 +806,9 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             std::ptr::copy(orderbys, (*scan).orderByData, norderbys as usize);
         }
         let (index, st) = ((*scan).indexRelation, &mut *(*scan).opaque.cast::<ScanState>());
-        (st.active, st.seg, st.live, st.include, st.k, st.at, st.done, st.last) = (false, None, None, None, 0, 0, true, 0.0);
-        (st.searches, st.guessed, st.asked, st.matching, st.added) = (0, false, None, None, None);
+        (st.active, st.mapped, st.live, st.include, st.k, st.at, st.done, st.last) = (false, None, None, None, 0, 0, true, 0.0);
+        (st.searches, st.guessed, st.asked, st.matching) = (0, false, None, None);
+        st.added.clear();
         st.hits.clear();
         st.returned.clear();
         st.query.clear();
@@ -830,9 +867,12 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             }
             st.quals.push((key.sk_attno as usize - 2, key.sk_strategy, filter_value(index, key.sk_attno as usize - 1, key.sk_argument)));
         }
-        let (mapped, live) = (store::mapped(index, &meta), store::live(index, &meta));
-        if let Some(mapped) = mapped {
-            // The segment rows a search may return: a bit a row, cleared by each qual and for dead rows.
+        let mapped = store::mapped(index, &meta);
+        let live = store::live(index, &meta, mapped.as_deref());
+        st.size = meta.record_len();
+        if let Some(mapped) = &mapped {
+            // The segment rows a search may return: a bit a row, cleared by each qual. (The cache
+            // holds no row vacuum has removed.)
             let words = mapped.seg.rows().div_ceil(64);
             for &(c, strategy, x) in &st.quals {
                 let (values, nulls) = mapped.columns[c];
@@ -854,29 +894,23 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
                     other => error!("proven: unknown comparison {other}"),
                 }
             }
-            if let Some(dead) = &live.dead {
-                let bits = st.include.get_or_insert_with(|| vec![!0u64; words]);
-                bits.iter_mut().zip(dead).for_each(|(b, d)| *b &= !d);
-            }
-            st.seg = Some(&mapped.seg);
         }
-        if let Some(extra) = &live.extra {
-            // The encoded delta rows a search may return: not the ones vacuum removed, nor those a qual drops.
-            let size = store::record_len(dim, st.filter_columns, st.levels);
-            let keep = |record: &[u8]| {
-                let word = |i: usize| u64::from_le_bytes(record[8 * i..8 * i + 8].try_into().unwrap());
-                word(0) != store::GONE && st.quals.iter().all(|&(c, strategy, x)| word(1) >> c & 1 == 0 && keeps(strategy, word(2 + c) as i64, x))
-            };
-            if !live.delta.chunks_exact(size).all(keep) {
+        // The encoded delta rows a search may return: not those a qual drops (nor any vacuum
+        // removed, though rows past the cache are only ever removed in an index of vectors).
+        st.added = live.batches.iter().map(|_| None).collect();
+        if !st.quals.is_empty() || live.gone {
+            let ends: Vec<usize> = live.batches.iter().skip(1).map(|b| b.0).chain([live.delta.len() / st.size]).collect();
+            for (((first, extra), end), added) in live.batches.iter().zip(ends).zip(&mut st.added) {
                 let mut bits = vec![0u64; extra.rows().div_ceil(64)];
-                for (record, &at) in live.delta.chunks_exact(size).zip(extra.order()) {
-                    if keep(record) {
+                for (record, &at) in live.delta[first * st.size..end * st.size].chunks_exact(st.size).zip(extra.order()) {
+                    if record_kept(&st.quals, record) {
                         bits[at as usize / 64] |= 1 << (at % 64);
                     }
                 }
-                st.added = Some(bits);
+                *added = Some(bits);
             }
         }
+        st.mapped = mapped;
         (st.live, st.active, st.done) = (Some(live), true, false);
         if !ordered {
             st.matching = Some(st.rows_that_may_match(dim));
@@ -1004,4 +1038,34 @@ fn proven_prewarm(index: pg_sys::Oid) -> i64 {
         let Some(mapped) = (unsafe { store::mapped(rel, &store::read_meta(rel)) }) else { return 0 };
         mapped.bytes.chunks(1 << 20).map(|c| { pgrx::check_for_interrupts(); c.iter().step_by(4096).map(|&b| b as i64 & 0).sum::<i64>() + c.len() as i64 }).sum()
     })
+}
+
+/// Folds the rows added since the last fold into the index's cache now, as vacuum would (and as
+/// gin_clean_pending_list does for GIN); returns how many rows were folded. Needs MAINTAIN on the
+/// table.
+#[pg_extern(volatile, parallel_unsafe)]
+fn proven_fold(index: pg_sys::Oid) -> i64 {
+    // SAFETY: as with_index, with the lock an insert takes, since a fold writes the index.
+    unsafe {
+        if pg_sys::RecoveryInProgress() {
+            ereport!(ERROR, PgSqlErrorCode::ERRCODE_READ_ONLY_SQL_TRANSACTION, "proven: an index cannot be folded during recovery");
+        }
+        let heap = pg_sys::IndexGetRelation(index, false);
+        let acl = pg_sys::pg_class_aclcheck(heap, pg_sys::GetUserId(), pg_sys::ACL_MAINTAIN as pg_sys::AclMode);
+        if acl != pg_sys::AclResult::ACLCHECK_OK {
+            pg_sys::aclcheck_error(acl, pg_sys::ObjectType::OBJECT_TABLE, pg_sys::get_rel_name(heap));
+        }
+        let rel = pg_sys::index_open(index, pg_sys::RowExclusiveLock as pg_sys::LOCKMODE);
+        if (*(*rel).rd_rel).relam != pg_sys::get_index_am_oid(c"proven".as_ptr(), false) {
+            ereport!(ERROR, PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE, "proven_fold: not a proven index");
+        }
+        let unfolded = store::read_meta(rel).unfolded() as i64;
+        if unfolded > 0 {
+            pg_sys::LockPage(rel, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+            store::fold(rel, None);
+            pg_sys::UnlockPage(rel, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+        }
+        pg_sys::index_close(rel, pg_sys::RowExclusiveLock as pg_sys::LOCKMODE);
+        unfolded
+    }
 }

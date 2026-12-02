@@ -1,26 +1,34 @@
 //! Where an index's bytes live.
 //!
-//! Everything is in the index's own pages, so it is logged, replicated and backed up like any index:
+//! Everything durable is in the index's own pages, so it is logged, replicated and backed up like
+//! any index:
 //!
 //! - page 0, the metapage;
-//! - the segment the engine built, then the values of the index's other columns (the ones queries
+//! - the segment the build made, then the values of the index's other columns (the ones queries
 //!   filter on), row by row in the segment's order: written once, at build;
-//! - a bit per segment row, set by vacuum when the row's heap tuple is gone;
+//! - a bit per built row, set by vacuum when the row's heap tuple is gone;
 //! - the delta: rows added after the build, appended as fixed-size records (ctid, filter values,
-//!   the vector itself).
+//!   the row as the segment encodes it, or the vector itself in an index built empty), each marked
+//!   by vacuum when its row is gone.
 //!
-//! Searches do not read the built pages. Those bytes are also copied once into a cache file under
-//! `$PGDATA/pg_proven/`, which every backend maps, so the only in-memory copy is the OS page cache.
-//! A cache file is derived data: if it is missing it is rebuilt from the pages. The dead-row bits
-//! and the delta are small and change, so each backend reads them from the pages, and again only
-//! when the metapage says they changed.
+//! Searches read none of that directly. They read a cache file under `$PGDATA/pg_proven/`, which
+//! every backend maps: the built segment with the delta's first `folded` bytes folded in (each
+//! list's rows followed by the rows added to it) and every row vacuum removed left out. A cache is
+//! derived data, named by the build and the number of folds since: a node without it (a standby, a
+//! restored backup) makes it again from the pages. The rest of the delta, the rows not folded yet,
+//! each backend reads from the pages and lays out in batches beside the segment.
+//!
+//! A fold writes the cache anew and moves `folded` to the end of the delta. Vacuum folds whenever it
+//! removes rows, so no cache holds a row vacuum has removed; vacuum's cleanup folds what is left, as
+//! do an insert that leaves too many rows unfolded and `proven_fold()`. Folds take turns by way of
+//! a lock on the metapage's block number (as GIN's pending-list cleanup does).
 
-use memmap2::Mmap;
+use memmap2::{Mmap, MmapMut};
 use pgrx::prelude::*;
-use proven::{Metric, Segment};
+use proven::{Added, Extra, Metric, Segment, Source};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -30,7 +38,7 @@ const BLCKSZ: usize = pg_sys::BLCKSZ as usize;
 const DATA_START: usize = std::mem::offset_of!(pg_sys::PageHeaderData, pd_linp);
 /// Bytes of data a page holds (a multiple of 8, so an 8-byte field at a multiple of 8 never straddles pages).
 const CAPACITY: usize = (BLCKSZ - DATA_START) / 8 * 8;
-const MAGIC: u64 = u64::from_le_bytes(*b"PGPROVN3");
+const MAGIC: u64 = u64::from_le_bytes(*b"PGPROVN4");
 const ROOT: &str = "pg_proven";
 /// A delta record's ctid once vacuum has removed the row.
 pub(crate) const GONE: u64 = u64::MAX;
@@ -42,22 +50,30 @@ pub(crate) struct Meta {
     /// Bytes written at build: the segment, then the filter columns.
     pub(crate) bytes: u64,
     segment_bytes: u64,
-    /// Names this build's cache file.
+    /// Names this build's cache files.
     generation: u64,
     /// Bytes of the delta so far.
     pub(crate) delta_bytes: u64,
-    /// Goes up whenever vacuum removes rows, so backends know to read the dead bits and delta again.
-    version: u64,
+    /// Bytes of the delta folded into the cache.
+    pub(crate) folded: u64,
+    /// Folds since the build: with `generation`, names the cache. (In an index with no segment,
+    /// which has nothing to fold into, vacuums that removed rows, so backends read the delta again.)
+    fold: u64,
+    /// The cache's length (the built bytes until the first fold).
+    cache_bytes: u64,
     filter_columns: u32,
     /// The vectors' dimension; 0 until a row is indexed.
     pub(crate) dim: u32,
     metric: u32,
     dead_start: u32,  // first block of the dead-row bits
     delta_start: u32, // first block of the delta
-    rows: u32,        // rows in the segment
+    rows: u32,        // rows in the built segment
     /// How rows added after the build are kept: 0, as their vectors (an index built empty has no
-    /// basis to encode with); otherwise encoded by the segment, in this many levels.
+    /// basis to encode with); otherwise encoded by the segment, in this many levels, with this
+    /// many coded coordinates and bytes of sketch bits.
     pub(crate) levels: u32,
+    coded: u32,
+    sketch: u32,
     /// Measured at build: (lists searched, share of the true 10 nearest found), fewest lists first;
     /// unused entries are (0, 0).
     pub(crate) recall: [(u32, f32); 16],
@@ -70,52 +86,81 @@ impl Meta {
     pub(crate) fn filter_columns(&self) -> usize {
         self.filter_columns as usize
     }
+    /// Bytes of one delta record: ctid, a NULL bit per filter column, the filter values, then the
+    /// row, padded to 8. The row is its vector (`levels` 0), or as the segment encoded it: its list,
+    /// its norm, a code per coded coordinate, three numbers a level plus one, its sketch bits and
+    /// the sketch's four numbers.
+    pub(crate) fn record_len(&self) -> usize {
+        let (nl, coded, sketch) = (self.levels as usize, self.coded as usize, self.sketch as usize);
+        let row = if nl == 0 { 4 * self.dim as usize } else { 8 + coded + 4 * (3 * nl + 1) + sketch + 16 };
+        (16 + 8 * self.filter_columns() + row).next_multiple_of(8)
+    }
+    /// Delta records not folded into the cache.
+    pub(crate) fn unfolded(&self) -> usize {
+        ((self.delta_bytes - self.folded) as usize).checked_div(self.record_len()).unwrap_or(0)
+    }
 }
 
-/// What a backend maps of an index: the engine's segment, and each filter column as one i64 a row
-/// with a bit a row saying the value is NULL, in the segment's row order.
+/// A record's words: 0 the ctid, 1 the NULL bits, 2.. the filter values.
+pub(crate) fn word(record: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(record[8 * i..8 * i + 8].try_into().unwrap())
+}
+
+/// A record laid out from what `Segment::encode` gave.
+pub(crate) fn encoded_record(record: &mut Vec<u8>, row: &proven::Encoded) {
+    record.extend_from_slice(&row.list.to_le_bytes());
+    record.extend_from_slice(&row.norm.to_bits().to_le_bytes());
+    record.extend(row.codes.iter().map(|&c| c as u8));
+    row.numbers.iter().for_each(|x| record.extend_from_slice(&x.to_le_bytes()));
+    record.extend_from_slice(&row.sketch);
+    row.sketch_numbers.iter().for_each(|x| record.extend_from_slice(&x.to_le_bytes()));
+}
+
+/// Encoded records, one after another, as rows a search reads beside the segment's.
+fn extra_of(meta: &Meta, seg: &Segment, records: &[u8]) -> Extra {
+    let (size, at, nl, coded, sk) = (meta.record_len(), 16 + 8 * meta.filter_columns(), meta.levels as usize, meta.coded as usize, meta.sketch as usize);
+    let floats = |b: &[u8]| b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>();
+    // (the numbers are copied out: the records' bytes are not promised to be aligned for floats)
+    let (numbers, sketch_numbers): (Vec<Vec<f32>>, Vec<Vec<f32>>) = records.chunks_exact(size).map(|r| (floats(&r[at + 8 + coded..][..4 * (3 * nl + 1)]), floats(&r[at + 8 + coded + 4 * (3 * nl + 1) + sk..][..16]))).unzip();
+    Extra::new(seg, records.len() / size, |i| {
+        let r = &records[i * size..][..size];
+        let after = at + 8 + coded + 4 * (3 * nl + 1);
+        Added {
+            id: word(r, 0),
+            list: u32::from_le_bytes(r[at..at + 4].try_into().unwrap()),
+            norm: f32::from_le_bytes(r[at + 4..at + 8].try_into().unwrap()),
+            // SAFETY: bytes read as i8.
+            codes: unsafe { std::slice::from_raw_parts(r[at + 8..].as_ptr().cast::<i8>(), coded) },
+            numbers: &numbers[i],
+            sketch: &r[after..after + sk],
+            sketch_numbers: [sketch_numbers[i][0], sketch_numbers[i][1], sketch_numbers[i][2], sketch_numbers[i][3]],
+        }
+    })
+}
+
+/// What a backend maps of an index: its cache (the segment, then each filter column as one i64 a
+/// row with a bit a row saying the value is NULL, in the segment's row order).
 pub(crate) struct Mapped {
-    pub(crate) bytes: &'static [u8],
+    // (fields drop in order: the views before the map they look into)
     pub(crate) seg: Segment<'static>,
     pub(crate) columns: Vec<(&'static [i64], &'static [u64])>,
+    pub(crate) bytes: &'static [u8],
+    _map: Mmap,
 }
 
-/// What changes after the build, as this backend last read it.
+/// The delta's records past the cache, as this backend last read them.
 #[derive(Clone, Default)]
 pub(crate) struct Live {
-    version: u64,
-    /// The delta's records, one after another.
+    /// The records, one after another.
     pub(crate) delta: Vec<u8>,
-    /// A bit per segment row that vacuum removed; `None` if there are none.
-    pub(crate) dead: Option<Vec<u64>>,
-    dead_read: bool,
-    /// The delta's records as rows a search reads beside the segment's (when they are encoded).
-    // ponytail: gathered afresh whenever the delta has grown. Append in place if a workload
-    // that queries between inserts shows this up.
-    pub(crate) extra: Option<Rc<proven::Extra>>,
-}
-
-/// Bytes of one delta record: ctid, a NULL bit per filter column, the filter values, then the row,
-/// padded to 8. The row is its vector (`levels` 0), or as the segment encoded it: its list, its
-/// norm, a code per coordinate, and three numbers a level plus one.
-pub(crate) fn record_len(dim: usize, filter_columns: usize, levels: usize) -> usize {
-    let row = if levels == 0 { 4 * dim } else { 8 + dim.next_multiple_of(16) + 4 * (3 * levels + 1) };
-    (16 + 8 * filter_columns + row).next_multiple_of(8)
-}
-
-/// A segment followed by its filter columns, as stored: the segment padded to 8 bytes, then every
-/// column's values, then every column's NULL bits.
-pub(crate) fn pack(segment: Vec<u8>, columns: &[(Vec<i64>, Vec<u64>)]) -> (Vec<u8>, u64) {
-    let mut out = segment; // (a 1M-row segment is 0.9 GB: extended in place, not copied)
-    out.resize(out.len().next_multiple_of(8), 0);
-    let segment_bytes = out.len() as u64;
-    for (values, _) in columns {
-        values.iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
-    }
-    for (_, nulls) in columns {
-        nulls.iter().for_each(|w| out.extend_from_slice(&w.to_le_bytes()));
-    }
-    (out, segment_bytes)
+    /// The records (when encoded) as rows a search reads beside the segment's: batches of
+    /// consecutive records, (first record, rows), each at most half the size of the one before. A
+    /// backend that queries between inserts lays out only the newest rows again, and a row is laid
+    /// out again a logarithmic number of times.
+    pub(crate) batches: Vec<(usize, Rc<Extra>)>,
+    /// Does a record say vacuum removed its row? (Only in an index that keeps vectors: one with a
+    /// segment folds such rows away.)
+    pub(crate) gone: bool,
 }
 
 /// Lays out a new page at `page`: the header, then `data` below `pd_lower`.
@@ -142,10 +187,10 @@ unsafe fn page_data<'a>(page: *const u8) -> &'a [u8] {
 struct Locked(pg_sys::Buffer);
 
 impl Locked {
-    unsafe fn read(index: pg_sys::Relation, block: pg_sys::BlockNumber, lock: u32, strategy: pg_sys::BufferAccessStrategy) -> Locked {
+    unsafe fn read(index: pg_sys::Relation, block: pg_sys::BlockNumber, lock: u32) -> Locked {
         // SAFETY: a block of an open relation; Postgres errors (not UB) on a block past its end.
         unsafe {
-            let buf = pg_sys::ReadBufferExtended(index, pg_sys::ForkNumber::MAIN_FORKNUM, block, pg_sys::ReadBufferMode::RBM_NORMAL, strategy);
+            let buf = pg_sys::ReadBufferExtended(index, pg_sys::ForkNumber::MAIN_FORKNUM, block, pg_sys::ReadBufferMode::RBM_NORMAL, std::ptr::null_mut());
             pg_sys::LockBuffer(buf, lock as i32);
             Locked(buf)
         }
@@ -198,33 +243,35 @@ unsafe fn meta_of(page: *const u8) -> Meta {
 
 pub(crate) unsafe fn read_meta(index: pg_sys::Relation) -> Meta {
     // SAFETY: page 0 of one of our indexes, read under a share lock.
-    unsafe { meta_of(Locked::read(index, 0, pg_sys::BUFFER_LOCK_SHARE, std::ptr::null_mut()).page()) }
+    unsafe { meta_of(Locked::read(index, 0, pg_sys::BUFFER_LOCK_SHARE).page()) }
 }
 
 /// Writes a new index's pages to `fork` through Postgres's bulk writer (which logs them when the
-/// relation needs it): the metapage, `bytes`, and zeroed dead-row bits for `rows` rows.
+/// relation needs it): the metapage, `bytes`, and zeroed dead-row bits for `rows` rows. `shape` is
+/// how rows added later are kept: (levels, coded coordinates, sketch bytes); all 0 for vectors.
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber::Type, bytes: &[u8], segment_bytes: u64, filter_columns: usize, rows: usize, dim: usize, levels: usize, metric: Metric, recall: [(u32, f32); 16]) -> Meta {
+pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber::Type, bytes: &[u8], segment_bytes: u64, filter_columns: usize, rows: usize, dim: usize, shape: (usize, usize, usize), metric: Metric, recall: [(u32, f32); 16], generation: u64) -> Meta {
     let (data_pages, dead_pages) = (bytes.len().div_ceil(CAPACITY), rows.div_ceil(8).div_ceil(CAPACITY));
-    let mut generation = [0u8; 8];
-    // SAFETY: a buffer of the size asked for; the index is being created by this backend, so the
-    // bulk writer owns its pages.
+    // SAFETY: the index is being created by this backend, so the bulk writer owns its pages.
     unsafe {
-        pg_sys::pg_strong_random(generation.as_mut_ptr().cast(), 8);
         let meta = Meta {
             magic: MAGIC,
             bytes: bytes.len() as u64,
             segment_bytes,
-            generation: u64::from_le_bytes(generation),
+            generation,
             delta_bytes: 0,
-            version: 0,
+            folded: 0,
+            fold: 0,
+            cache_bytes: bytes.len() as u64,
             filter_columns: filter_columns as u32,
             dim: dim as u32,
             metric: metric as u32,
             dead_start: 1 + data_pages as u32,
             delta_start: 1 + (data_pages + dead_pages) as u32,
             rows: rows as u32,
-            levels: levels as u32,
+            levels: shape.0 as u32,
+            coded: shape.1 as u32,
+            sketch: shape.2 as u32,
             recall,
         };
         let state = pg_sys::smgr_bulk_start_rel(index, fork);
@@ -242,8 +289,8 @@ pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber
 }
 
 /// Adds one record to the delta, logged with the metapage's new length in one WAL record. `dim` is
-/// the record's vector dimension, which must be the index's.
-pub(crate) unsafe fn append(index: pg_sys::Relation, record: &[u8], dim: usize) {
+/// the record's vector dimension, which must be the index's. Returns the metapage as it now is.
+pub(crate) unsafe fn append(index: pg_sys::Relation, record: &[u8], dim: usize) -> Meta {
     // A record is logged with the metapage in one generic WAL record, which carries four pages.
     if record.len() > 2 * CAPACITY {
         ereport!(ERROR, PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("proven: a row of {dim} dimensions is too large to add to a built index"), "Create the index after loading such rows, or REINDEX.");
@@ -251,9 +298,9 @@ pub(crate) unsafe fn append(index: pg_sys::Relation, record: &[u8], dim: usize) 
     // SAFETY: the metapage is locked exclusively for the whole append, so one backend appends at a
     // time and readers see the pages and the length change together.
     unsafe {
-        // ponytail: one appender at a time, by way of the metapage's lock. Enough for a delta that
-        // is meant to stay small; a busier index wants per-backend delta pages.
-        let meta_buf = Locked::read(index, 0, pg_sys::BUFFER_LOCK_EXCLUSIVE, std::ptr::null_mut());
+        // ponytail: one appender at a time, by way of the metapage's lock. Eight clients insert
+        // 16,000 rows a second this way (Cohere 100k); per-backend delta pages if that falls short.
+        let meta_buf = Locked::read(index, 0, pg_sys::BUFFER_LOCK_EXCLUSIVE);
         let mut meta = meta_of(meta_buf.page());
         if meta.dim == 0 {
             meta.dim = dim as u32;
@@ -266,7 +313,7 @@ pub(crate) unsafe fn append(index: pg_sys::Relation, record: &[u8], dim: usize) 
         let (mut at, mut rest, mut held) = (meta.delta_bytes as usize, record, Vec::new());
         while !rest.is_empty() {
             let (block, within) = (meta.delta_start + (at / CAPACITY) as u32, at % CAPACITY);
-            let buf = if within == 0 { Locked::extend(index, block) } else { Locked::read(index, block, pg_sys::BUFFER_LOCK_EXCLUSIVE, std::ptr::null_mut()) };
+            let buf = if within == 0 { Locked::extend(index, block) } else { Locked::read(index, block, pg_sys::BUFFER_LOCK_EXCLUSIVE) };
             let page = pg_sys::GenericXLogRegisterBuffer(state, buf.0, if within == 0 { pg_sys::GENERIC_XLOG_FULL_IMAGE as i32 } else { 0 }).cast::<u8>();
             if within == 0 {
                 pg_sys::PageInit(page.cast(), BLCKSZ, 0);
@@ -280,15 +327,17 @@ pub(crate) unsafe fn append(index: pg_sys::Relation, record: &[u8], dim: usize) 
         meta.delta_bytes = at as u64;
         meta_page.add(DATA_START).cast::<Meta>().write_unaligned(meta);
         pg_sys::GenericXLogFinish(state);
+        meta
     }
 }
 
 /// Bytes `from..to` of the run of pages starting at `first`, appended to `out`.
 unsafe fn read_run(index: pg_sys::Relation, first: pg_sys::BlockNumber, from: usize, to: usize, out: &mut Vec<u8>) {
     let mut at = from;
+    out.reserve(to.saturating_sub(from));
     while at < to {
         // SAFETY: a page of the run, read under a share lock.
-        let page = unsafe { Locked::read(index, first + (at / CAPACITY) as u32, pg_sys::BUFFER_LOCK_SHARE, std::ptr::null_mut()) };
+        let page = unsafe { Locked::read(index, first + (at / CAPACITY) as u32, pg_sys::BUFFER_LOCK_SHARE) };
         // SAFETY: the locked page's data.
         let data = unsafe { page_data(page.page()) };
         let end = (to - at / CAPACITY * CAPACITY).min(CAPACITY);
@@ -300,125 +349,56 @@ unsafe fn read_run(index: pg_sys::Relation, first: pg_sys::BlockNumber, from: us
     }
 }
 
-type Key = (u32, u32, u64);
+/// (database, file number): an index on this node.
+type Rel = (u32, u32);
+/// (generation, fold): which cache of it.
+type Key = (u64, u64);
 
 thread_local! {
-    /// The built bytes this backend has mapped, by (database, file number, generation).
-    // ponytail: never unmapped. A backend that outlives many REINDEXes keeps their address space;
-    // drop entries on relcache invalidation when that matters.
-    static MAPPED: RefCell<HashMap<Key, &'static Mapped>> = RefCell::new(HashMap::new());
-    /// The dead bits and delta as this backend last read them, by the same key.
-    static LIVE: RefCell<HashMap<Key, Rc<Live>>> = RefCell::new(HashMap::new());
+    /// The cache this backend has mapped of each index; replaced (and unmapped once no scan holds
+    /// it) when a fold or a REINDEX makes another.
+    static MAPPED: RefCell<HashMap<Rel, (Key, Rc<Mapped>)>> = RefCell::new(HashMap::new());
+    /// The delta past it as this backend last read it.
+    static LIVE: RefCell<HashMap<Rel, (Key, Rc<Live>)>> = RefCell::new(HashMap::new());
 }
 
-fn key(index: pg_sys::Relation, meta: &Meta) -> Key {
+fn rel(index: pg_sys::Relation) -> Rel {
     // SAFETY: an open relation's locator.
     let l = unsafe { (*index).rd_locator };
-    (l.dbOid.to_u32(), l.relNumber.to_u32(), meta.generation)
+    (l.dbOid.to_u32(), l.relNumber.to_u32())
 }
 
-/// The dead-row bits and the delta as of `meta`, reading from the pages only what this backend has
-/// not read yet.
-pub(crate) unsafe fn live(index: pg_sys::Relation, meta: &Meta) -> Rc<Live> {
-    let key = key(index, meta);
-    let mut live = LIVE.with(|m| m.borrow().get(&key).cloned()).unwrap_or_default();
-    if live.version == meta.version && live.delta.len() == meta.delta_bytes as usize && live.dead_read {
-        return live;
-    }
-    let l = Rc::make_mut(&mut live);
-    if l.version != meta.version {
-        // vacuum removed rows: records may have been marked gone and bits set since we read them
-        (l.version, l.dead_read) = (meta.version, false);
-        l.delta.clear();
-    }
-    // SAFETY: the metapage was read under its lock, so the pages hold at least what it says.
-    unsafe {
-        let have = l.delta.len();
-        read_run(index, meta.delta_start, have, meta.delta_bytes as usize, &mut l.delta);
-        if !l.dead_read {
-            let mut bytes = Vec::new();
-            read_run(index, meta.dead_start, 0, (meta.rows as usize).div_ceil(8), &mut bytes);
-            let mut words = vec![0u64; (meta.rows as usize).div_ceil(64)];
-            bytes.iter().enumerate().for_each(|(i, &b)| words[i / 8] |= (b as u64) << (8 * (i % 8)));
-            (l.dead, l.dead_read) = (words.iter().any(|&w| w != 0).then_some(words), true);
-        }
-        l.extra = None;
-        if let Some(mapped) = mapped(index, meta).filter(|_| meta.levels > 0 && !l.delta.is_empty()) {
-            let (nl, dp) = mapped.seg.shape();
-            let (size, at) = (record_len(meta.dim as usize, meta.filter_columns(), nl), 16 + 8 * meta.filter_columns());
-            let records: Vec<&[u8]> = l.delta.chunks_exact(size).collect();
-            // (the numbers are copied out: the delta's bytes are not promised to be aligned for floats)
-            let numbers: Vec<f32> = records.iter().flat_map(|r| r[at + 8 + dp..][..4 * (3 * nl + 1)].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()))).collect();
-            let extra = proven::Extra::new(&mapped.seg, records.len(), |i| {
-                let r = records[i];
-                let word = |o: usize| u32::from_le_bytes(r[o..o + 4].try_into().unwrap());
-                // SAFETY: bytes read as i8.
-                let codes = std::slice::from_raw_parts(r[at + 8..].as_ptr().cast::<i8>(), dp);
-                (u64::from_le_bytes(r[..8].try_into().unwrap()), word(at), f32::from_bits(word(at + 4)), codes, &numbers[i * (3 * nl + 1)..][..3 * nl + 1])
-            });
-            l.extra = Some(Rc::new(extra));
+/// The delta past the cache as of `meta`, reading from the pages only what this backend has not
+/// read yet. `mapped` is the index's cache, if it has one (its segment encodes the records).
+pub(crate) unsafe fn live(index: pg_sys::Relation, meta: &Meta, mapped: Option<&Mapped>) -> Rc<Live> {
+    let (rel, key) = (rel(index), (meta.generation, meta.fold));
+    let mut live = LIVE.with(|m| m.borrow().get(&rel).filter(|(k, _)| *k == key).map(|(_, l)| l.clone())).unwrap_or_default();
+    let want = (meta.delta_bytes - meta.folded) as usize;
+    if live.delta.len() != want {
+        let l = Rc::make_mut(&mut live);
+        let (size, have) = (meta.record_len(), l.delta.len());
+        // SAFETY: the metapage was read under its lock, so the pages hold at least what it says.
+        unsafe { read_run(index, meta.delta_start, meta.folded as usize + have, meta.delta_bytes as usize, &mut l.delta) };
+        l.gone |= l.delta[have..].chunks_exact(size).any(|r| word(r, 0) == GONE);
+        if let Some(seg) = mapped.map(|m| &m.seg).filter(|_| meta.levels > 0) {
+            l.batches.push((have / size, Rc::new(extra_of(meta, seg, &l.delta[have..]))));
+            while let [.., (_, a), (_, b)] = &l.batches[..] {
+                if b.rows() * 2 <= a.rows() {
+                    break;
+                }
+                let first = l.batches[l.batches.len() - 2].0;
+                l.batches.truncate(l.batches.len() - 2);
+                l.batches.push((first, Rc::new(extra_of(meta, seg, &l.delta[first * size..]))));
+            }
         }
     }
-    LIVE.with(|m| m.borrow_mut().insert(key, live.clone()));
+    LIVE.with(|m| m.borrow_mut().insert(rel, (key, live.clone())));
     live
 }
 
-/// Tells vacuum's verdict on every row to the index: sets the bit of each segment row and marks
-/// each delta record whose ctid `gone` says is dead. Returns (rows removed, rows left).
-pub(crate) unsafe fn vacuum(index: pg_sys::Relation, mut gone: impl FnMut(u64) -> bool) -> (f64, f64) {
-    // SAFETY: the metapage stays locked exclusively, which keeps appenders out; each page is
-    // changed under its own exclusive lock and logged as a generic WAL record.
-    unsafe {
-        let meta_buf = Locked::read(index, 0, pg_sys::BUFFER_LOCK_EXCLUSIVE, std::ptr::null_mut());
-        let mut meta = meta_of(meta_buf.page());
-        let (mut removed, mut left) = (0f64, 0f64);
-        let change = |block: pg_sys::BlockNumber, edit: &mut dyn FnMut(*mut u8)| {
-            let buf = Locked::read(index, block, pg_sys::BUFFER_LOCK_EXCLUSIVE, std::ptr::null_mut());
-            let state = pg_sys::GenericXLogStart(index);
-            edit(pg_sys::GenericXLogRegisterBuffer(state, buf.0, 0).cast::<u8>().add(DATA_START));
-            pg_sys::GenericXLogFinish(state);
-        };
-        if let Some(mapped) = mapped(index, &meta) {
-            let was = live(index, &meta);
-            for (page, ids) in mapped.seg.ids().chunks(CAPACITY * 8).enumerate() {
-                let already = |i: usize| was.dead.as_ref().is_some_and(|d| d[(page * CAPACITY * 8 + i) / 64] >> ((page * CAPACITY * 8 + i) % 64) & 1 == 1);
-                let alive: Vec<usize> = (0..ids.len()).filter(|&i| !already(i)).collect();
-                let newly: Vec<usize> = alive.iter().copied().filter(|&i| gone(ids[i])).collect();
-                (removed, left) = (removed + newly.len() as f64, left + (alive.len() - newly.len()) as f64);
-                if !newly.is_empty() {
-                    change(meta.dead_start + page as u32, &mut |data| newly.iter().for_each(|&i| *data.add(i / 8) |= 1 << (i % 8)));
-                }
-                pgrx::check_for_interrupts();
-            }
-        }
-        let size = record_len(meta.dim as usize, meta.filter_columns(), meta.levels as usize);
-        for page in 0..(meta.delta_bytes as usize).div_ceil(CAPACITY) {
-            // the records whose first 8 bytes (the ctid) are on this page
-            let (lo, hi) = (page * CAPACITY, ((page + 1) * CAPACITY).min(meta.delta_bytes as usize));
-            let starts: Vec<usize> = (lo.div_ceil(size)..hi.div_ceil(size)).map(|i| i * size - lo).collect();
-            let mut data = Vec::new();
-            read_run(index, meta.delta_start, lo, hi, &mut data);
-            let id = |s: usize| u64::from_le_bytes(data[s..s + 8].try_into().unwrap());
-            let alive: Vec<usize> = starts.iter().copied().filter(|&s| id(s) != GONE).collect();
-            let newly: Vec<usize> = alive.iter().copied().filter(|&s| gone(id(s))).collect();
-            (removed, left) = (removed + newly.len() as f64, left + (alive.len() - newly.len()) as f64);
-            if !newly.is_empty() {
-                change(meta.delta_start + page as u32, &mut |data| newly.iter().for_each(|&s| data.add(s).cast::<u64>().write_unaligned(GONE)));
-            }
-        }
-        if removed > 0.0 {
-            meta.version += 1;
-            let state = pg_sys::GenericXLogStart(index);
-            pg_sys::GenericXLogRegisterBuffer(state, meta_buf.0, 0).cast::<u8>().add(DATA_START).cast::<Meta>().write_unaligned(meta);
-            pg_sys::GenericXLogFinish(state);
-        }
-        (removed, left)
-    }
-}
-
-fn cache_path(index: pg_sys::Relation, meta: &Meta) -> PathBuf {
-    let (db, number, generation) = key(index, meta);
-    Path::new(ROOT).join(db.to_string()).join(format!("{number}-{generation:016x}.seg"))
+fn cache_path(index: pg_sys::Relation, meta: &Meta, fold: u64) -> PathBuf {
+    let (db, number) = rel(index);
+    Path::new(ROOT).join(db.to_string()).join(format!("{number}-{:016x}-{fold}.seg", meta.generation))
 }
 
 /// Writes `write`'s output to `path` by way of a temporary file, synced before it is renamed.
@@ -437,14 +417,66 @@ fn write_file(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> io::Resul
     result
 }
 
-/// Saves just-built bytes as their cache file, so the first search need not copy them out of the
-/// pages. Best effort: a search rebuilds a missing file.
-pub(crate) fn save_cache(index: pg_sys::Relation, meta: &Meta, bytes: &[u8]) {
-    let path = cache_path(index, meta);
-    if let Err(e) = write_file(&path, |w| w.write_all(bytes)) {
-        warning!("proven: could not write cache file {}: {e}", path.display());
+/// Writes a file of `len` bytes at `path` by filling a map of it (so it costs page cache, not
+/// memory), by way of a temporary file, synced before it is renamed.
+fn write_mapped(path: &Path, len: usize, fill: impl FnOnce(&mut [u8])) -> io::Result<()> {
+    fs::create_dir_all(path.parent().expect("a file in a directory"))?;
+    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
+    let result = (|| {
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&tmp)?;
+        file.set_len(len as u64)?;
+        // SAFETY: our own new file, mapped by nothing else.
+        let mut map = unsafe { MmapMut::map_mut(&file)? };
+        fill(&mut map);
+        map.flush()?;
+        drop(map);
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// A new build's name for its cache files.
+pub(crate) fn new_generation() -> u64 {
+    let mut generation = [0u8; 8];
+    // SAFETY: a buffer of the size asked for.
+    unsafe { pg_sys::pg_strong_random(generation.as_mut_ptr().cast(), 8) };
+    u64::from_le_bytes(generation)
+}
+
+/// Where a new build's cache goes, and the temporary file it is written to first.
+pub(crate) fn cache_paths(index: pg_sys::Relation, generation: u64) -> (PathBuf, PathBuf) {
+    let (db, number) = rel(index);
+    let path = Path::new(ROOT).join(db.to_string()).join(format!("{number}-{generation:016x}-0.seg"));
+    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
+    (path, tmp)
+}
+
+/// A new file of `len` zeroed bytes at `tmp`, mapped for writing.
+pub(crate) fn create_mapped(tmp: &Path, len: usize) -> io::Result<MmapMut> {
+    fs::create_dir_all(tmp.parent().expect("a file in a directory"))?;
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(tmp)?;
+    file.set_len(len as u64)?;
+    // SAFETY: our own new file, mapped by nothing else.
+    unsafe { MmapMut::map_mut(&file) }
+}
+
+/// Syncs a cache written through `create_mapped` and gives it its name. Best effort: a search
+/// makes a missing cache again from the pages.
+pub(crate) fn finish_cache(map: MmapMut, tmp: &Path, path: &Path) -> io::Result<()> {
+    let result = map.flush().and_then(|()| {
+        drop(map);
+        File::open(tmp)?.sync_all()?;
+        fs::rename(tmp, path)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
     }
     sweep(path.parent().expect("a file in a directory"));
+    result
 }
 
 unsafe extern "C-unwind" {
@@ -467,55 +499,249 @@ fn sweep(dir: &Path) {
     }
 }
 
-/// The index's built bytes, mapped from the cache file (rebuilt from the pages if missing); `None`
-/// for an index built over no rows.
-pub(crate) unsafe fn mapped(index: pg_sys::Relation, meta: &Meta) -> Option<&'static Mapped> {
+/// Removes the index's other cache files: those of earlier folds. (A backend still mapping one
+/// keeps its bytes until it moves on to the new one. One that read the metapage just before the
+/// fold and opens the old file just after makes it again from the pages, and it stays until the
+/// next fold: work wasted, not a wrong answer.) Best effort.
+fn remove_others(path: &Path) {
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    let number = name.split('-').next().unwrap_or_default().to_owned() + "-";
+    for entry in fs::read_dir(path.parent().unwrap()).into_iter().flatten().flatten() {
+        let other = entry.file_name().to_string_lossy().into_owned();
+        if other.starts_with(&number) && other.ends_with(".seg") && other != name {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Maps a cache file and reads it as a segment and its filter columns.
+fn map_cache(path: &Path, meta: &Meta, file: &File) -> Rc<Mapped> {
+    // SAFETY: a read-only map of a file that is only ever replaced by rename, never rewritten.
+    let map = unsafe { Mmap::map(file) }.unwrap_or_else(|e| error!("proven: could not map {}: {e}", path.display()));
+    // SAFETY: the views below borrow the map's bytes, which stay where they are for as long as the
+    // map lives, and `Mapped` drops them before it.
+    let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), map.len()) };
+    let seg = Segment::from_bytes(bytes).unwrap_or_else(|e| error!("proven: {e} ({})", path.display()));
+    let (columns, n) = (meta.filter_columns(), seg.rows());
+    let (words, seg_bytes) = (n.div_ceil(64), bytes.len() - columns * 8 * (n + n.div_ceil(64)));
+    if bytes.len() < columns * 8 * (n + words) || seg_bytes % 8 != 0 {
+        error!("proven: the index's filter columns do not fit its rows (REINDEX it)");
+    }
+    // SAFETY: inside the map (checked above) and 8-aligned: the map is page-aligned and the segment padded to 8.
+    let columns = (0..columns)
+        .map(|c| unsafe {
+            let base = bytes.as_ptr().add(seg_bytes);
+            (std::slice::from_raw_parts(base.add(c * 8 * n).cast::<i64>(), n), std::slice::from_raw_parts(base.add(columns * 8 * n + c * 8 * words).cast::<u64>(), words))
+        })
+        .collect();
+    Rc::new(Mapped { seg, columns, bytes, _map: map })
+}
+
+/// The index's cache, mapped (made from the pages first if this node has none); `None` for an index
+/// with no segment.
+pub(crate) unsafe fn mapped(index: pg_sys::Relation, meta: &Meta) -> Option<Rc<Mapped>> {
     if meta.bytes == 0 {
         return None;
     }
-    let key = key(index, meta);
-    if let Some(m) = MAPPED.with(|m| m.borrow().get(&key).copied()) {
+    let (rel, key) = (rel(index), (meta.generation, meta.fold));
+    if let Some(m) = MAPPED.with(|m| m.borrow().get(&rel).filter(|(k, _)| *k == key).map(|(_, m)| m.clone())) {
         return Some(m);
     }
-    let path = cache_path(index, meta);
-    let good = |f: &File| f.metadata().is_ok_and(|m| m.len() == meta.bytes);
+    let path = cache_path(index, meta, meta.fold);
+    let good = |f: &File| f.metadata().is_ok_and(|m| m.len() == meta.cache_bytes);
     let file = match File::open(&path) {
         Ok(f) if good(&f) => f,
         _ => {
-            let rebuilt = write_file(&path, |w| {
-                let mut chunk = Vec::with_capacity(64 * CAPACITY);
-                for from in (0..meta.bytes as usize).step_by(64 * CAPACITY) {
-                    chunk.clear();
-                    // SAFETY: the built pages, in order.
-                    unsafe { read_run(index, 1, from, (from + 64 * CAPACITY).min(meta.bytes as usize), &mut chunk) };
-                    w.write_all(&chunk)?;
-                    pgrx::check_for_interrupts();
-                }
-                Ok(())
-            });
-            match rebuilt.and_then(|()| File::open(&path)) {
+            // SAFETY: an open index and its metapage.
+            let made = unsafe { make_cache(index, meta, &path) };
+            match made.and_then(|()| File::open(&path)) {
                 Ok(f) if good(&f) => f,
                 Ok(_) => error!("proven: the cache file {} has the wrong size", path.display()),
                 Err(e) => error!("proven: could not build cache file {}: {e}", path.display()),
             }
         }
     };
-    // SAFETY: a read-only map of a file that is only ever replaced by rename, never rewritten.
-    let map: &'static Mmap = Box::leak(Box::new(unsafe { Mmap::map(&file) }.unwrap_or_else(|e| error!("proven: could not map {}: {e}", path.display()))));
-    let (seg_bytes, columns) = (meta.segment_bytes as usize, meta.filter_columns());
-    let seg = Segment::from_bytes(&map[..seg_bytes]).unwrap_or_else(|e| error!("proven: {e}"));
-    let (n, words) = (seg.rows(), seg.rows().div_ceil(64));
-    if map.len() != seg_bytes + columns * 8 * (n + words) {
-        error!("proven: the index's filter columns do not fit its rows (REINDEX it)");
-    }
-    // SAFETY: inside the map (checked above) and 8-aligned: the map is page-aligned and the segment padded to 8.
-    let columns = (0..columns)
-        .map(|c| unsafe {
-            let base = map.as_ptr().add(seg_bytes);
-            (std::slice::from_raw_parts(base.add(c * 8 * n).cast::<i64>(), n), std::slice::from_raw_parts(base.add(columns * 8 * n + c * 8 * words).cast::<u64>(), words))
-        })
-        .collect();
-    let mapped: &'static Mapped = Box::leak(Box::new(Mapped { bytes: &map[..], seg, columns }));
-    MAPPED.with(|m| m.borrow_mut().insert(key, mapped));
+    let mapped = map_cache(&path, meta, &file);
+    MAPPED.with(|m| m.borrow_mut().insert(rel, (key, mapped.clone())));
     Some(mapped)
+}
+
+/// Makes the cache `meta` names from the pages: the built bytes, then (after a fold) those bytes
+/// with the folded records added and every row vacuum removed left out.
+unsafe fn make_cache(index: pg_sys::Relation, meta: &Meta, path: &Path) -> io::Result<()> {
+    let built = cache_path(index, meta, 0);
+    if meta.fold == 0 || File::open(&built).ok().and_then(|f| f.metadata().ok()).is_none_or(|m| m.len() != meta.bytes) {
+        write_file(&built, |w| {
+            let mut chunk = Vec::with_capacity(64 * CAPACITY);
+            for from in (0..meta.bytes as usize).step_by(64 * CAPACITY) {
+                chunk.clear();
+                // SAFETY: the built pages, in order.
+                unsafe { read_run(index, 1, from, (from + 64 * CAPACITY).min(meta.bytes as usize), &mut chunk) };
+                w.write_all(&chunk)?;
+                pgrx::check_for_interrupts();
+            }
+            Ok(())
+        })?;
+    }
+    if meta.fold == 0 {
+        return Ok(());
+    }
+    // ponytail: the folded records are read into memory at once (about 0.9 KB a row at 768
+    // dimensions): fine for what one node rebuilds now and then; fold in pieces if that grows.
+    let base = map_cache(&built, &Meta { cache_bytes: meta.bytes, ..*meta }, &File::open(&built)?);
+    let mut dead = Vec::new();
+    // SAFETY: the dead-row bits and the folded records, as the metapage counts them.
+    unsafe {
+        read_run(index, meta.dead_start, 0, (meta.rows as usize).div_ceil(8), &mut dead);
+    }
+    let keep: Vec<u64> = (0..base.seg.rows().div_ceil(64)).map(|w| !(0..8).fold(0u64, |x, b| x | (*dead.get(8 * w + b).unwrap_or(&0) as u64) << (8 * b))).collect();
+    let mut records = Vec::new();
+    // SAFETY: as above.
+    unsafe { read_run(index, meta.delta_start, 0, meta.folded as usize, &mut records) };
+    write_fold(meta, &base, Some(&keep), &records, |_| false, path)?;
+    let _ = fs::remove_file(&built);
+    Ok(())
+}
+
+/// Writes to `path` the cache that holds `from`'s rows whose `keep` bit is set and the encoded
+/// `records` that are not marked gone nor named by `gone`: the folded segment, then its filter
+/// columns. Returns its length and rows.
+fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], mut gone: impl FnMut(u64) -> bool, path: &Path) -> io::Result<(u64, usize)> {
+    let size = meta.record_len();
+    let extra = extra_of(meta, &from.seg, records);
+    let mut bits = vec![0u64; extra.rows().div_ceil(64)];
+    for p in 0..extra.rows() {
+        let id = extra.ids()[p];
+        if id != GONE && !gone(id) {
+            bits[p / 64] |= 1 << (p % 64);
+        }
+    }
+    let fold = from.seg.fold(keep, &[(&extra, Some(&bits))]);
+    let (n, columns) = (fold.rows(), meta.filter_columns());
+    let (seg_bytes, words) = (fold.len().next_multiple_of(8), n.div_ceil(64));
+    let len = seg_bytes + columns * 8 * (n + words);
+    write_mapped(path, len, |out| {
+        fold.write(&mut out[..fold.len()]);
+        let (values, nulls) = out[seg_bytes..].split_at_mut(columns * 8 * n);
+        for i in 0..n {
+            for c in 0..columns {
+                let (value, null) = match fold.source(i) {
+                    Source::Built(r) => (from.columns[c].0[r], from.columns[c].1[r / 64] >> (r % 64) & 1 == 1),
+                    Source::Added(_, g) => {
+                        let record = &records[g * size..][..size];
+                        (word(record, 2 + c) as i64, word(record, 1) >> c & 1 == 1)
+                    }
+                };
+                values[8 * (c * n + i)..][..8].copy_from_slice(&value.to_ne_bytes());
+                if null {
+                    nulls[8 * (c * words + i / 64) + (i % 64) / 8] |= 1 << (i % 8);
+                }
+            }
+        }
+    })?;
+    Ok((len as u64, n))
+}
+
+/// Folds the whole delta into a new cache, leaving out every row `gone` names (vacuum's verdict, if
+/// it gave one), writes that verdict to the pages (a bit per built row, a mark on each record), and
+/// moves the metapage on to the new cache. Returns (rows removed, rows left). The caller holds the
+/// fold lock.
+pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnMut(u64) -> bool>) -> (f64, f64) {
+    // SAFETY: the pages are read under their share locks and changed under exclusive ones, each
+    // change logged as a generic WAL record; appenders only add records past what is read here.
+    unsafe {
+        let meta = read_meta(index);
+        let (size, end, verdict) = (meta.record_len(), meta.delta_bytes as usize, gone.is_some());
+        let mut dead = |id: u64| id != GONE && gone.as_mut().is_some_and(|g| g(id));
+        let mut removed = 0usize;
+        // Vacuum's verdict on the built rows, a page of bits at a time: (block, bits to set).
+        let mut bit_pages: Vec<(u32, Vec<usize>)> = Vec::new();
+        if meta.bytes > 0 && verdict {
+            let mut head = Vec::new();
+            read_run(index, 1, 0, proven::HEAD_BYTES, &mut head);
+            let (at, n) = proven::ids_at(&head).unwrap_or_else(|e| error!("proven: {e} (REINDEX it)"));
+            let (mut bits, mut ids) = (Vec::new(), Vec::new());
+            read_run(index, meta.dead_start, 0, n.div_ceil(8), &mut bits);
+            for (page, first) in (0..n).step_by(8 * CAPACITY).enumerate() {
+                ids.clear();
+                read_run(index, 1, at + 8 * first, at + 8 * (first + 8 * CAPACITY).min(n), &mut ids);
+                let newly: Vec<usize> = (0..ids.len() / 8).filter(|&i| bits[(first + i) / 8] >> ((first + i) % 8) & 1 == 0 && dead(word(&ids, i))).collect();
+                removed += newly.len();
+                if !newly.is_empty() {
+                    bit_pages.push((meta.dead_start + page as u32, newly));
+                }
+                pgrx::check_for_interrupts();
+            }
+        }
+        // ... and on the records, a page at a time: (block, records' starts on it). The unfolded
+        // records are kept, to be folded.
+        let (mut mark_pages, mut unfolded, mut data, mut alive) = (Vec::<(u32, Vec<usize>)>::new(), Vec::new(), Vec::new(), 0usize);
+        // (without a verdict, an index with a segment only needs what is past the fold)
+        let from = if verdict || meta.bytes == 0 { 0 } else { meta.folded as usize / CAPACITY };
+        for page in from..end.div_ceil(CAPACITY) {
+            let (lo, hi) = (page * CAPACITY, ((page + 1) * CAPACITY).min(end));
+            data.clear();
+            read_run(index, meta.delta_start, lo, hi, &mut data);
+            if hi > meta.folded as usize {
+                unfolded.extend_from_slice(&data[(meta.folded as usize).saturating_sub(lo)..]);
+            }
+            if verdict || meta.bytes == 0 {
+                // the records whose first 8 bytes (the ctid) are on this page
+                let mut newly = Vec::new();
+                for s in (lo.div_ceil(size)..hi.div_ceil(size)).map(|i| i * size - lo) {
+                    let id = u64::from_le_bytes(data[s..s + 8].try_into().unwrap());
+                    if dead(id) {
+                        newly.push(s);
+                    } else if id != GONE {
+                        alive += 1;
+                    }
+                }
+                removed += newly.len();
+                if !newly.is_empty() {
+                    mark_pages.push((meta.delta_start + page as u32, newly));
+                }
+            }
+            pgrx::check_for_interrupts();
+        }
+        let mapped = mapped(index, &meta);
+        let (mut next, mut left) = (meta, alive);
+        if let Some(from) = &mapped {
+            left = from.seg.rows() + meta.unfolded();
+            if removed > 0 || !unfolded.is_empty() {
+                // The cache's rows less those vacuum removed, then the unfolded records less those.
+                let keep: Option<Vec<u64>> = verdict.then(|| from.seg.ids().chunks(64).map(|c| c.iter().enumerate().fold(0u64, |w, (i, &id)| w | ((!dead(id)) as u64) << i)).collect());
+                let path = cache_path(index, &meta, meta.fold + 1);
+                let (bytes, rows) = write_fold(&meta, from, keep.as_deref(), &unfolded, &mut dead, &path).unwrap_or_else(|e| error!("proven: could not write cache file {}: {e}", path.display()));
+                (next.cache_bytes, next.folded, next.fold, left) = (bytes, end as u64, meta.fold + 1, rows);
+            }
+        } else if removed > 0 {
+            next.fold = meta.fold + 1; // an index of vectors: its backends read the delta again
+        }
+        // The verdict, and the new cache, go to the pages under the metapage's lock.
+        let meta_buf = Locked::read(index, 0, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+        let change = |block: pg_sys::BlockNumber, edit: &dyn Fn(*mut u8)| {
+            let buf = Locked::read(index, block, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+            let state = pg_sys::GenericXLogStart(index);
+            edit(pg_sys::GenericXLogRegisterBuffer(state, buf.0, 0).cast::<u8>().add(DATA_START));
+            pg_sys::GenericXLogFinish(state);
+        };
+        for (block, rows) in &bit_pages {
+            change(*block, &|data| rows.iter().for_each(|&i| *data.add(i / 8) |= 1 << (i % 8)));
+        }
+        for (block, starts) in &mark_pages {
+            change(*block, &|data| starts.iter().for_each(|&s| data.add(s).cast::<u64>().write_unaligned(GONE)));
+        }
+        if next.fold != meta.fold {
+            // (appenders may have added records since it was read: they stay unfolded)
+            let written = Meta { delta_bytes: meta_of(meta_buf.page()).delta_bytes, ..next };
+            let state = pg_sys::GenericXLogStart(index);
+            pg_sys::GenericXLogRegisterBuffer(state, meta_buf.0, 0).cast::<u8>().add(DATA_START).cast::<Meta>().write_unaligned(written);
+            pg_sys::GenericXLogFinish(state);
+        }
+        drop(meta_buf);
+        if next.fold != meta.fold && mapped.is_some() {
+            remove_others(&cache_path(index, &meta, next.fold));
+        }
+        (removed as f64, left as f64)
+    }
 }

@@ -35,6 +35,9 @@ ANALYZE proven_check;
 SELECT pg_temp.differing('after build', op) FROM unnest(ARRAY['<->', '<=>']) op;
 INSERT INTO proven_check SELECT 100000 + i, pg_temp.vec(i) FROM generate_series(1, 700) i;
 SELECT pg_temp.differing('after 700 inserts', op) FROM unnest(ARRAY['<->', '<=>']) op;
+-- Folding them into the indexes' caches (vacuum, and inserts past a line, do it themselves).
+SELECT proven_fold('proven_check_l2'::regclass) AS folded_l2, proven_fold('proven_check_cos'::regclass) AS folded_cos, proven_fold('proven_check_cos'::regclass) AS folded_again;
+SELECT pg_temp.differing('after folding them', op) FROM unnest(ARRAY['<->', '<=>']) op;
 UPDATE proven_check SET embedding = pg_temp.vec(id + 1) WHERE id % 50 = 1;
 DELETE FROM proven_check WHERE id % 9 = 4;
 SELECT pg_temp.differing('after updates and deletes', op) FROM unnest(ARRAY['<->', '<=>']) op;
@@ -42,6 +45,10 @@ VACUUM proven_check;
 SELECT pg_temp.differing('after vacuum', op) FROM unnest(ARRAY['<->', '<=>']) op;
 INSERT INTO proven_check SELECT 200000 + i, pg_temp.vec(i) FROM generate_series(1, 3000) i;
 SELECT pg_temp.differing('after 3000 inserts into freed space', op) FROM unnest(ARRAY['<->', '<=>']) op;
+-- Enough inserts that one of them folds the rest in.
+INSERT INTO proven_check SELECT 300000 + i, pg_temp.vec(i) FROM generate_series(1, 12000) i;
+SELECT pg_temp.differing('after 12000 more, folded by an insert', op) FROM unnest(ARRAY['<->', '<=>']) op;
+SELECT proven_fold('proven_check_l2'::regclass) < 12000 AS an_insert_folded;
 DELETE FROM proven_check WHERE id > 200000 AND id % 2 = 0;
 VACUUM proven_check;
 SELECT pg_temp.differing('after deleting and vacuuming added rows', op) FROM unnest(ARRAY['<->', '<=>']) op;
