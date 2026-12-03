@@ -942,7 +942,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
             // A ==> query with no ORDER BY: the rows that may match; those not sure are checked on the heap.
             let Some(&(id, sure)) = rows.get(st.at) else { return false };
             st.at += 1;
-            ((*scan).xs_heaptid, (*scan).xs_recheck) = (unpack(id), !sure);
+            ((*scan).xs_heaptid, (*scan).xs_recheck) = (unpack(id), !sure || !st.quals.is_empty());
             return true;
         }
         loop {
@@ -971,7 +971,9 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 // ponytail: with an ORDER BY, a ==> query is only checked on the heap, row by row as
                 // they come out by distance. Narrow the search to the rows that may match (as the
                 // filter columns do) when queries that match few rows are also ordered.
-                ((*scan).xs_recheck, (*scan).xs_recheckorderby) = (st.asked.is_some(), true);
+                // The filter columns' quals are answered from the cache, and checked on the heap too:
+                // a safety net should the cache ever hold a row whose ctid was given to another.
+                ((*scan).xs_recheck, (*scan).xs_recheckorderby) = (st.asked.is_some() || !st.quals.is_empty(), true);
                 return true;
             }
             if st.done {
@@ -1001,8 +1003,10 @@ unsafe extern "C-unwind" fn amgetbitmap(scan: pg_sys::IndexScanDesc, tbm: *mut p
     unsafe {
         let st = &mut *(*scan).opaque.cast::<ScanState>();
         let Some(rows) = st.matching.as_ref().filter(|_| st.active) else { return 0 };
+        // (with filter quals, every row is checked on the heap: see amgettuple)
+        let all = !st.quals.is_empty();
         for recheck in [false, true] {
-            let mut tids: Vec<pg_sys::ItemPointerData> = rows.iter().filter(|&&(_, sure)| sure != recheck).map(|&(id, _)| unpack(id)).collect();
+            let mut tids: Vec<pg_sys::ItemPointerData> = rows.iter().filter(|&&(_, sure)| (sure && !all) != recheck).map(|&(id, _)| unpack(id)).collect();
             pg_sys::tbm_add_tuples(tbm, tids.as_mut_ptr(), tids.len() as i32, recheck);
         }
         rows.len() as i64
