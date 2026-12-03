@@ -22,7 +22,8 @@ mod vquery;
 pub(crate) static PROBES: GucSetting<i32> = GucSetting::<i32>::new(0);
 /// The share of the true nearest rows a scan should find; 1 means all of them, exactly.
 pub(crate) static RECALL: GucSetting<f64> = GucSetting::<f64>::new(1.0);
-/// How much of its worst case the unread part of a row is weighed at when only some lists are read.
+/// How much of its worst case the unread part of a row is weighed at when only some lists are read:
+/// the sketch uses this share, the levels halfway from it to 1.
 pub(crate) static TAIL: GucSetting<f64> = GucSetting::<f64>::new(0.5);
 /// Rows the first search of a scan aims for; 0 takes the query's LIMIT as the planner saw it.
 pub(crate) static K: GucSetting<i32> = GucSetting::<i32>::new(0);
@@ -65,8 +66,8 @@ pub extern "C-unwind" fn _PG_init() {
     );
     GucRegistry::define_float_guc(
         c"proven.tail",
-        c"In a search of only some lists, the weight given to the part of a row not yet read; 1 is its worst case.",
-        c"A search of every list always proves each row it drops. A search of some lists has already given up rows, so it drops a row once the part not yet read, at this share of its worst case, cannot bring it into the result. What that costs in rows found is part of what proven.recall was measured with.",
+        c"In a search of only some lists, the weight given to the part of a row not yet read; 1 is its worst case and proves.",
+        c"A search of every list always proves each row it drops. A search of some lists has already given up rows, so it drops a row once the part not yet read cannot bring it into the result: the sketch weighs that part at this share of its worst case, the levels at halfway from it to 1 (0.75 at the default 0.5). What that costs in rows found is part of what proven.recall was measured with.",
         &TAIL,
         0.05,
         1.0,
