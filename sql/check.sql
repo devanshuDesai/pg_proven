@@ -9,18 +9,22 @@ CREATE FUNCTION pg_temp.vec(i int) RETURNS vector LANGUAGE sql VOLATILE AS
   $$ SELECT array_agg((random() - 0.5) / (1 + j * 0.1) + (i % 17) * 0.05 * (j % 3))::vector(64) FROM generate_series(1, 64) j $$;
 CREATE TABLE proven_check AS SELECT i AS id, pg_temp.vec(i) AS embedding FROM generate_series(1, 20000) i;
 
--- Index scans against sequential scans for 40 queries, unfiltered and filtered, for one operator.
-CREATE FUNCTION pg_temp.differing(step text, op text) RETURNS text LANGUAGE plpgsql AS $$
-DECLARE q vector; a int[]; b int[]; bad int := 0; n int := 0; w text; plan text;
+-- Index scans against sequential scans for 40 queries, unfiltered and filtered, for one operator:
+-- the same rows with the same distances, in the same order. `tbl` is a table (id, embedding, ...)
+-- whose indexes are named after it; `typ` is its vector type.
+CREATE FUNCTION pg_temp.differing(step text, op text, tbl text DEFAULT 'proven_check', typ text DEFAULT 'vector',
+                                  filters text[] DEFAULT ARRAY['', 'WHERE id % 100 = 7 ', 'WHERE id % 100 = 7 AND id >= 2000 AND id < 15000 ']) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE q text; a text[]; b text[]; bad int := 0; n int := 0; w text; plan text; sql text;
 BEGIN
-  FOR q IN SELECT embedding FROM proven_check WHERE id % 487 = 3 ORDER BY id LIMIT 40 LOOP
-    FOREACH w IN ARRAY ARRAY['', 'WHERE id % 100 = 7 ', 'WHERE id % 100 = 7 AND id >= 2000 AND id < 15000 '] LOOP
+  FOR q IN EXECUTE format('SELECT embedding::text FROM %I WHERE id %% 487 = 3 ORDER BY id LIMIT 40', tbl) LOOP
+    FOREACH w IN ARRAY filters LOOP
+      sql := format('SELECT id, embedding %s %L::%s AS d FROM %I %s ORDER BY embedding %s %L::%s LIMIT 10', op, q, typ, tbl, w, op, q, typ);
       PERFORM set_config('enable_indexscan', 'on', true);
-      EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM proven_check %s ORDER BY embedding %s %L LIMIT 10', w, op, q) INTO plan;
-      IF plan NOT LIKE '%"Index Name": "proven_check_%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
-      EXECUTE format('SELECT array_agg(id) FROM (SELECT id FROM proven_check %s ORDER BY embedding %s %L LIMIT 10) s', w, op, q) INTO a;
+      EXECUTE 'EXPLAIN (FORMAT JSON) ' || sql INTO plan;
+      IF plan NOT LIKE '%"Index Name": "' || tbl || '_%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
+      EXECUTE format('SELECT array_agg(id || '':'' || d) FROM (%s) s', sql) INTO a;
       PERFORM set_config('enable_indexscan', 'off', true);
-      EXECUTE format('SELECT array_agg(id) FROM (SELECT id FROM proven_check %s ORDER BY embedding %s %L LIMIT 10) s', w, op, q) INTO b;
+      EXECUTE format('SELECT array_agg(id || '':'' || d) FROM (%s) s', sql) INTO b;
       n := n + 1;
       IF a IS DISTINCT FROM b THEN bad := bad + 1; END IF;
     END LOOP;
@@ -31,7 +35,7 @@ BEGIN
 END $$;
 
 CREATE INDEX proven_check_l2 ON proven_check USING proven (embedding vector_l2_ops, (id % 100), id);
-CREATE INDEX proven_check_cos ON proven_check USING proven (embedding vector_cosine_ops, (id % 100), id);
+CREATE INDEX proven_check_cos ON proven_check USING proven (embedding vector_cosine_ops, (id % 100), id) WITH (build_threads = 1);
 ANALYZE proven_check;
 SELECT pg_temp.differing('after build', op) FROM unnest(ARRAY['<->', '<=>']) op;
 INSERT INTO proven_check SELECT 100000 + i, pg_temp.vec(i) FROM generate_series(1, 700) i;
@@ -115,6 +119,130 @@ DROP TABLE proven_crash;
 RESET enable_seqscan;
 RESET enable_bitmapscan;
 
+-- halfvec: the index reads the floats the halves stand for; the executor rechecks with halfvec's
+-- own operators.
+DROP TABLE IF EXISTS proven_half;
+CREATE TABLE proven_half AS SELECT i AS id, pg_temp.vec(i)::halfvec(64) AS embedding FROM generate_series(1, 12000) i;
+CREATE INDEX proven_half_l2 ON proven_half USING proven (embedding halfvec_l2_ops, (id % 100), id);
+CREATE INDEX proven_half_cos ON proven_half USING proven (embedding halfvec_cosine_ops, (id % 100), id);
+ANALYZE proven_half;
+SELECT pg_temp.differing('halfvec after build', op, 'proven_half', 'halfvec') FROM unnest(ARRAY['<->', '<=>']) op;
+INSERT INTO proven_half SELECT 100000 + i, pg_temp.vec(i + 7)::halfvec(64) FROM generate_series(1, 700) i;
+UPDATE proven_half SET embedding = pg_temp.vec(id + 1)::halfvec(64) WHERE id % 50 = 1;
+DELETE FROM proven_half WHERE id % 9 = 4;
+SELECT pg_temp.differing('halfvec after inserts, updates and deletes', op, 'proven_half', 'halfvec') FROM unnest(ARRAY['<->', '<=>']) op;
+VACUUM proven_half;
+INSERT INTO proven_half SELECT 300000 + i, pg_temp.vec(i)::halfvec(64) FROM generate_series(1, 11000) i;
+SELECT pg_temp.differing('halfvec after vacuum and 11000 more, folded by an insert', op, 'proven_half', 'halfvec') FROM unnest(ARRAY['<->', '<=>']) op;
+DROP TABLE proven_half;
+
+-- Inner product (<#>), on vectors of lengths from 0.5 to 2 times their direction's: not cosine in
+-- disguise. A longer row than the index admits is refused, and an index built empty measures <#>.
+CREATE FUNCTION pg_temp.scaled(v vector, s float8) RETURNS vector LANGUAGE sql AS
+  $$ SELECT (SELECT array_agg(e * s ORDER BY j) FROM unnest(v::real[]) WITH ORDINALITY u(e, j))::vector $$;
+DROP TABLE IF EXISTS proven_ip, proven_iph;
+CREATE TABLE proven_ip AS SELECT i AS id, pg_temp.scaled(pg_temp.vec(i), 0.5 + 1.5 * random()) AS embedding FROM generate_series(1, 12000) i;
+CREATE INDEX proven_ip_ip ON proven_ip USING proven (embedding vector_ip_ops, (id % 100), id);
+CREATE TABLE proven_iph AS SELECT id, embedding::halfvec(64) AS embedding FROM proven_ip;
+CREATE INDEX proven_iph_ip ON proven_iph USING proven (embedding halfvec_ip_ops, (id % 100), id) WITH (norm_headroom = 1.2);
+ANALYZE proven_ip, proven_iph;
+SELECT pg_temp.differing('inner product after build, ' || ty, '<#>', t, ty) FROM (VALUES ('proven_ip', 'vector'), ('proven_iph', 'halfvec')) v(t, ty);
+INSERT INTO proven_ip SELECT 100000 + i, pg_temp.scaled(pg_temp.vec(i + 3), 0.5 + 1.6 * random()) FROM generate_series(1, 700) i;
+INSERT INTO proven_iph SELECT 100000 + i, pg_temp.scaled(pg_temp.vec(i + 3), 0.5 + 1.6 * random())::halfvec(64) FROM generate_series(1, 700) i;
+SELECT pg_temp.differing('inner product after 700 inserts, ' || ty, '<#>', t, ty) FROM (VALUES ('proven_ip', 'vector'), ('proven_iph', 'halfvec')) v(t, ty);
+SELECT proven_fold('proven_ip_ip'::regclass) AS folded, proven_fold('proven_iph_ip'::regclass) AS folded_half;
+UPDATE proven_ip SET embedding = pg_temp.scaled(pg_temp.vec(id + 1), 1.3) WHERE id % 50 = 1;
+UPDATE proven_iph SET embedding = pg_temp.scaled(pg_temp.vec(id + 1), 1.3)::halfvec(64) WHERE id % 50 = 1;
+DELETE FROM proven_ip WHERE id % 9 = 4;
+DELETE FROM proven_iph WHERE id % 9 = 4;
+SELECT pg_temp.differing('inner product after folding, updates and deletes, ' || ty, '<#>', t, ty) FROM (VALUES ('proven_ip', 'vector'), ('proven_iph', 'halfvec')) v(t, ty);
+VACUUM proven_ip, proven_iph;
+INSERT INTO proven_ip SELECT 300000 + i, pg_temp.scaled(pg_temp.vec(i), 0.5 + 1.5 * random()) FROM generate_series(1, 11000) i;
+INSERT INTO proven_iph SELECT 300000 + i, pg_temp.scaled(pg_temp.vec(i), 0.5 + 1.5 * random())::halfvec(64) FROM generate_series(1, 11000) i;
+SELECT pg_temp.differing('inner product after vacuum and 11000 more, folded by an insert, ' || ty, '<#>', t, ty) FROM (VALUES ('proven_ip', 'vector'), ('proven_iph', 'halfvec')) v(t, ty);
+DO $$ BEGIN
+  INSERT INTO proven_ip SELECT -1, pg_temp.scaled(embedding, 100) FROM proven_ip WHERE id = 3;
+  RAISE EXCEPTION 'a row longer than the index admits was taken';
+EXCEPTION WHEN numeric_value_out_of_range THEN
+  IF SQLERRM NOT LIKE '%inner-product index admits rows up to%' THEN RAISE; END IF;
+END $$;
+TRUNCATE proven_ip;
+INSERT INTO proven_ip SELECT i, pg_temp.scaled(pg_temp.vec(i), 0.5 + 1.5 * random()) FROM generate_series(1, 3000) i;
+SELECT pg_temp.differing('inner product, an index built empty (or truncated)', '<#>', 'proven_ip');
+-- ... and given a segment by the insert that brings it to 10,000 rows (with lengths up to 2.2).
+INSERT INTO proven_ip SELECT 10000 + i, pg_temp.scaled(pg_temp.vec(i + 11), 0.5 + 1.7 * random()) FROM generate_series(1, 7500) i;
+SELECT count(*) > 0 AS truncated_ip_index_has_a_segment FROM proven_recall('proven_ip_ip'::regclass);
+SELECT pg_temp.differing('inner product, grown from empty', '<#>', 'proven_ip');
+DROP TABLE proven_ip, proven_iph;
+
+-- An index built on an empty table keeps its rows as vectors until it has 10,000; the insert that
+-- brings it there gives it a segment made from them, as CREATE INDEX would. So does vacuum, or
+-- proven_fold, if that insert could not. Rows keep coming in through it, and are folded as usual.
+DROP TABLE IF EXISTS proven_grow;
+CREATE TABLE proven_grow (id int, embedding vector(64));
+CREATE INDEX proven_grow_l2 ON proven_grow USING proven (embedding vector_l2_ops, (id % 100), id);
+CREATE INDEX proven_grow_cos ON proven_grow USING proven (embedding vector_cosine_ops, (id % 100), id);
+INSERT INTO proven_grow SELECT i, pg_temp.vec(i) FROM generate_series(1, 9000) i;
+SELECT count(*) = 0 AS no_segment_yet FROM proven_recall('proven_grow_l2'::regclass);
+ANALYZE proven_grow;
+SELECT pg_temp.differing('built empty, 9000 rows as vectors', op, 'proven_grow') FROM unnest(ARRAY['<->', '<=>']) op;
+DELETE FROM proven_grow WHERE id % 10 = 3;
+VACUUM proven_grow;
+INSERT INTO proven_grow SELECT i, pg_temp.vec(i) FROM generate_series(9001, 12000) i;
+SELECT (SELECT count(*) > 0 FROM proven_recall('proven_grow_l2'::regclass)) AND (SELECT count(*) > 0 FROM proven_recall('proven_grow_cos'::regclass)) AS an_insert_gave_a_segment;
+SELECT pg_temp.differing('grown from empty by an insert', op, 'proven_grow') FROM unnest(ARRAY['<->', '<=>']) op;
+INSERT INTO proven_grow SELECT i, pg_temp.vec(i) FROM generate_series(12001, 13000) i;
+UPDATE proven_grow SET embedding = pg_temp.vec(id + 1) WHERE id % 50 = 1;
+DELETE FROM proven_grow WHERE id % 9 = 4;
+SELECT pg_temp.differing('grown, then inserts, updates and deletes', op, 'proven_grow') FROM unnest(ARRAY['<->', '<=>']) op;
+VACUUM proven_grow;
+INSERT INTO proven_grow SELECT i, pg_temp.vec(i) FROM generate_series(13001, 26000) i;
+SELECT pg_temp.differing('grown, vacuumed, then folded by an insert', op, 'proven_grow') FROM unnest(ARRAY['<->', '<=>']) op;
+TRUNCATE proven_grow;
+INSERT INTO proven_grow SELECT i, pg_temp.vec(i + 3) FROM generate_series(1, 10500) i;
+SELECT pg_temp.differing('truncated, grown again', op, 'proven_grow') FROM unnest(ARRAY['<->', '<=>']) op;
+-- By vacuum, when deletes kept the insert from it.
+TRUNCATE proven_grow;
+INSERT INTO proven_grow SELECT i, pg_temp.vec(i + 3) FROM generate_series(1, 9000) i;
+DELETE FROM proven_grow WHERE id <= 2000;
+VACUUM proven_grow;
+INSERT INTO proven_grow SELECT i, pg_temp.vec(i + 3) FROM generate_series(9001, 12000) i;
+SELECT count(*) = 0 AS too_few_rows_after_deletes FROM proven_recall('proven_grow_l2'::regclass);
+VACUUM proven_grow;
+SELECT count(*) > 0 AS vacuum_gave_a_segment FROM proven_recall('proven_grow_l2'::regclass);
+SELECT pg_temp.differing('grown by vacuum', op, 'proven_grow') FROM unnest(ARRAY['<->', '<=>']) op;
+DROP TABLE proven_grow;
+
+-- Filter columns of more types, and IN lists, = ANY(array) and <> answered in the index.
+DROP TABLE IF EXISTS proven_filt;
+CREATE TABLE proven_filt AS SELECT i AS id, pg_temp.vec(i) AS embedding, CASE WHEN i % 31 = 0 THEN NULL ELSE (i % 13)::int2 END AS small,
+  i % 3 = 0 AS flag, date '2024-01-01' + i % 200 AS day, timestamp '2024-01-01' + (i % 500) * interval '1 hour' AS ts,
+  timestamptz '2024-01-01 00:00+00' + (i % 50) * interval '1 day' AS tstz, (i::int8 * 1000003) % 997 AS big FROM generate_series(1, 12000) i;
+CREATE INDEX proven_filt_l2 ON proven_filt USING proven (embedding, small, flag, day, ts, tstz, big);
+ANALYZE proven_filt;
+CREATE FUNCTION pg_temp.filters() RETURNS text[] LANGUAGE sql AS $$ SELECT ARRAY[
+  'WHERE small IN (1, 5, 9) ', 'WHERE small = ANY(''{2,3}''::int2[]) ', 'WHERE small IN (1, NULL) ', 'WHERE small = ANY(''{}''::int2[]) ',
+  'WHERE small = 3::int8 ', 'WHERE big < 100 AND small <> 4 ', 'WHERE small <> 7 ', 'WHERE small NOT IN (1, 2) ',
+  'WHERE big = ANY(ARRAY(SELECT generate_series(1, 997, 37)::int8)) ', 'WHERE big IN (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22) ',
+  'WHERE flag = true AND small IN (3, 4) ', 'WHERE flag <> true ', 'WHERE day >= ''2024-03-01'' AND day < ''2024-04-01'' ', 'WHERE day IN (''2024-01-05'', ''2024-02-05'') ',
+  'WHERE ts < ''2024-01-03 12:00'' ', 'WHERE tstz = ANY(ARRAY[timestamptz ''2024-01-03 00:00+00'', timestamptz ''2024-01-09 00:00+00'']) ',
+  'WHERE big > ANY(''{990, 995}''::int8[]) ', 'WHERE big <= ANY(''{3, 1}''::int8[]) '] $$;
+DO $$ DECLARE w text; plan text; BEGIN
+  FOREACH w IN ARRAY pg_temp.filters() LOOP
+    CONTINUE WHEN w LIKE '%NOT IN%';
+    EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM proven_filt %s ORDER BY embedding <-> (SELECT embedding FROM proven_filt WHERE id = 3) LIMIT 10', w) INTO plan;
+    IF plan NOT LIKE '%"Index Cond"%' THEN RAISE EXCEPTION 'not answered in the index: %: %', w, plan; END IF;
+  END LOOP;
+END $$;
+SELECT pg_temp.differing('filters after build', '<->', 'proven_filt', 'vector', pg_temp.filters());
+INSERT INTO proven_filt SELECT 100000 + i, pg_temp.vec(i + 5), CASE WHEN i % 29 = 0 THEN NULL ELSE (i % 11)::int2 END, i % 2 = 0, date '2024-01-01' + i % 150,
+  timestamp '2024-01-01' + (i % 300) * interval '1 hour', timestamptz '2024-01-01 00:00+00' + (i % 40) * interval '1 day', i % 997 FROM generate_series(1, 2000) i;
+SELECT pg_temp.differing('filters after 2000 inserts', '<->', 'proven_filt', 'vector', pg_temp.filters());
+DELETE FROM proven_filt WHERE id % 7 = 2;
+VACUUM proven_filt;
+SELECT pg_temp.differing('filters after deletes and vacuum', '<->', 'proven_filt', 'vector', pg_temp.filters());
+DROP TABLE proven_filt;
+
 -- Sets of vectors and TIN-like queries (==>): photos holding the faces of some of 40 people.
 -- Every line should again say 0 differ; the index's answer is compared with the heap's.
 RESET enable_seqscan;
@@ -164,6 +292,22 @@ SELECT pg_temp.photos_differing('sets after vacuum');
 -- Nearest by a set's nearest member, against a sort.
 SELECT (SELECT array_agg(id) FROM (SELECT id FROM proven_photos ORDER BY faces <=> (SELECT embedding FROM pg_temp.people WHERE name = 'p7'), id LIMIT 15) s)
      = (SELECT array_agg(id) FROM (SELECT id FROM proven_photos ORDER BY proven_set_cosine_distance(faces, (SELECT embedding FROM pg_temp.people WHERE name = 'p7')), id LIMIT 15) s) AS nearest_by_set_member;
+-- A set of halfvecs, by its nearest member, against a sort.
+CREATE TABLE pg_temp.photos_half AS SELECT id, faces::halfvec(24)[] AS faces FROM proven_photos;
+CREATE INDEX ON pg_temp.photos_half USING proven (faces halfvec_set_cosine_ops);
+CREATE INDEX ON pg_temp.photos_half USING proven (faces halfvec_set_l2_ops);
+SELECT embedding::halfvec AS hq FROM pg_temp.people WHERE name = 'p7' \gset
+SET proven_check.hq = :'hq';
+SET enable_seqscan = off;
+SELECT (SELECT array_agg(id || ':' || d) FROM (SELECT id, faces <=> :'hq' AS d FROM pg_temp.photos_half ORDER BY faces <=> :'hq' LIMIT 15) s)
+     = (SELECT array_agg(id || ':' || d) FROM (SELECT id, proven_set_cosine_distance(faces, :'hq') AS d FROM pg_temp.photos_half ORDER BY 2 LIMIT 15) s)
+   AND (SELECT array_agg(id || ':' || d) FROM (SELECT id, faces <-> :'hq' AS d FROM pg_temp.photos_half ORDER BY faces <-> :'hq' LIMIT 15) s)
+     = (SELECT array_agg(id || ':' || d) FROM (SELECT id, proven_set_l2_distance(faces, :'hq') AS d FROM pg_temp.photos_half ORDER BY 2 LIMIT 15) s) AS halfvec_sets_nearest_by_member;
+DO $$ DECLARE plan text; BEGIN
+  EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM pg_temp.photos_half ORDER BY faces <-> %L::halfvec LIMIT 15', current_setting('proven_check.hq')) INTO plan;
+  IF plan NOT LIKE '%"Index Name": "photos_half_faces_idx%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
+END $$;
+RESET enable_seqscan;
 -- A single-vector column answers ==> too, and TIN's other constructs are refused by name.
 CREATE INDEX ON pg_temp.people USING proven (embedding vector_cosine_ops);
 SELECT array_agg(name ORDER BY name) = ARRAY['p3', 'p7'] AS one_vector_a_row FROM pg_temp.people WHERE embedding ==> vquery('p3 OR p7', 'pg_temp.people', 0.001);
@@ -180,6 +324,18 @@ DO $$ BEGIN
 EXCEPTION WHEN internal_error OR raise_exception THEN
   IF SQLERRM NOT LIKE '%nests deeper than%' THEN RAISE; END IF;
 END $$;
+-- Index options are checked, and a build reports its phases by name.
+DO $$ BEGIN
+  CREATE INDEX ON proven_photos USING proven (faces) WITH (build_threads = -1);
+  RAISE EXCEPTION 'a negative build_threads was taken';
+EXCEPTION WHEN invalid_parameter_value THEN NULL;
+END $$;
+DO $$ BEGIN
+  CREATE INDEX ON proven_photos USING proven (faces) WITH (lists = 3);
+  RAISE EXCEPTION 'an unknown option was taken';
+EXCEPTION WHEN invalid_parameter_value THEN NULL;
+END $$;
+SELECT array_agg(pg_indexam_progress_phasename((SELECT oid FROM pg_am WHERE amname = 'proven'), p) ORDER BY p) AS build_phases FROM generate_series(1, 6) p;
 -- The index's functions need SELECT on its table.
 CREATE ROLE proven_check_reader;
 SET ROLE proven_check_reader;

@@ -54,10 +54,28 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   standby, a restored backup) or whose file fails the checksum it ends with. So the
   index takes its size twice on disk, and once in memory. Caches of dropped indexes and databases,
   and files left by a crash, are removed by the next build, fold or rebuild in the database.
-- **Filter columns.** Columns after the vector (`int4`, `int8`) are stored beside the codes. Their
-  comparisons in WHERE become a bitmap of rows, and the search only considers those rows, so a
-  filtered query is exact too and costs less the fewer rows pass. The executor checks them again
-  on each heap row it fetches (a comparison a row), as a safety net.
+- **halfvec.** `halfvec_l2_ops` and `halfvec_cosine_ops` (and `halfvec_set_l2_ops`,
+  `halfvec_set_cosine_ops` for `halfvec[]`) index the floats a halfvec's halves stand for, which is
+  exactly what pgvector's halfvec operators compute with: they convert each half to float4 and sum
+  in float4, as for `vector`, so the bounds are widened the same way and the executor rechecks with
+  halfvec's own operators.
+- **Inner product.** `vector_ip_ops` and `halfvec_ip_ops` order by `<#>` (which is -q.x) exactly.
+  The kernel measures Euclidean distance, and inner product reduces to it: with M at least as long
+  as every row, a row x is indexed as (x, sqrt(M^2 - |x|^2)) and a query q is searched as (q, 0),
+  whose squared distance is |q|^2 + M^2 - 2 q.x. A lower bound on it is a lower bound on `<#>`,
+  widened by pgvector's float4 rounding of q.x (at most about dim * 2^-24 |q| M) and by the float
+  rounding of the added coordinate. M is the longest row at build times `norm_headroom` (an index
+  option, default 1.1; `WITH (norm_headroom = 2)`); a longer row added later is refused with an
+  error. More room costs speed: the query lies about M from the rows along the added coordinate,
+  which widens every bound. On 20,000 Cohere rows scaled by 0.5 to 2, an exact scan checked 54 rows
+  on the heap at 1.0, 73 at 1.1, 135 at 1.5 and 286 at 3.
+- **Filter columns.** Columns after the vector (`int2`, `int4`, `int8`, `bool`, `date`,
+  `timestamp`, `timestamptz`) are stored beside the codes, each as an int8 that orders as its
+  type does. Their comparisons in WHERE (`<`, `<=`, `=`, `>=`, `>`, `<>`, and `IN` lists or
+  `= ANY(array)`; across int2, int4 and int8 too) become a bitmap of rows, and the search only
+  considers those rows, so a filtered query is exact too and costs less the fewer rows pass.
+  (`NOT IN`, and a bare boolean column without `= true`, are left to the executor.) The executor
+  checks them again on each heap row it fetches (a comparison a row), as a safety net.
 - **Inserts.** A row added after the build is encoded with the segment's basis, filed under its
   nearest list and appended to a delta in the index's pages (generic WAL). Each backend lays out
   the rows not yet folded in batches, each at most half the size of the one before, so a backend
@@ -69,9 +87,18 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   lists stay the build's: on Cohere, an index built on 200k rows and grown to 400k this way was 7
   to 8% slower at equal recall than the same rows indexed afresh, and its exact search faster.
   `REINDEX` is for when that matters, or the data has drifted from what the basis was made on.
+  An index built on an empty table, or truncated, has no basis to encode rows with: it keeps their
+  vectors and scores them exactly, until it has 10,000. The insert that brings it there (or vacuum,
+  or `proven_fold`, if rows were removed meanwhile) builds a segment from them as `CREATE INDEX`
+  would, writes it after them in the index's pages, encodes the rows other sessions added while it
+  was built, and moves the metapage to it in one WAL record.
 - **Deletes.** Vacuum marks dead rows (a bit per built row, a tombstone per delta record) and folds,
   so no cache holds a row whose ctid may since belong to another: it writes a new cache whenever
   any row of the current one is dead, including rows a fold cut short by a crash had marked.
+- **Build.** The segment is built by `max_parallel_maintenance_workers + 1` threads (as many as
+  a parallel `CREATE INDEX` of Postgres's would use), or `WITH (build_threads = n)`. The table scan
+  and the recall measurement run in the backend itself. `pg_stat_progress_create_index` shows the
+  phases: scanning table, building segment, measuring recall, writing index.
 - **Recall.** At build, up to 200 indexed rows are used as queries to measure what share of the
   true 10 nearest each number of lists finds; `proven.recall` picks from that table
   (`SELECT * FROM proven_recall('idx'::regclass)` shows it). It is a measurement on the index's own
@@ -110,7 +137,10 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
   then has to search again for more rows: still exact, several times slower.
 - `SELECT ctid ... ORDER BY ... LIMIT` returns invalid ctids for rows that passed through the
   executor's reorder queue: a Postgres quirk that affects every index using this protocol.
-- Inner product (`<#>`), `halfvec` and `sparsevec`.
+- `sparsevec` and `bit`: the kernel codes dense coordinates in a PCA basis, which a sparse vector
+  of 100,000 dimensions or a Hamming distance does not fit.
+- Under inner product, a row longer than the index admits (`norm_headroom`) is refused until a
+  `REINDEX`: it cannot be lifted, and the delta keeps no vectors once there is a segment.
 - Building within `maintenance_work_mem`: the vectors (a Postgres temporary file) and the index
   being made (its cache file) are maps of files, so they cost page cache, but about 170 bytes a
   row of working data (the rows' leading coordinates as int8, their lists and places) and some
@@ -119,9 +149,10 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
   more as the index grows: a fold writes the whole cache). Concurrent inserts take turns on the
   metapage (eight clients: 10,000 to 15,000 rows a second).
 - A node that makes a folded cache again reads every folded record into memory at once.
-- An index built on an empty table keeps the rows added to it as vectors, scored one by one,
-  until a `REINDEX`: it has no basis to encode them with, and nothing to fold them into.
-- Filter columns of other types, and `IN` lists.
+- An index built on an empty table (or truncated) keeps the rows added to it as vectors, scored
+  one by one, until it has 10,000 of them; then it is given a segment made from them (see
+  Inserts), and the delta those vectors filled stays in the index's file, unused, until a `REINDEX`.
+- Filter columns of other types (text, uuid, numeric: anything that does not order as an int8).
 - For `==>`: a selectivity estimate (the planner assumes few rows match); narrowing an ORDER BY
   scan to the rows that match (they are checked one by one on the heap); per-name radii.
 
