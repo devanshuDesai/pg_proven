@@ -51,10 +51,13 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   from there to the index's pages through Postgres's bulk writer, so it is logged, replicated and
   backed up like any index. Searches do not read those pages: they read the cache, which every
   backend maps. A cache is derived data, made again from the pages by a node that has none (a
-  standby, a restored backup). So the index takes its size twice on disk, and once in memory.
+  standby, a restored backup) or whose file fails the checksum the metapage keeps for it. So the
+  index takes its size twice on disk, and once in memory. Caches of dropped indexes and databases,
+  and files left by a crash, are removed by the next build, fold or rebuild in the database.
 - **Filter columns.** Columns after the vector (`int4`, `int8`) are stored beside the codes. Their
   comparisons in WHERE become a bitmap of rows, and the search only considers those rows, so a
-  filtered query is exact too and costs less the fewer rows pass.
+  filtered query is exact too and costs less the fewer rows pass. The executor checks them again
+  on each heap row it fetches (a comparison a row), as a safety net.
 - **Inserts.** A row added after the build is encoded with the segment's basis, filed under its
   nearest list and appended to a delta in the index's pages (generic WAL). Each backend lays out
   the rows not yet folded in batches, each at most half the size of the one before, so a backend
@@ -67,7 +70,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   to 8% slower at equal recall than the same rows indexed afresh, and its exact search faster.
   `REINDEX` is for when that matters, or the data has drifted from what the basis was made on.
 - **Deletes.** Vacuum marks dead rows (a bit per built row, a tombstone per delta record) and folds,
-  so no cache holds a row whose ctid may since belong to another.
+  so no cache holds a row whose ctid may since belong to another: it writes a new cache whenever
+  any row of the current one is dead, including rows a fold cut short by a crash had marked.
 - **Recall.** At build, up to 200 indexed rows are used as queries to measure what share of the
   true 10 nearest each number of lists finds; `proven.recall` picks from that table
   (`SELECT * FROM proven_recall('idx'::regclass)` shows it). It is a measurement on the index's own

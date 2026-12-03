@@ -412,8 +412,8 @@ unsafe extern "C-unwind" fn aminsert(
         // A built index encodes the row now, as the build would have, and files it under a list: a
         // scan then reads it as any other row. An index built empty has nothing to encode with and
         // keeps the vector.
-        let meta = store::read_meta(index);
-        let mapped = if meta.levels > 0 { store::mapped(index, &meta) } else { None };
+        let mut meta = store::read_meta(index);
+        let mapped = if meta.levels > 0 { store::mapped(index, &mut meta) } else { None };
         let seg = mapped.as_ref().map(|m| &m.seg);
         let mut now = meta;
         crate::vquery::each_vector(*values, is_set(index), |vector| {
@@ -833,7 +833,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         if ordered && (*(*scan).orderByData).sk_flags & pg_sys::SK_ISNULL as i32 != 0 {
             return; // ordering by distance to NULL: no row has one
         }
-        let meta = store::read_meta(index);
+        let mut meta = store::read_meta(index);
         if meta.dim == 0 {
             return; // nothing indexed yet
         }
@@ -879,7 +879,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             }
             st.quals.push((key.sk_attno as usize - 2, key.sk_strategy, filter_value(index, key.sk_attno as usize - 1, key.sk_argument)));
         }
-        let mapped = store::mapped(index, &meta);
+        let mapped = store::mapped(index, &mut meta);
         let live = store::live(index, &meta, mapped.as_deref());
         st.size = meta.record_len();
         if let Some(mapped) = &mapped {
@@ -1051,7 +1051,7 @@ fn proven_recall(index: pg_sys::Oid) -> TableIterator<'static, (name!(lists, i32
 fn proven_prewarm(index: pg_sys::Oid) -> i64 {
     with_index(index, |rel| {
         // SAFETY: one of our indexes, open.
-        let Some(mapped) = (unsafe { store::mapped(rel, &store::read_meta(rel)) }) else { return 0 };
+        let Some(mapped) = (unsafe { store::mapped(rel, &mut store::read_meta(rel)) }) else { return 0 };
         mapped.bytes.chunks(1 << 20).map(|c| { pgrx::check_for_interrupts(); c.iter().step_by(4096).map(|&b| b as i64 & 0).sum::<i64>() + c.len() as i64 }).sum()
     })
 }

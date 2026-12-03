@@ -15,13 +15,15 @@
 //! every backend maps: the built segment with the delta's first `folded` bytes folded in (each
 //! list's rows followed by the rows added to it) and every row vacuum removed left out. A cache is
 //! derived data, named by the build and the number of folds since: a node without it (a standby, a
-//! restored backup) makes it again from the pages. The rest of the delta, the rows not folded yet,
-//! each backend reads from the pages and lays out in batches beside the segment.
+//! restored backup) makes it again from the pages, as does one whose file has not the length and
+//! checksum the metapage gives the cache. The rest of the delta, the rows not folded yet, each
+//! backend reads from the pages and lays out in batches beside the segment.
 //!
 //! A fold writes the cache anew and moves `folded` to the end of the delta. Vacuum folds whenever it
 //! removes rows, so no cache holds a row vacuum has removed; vacuum's cleanup folds what is left, as
 //! do an insert that leaves too many rows unfolded and `proven_fold()`. Folds take turns by way of
-//! a lock on the metapage's block number (as GIN's pending-list cleanup does).
+//! a lock on the metapage's block number (as GIN's pending-list cleanup does), and so do backends
+//! that make a cache again from the pages.
 
 use memmap2::{Mmap, MmapMut};
 use pgrx::prelude::*;
@@ -38,7 +40,7 @@ const BLCKSZ: usize = pg_sys::BLCKSZ as usize;
 const DATA_START: usize = std::mem::offset_of!(pg_sys::PageHeaderData, pd_linp);
 /// Bytes of data a page holds (a multiple of 8, so an 8-byte field at a multiple of 8 never straddles pages).
 const CAPACITY: usize = (BLCKSZ - DATA_START) / 8 * 8;
-const MAGIC: u64 = u64::from_le_bytes(*b"PGPROVN4");
+const MAGIC: u64 = u64::from_le_bytes(*b"PGPROVN5");
 const ROOT: &str = "pg_proven";
 /// A delta record's ctid once vacuum has removed the row.
 pub(crate) const GONE: u64 = u64::MAX;
@@ -61,6 +63,8 @@ pub(crate) struct Meta {
     fold: u64,
     /// The cache's length (the built bytes until the first fold).
     cache_bytes: u64,
+    /// The cache's checksum (see `checksum`): a backend maps a cache file only if it matches.
+    checksum: u64,
     filter_columns: u32,
     /// The vectors' dimension; 0 until a row is indexed.
     pub(crate) dim: u32,
@@ -145,6 +149,8 @@ pub(crate) struct Mapped {
     pub(crate) seg: Segment<'static>,
     pub(crate) columns: Vec<(&'static [i64], &'static [u64])>,
     pub(crate) bytes: &'static [u8],
+    /// Made by this backend from pages that were ahead of the metapage, and used by it alone.
+    pub(crate) private: bool,
     _map: Mmap,
 }
 
@@ -263,6 +269,7 @@ pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber
             folded: 0,
             fold: 0,
             cache_bytes: bytes.len() as u64,
+            checksum: checksum(bytes),
             filter_columns: filter_columns as u32,
             dim: dim as u32,
             metric: metric as u32,
@@ -396,47 +403,89 @@ pub(crate) unsafe fn live(index: pg_sys::Relation, meta: &Meta, mapped: Option<&
     live
 }
 
-fn cache_path(index: pg_sys::Relation, meta: &Meta, fold: u64) -> PathBuf {
+/// The index's cache after `fold` folds, in its database's directory:
+/// `<index oid>-<tablespace>-<file number>-<build>-<fold>.seg`, the tablespace as pg_class has it
+/// (0: the database's own), so the sweep can tell from the catalog whether the index still has
+/// that file.
+fn cache_path(index: pg_sys::Relation, generation: u64, fold: u64) -> PathBuf {
+    // SAFETY: an open relation and its pg_class row.
+    let (oid, spc) = unsafe { ((*index).rd_id.to_u32(), (*(*index).rd_rel).reltablespace.to_u32()) };
     let (db, number) = rel(index);
-    Path::new(ROOT).join(db.to_string()).join(format!("{number}-{:016x}-{fold}.seg", meta.generation))
+    Path::new(ROOT).join(db.to_string()).join(format!("{oid}-{spc}-{number}-{generation:016x}-{fold}.seg"))
 }
 
-/// Writes `write`'s output to `path` by way of a temporary file, synced before it is renamed.
-fn write_file(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>) -> io::Result<()> {
-    fs::create_dir_all(path.parent().expect("a file in a directory"))?;
-    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
-    let result = (|| {
-        let mut w = BufWriter::new(File::create(&tmp)?);
-        write(&mut w)?;
-        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+/// A 64-bit checksum of a cache's bytes: four lanes of xor, multiply and rotate over 8-byte words
+/// (each step a bijection of the lane, so no damage cancels out by accident), then the tail and
+/// the length. Not cryptographic: it catches a damaged, truncated or stale file.
+pub(crate) fn checksum(bytes: &[u8]) -> u64 {
+    const K: [u64; 4] = [0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9, 0xD6E8_FEB8_6659_FD93];
+    let mut h = K;
+    let mut chunks = bytes.chunks_exact(32);
+    for c in &mut chunks {
+        for (i, lane) in h.iter_mut().enumerate() {
+            let w = u64::from_le_bytes(c[8 * i..8 * i + 8].try_into().unwrap());
+            *lane = (*lane ^ w).wrapping_mul(K[(i + 1) % 4]).rotate_left(29);
+        }
     }
-    result
+    let mut tail = [0u8; 32];
+    tail[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
+    let mut x = bytes.len() as u64;
+    for (i, lane) in h.iter().enumerate() {
+        let w = u64::from_le_bytes(tail[8 * i..8 * i + 8].try_into().unwrap());
+        x = (x ^ lane.rotate_left(17 * i as u32) ^ w).wrapping_mul(K[i]).rotate_left(31);
+    }
+    x ^ x >> 29
 }
 
-/// Writes a file of `len` bytes at `path` by filling a map of it (so it costs page cache, not
-/// memory), by way of a temporary file, synced before it is renamed.
-fn write_mapped(path: &Path, len: usize, fill: impl FnOnce(&mut [u8])) -> io::Result<()> {
-    fs::create_dir_all(path.parent().expect("a file in a directory"))?;
-    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
-    let result = (|| {
-        let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&tmp)?;
-        file.set_len(len as u64)?;
-        // SAFETY: our own new file, mapped by nothing else.
-        let mut map = unsafe { MmapMut::map_mut(&file)? };
-        fill(&mut map);
-        map.flush()?;
-        drop(map);
-        file.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+/// A file this backend writes before it has its name: `<name>.<what>tmp.<pid>`. Removed when
+/// dropped, unless published first, so an ERROR (pgrx unwinds Rust frames on one) or a cancel
+/// leaves nothing behind; the sweep removes what a crash leaves.
+pub(crate) struct TempFile {
+    path: PathBuf,
+    published: bool,
+}
+
+impl TempFile {
+    fn new(path: &Path, what: &str) -> TempFile {
+        TempFile { path: PathBuf::from(format!("{}.{what}tmp.{}", path.display(), std::process::id())), published: false }
     }
-    result
+    /// Gives the (synced) file its name.
+    fn publish(mut self, path: &Path) -> io::Result<()> {
+        fs::rename(&self.path, path)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for TempFile {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Writes a file of `len` bytes at `to` by filling a map of it (so it costs page cache, not
+/// memory), and syncs it. Returns its checksum.
+fn write_mapped(to: &Path, len: usize, fill: impl FnOnce(&mut [u8])) -> io::Result<u64> {
+    fs::create_dir_all(to.parent().expect("a file in a directory"))?;
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(to)?;
+    file.set_len(len as u64)?;
+    // SAFETY: our own new file, mapped by nothing else.
+    let mut map = unsafe { MmapMut::map_mut(&file)? };
+    fill(&mut map);
+    let sum = checksum(&map);
+    map.flush()?;
+    drop(map);
+    file.sync_all()?;
+    Ok(sum)
 }
 
 /// A new build's name for its cache files.
@@ -447,11 +496,11 @@ pub(crate) fn new_generation() -> u64 {
     u64::from_le_bytes(generation)
 }
 
-/// Where a new build's cache goes, and the temporary file it is written to first.
-pub(crate) fn cache_paths(index: pg_sys::Relation, generation: u64) -> (PathBuf, PathBuf) {
-    let (db, number) = rel(index);
-    let path = Path::new(ROOT).join(db.to_string()).join(format!("{number}-{generation:016x}-0.seg"));
-    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
+/// Where a new build's cache goes, and the temporary file it is written to first (removed when
+/// dropped, should the build fail).
+pub(crate) fn cache_paths(index: pg_sys::Relation, generation: u64) -> (PathBuf, TempFile) {
+    let path = cache_path(index, generation, 0);
+    let tmp = TempFile::new(&path, "");
     (path, tmp)
 }
 
@@ -479,45 +528,91 @@ pub(crate) fn finish_cache(map: MmapMut, tmp: &Path, path: &Path) -> io::Result<
     result
 }
 
-unsafe extern "C-unwind" {
-    fn RelidByRelfilenumber(reltablespace: pg_sys::Oid, relfilenumber: pg_sys::RelFileNumber) -> pg_sys::Oid;
+/// Does the index the cache file `stem` names (see `cache_path`) still exist and have that file?
+fn alive(stem: &str) -> bool {
+    let parts: Vec<u32> = stem.splitn(5, '-').take(3).map_while(|p| p.parse().ok()).collect();
+    let [oid, spc, number] = parts[..] else { return false };
+    // SAFETY: a catalog lookup by oid; the tuple is released before it returns.
+    unsafe {
+        let tuple = pg_sys::SearchSysCache1(pg_sys::SysCacheIdentifier::RELOID as i32, pg_sys::Oid::from(oid).into());
+        if tuple.is_null() {
+            return false;
+        }
+        let data = (*tuple).t_data;
+        let class = data.cast::<u8>().add((*data).t_hoff as usize).cast::<pg_sys::FormData_pg_class>();
+        let alive = (*class).relfilenode.to_u32() == number && (*class).reltablespace.to_u32() == spc;
+        pg_sys::ReleaseSysCache(tuple);
+        alive
+    }
 }
 
-/// Removes this database's cache files whose index no longer exists (dropped, or rebuilt under a
-/// new file number). Best effort.
-// ponytail: only indexes in the database's default tablespace are recognised as alive; one in
-// another tablespace loses its file here and rebuilds it on its next search.
+/// Was the temporary file `entry` left by backend `pid` that is gone: one that has exited, or one
+/// of a run of the server before this one (a crash)? A live backend's file is never touched.
+fn stale_temp(entry: &fs::DirEntry, pid: i32) -> bool {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const ESRCH: i32 = 3;
+    // SAFETY: signal 0 sends nothing; it only asks whether the process exists.
+    let exited = pid > 0 && unsafe { kill(pid, 0) } != 0 && io::Error::last_os_error().raw_os_error() == Some(ESRCH);
+    // SAFETY: set by the postmaster before any backend starts (microseconds since 2000-01-01).
+    let start = unsafe { pg_sys::PgStartTime } + 946_684_800_000_000;
+    let started = std::time::UNIX_EPOCH + std::time::Duration::from_micros(start.max(0) as u64);
+    let before = entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < started);
+    exited || before
+}
+
+/// Removes what no backend will read again (best effort): in this database's directory `dir`, the
+/// caches of indexes that are gone or no longer have that file (dropped, REINDEXed, moved to
+/// another tablespace) and the temporary files of backends that are gone; and the directories of
+/// databases that are gone.
+// ponytail: a cache made by a CREATE INDEX or REINDEX that has not committed yet looks gone to
+// other backends and may be removed: it is made again from the pages, work wasted only.
 fn sweep(dir: &Path) {
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(number) = name.split('-').next().and_then(|n| n.parse::<u32>().ok()) else { continue };
-        // SAFETY: a catalog lookup by file number; InvalidOid if no relation has it.
-        let alive = unsafe { pgrx::pg_sys::ffi::pg_guard_ffi_boundary(|| RelidByRelfilenumber(pg_sys::InvalidOid, pg_sys::RelFileNumber::from(number))) } != pg_sys::InvalidOid;
-        if !alive {
+        let remove = match (name.rsplit_once("tmp."), name.strip_suffix(".seg")) {
+            (Some((_, pid)), _) => pid.parse().map_or(true, |pid| stale_temp(&entry, pid)),
+            (None, Some(stem)) => !alive(stem),
+            _ => false,
+        };
+        if remove {
             let _ = fs::remove_file(entry.path());
+        }
+    }
+    for entry in fs::read_dir(ROOT).into_iter().flatten().flatten() {
+        let Some(db) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        // SAFETY: a catalog lookup by oid.
+        let exists = unsafe { pg_sys::SearchSysCacheExists(pg_sys::SysCacheIdentifier::DATABASEOID as i32, pg_sys::Oid::from(db).into(), 0.into(), 0.into(), 0.into()) };
+        if !exists {
+            let _ = fs::remove_dir_all(entry.path());
         }
     }
 }
 
-/// Removes the index's other cache files: those of earlier folds. (A backend still mapping one
-/// keeps its bytes until it moves on to the new one. One that read the metapage just before the
-/// fold and opens the old file just after makes it again from the pages, and it stays until the
-/// next fold: work wasted, not a wrong answer.) Best effort.
+/// Removes the index's other cache files: those of other folds of its build. (A backend still
+/// mapping one keeps its bytes until it moves on to the new one. One that read the metapage just
+/// before the fold and opens the old file just after makes it again from the pages: work wasted,
+/// not a wrong answer.) Best effort.
 fn remove_others(path: &Path) {
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
-    let number = name.split('-').next().unwrap_or_default().to_owned() + "-";
+    let build = name.rsplit_once('-').map_or(String::new(), |(b, _)| b.to_owned() + "-");
     for entry in fs::read_dir(path.parent().unwrap()).into_iter().flatten().flatten() {
         let other = entry.file_name().to_string_lossy().into_owned();
-        if other.starts_with(&number) && other.ends_with(".seg") && other != name {
+        if other.starts_with(&build) && other.ends_with(".seg") && other != name {
             let _ = fs::remove_file(entry.path());
         }
     }
 }
 
-/// Maps a cache file and reads it as a segment and its filter columns.
-fn map_cache(path: &Path, meta: &Meta, file: &File) -> Rc<Mapped> {
+/// Maps a cache file and reads it as a segment and its filter columns; `None` if `sum` is given and
+/// the file's bytes do not have that checksum.
+fn map_cache(path: &Path, meta: &Meta, file: &File, sum: Option<u64>, private: bool) -> Option<Rc<Mapped>> {
     // SAFETY: a read-only map of a file that is only ever replaced by rename, never rewritten.
     let map = unsafe { Mmap::map(file) }.unwrap_or_else(|e| error!("proven: could not map {}: {e}", path.display()));
+    if sum.is_some_and(|s| checksum(&map) != s) {
+        return None;
+    }
     // SAFETY: the views below borrow the map's bytes, which stay where they are for as long as the
     // map lives, and `Mapped` drops them before it.
     let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), map.len()) };
@@ -534,79 +629,138 @@ fn map_cache(path: &Path, meta: &Meta, file: &File) -> Rc<Mapped> {
             (std::slice::from_raw_parts(base.add(c * 8 * n).cast::<i64>(), n), std::slice::from_raw_parts(base.add(columns * 8 * n + c * 8 * words).cast::<u64>(), words))
         })
         .collect();
-    Rc::new(Mapped { seg, columns, bytes, _map: map })
+    Some(Rc::new(Mapped { seg, columns, bytes, private, _map: map }))
 }
 
-/// The index's cache, mapped (made from the pages first if this node has none); `None` for an index
-/// with no segment.
-pub(crate) unsafe fn mapped(index: pg_sys::Relation, meta: &Meta) -> Option<Rc<Mapped>> {
+/// The cache file `meta` names, mapped, if it has the length and checksum the metapage gives it.
+fn open_verified(path: &Path, meta: &Meta) -> Option<Rc<Mapped>> {
+    let file = File::open(path).ok()?;
+    if file.metadata().ok()?.len() != meta.cache_bytes {
+        return None;
+    }
+    map_cache(path, meta, &file, Some(meta.checksum), false)
+}
+
+/// The index's cache, mapped; `None` for an index with no segment. A node without the cache file,
+/// or with one that fails its checksum, makes it again from the pages first; that can move `meta`
+/// on to a later fold (it is then the metapage as read later).
+pub(crate) unsafe fn mapped(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>> {
     if meta.bytes == 0 {
         return None;
     }
-    let (rel, key) = (rel(index), (meta.generation, meta.fold));
-    if let Some(m) = MAPPED.with(|m| m.borrow().get(&rel).filter(|(k, _)| *k == key).map(|(_, m)| m.clone())) {
+    let rel = rel(index);
+    if let Some(m) = MAPPED.with(|m| m.borrow().get(&rel).filter(|(k, _)| *k == (meta.generation, meta.fold)).map(|(_, m)| m.clone())) {
         return Some(m);
     }
-    let path = cache_path(index, meta, meta.fold);
-    let good = |f: &File| f.metadata().is_ok_and(|m| m.len() == meta.cache_bytes);
-    let file = match File::open(&path) {
-        Ok(f) if good(&f) => f,
-        _ => {
-            // SAFETY: an open index and its metapage.
-            let made = unsafe { make_cache(index, meta, &path) };
-            match made.and_then(|()| File::open(&path)) {
-                Ok(f) if good(&f) => f,
-                Ok(_) => error!("proven: the cache file {} has the wrong size", path.display()),
-                Err(e) => error!("proven: could not build cache file {}: {e}", path.display()),
-            }
-        }
+    let mapped = match open_verified(&cache_path(index, meta.generation, meta.fold), meta) {
+        Some(m) => m,
+        // One backend at a time, under the fold lock: on a primary no fold runs meanwhile, and
+        // no rebuilder removes or replaces a file another is making. (A heavyweight lock, released
+        // at the end of the transaction should the rebuild fail.)
+        // SAFETY: an open index and its metapage.
+        None => unsafe {
+            pg_sys::LockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+            let m = rebuild(index, meta);
+            pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+            m
+        },
     };
-    let mapped = map_cache(&path, meta, &file);
-    MAPPED.with(|m| m.borrow_mut().insert(rel, (key, mapped.clone())));
+    MAPPED.with(|m| m.borrow_mut().insert(rel, ((meta.generation, meta.fold), mapped.clone())));
     Some(mapped)
 }
 
-/// Makes the cache `meta` names from the pages: the built bytes, then (after a fold) those bytes
-/// with the folded records added and every row vacuum removed left out.
-unsafe fn make_cache(index: pg_sys::Relation, meta: &Meta, path: &Path) -> io::Result<()> {
-    let built = cache_path(index, meta, 0);
-    if meta.fold == 0 || File::open(&built).ok().and_then(|f| f.metadata().ok()).is_none_or(|m| m.len() != meta.bytes) {
-        write_file(&built, |w| {
-            let mut chunk = Vec::with_capacity(64 * CAPACITY);
-            for from in (0..meta.bytes as usize).step_by(64 * CAPACITY) {
-                chunk.clear();
-                // SAFETY: the built pages, in order.
-                unsafe { read_run(index, 1, from, (from + 64 * CAPACITY).min(meta.bytes as usize), &mut chunk) };
-                w.write_all(&chunk)?;
-                pgrx::check_for_interrupts();
-            }
-            Ok(())
-        })?;
+/// Makes the index's cache from the pages and maps it; the caller holds the fold lock. It makes
+/// the latest fold's cache (moving `meta` on to it), which is the one other backends will want,
+/// and publishes it only if it is byte for byte the cache that fold made (its length and
+/// checksum). It may not be: a fold writes vacuum's verdict (the dead-row bits, the records'
+/// marks) before it moves the metapage on, so a rebuild during a standby's replay of a fold, or
+/// after a crash between the two, sees rows the cache still holds marked dead. That cache is still
+/// sound (it leaves out only rows whose heap tuples are dead to every snapshot); this backend uses
+/// it alone until the next fold, and the next fold writes a new cache.
+unsafe fn rebuild(index: pg_sys::Relation, meta: &mut Meta) -> Rc<Mapped> {
+    for attempt in 1.. {
+        // SAFETY: an open index of ours.
+        let now = unsafe { read_meta(index) };
+        if now.generation == meta.generation && now.fold != meta.fold {
+            *meta = now;
+        }
+        let path = cache_path(index, meta.generation, meta.fold);
+        if let Some(m) = open_verified(&path, meta) {
+            return m; // made by another backend while this one waited
+        }
+        // (a file of that name that failed the check is damaged: no backend should map it)
+        let _ = fs::remove_file(&path);
+        // SAFETY: as above.
+        let (tmp, len, sum) = unsafe { make_cache(index, meta, &path) }.unwrap_or_else(|e| error!("proven: could not build cache file {}: {e}", path.display()));
+        if (len, sum) == (meta.cache_bytes, meta.checksum) {
+            tmp.publish(&path).unwrap_or_else(|e| error!("proven: could not write cache file {}: {e}", path.display()));
+            remove_others(&path);
+            sweep(path.parent().expect("a file in a directory"));
+            let file = File::open(&path).unwrap_or_else(|e| error!("proven: could not open cache file {}: {e}", path.display()));
+            return map_cache(&path, meta, &file, None, false).expect("no checksum asked");
+        }
+        // SAFETY: as above.
+        let later = unsafe { read_meta(index) };
+        if attempt < 3 && later.generation == meta.generation && later.fold != meta.fold {
+            continue; // the metapage moved on meanwhile: make that cache instead
+        }
+        if meta.fold == 0 {
+            // (no dead-row bits go into a build's cache: its pages differ from what the build wrote)
+            warning!("proven: the index's pages do not give the cache its build made (REINDEX it)");
+        }
+        let file = File::open(&*tmp).unwrap_or_else(|e| error!("proven: could not open cache file {}: {e}", tmp.display()));
+        return map_cache(&tmp, meta, &file, None, true).expect("no checksum asked");
+        // (the temporary file is removed here; its map lives on)
     }
+    unreachable!()
+}
+
+/// The built bytes, read from the pages, to `to`.
+unsafe fn write_built(index: pg_sys::Relation, meta: &Meta, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to.parent().expect("a file in a directory"))?;
+    let mut w = BufWriter::new(File::create(to)?);
+    let mut chunk = Vec::with_capacity(64 * CAPACITY);
+    for from in (0..meta.bytes as usize).step_by(64 * CAPACITY) {
+        chunk.clear();
+        // SAFETY: the built pages, in order.
+        unsafe { read_run(index, 1, from, (from + 64 * CAPACITY).min(meta.bytes as usize), &mut chunk) };
+        w.write_all(&chunk)?;
+        pgrx::check_for_interrupts();
+    }
+    w.flush()
+}
+
+/// Makes the cache `meta` names from the pages, in a temporary file of this backend's: the built
+/// bytes, then (after a fold) those bytes with the folded records added and every row the pages
+/// say vacuum removed left out. Returns the file, its length and its checksum.
+unsafe fn make_cache(index: pg_sys::Relation, meta: &Meta, path: &Path) -> io::Result<(TempFile, u64, u64)> {
+    let built = TempFile::new(path, "built");
+    // SAFETY: an open index and its metapage.
+    unsafe { write_built(index, meta, &built)? };
+    let base = map_cache(&built, &Meta { cache_bytes: meta.bytes, ..*meta }, &File::open(&*built)?, None, true).expect("no checksum asked");
     if meta.fold == 0 {
-        return Ok(());
+        let sum = checksum(base.bytes);
+        drop(base);
+        return Ok((built, meta.bytes, sum));
     }
     // ponytail: the folded records are read into memory at once (about 0.9 KB a row at 768
     // dimensions): fine for what one node rebuilds now and then; fold in pieces if that grows.
-    let base = map_cache(&built, &Meta { cache_bytes: meta.bytes, ..*meta }, &File::open(&built)?);
     let mut dead = Vec::new();
     // SAFETY: the dead-row bits and the folded records, as the metapage counts them.
-    unsafe {
-        read_run(index, meta.dead_start, 0, (meta.rows as usize).div_ceil(8), &mut dead);
-    }
+    unsafe { read_run(index, meta.dead_start, 0, (meta.rows as usize).div_ceil(8), &mut dead) };
     let keep: Vec<u64> = (0..base.seg.rows().div_ceil(64)).map(|w| !(0..8).fold(0u64, |x, b| x | (*dead.get(8 * w + b).unwrap_or(&0) as u64) << (8 * b))).collect();
     let mut records = Vec::new();
     // SAFETY: as above.
     unsafe { read_run(index, meta.delta_start, 0, meta.folded as usize, &mut records) };
-    write_fold(meta, &base, Some(&keep), &records, |_| false, path)?;
-    let _ = fs::remove_file(&built);
-    Ok(())
+    let out = TempFile::new(path, "");
+    let (len, _, sum) = write_fold(meta, &base, Some(&keep), &records, |_| false, &out)?;
+    Ok((out, len, sum))
 }
 
-/// Writes to `path` the cache that holds `from`'s rows whose `keep` bit is set and the encoded
-/// `records` that are not marked gone nor named by `gone`: the folded segment, then its filter
-/// columns. Returns its length and rows.
-fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], mut gone: impl FnMut(u64) -> bool, path: &Path) -> io::Result<(u64, usize)> {
+/// Writes to `to` (synced) the cache that holds `from`'s rows whose `keep` bit is set and the
+/// encoded `records` that are not marked gone nor named by `gone`: the folded segment, then its
+/// filter columns. Returns its length, rows and checksum.
+fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], mut gone: impl FnMut(u64) -> bool, to: &Path) -> io::Result<(u64, usize, u64)> {
     let size = meta.record_len();
     let extra = extra_of(meta, &from.seg, records);
     let mut bits = vec![0u64; extra.rows().div_ceil(64)];
@@ -620,7 +774,7 @@ fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], 
     let (n, columns) = (fold.rows(), meta.filter_columns());
     let (seg_bytes, words) = (fold.len().next_multiple_of(8), n.div_ceil(64));
     let len = seg_bytes + columns * 8 * (n + words);
-    write_mapped(path, len, |out| {
+    let sum = write_mapped(to, len, |out| {
         fold.write(&mut out[..fold.len()]);
         let (values, nulls) = out[seg_bytes..].split_at_mut(columns * 8 * n);
         for i in 0..n {
@@ -639,7 +793,7 @@ fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], 
             }
         }
     })?;
-    Ok((len as u64, n))
+    Ok((len as u64, n, sum))
 }
 
 /// Folds the whole delta into a new cache, leaving out every row `gone` names (vacuum's verdict, if
@@ -703,7 +857,8 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
             }
             pgrx::check_for_interrupts();
         }
-        let mapped = mapped(index, &meta);
+        // (we hold the fold lock, so the metapage stays at this fold)
+        let mapped = mapped(index, &mut { meta });
         let (mut next, mut left) = (meta, alive);
         if let Some(from) = &mapped {
             left = from.seg.rows() + meta.unfolded();
@@ -712,12 +867,15 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
             // Rows of the cache that are dead by the verdict but were not newly so: an earlier fold
             // wrote them to the pages and did not get to move the metapage on (a crash between the
             // two). The cache still holds them, and their ctids may be given to new rows once this
-            // vacuum is done: the cache is written anew all the same.
+            // vacuum is done: the cache is written anew all the same. So is one this backend made
+            // for itself alone (see `rebuild`), which other backends would otherwise go on making.
             let stale = keep.as_ref().is_some_and(|k| k.iter().map(|w| w.count_ones() as usize).sum::<usize>() != from.seg.rows());
-            if removed > 0 || !unfolded.is_empty() || stale {
-                let path = cache_path(index, &meta, meta.fold + 1);
-                let (bytes, rows) = write_fold(&meta, from, keep.as_deref(), &unfolded, &mut dead, &path).unwrap_or_else(|e| error!("proven: could not write cache file {}: {e}", path.display()));
-                (next.cache_bytes, next.folded, next.fold, left) = (bytes, end as u64, meta.fold + 1, rows);
+            if removed > 0 || !unfolded.is_empty() || stale || from.private {
+                let path = cache_path(index, meta.generation, meta.fold + 1);
+                let tmp = TempFile::new(&path, "");
+                let written = write_fold(&meta, from, keep.as_deref(), &unfolded, &mut dead, &tmp).and_then(|w| tmp.publish(&path).map(|()| w));
+                let (bytes, rows, sum) = written.unwrap_or_else(|e| error!("proven: could not write cache file {}: {e}", path.display()));
+                (next.cache_bytes, next.checksum, next.folded, next.fold, left) = (bytes, sum, end as u64, meta.fold + 1, rows);
             }
         } else if removed > 0 {
             next.fold = meta.fold + 1; // an index of vectors: its backends read the delta again
@@ -748,7 +906,9 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
         }
         drop(meta_buf);
         if next.fold != meta.fold && mapped.is_some() {
-            remove_others(&cache_path(index, &meta, next.fold));
+            let path = cache_path(index, meta.generation, next.fold);
+            remove_others(&path);
+            sweep(path.parent().expect("a file in a directory"));
         }
         (removed as f64, left as f64)
     }
