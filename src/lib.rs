@@ -88,6 +88,15 @@ pub extern "C-unwind" fn _PG_init() {
             1e6,
             pg_sys::AccessExclusiveLock as pg_sys::LOCKMODE,
         );
+        pg_sys::add_int_reloption(
+            RELOPT_KIND as pg_sys::bits32,
+            c"build_threads".as_ptr(),
+            c"Threads that build the index's segment; 0 takes max_parallel_maintenance_workers + 1".as_ptr(),
+            0,
+            0,
+            1024,
+            pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE,
+        );
     }
 }
 

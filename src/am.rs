@@ -32,6 +32,7 @@ pub(crate) fn proven_handler(_fcinfo: pg_sys::FunctionCallInfo) -> PgBox<pg_sys:
 
     am.ambuild = Some(ambuild);
     am.ambuildempty = Some(ambuildempty);
+    am.ambuildphasename = Some(ambuildphasename);
     am.aminsert = Some(aminsert);
     am.ambulkdelete = Some(ambulkdelete);
     am.amvacuumcleanup = Some(amvacuumcleanup);
@@ -521,7 +522,7 @@ struct Made {
 /// Measures recall, unless the rows are members of sets. What CREATE INDEX and an index built
 /// empty, once it has enough rows, both do.
 #[allow(clippy::too_many_arguments)]
-fn make_segment(index: pg_sys::Relation, vectors: &[f32], d: usize, ids: &[u64], metric: Metric, filter_columns: usize, filter: &dyn Fn(usize, usize) -> Option<i64>, is_set: bool) -> Made {
+fn make_segment(index: pg_sys::Relation, vectors: &[f32], d: usize, ids: &[u64], metric: Metric, filter_columns: usize, filter: &dyn Fn(usize, usize) -> Option<i64>, is_set: bool, progress: bool) -> Made {
     let n = ids.len();
     // The segment is built straight into its cache file, then the filter columns after it, in
     // the segment's row order: the build's memory is its working data, not the index it makes.
@@ -531,11 +532,26 @@ fn make_segment(index: pg_sys::Relation, vectors: &[f32], d: usize, ids: &[u64],
     o.metric = metric;
     let words = n.div_ceil(64);
     let mut segment_bytes = 0;
-    let mut map = proven::build_to(vectors, d, ids, &o, |len| {
-        segment_bytes = len.next_multiple_of(8);
-        store::create_mapped(&tmp, segment_bytes + filter_columns * 8 * (n + words))
-    })
-    .unwrap_or_else(|e| error!("proven: {e}"));
+    if progress {
+        report_phase(3);
+    }
+    // The kernel's build runs on a pool of the build's own size (its threads call nothing of
+    // Postgres's: the closure that makes the file is plain I/O).
+    // SAFETY: an open index.
+    let threads = unsafe { build_threads(index) };
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap_or_else(|e| error!("proven: could not start the build's threads: {e}"));
+    let mut map = pool
+        .install(|| {
+            proven::build_to(vectors, d, ids, &o, |len| {
+                segment_bytes = len.next_multiple_of(8);
+                store::create_mapped(&tmp, segment_bytes + filter_columns * 8 * (n + words))
+            })
+        })
+        .unwrap_or_else(|e| error!("proven: {e}"));
+    drop(pool);
+    if progress {
+        report_phase(4);
+    }
     // (a map is page-aligned, as reading the segment back needs)
     let (seg_part, columns) = map.split_at_mut(segment_bytes);
     let seg = Segment::from_bytes(seg_part).unwrap_or_else(|e| error!("proven: {e}"));
@@ -546,6 +562,9 @@ fn make_segment(index: pg_sys::Relation, vectors: &[f32], d: usize, ids: &[u64],
     let row_of = |id: u64| by_id[by_id.partition_point(|&i| ids[i as usize] < id)] as usize;
     // (Not for sets: several indexed rows share a ctid, and the measurement names rows by it.)
     let recall = if is_set { [(0u32, 0f32); 16] } else { measure_recall(&seg, vectors, d, ids, &row_of, crate::TAIL.get()) };
+    if progress {
+        report_phase(5);
+    }
     let (values, nulls) = columns.split_at_mut(filter_columns * 8 * n);
     for c in 0..filter_columns {
         for (r, id) in seg.ids().iter().enumerate() {
@@ -569,6 +588,7 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
         let filter_columns = (*(*index).rd_index).indnkeyatts as usize - 1;
         let order = order_of(index);
         let mut state = BuildState { index, is_set: is_set(index), half: is_half(index), order, d: 0, vectors: TempFloats::new(), longest: 0.0, ids: Vec::new(), filters: vec![Vec::new(); filter_columns] };
+        report_phase(2);
         let am = (*heap).rd_tableam;
         let heap_tuples = (*am).index_build_range_scan.expect("heap AM has index_build_range_scan")(
             heap,
@@ -604,7 +624,7 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
             Some((m, _)) => (as_floats(m), state.d + 1),
             None => (as_floats(&map), state.d),
         };
-        let made = (n > 0).then(|| make_segment(index, vectors, d, &state.ids, order.metric(), filter_columns, &|c, r| state.filters[c][r], state.is_set));
+        let made = (n > 0).then(|| make_segment(index, vectors, d, &state.ids, order.metric(), filter_columns, &|c, r| state.filters[c][r], state.is_set, true));
         if let Some((m, file)) = lifted {
             drop(m);
             pg_sys::FileClose(file.file);
@@ -832,6 +852,8 @@ pub(crate) const NORM_HEADROOM: f64 = 1.1;
 #[repr(C)]
 struct Options {
     vl_len_: i32,
+    /// Threads that build a segment; 0 for max_parallel_maintenance_workers + 1.
+    build_threads: i32,
     norm_headroom: f64,
 }
 
@@ -840,13 +862,44 @@ unsafe fn options(index: pg_sys::Relation) -> Options {
     // SAFETY: an open index; rd_options is NULL or what amoptions made.
     unsafe {
         let o = (*index).rd_options.cast::<Options>();
-        if o.is_null() { Options { vl_len_: 0, norm_headroom: NORM_HEADROOM } } else { o.read() }
+        if o.is_null() { Options { vl_len_: 0, build_threads: 0, norm_headroom: NORM_HEADROOM } } else { o.read() }
     }
+}
+
+/// Threads a build of this index may use: its `build_threads`, or as many as a parallel CREATE INDEX
+/// of Postgres's would (max_parallel_maintenance_workers, and the leader), at most the machine's.
+unsafe fn build_threads(index: pg_sys::Relation) -> usize {
+    // SAFETY: an open index; a GUC read in the backend's own thread.
+    let (asked, workers) = unsafe { (options(index).build_threads, pg_sys::max_parallel_maintenance_workers) };
+    let wanted = if asked > 0 { asked as usize } else { workers.max(0) as usize + 1 };
+    wanted.min(std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
+/// ambuild's phases, as pg_stat_progress_create_index shows them.
+const PHASES: [&std::ffi::CStr; 5] = [c"initializing", c"scanning table", c"building segment", c"measuring recall", c"writing index"];
+
+#[pg_guard]
+unsafe extern "C-unwind" fn ambuildphasename(phase: i64) -> *mut std::ffi::c_char {
+    match PHASES.get((phase as usize).wrapping_sub(1)) {
+        // SAFETY: a copy in the caller's memory context.
+        Some(name) => unsafe { pg_sys::pstrdup(name.as_ptr()) },
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Reports ambuild's phase (counted from 1, as PHASES names them).
+fn report_phase(phase: i64) {
+    // SAFETY: a report on this backend's own progress entry.
+    unsafe { pg_sys::pgstat_progress_update_param(pg_sys::PROGRESS_CREATEIDX_SUBPHASE as i32, phase) };
 }
 
 #[pg_guard]
 unsafe extern "C-unwind" fn amoptions(reloptions: pg_sys::Datum, validate: bool) -> *mut pg_sys::bytea {
-    let table = [pg_sys::relopt_parse_elt { optname: c"norm_headroom".as_ptr(), opttype: pg_sys::relopt_type::RELOPT_TYPE_REAL, offset: std::mem::offset_of!(Options, norm_headroom) as i32, isset_offset: 0 }];
+    let option = |name: &'static std::ffi::CStr, opttype, offset: usize| pg_sys::relopt_parse_elt { optname: name.as_ptr(), opttype, offset: offset as i32, isset_offset: 0 };
+    let table = [
+        option(c"norm_headroom", pg_sys::relopt_type::RELOPT_TYPE_REAL, std::mem::offset_of!(Options, norm_headroom)),
+        option(c"build_threads", pg_sys::relopt_type::RELOPT_TYPE_INT, std::mem::offset_of!(Options, build_threads)),
+    ];
     // SAFETY: Postgres's arguments passed on, with our options' layout.
     unsafe { pg_sys::build_reloptions(reloptions, validate, crate::relopt_kind(), size_of::<Options>(), table.as_ptr(), table.len() as i32).cast() }
 }
@@ -898,7 +951,7 @@ unsafe fn grow(index: pg_sys::Relation) -> bool {
         }
         let ids: Vec<u64> = live.iter().map(|r| store::word(r, 0)).collect();
         let filter = |c: usize, i: usize| (store::word(live[i], 1) >> c & 1 == 0).then(|| store::word(live[i], 2 + c) as i64);
-        let made = make_segment(index, &rows, kd, &ids, order.metric(), f, &filter, set);
+        let made = make_segment(index, &rows, kd, &ids, order.metric(), f, &filter, set, false);
         drop(rows);
         let seg = Segment::from_bytes(&made.map[..made.segment_bytes]).unwrap_or_else(|e| error!("proven: {e}"));
         // A row appended after the rows were read, encoded by the new segment as an insert would.

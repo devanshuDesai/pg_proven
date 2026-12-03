@@ -91,6 +91,10 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   was built, and moves the metapage to it in one WAL record.
 - **Deletes.** Vacuum marks dead rows (a bit per built row, a tombstone per delta record) and folds,
   so no cache holds a row whose ctid may since belong to another.
+- **Build.** The segment is built by `max_parallel_maintenance_workers + 1` threads (as many as
+  a parallel `CREATE INDEX` of Postgres's would use), or `WITH (build_threads = n)`. The table scan
+  and the recall measurement run in the backend itself. `pg_stat_progress_create_index` shows the
+  phases: scanning table, building segment, measuring recall, writing index.
 - **Recall.** At build, up to 200 indexed rows are used as queries to measure what share of the
   true 10 nearest each number of lists finds; `proven.recall` picks from that table
   (`SELECT * FROM proven_recall('idx'::regclass)` shows it). It is a measurement on the index's own

@@ -34,7 +34,7 @@ BEGIN
 END $$;
 
 CREATE INDEX proven_check_l2 ON proven_check USING proven (embedding vector_l2_ops, (id % 100), id);
-CREATE INDEX proven_check_cos ON proven_check USING proven (embedding vector_cosine_ops, (id % 100), id);
+CREATE INDEX proven_check_cos ON proven_check USING proven (embedding vector_cosine_ops, (id % 100), id) WITH (build_threads = 1);
 ANALYZE proven_check;
 SELECT pg_temp.differing('after build', op) FROM unnest(ARRAY['<->', '<=>']) op;
 INSERT INTO proven_check SELECT 100000 + i, pg_temp.vec(i) FROM generate_series(1, 700) i;
@@ -271,6 +271,18 @@ DO $$ BEGIN
 EXCEPTION WHEN internal_error OR raise_exception THEN
   IF SQLERRM NOT LIKE '%nests deeper than%' THEN RAISE; END IF;
 END $$;
+-- Index options are checked, and a build reports its phases by name.
+DO $$ BEGIN
+  CREATE INDEX ON proven_photos USING proven (faces) WITH (build_threads = -1);
+  RAISE EXCEPTION 'a negative build_threads was taken';
+EXCEPTION WHEN invalid_parameter_value THEN NULL;
+END $$;
+DO $$ BEGIN
+  CREATE INDEX ON proven_photos USING proven (faces) WITH (lists = 3);
+  RAISE EXCEPTION 'an unknown option was taken';
+EXCEPTION WHEN invalid_parameter_value THEN NULL;
+END $$;
+SELECT array_agg(pg_indexam_progress_phasename((SELECT oid FROM pg_am WHERE amname = 'proven'), p) ORDER BY p) AS build_phases FROM generate_series(1, 6) p;
 -- The index's functions need SELECT on its table.
 CREATE ROLE proven_check_reader;
 SET ROLE proven_check_reader;
