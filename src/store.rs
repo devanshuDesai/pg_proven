@@ -707,9 +707,14 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
         let (mut next, mut left) = (meta, alive);
         if let Some(from) = &mapped {
             left = from.seg.rows() + meta.unfolded();
-            if removed > 0 || !unfolded.is_empty() {
-                // The cache's rows less those vacuum removed, then the unfolded records less those.
-                let keep: Option<Vec<u64>> = verdict.then(|| from.seg.ids().chunks(64).map(|c| c.iter().enumerate().fold(0u64, |w, (i, &id)| w | ((!dead(id)) as u64) << i)).collect());
+            // The cache's rows less those vacuum removed, then the unfolded records less those.
+            let keep: Option<Vec<u64>> = verdict.then(|| from.seg.ids().chunks(64).map(|c| c.iter().enumerate().fold(0u64, |w, (i, &id)| w | ((!dead(id)) as u64) << i)).collect());
+            // Rows of the cache that are dead by the verdict but were not newly so: an earlier fold
+            // wrote them to the pages and did not get to move the metapage on (a crash between the
+            // two). The cache still holds them, and their ctids may be given to new rows once this
+            // vacuum is done: the cache is written anew all the same.
+            let stale = keep.as_ref().is_some_and(|k| k.iter().map(|w| w.count_ones() as usize).sum::<usize>() != from.seg.rows());
+            if removed > 0 || !unfolded.is_empty() || stale {
                 let path = cache_path(index, &meta, meta.fold + 1);
                 let (bytes, rows) = write_fold(&meta, from, keep.as_deref(), &unfolded, &mut dead, &path).unwrap_or_else(|e| error!("proven: could not write cache file {}: {e}", path.display()));
                 (next.cache_bytes, next.folded, next.fold, left) = (bytes, end as u64, meta.fold + 1, rows);
