@@ -119,6 +119,36 @@ INSERT INTO proven_ip SELECT i, pg_temp.scaled(pg_temp.vec(i), 0.5 + 1.5 * rando
 SELECT pg_temp.differing('inner product, an index built empty (or truncated)', '<#>', 'proven_ip');
 DROP TABLE proven_ip, proven_iph;
 
+-- Filter columns of more types, and IN lists, = ANY(array) and <> answered in the index.
+DROP TABLE IF EXISTS proven_filt;
+CREATE TABLE proven_filt AS SELECT i AS id, pg_temp.vec(i) AS embedding, CASE WHEN i % 31 = 0 THEN NULL ELSE (i % 13)::int2 END AS small,
+  i % 3 = 0 AS flag, date '2024-01-01' + i % 200 AS day, timestamp '2024-01-01' + (i % 500) * interval '1 hour' AS ts,
+  timestamptz '2024-01-01 00:00+00' + (i % 50) * interval '1 day' AS tstz, (i::int8 * 1000003) % 997 AS big FROM generate_series(1, 12000) i;
+CREATE INDEX proven_filt_l2 ON proven_filt USING proven (embedding, small, flag, day, ts, tstz, big);
+ANALYZE proven_filt;
+CREATE FUNCTION pg_temp.filters() RETURNS text[] LANGUAGE sql AS $$ SELECT ARRAY[
+  'WHERE small IN (1, 5, 9) ', 'WHERE small = ANY(''{2,3}''::int2[]) ', 'WHERE small IN (1, NULL) ', 'WHERE small = ANY(''{}''::int2[]) ',
+  'WHERE small = 3::int8 ', 'WHERE big < 100 AND small <> 4 ', 'WHERE small <> 7 ', 'WHERE small NOT IN (1, 2) ',
+  'WHERE big = ANY(ARRAY(SELECT generate_series(1, 997, 37)::int8)) ', 'WHERE big IN (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22) ',
+  'WHERE flag = true AND small IN (3, 4) ', 'WHERE flag <> true ', 'WHERE day >= ''2024-03-01'' AND day < ''2024-04-01'' ', 'WHERE day IN (''2024-01-05'', ''2024-02-05'') ',
+  'WHERE ts < ''2024-01-03 12:00'' ', 'WHERE tstz = ANY(ARRAY[timestamptz ''2024-01-03 00:00+00'', timestamptz ''2024-01-09 00:00+00'']) ',
+  'WHERE big > ANY(''{990, 995}''::int8[]) ', 'WHERE big <= ANY(''{3, 1}''::int8[]) '] $$;
+DO $$ DECLARE w text; plan text; BEGIN
+  FOREACH w IN ARRAY pg_temp.filters() LOOP
+    CONTINUE WHEN w LIKE '%NOT IN%';
+    EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM proven_filt %s ORDER BY embedding <-> (SELECT embedding FROM proven_filt WHERE id = 3) LIMIT 10', w) INTO plan;
+    IF plan NOT LIKE '%"Index Cond"%' THEN RAISE EXCEPTION 'not answered in the index: %: %', w, plan; END IF;
+  END LOOP;
+END $$;
+SELECT pg_temp.differing('filters after build', '<->', 'proven_filt', 'vector', pg_temp.filters());
+INSERT INTO proven_filt SELECT 100000 + i, pg_temp.vec(i + 5), CASE WHEN i % 29 = 0 THEN NULL ELSE (i % 11)::int2 END, i % 2 = 0, date '2024-01-01' + i % 150,
+  timestamp '2024-01-01' + (i % 300) * interval '1 hour', timestamptz '2024-01-01 00:00+00' + (i % 40) * interval '1 day', i % 997 FROM generate_series(1, 2000) i;
+SELECT pg_temp.differing('filters after 2000 inserts', '<->', 'proven_filt', 'vector', pg_temp.filters());
+DELETE FROM proven_filt WHERE id % 7 = 2;
+VACUUM proven_filt;
+SELECT pg_temp.differing('filters after deletes and vacuum', '<->', 'proven_filt', 'vector', pg_temp.filters());
+DROP TABLE proven_filt;
+
 -- Sets of vectors and TIN-like queries (==>): photos holding the faces of some of 40 people.
 -- Every line should again say 0 differ; the index's answer is compared with the heap's.
 RESET enable_seqscan;

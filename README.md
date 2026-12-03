@@ -67,9 +67,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   error. More room costs speed: the query lies about M from the rows along the added coordinate,
   which widens every bound. On 20,000 Cohere rows scaled by 0.5 to 2, an exact scan checked 54 rows
   on the heap at 1.0, 73 at 1.1, 135 at 1.5 and 286 at 3.
-- **Filter columns.** Columns after the vector (`int4`, `int8`) are stored beside the codes. Their
-  comparisons in WHERE become a bitmap of rows, and the search only considers those rows, so a
-  filtered query is exact too and costs less the fewer rows pass.
+- **Filter columns.** Columns after the vector (`int2`, `int4`, `int8`, `bool`, `date`,
+  `timestamp`, `timestamptz`) are stored beside the codes, each as an int8 that orders as its
+  type does. Their comparisons in WHERE (`<`, `<=`, `=`, `>=`, `>`, `<>`, and `IN` lists or
+  `= ANY(array)`; across int2, int4 and int8 too) become a bitmap of rows, and the search only
+  considers those rows, so a filtered query is exact too and costs less the fewer rows pass.
+  (`NOT IN`, and a bare boolean column without `= true`, are left to the executor.)
 - **Inserts.** A row added after the build is encoded with the segment's basis, filed under its
   nearest list and appended to a delta in the index's pages (generic WAL). Each backend lays out
   the rows not yet folded in batches, each at most half the size of the one before, so a backend
@@ -135,7 +138,7 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
 - A node that makes a folded cache again reads every folded record into memory at once.
 - An index built on an empty table keeps the rows added to it as vectors, scored one by one,
   until a `REINDEX`: it has no basis to encode them with, and nothing to fold them into.
-- Filter columns of other types, and `IN` lists.
+- Filter columns of other types (text, uuid, numeric: anything that does not order as an int8).
 - For `==>`: a selectivity estimate (the planner assumes few rows match); narrowing an ORDER BY
   scan to the rows that match (they are checked one by one on the heap); per-name radii.
 

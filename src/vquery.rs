@@ -245,8 +245,8 @@ fn r2(metric: Metric, radius: f64) -> f64 {
     }
 }
 
-/// The elements of an array datum of a varlena type.
-unsafe fn array_elements(datum: pg_sys::Datum) -> Vec<pg_sys::Datum> {
+/// The non-NULL elements of an array datum.
+pub(crate) unsafe fn array_elements(datum: pg_sys::Datum) -> Vec<pg_sys::Datum> {
     // SAFETY: a non-null array datum; the element type's storage is looked up, not assumed.
     unsafe {
         let array = pg_sys::pg_detoast_datum(datum.cast_mut_ptr()).cast::<pg_sys::ArrayType>();

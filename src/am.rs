@@ -27,6 +27,7 @@ pub(crate) fn proven_handler(_fcinfo: pg_sys::FunctionCallInfo) -> PgBox<pg_sys:
     am.amcanorderbyop = true;
     am.amcanmulticol = true; // the vector, then columns to filter on
     am.amoptionalkey = true; // a scan needs no quals, only an ORDER BY
+    am.amsearcharray = true; // a filter column's IN list or = ANY(array) is answered in the index
     am.amkeytype = pg_sys::InvalidOid;
 
     am.ambuild = Some(ambuild);
@@ -134,11 +135,36 @@ CREATE OPERATOR CLASS halfvec_set_l2_ops DEFAULT FOR TYPE halfvec[] USING proven
     OPERATOR 1 <-> (halfvec[], halfvec) FOR ORDER BY float_ops;
 CREATE OPERATOR CLASS halfvec_set_cosine_ops FOR TYPE halfvec[] USING proven AS
     OPERATOR 1 <=> (halfvec[], halfvec) FOR ORDER BY float_ops;
--- Columns after the vector are filter columns: their comparisons are answered inside the index.
-CREATE OPERATOR CLASS int4_ops DEFAULT FOR TYPE int4 USING proven AS
-    OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >;
-CREATE OPERATOR CLASS int8_ops DEFAULT FOR TYPE int8 USING proven AS
-    OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >;
+-- Columns after the vector are filter columns: their comparisons (and IN lists, = ANY(array) and
+-- <>) are answered inside the index. Each type's values are kept as int8, in the same order.
+-- int2, int4 and int8 are one family, so a comparison across them (smallint_col = 3) is answered too.
+CREATE OPERATOR FAMILY integer_ops USING proven;
+CREATE OPERATOR CLASS int2_ops DEFAULT FOR TYPE int2 USING proven FAMILY integer_ops AS
+    OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
+CREATE OPERATOR CLASS int4_ops DEFAULT FOR TYPE int4 USING proven FAMILY integer_ops AS
+    OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
+CREATE OPERATOR CLASS int8_ops DEFAULT FOR TYPE int8 USING proven FAMILY integer_ops AS
+    OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
+DO $$
+DECLARE a text; b text; ops text[] := ARRAY['<', '<=', '=', '>=', '>', '<>'];
+BEGIN
+    FOREACH a IN ARRAY ARRAY['int2', 'int4', 'int8'] LOOP
+        FOREACH b IN ARRAY ARRAY['int2', 'int4', 'int8'] LOOP
+            CONTINUE WHEN a = b;
+            FOR s IN 1..6 LOOP
+                EXECUTE format('ALTER OPERATOR FAMILY integer_ops USING proven ADD OPERATOR %s %s (%s, %s)', s, ops[s], a, b);
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $$;
+CREATE OPERATOR CLASS bool_ops DEFAULT FOR TYPE bool USING proven AS
+    OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
+CREATE OPERATOR CLASS date_ops DEFAULT FOR TYPE date USING proven AS
+    OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
+CREATE OPERATOR CLASS timestamp_ops DEFAULT FOR TYPE timestamp USING proven AS
+    OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
+CREATE OPERATOR CLASS timestamptz_ops DEFAULT FOR TYPE timestamptz USING proven AS
+    OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
 ",
     name = "proven_opclasses",
     requires = [proven_handler]
@@ -196,13 +222,37 @@ pub(crate) unsafe fn floats(datum: pg_sys::Datum, half: bool, out: &mut Vec<f32>
     }
 }
 
+/// A value of a filter column's type (or one it is compared with) as the i64 the index keeps,
+/// which orders as the type does: integers as themselves, false and true as 0 and 1, a date as its
+/// days and a timestamp as its microseconds (their infinities as the extremes they are stored as).
+fn int_of(ty: pg_sys::Oid, datum: pg_sys::Datum) -> i64 {
+    match ty {
+        pg_sys::INT2OID => datum.value() as i16 as i64,
+        pg_sys::INT4OID | pg_sys::DATEOID => datum.value() as i32 as i64,
+        pg_sys::INT8OID | pg_sys::TIMESTAMPOID | pg_sys::TIMESTAMPTZOID => datum.value() as i64,
+        pg_sys::BOOLOID => (datum.value() as u8 != 0) as i64,
+        other => error!("proven: no support for filtering on a value of type {}", other.to_u32()),
+    }
+}
+
 /// A filter column's value as the i64 the index keeps. `column` counts from 0, the vector.
 unsafe fn filter_value(index: pg_sys::Relation, column: usize, datum: pg_sys::Datum) -> i64 {
-    // SAFETY: an open index; the operator classes above admit only these two types.
-    match unsafe { *(*index).rd_opcintype.add(column) } {
-        pg_sys::INT4OID => datum.value() as i32 as i64,
-        pg_sys::INT8OID => datum.value() as i64,
-        other => error!("proven: no support for filtering on a column of type {}", other.to_u32()),
+    // SAFETY: an open index; the operator classes above admit only the types int_of reads.
+    int_of(unsafe { *(*index).rd_opcintype.add(column) }, datum)
+}
+
+/// The values a scan key compares a filter column with: its argument, or the non-NULL elements of
+/// the array an IN list or `= ANY(array)` gives (SK_SEARCHARRAY), each in its own type.
+unsafe fn key_values(index: pg_sys::Relation, key: &pg_sys::ScanKeyData) -> Vec<i64> {
+    // SAFETY: a scan key on a filter column of an open index, not NULL.
+    unsafe {
+        if key.sk_flags & pg_sys::SK_SEARCHARRAY as i32 != 0 {
+            let array = pg_sys::pg_detoast_datum(key.sk_argument.cast_mut_ptr()).cast::<pg_sys::ArrayType>();
+            let ty = (*array).elemtype;
+            return crate::vquery::array_elements(key.sk_argument).into_iter().map(|d| int_of(ty, d)).collect();
+        }
+        let ty = if key.sk_subtype != pg_sys::InvalidOid { key.sk_subtype } else { *(*index).rd_opcintype.add(key.sk_attno as usize - 1) };
+        vec![int_of(ty, key.sk_argument)]
     }
 }
 
@@ -796,8 +846,14 @@ thread_local! {
     static PLANNED_LIMIT: std::cell::Cell<(pg_sys::Oid, f64)> = const { std::cell::Cell::new((pg_sys::InvalidOid, -1.0)) };
 }
 
-/// One comparison a scan's quals make on a filter column: (column, strategy, value).
-type Qual = (usize, u16, i64);
+/// One comparison a scan's quals make on a filter column (counted from 0, after the vector): a
+/// non-NULL value passes when it compares as `strategy` says (1 <, 2 <=, 3 =, 4 >=, 5 >, 6 <>) with
+/// any of `values`, which hold one value, or for `=` (an IN list, `= ANY(array)`) all of them, sorted.
+struct Qual {
+    column: usize,
+    strategy: u16,
+    values: Vec<i64>,
+}
 
 fn keeps(strategy: u16, v: i64, x: i64) -> bool {
     match strategy {
@@ -805,14 +861,45 @@ fn keeps(strategy: u16, v: i64, x: i64) -> bool {
         2 => v <= x,
         3 => v == x,
         4 => v >= x,
-        _ => v > x,
+        5 => v > x,
+        _ => v != x,
+    }
+}
+
+impl Qual {
+    /// The qual of a scan key, with `values` as `key_values` read them; `None` if no row can pass
+    /// (an array with no non-NULL element).
+    fn new(column: usize, strategy: u16, mut values: Vec<i64>) -> Option<Qual> {
+        if !(1..=6).contains(&strategy) {
+            error!("proven: unknown comparison {strategy}");
+        }
+        // Against any of several values, an order comparison is one against the loosest of them.
+        let loosest = match strategy {
+            1 | 2 => values.iter().max(),
+            4 | 5 => values.iter().min(),
+            _ => None,
+        };
+        values = match loosest {
+            Some(&x) => vec![x],
+            None => values,
+        };
+        values.sort_unstable();
+        values.dedup();
+        (!values.is_empty()).then_some(Qual { column, strategy, values })
+    }
+
+    fn passes(&self, v: i64) -> bool {
+        match self.strategy {
+            3 => self.values.binary_search(&v).is_ok(),
+            s => self.values.iter().any(|&x| keeps(s, v, x)),
+        }
     }
 }
 
 /// Is a delta record's row one a search may return: not removed by vacuum, and kept by the quals?
 fn record_kept(quals: &[Qual], record: &[u8]) -> bool {
     let nulls = store::word(record, 1);
-    store::word(record, 0) != store::GONE && quals.iter().all(|&(c, strategy, x)| nulls >> c & 1 == 0 && keeps(strategy, store::word(record, 2 + c) as i64, x))
+    store::word(record, 0) != store::GONE && quals.iter().all(|q| nulls >> q.column & 1 == 0 && q.passes(store::word(record, 2 + q.column) as i64))
 }
 
 /// The batches of encoded delta rows, with the bits of those a search may return.
@@ -1128,7 +1215,10 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
                 st.asked = Some(asked);
                 continue;
             }
-            st.quals.push((key.sk_attno as usize - 2, key.sk_strategy, filter_value(index, key.sk_attno as usize - 1, key.sk_argument)));
+            let Some(qual) = Qual::new(key.sk_attno as usize - 2, key.sk_strategy, key_values(index, key)) else {
+                return; // = ANY of an array with no value but NULL keeps no row
+            };
+            st.quals.push(qual);
         }
         let mapped = store::mapped(index, &meta);
         let live = store::live(index, &meta, mapped.as_deref());
@@ -1137,24 +1227,34 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             // The segment rows a search may return: a bit a row, cleared by each qual. (The cache
             // holds no row vacuum has removed.)
             let words = mapped.seg.rows().div_ceil(64);
-            for &(c, strategy, x) in &st.quals {
-                let (values, nulls) = mapped.columns[c];
+            for q in &st.quals {
+                let (values, nulls) = mapped.columns[q.column];
                 let bits = st.include.get_or_insert_with(|| vec![!0u64; words]);
                 // One loop per comparison, so each compiles to a vector compare over the column.
                 macro_rules! keep {
-                    ($op:tt) => {
+                    ($v:ident, $test:expr) => {
                         for ((word, chunk), null) in bits.iter_mut().zip(values.chunks(64)).zip(nulls) {
-                            *word &= !null & chunk.iter().enumerate().fold(0u64, |w, (i, &v)| w | ((v $op x) as u64) << i);
+                            *word &= !null & chunk.iter().enumerate().fold(0u64, |w, (i, &$v)| w | ($test as u64) << i);
                         }
                     };
                 }
-                match strategy {
-                    1 => keep!(<),
-                    2 => keep!(<=),
-                    3 => keep!(==),
-                    4 => keep!(>=),
-                    5 => keep!(>),
-                    other => error!("proven: unknown comparison {other}"),
+                let x = q.values[0];
+                match (q.strategy, q.values.len()) {
+                    (1, _) => keep!(v, v < x),
+                    (2, _) => keep!(v, v <= x),
+                    (3, 1) => keep!(v, v == x),
+                    (4, _) => keep!(v, v >= x),
+                    (5, _) => keep!(v, v > x),
+                    (6, 1) => keep!(v, v != x),
+                    (6, _) => keep!(_v, true), // any value differs from one of two different values
+                    // `=` a short list: a compare per value, OR'd; a long one: a search per row
+                    (_, n) if n <= 16 => {
+                        for ((word, chunk), null) in bits.iter_mut().zip(values.chunks(64)).zip(nulls) {
+                            let any = q.values.iter().fold(0u64, |m, &x| m | chunk.iter().enumerate().fold(0u64, |w, (i, &v)| w | ((v == x) as u64) << i));
+                            *word &= !null & any;
+                        }
+                    }
+                    _ => keep!(v, q.passes(v)),
                 }
             }
         }
