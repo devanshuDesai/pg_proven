@@ -323,6 +323,10 @@ pub(crate) unsafe fn floats(datum: pg_sys::Datum, kind: Kind, out: &mut Vec<f32>
                     damaged(bits as i64);
                 }
                 let bits = bits as usize;
+                if bits == 0 {
+                    // (the index's dimension, 0, would say it has no rows: refused, not left out)
+                    error!("proven: cannot index an empty bit string, nor search with one");
+                }
                 check_dense_dim(bits, kind);
                 out.extend((0..bits).map(|i| (*data.add(4 + i / 8) >> (7 - i % 8) & 1) as f32));
                 bits
@@ -640,7 +644,7 @@ unsafe extern "C-unwind" fn build_row(_index: pg_sys::Relation, tid: pg_sys::Ite
                 s.d = v.len();
             }
             if v.len() != s.d {
-                error!("proven: the column holds vectors of {} and of {} dimensions; give it one, as in vector({})", s.d, v.len(), s.d);
+                error!("proven: the column holds vectors of {} and of {} dimensions; give it one, as in {}({})", s.d, v.len(), s.kind.name(), s.d);
             }
             // Cosine distance is undefined for a zero vector: such vectors are not indexed.
             if s.order == Order::Cosine {
@@ -768,6 +772,38 @@ impl Drop for SetOnDrop<'_> {
     }
 }
 
+/// The build of a segment under way on a thread of this backend's (`wait_for`), if any: its stop
+/// flag, and whether its thread has returned.
+type Building = (std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<std::sync::atomic::AtomicBool>);
+static BUILDING: std::sync::Mutex<Option<Building>> = std::sync::Mutex::new(None);
+
+fn building() -> std::sync::MutexGuard<'static, Option<Building>> {
+    BUILDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Forgets the build under way when dropped (on any way out of `wait_for` but a FATAL one).
+struct Built;
+
+impl Drop for Built {
+    fn drop(&mut self) {
+        building().take();
+    }
+}
+
+/// Stops the build of a segment under way, if any, and waits (a while) for its thread to return:
+/// for a backend that exits without unwinding (a FATAL error, raised while `wait_for` services
+/// interrupts or after it; the postmaster's death), as the build's thread would otherwise go on,
+/// and might make its cache file after `store` has removed the backend's temporary files. (The
+/// thread borrows only what the backend's stack and Rust's heap hold, which outlive the exit.)
+pub(crate) fn stop_build() {
+    let Some((stop, done)) = building().clone() else { return };
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let start = std::time::Instant::now();
+    while !done.load(std::sync::atomic::Ordering::Relaxed) && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// Runs `work` (which must call nothing of Postgres's) on a thread of its own while this thread,
 /// the backend's, waits on its latch and services interrupts, as only it may. `work` is to return
 /// soon once `stop` is set. A cancel (`pg_cancel_backend`, statement_timeout, Ctrl-C) or a
@@ -775,10 +811,18 @@ impl Drop for SetOnDrop<'_> {
 /// caller then raises the interrupt (`check_for_interrupts`) as Postgres would. Other interrupts
 /// are serviced as they come; should one raise an error, `stop` is set too, and the error goes on
 /// only once `work` has returned (a scope waits for its threads), so no thread of the build
-/// outlives the statement.
-fn wait_for<T: Send>(stop: &std::sync::atomic::AtomicBool, work: impl FnOnce() -> T + Send) -> T {
+/// outlives the statement. Should one end the backend (a FATAL error, which does not unwind), it
+/// stops `work` as it exits (`stop_build`).
+fn wait_for<T: Send>(stop: &std::sync::Arc<std::sync::atomic::AtomicBool>, work: impl FnOnce() -> T + Send) -> T {
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    *building() = Some((stop.clone(), done.clone()));
+    let _built = Built;
     std::thread::scope(|scope| {
-        let worker = scope.spawn(work);
+        let done = &*done;
+        let worker = scope.spawn(move || {
+            let _done = SetOnDrop(done);
+            work()
+        });
         let on_error = SetOnDrop(stop);
         while !worker.is_finished() {
             // SAFETY: this backend's own latch and interrupt state, read on its own thread; the
@@ -854,6 +898,11 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
                 return Err(NotMade::Refused(why));
             }
             proven::build_rows(rows, ids, &o, |len| {
+                // (not once the backend is stopping the build: it may be exiting, its temporary
+                // files removed or about to be)
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "the build was cancelled"));
+                }
                 segment_bytes = len.next_multiple_of(8);
                 store::create_mapped(&tmp, segment_bytes + filter_columns * 8 * (n + words))
             })

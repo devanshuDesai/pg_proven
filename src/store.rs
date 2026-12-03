@@ -473,15 +473,40 @@ fn checksum(bytes: &[u8]) -> u64 {
 
 /// A file this backend writes before it has its name: `<name>.<what>tmp.<pid>`. Removed when
 /// dropped, unless published first, so an ERROR (pgrx unwinds Rust frames on one) or a cancel
-/// leaves nothing behind; the sweep removes what a crash leaves.
+/// leaves nothing behind; and, should the backend exit without unwinding (a FATAL error:
+/// pg_terminate_backend, transaction_timeout, a lost client; or the postmaster's death), as it
+/// exits (`remove_unnamed`). The sweep removes what a crash leaves.
 pub(crate) struct TempFile {
     path: PathBuf,
     published: bool,
 }
 
+/// The paths of this backend's `TempFile`s that are neither dropped nor published.
+static UNNAMED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn unnamed() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    UNNAMED.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// As the backend exits: any build of a segment under way is stopped (`am::stop_build`), and the
+/// temporary files no drop will remove now are removed.
+#[pg_guard]
+unsafe extern "C-unwind" fn remove_unnamed(_code: std::ffi::c_int, _arg: pg_sys::Datum) {
+    crate::am::stop_build();
+    for path in unnamed().drain(..) {
+        let _ = fs::remove_file(path);
+    }
+}
+
 impl TempFile {
+    /// (Made on the backend's own thread.)
     fn new(path: &Path, what: &str) -> TempFile {
-        TempFile { path: PathBuf::from(format!("{}.{what}tmp.{}", path.display(), std::process::id())), published: false }
+        static ON_EXIT: std::sync::Once = std::sync::Once::new();
+        // SAFETY: a callback of this backend's, registered once, from its own thread.
+        ON_EXIT.call_once(|| unsafe { pg_sys::before_shmem_exit(Some(remove_unnamed), pg_sys::Datum::from(0)) });
+        let path = PathBuf::from(format!("{}.{what}tmp.{}", path.display(), std::process::id()));
+        unnamed().push(path.clone());
+        TempFile { path, published: false }
     }
     /// Gives the (synced) file its name.
     fn publish(mut self, path: &Path) -> io::Result<()> {
@@ -503,6 +528,7 @@ impl Drop for TempFile {
         if !self.published {
             let _ = fs::remove_file(&self.path);
         }
+        unnamed().retain(|p| *p != self.path);
     }
 }
 

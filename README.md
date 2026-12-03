@@ -73,7 +73,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   vector, the kernel's bound on the squared distance is handed out as the bound on `<~>` as it is,
   and the executor rechecks with `<~>`, so the rows and the distances are the sequential scan's
   (among rows tied at the last distance, which come back is the executor's choice either way).
-  Bit strings of up to 16,000 bits; longer ones are refused with an error and a HINT. It is not
+  Bit strings of 1 to 16,000 bits; longer ones are refused with an error and a HINT, and so is an
+  empty one (`B''`), by `CREATE INDEX` and by an insert. It is not
   the default class for `bit` (name it). Jaccard distance (`<%>`) is no Euclidean distance between
   fixed vectors of the rows, so it has no class here.
 - **Inner product.** `vector_ip_ops`, `halfvec_ip_ops` and `sparsevec_ip_ops` order by `<#>` (which is -q.x) exactly.

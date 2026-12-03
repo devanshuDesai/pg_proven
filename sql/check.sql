@@ -558,6 +558,24 @@ DO $$ BEGIN
   RAISE EXCEPTION 'a bit column was indexed without bit_hamming_ops';
 EXCEPTION WHEN undefined_object THEN NULL;
 END $$;
+-- An empty bit string is refused, by CREATE INDEX and by an insert: the index would otherwise take
+-- its dimension, 0, for having no rows, and a search would return none of them.
+CREATE TABLE pg_temp.empty_bits (id int, embedding varbit);
+INSERT INTO pg_temp.empty_bits VALUES (1, B''), (2, B'');
+CREATE FUNCTION pg_temp.refused_empty(statement text) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+  EXECUTE statement;
+  RAISE EXCEPTION 'not refused: %', statement;
+EXCEPTION WHEN others THEN
+  IF SQLERRM NOT LIKE '%cannot index an empty bit string%' THEN RAISE; END IF;
+  RETURN 'refused: ' || statement;
+END $$;
+SELECT pg_temp.refused_empty('CREATE INDEX ON pg_temp.empty_bits USING proven (embedding bit_hamming_ops)');
+INSERT INTO pg_temp.empty_bits VALUES (3, B'101');
+SELECT pg_temp.refused_empty('CREATE INDEX ON pg_temp.empty_bits USING proven (embedding bit_hamming_ops)');
+DELETE FROM pg_temp.empty_bits;
+CREATE INDEX ON pg_temp.empty_bits USING proven (embedding bit_hamming_ops);
+SELECT pg_temp.refused_empty('INSERT INTO pg_temp.empty_bits VALUES (4, B'''')');
 
 -- A cancel during CREATE INDEX (here statement_timeout) takes effect while the kernel builds the
 -- segment, within about a second, and leaves no file behind; the next CREATE INDEX works.
@@ -588,6 +606,35 @@ SELECT pg_temp.check(:cancelled_after <= 2.5 AND :built_in >= :cancelled_after +
   format('a cancel 1.5 s into CREATE INDEX ended it %s s in; a whole build takes %s s', round(:cancelled_after::numeric, 2), round(:built_in::numeric, 2))) AS cancel;
 SELECT count(*) AS stray_temporary_files FROM pg_ls_dir('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database())) f WHERE f LIKE '%tmp%';
 SELECT pg_temp.differing('built after a cancelled build', '<->', 'proven_cancel', 'vector', ARRAY['']);
+-- A backend that ends while it builds a segment (pg_terminate_backend, transaction_timeout, a lost
+-- client: a FATAL error, which unwinds nothing) removes the build's cache file as it exits. Here a
+-- second session, through dblink when the server has it, is ended once its file exists.
+SELECT count(*) = 1 AS have_dblink FROM pg_available_extensions WHERE name = 'dblink' \gset
+\if :have_dblink
+CREATE EXTENSION IF NOT EXISTS dblink;
+SELECT dblink_connect('proven_fatal', format('host=%s port=%s dbname=%s user=%s', coalesce(nullif(split_part(current_setting('unix_socket_directories'), ',', 1), ''), 'localhost'), current_setting('port'), current_database(), current_user)) AS connected;
+SELECT set_config('check.fatal_pid', pid::text, false) AS fatal_pid FROM dblink('proven_fatal', 'SELECT pg_backend_pid()') AS t(pid int) \gset
+SELECT dblink_send_query('proven_fatal', 'CREATE INDEX proven_cancel_fatal ON proven_cancel USING proven (embedding) WITH (build_threads = 1)') AS sent;
+DO $$
+DECLARE dir text := 'pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()); phase text; started timestamptz := clock_timestamp();
+  fpid int := current_setting('check.fatal_pid')::int;
+BEGIN
+  LOOP
+    PERFORM pg_stat_clear_snapshot();
+    SELECT p.phase INTO phase FROM pg_stat_progress_create_index p WHERE p.pid = fpid;
+    EXIT WHEN phase IN ('building index: measuring recall', 'building index: writing index');
+    IF clock_timestamp() - started > interval '120 s' THEN RAISE EXCEPTION 'the build never reached its file (phase %)', phase; END IF;
+    PERFORM pg_sleep(0.02);
+  END LOOP;
+  IF (SELECT count(*) FROM pg_ls_dir(dir) f WHERE f LIKE '%tmp.' || fpid) <> 1 THEN RAISE EXCEPTION 'no cache file under way (phase %)', phase; END IF;
+  IF NOT pg_terminate_backend(fpid, 30000) THEN RAISE EXCEPTION 'the backend did not end'; END IF;
+  IF (SELECT count(*) FROM pg_ls_dir(dir) f WHERE f LIKE '%tmp.%') <> 0 THEN RAISE EXCEPTION 'a backend ended in the phase "%" left its cache file', phase; END IF;
+END $$;
+SELECT dblink_disconnect('proven_fatal') AS disconnected;
+SELECT count(*) AS files_left_by_a_terminated_build FROM pg_ls_dir('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database())) f WHERE f LIKE '%tmp%';
+\else
+\echo 'skipped (no dblink): a backend terminated during a build leaves no cache file'
+\endif
 DROP TABLE proven_cancel;
 
 -- A halfvec column's index is the index of the same numbers in a vector column: the build keeps a
