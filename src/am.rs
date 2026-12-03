@@ -815,9 +815,11 @@ unsafe extern "C-unwind" fn aminsert(
                             lifted.clear();
                             if lift(vector, meta.norm_bound * meta.norm_bound, &mut lifted).is_none() {
                                 let length = vector.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt();
-                                ereport!(ERROR, PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
-                                    format!("proven: an inner-product index admits rows up to {} long, and this one is {length}", meta.norm_bound),
-                                    "REINDEX it, or create it WITH (norm_headroom = ...) for more room above the longest row it is built on.");
+                                pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, format!("proven: an inner-product index admits rows up to {} long, and this one is {length}", meta.norm_bound), pgrx::function_name!())
+                                    .set_detail("The length an inner-product index admits is set when it is given its segment: the longest row it then holds, times its norm_headroom (at least 2 for an index given its segment by an insert or VACUUM).")
+                                    .set_hint("REINDEX it, which admits the rows it then holds; or create it WITH (norm_headroom = ...) for more room above them.")
+                                    .report(PgLogLevel::ERROR);
+                                unreachable!();
                             }
                             &lifted[..]
                         } else {
@@ -1029,6 +1031,10 @@ const FOLD_ROWS: usize = 10_000;
 /// Rows (not removed by vacuum) at which an index built empty, or truncated, is given a segment.
 const GROW_ROWS: usize = 10_000;
 
+/// The least norm_headroom of an inner-product index given its segment by `grow`: M is set from its
+/// first rows, which may well be shorter than the rows that come after them.
+const GROWN_HEADROOM: f64 = 2.0;
+
 thread_local! {
     /// Indexes (by file number) this backend could not give a segment, with their rows then: it tries
     /// again once they have twice as many.
@@ -1044,8 +1050,9 @@ thread_local! {
 ///
 /// It never fails the insert or vacuum that calls it: if the kernel refuses the rows (all alike, say)
 /// or the build fails, the index goes on as it was, and this backend tries again once the index has
-/// twice the rows. A row added meanwhile that the new segment cannot encode (under inner product,
-/// one longer than M) has the segment made again, from every row (up to three tries).
+/// twice the rows. Under inner product M (`norm_bound`) is the longest row times the larger of
+/// norm_headroom and GROWN_HEADROOM; a row added meanwhile that is longer still has the segment
+/// made again, from every row (up to three tries).
 unsafe fn grow(index: pg_sys::Relation) -> bool {
     // SAFETY: an open index of ours, its fold lock held.
     unsafe {
@@ -1092,7 +1099,7 @@ unsafe fn grow_once(index: pg_sys::Relation, meta: &store::Meta) -> Result<bool,
         let vector = |r: &[u8]| -> Vec<f32> { r[16 + 8 * f..][..4 * d].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect() };
         // The rows as the kernel indexes them (lifted, under inner product: see Order).
         let norm = match order {
-            Order::Ip => norm_bound(live.iter().map(|r| vector(r).iter().map(|&x| x as f64 * x as f64).sum::<f64>()).fold(0.0, f64::max).sqrt(), options(index).norm_headroom),
+            Order::Ip => norm_bound(live.iter().map(|r| vector(r).iter().map(|&x| x as f64 * x as f64).sum::<f64>()).fold(0.0, f64::max).sqrt(), options(index).norm_headroom.max(GROWN_HEADROOM)),
             _ => 0.0,
         };
         let kd = d + (order == Order::Ip) as usize;

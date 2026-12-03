@@ -121,6 +121,18 @@ SELECT pg_temp.differing('inner product, an index built empty (or truncated)', '
 INSERT INTO proven_ip SELECT 10000 + i, pg_temp.scaled(pg_temp.vec(i + 11), 0.5 + 1.7 * random()) FROM generate_series(1, 7500) i;
 SELECT count(*) > 0 AS truncated_ip_index_has_a_segment FROM proven_recall('proven_ip_ip'::regclass);
 SELECT pg_temp.differing('inner product, grown from empty', '<#>', 'proven_ip');
+-- Grown from its first rows, it admits rows up to twice as long as the longest of them (not
+-- norm_headroom's 1.1), and refuses a longer one with a HINT to REINDEX.
+CREATE TEMP TABLE longest AS SELECT max(sqrt(-(embedding <#> embedding))) AS n FROM proven_ip;
+INSERT INTO proven_ip SELECT -2, pg_temp.scaled(embedding, 1.8 * (SELECT n FROM longest) / sqrt(-(embedding <#> embedding))) FROM proven_ip WHERE id = 3;
+DO $$ DECLARE hint text; BEGIN
+  INSERT INTO proven_ip SELECT -3, pg_temp.scaled(embedding, 2.3 * (SELECT n FROM longest) / sqrt(-(embedding <#> embedding))) FROM proven_ip WHERE id = 3;
+  RAISE EXCEPTION 'a row longer than the index admits was taken';
+EXCEPTION WHEN numeric_value_out_of_range THEN
+  GET STACKED DIAGNOSTICS hint = PG_EXCEPTION_HINT;
+  IF SQLERRM NOT LIKE '%inner-product index admits rows up to%' OR hint NOT LIKE 'REINDEX it%' THEN RAISE; END IF;
+END $$;
+SELECT pg_temp.differing('inner product, grown, then a row 1.8 times the longest', '<#>', 'proven_ip');
 DROP TABLE proven_ip, proven_iph;
 
 -- An index built on an empty table keeps its rows as vectors until it has 10,000; the insert that
