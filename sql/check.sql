@@ -428,7 +428,7 @@ DO $$ BEGIN
 EXCEPTION WHEN invalid_parameter_value THEN NULL;
 END $$;
 DO $$ BEGIN
-  CREATE INDEX ON proven_photos USING proven (faces) WITH (lists = 3);
+  CREATE INDEX ON proven_photos USING proven (faces) WITH (probes = 3);
   RAISE EXCEPTION 'an unknown option was taken';
 EXCEPTION WHEN invalid_parameter_value THEN NULL;
 END $$;
@@ -685,3 +685,28 @@ BEGIN
 END $$;
 SELECT pg_temp.twins('<->', 'l2') AS twins UNION ALL SELECT pg_temp.twins('<=>', 'cos') UNION ALL SELECT pg_temp.twins('<#>', 'ip');
 DROP TABLE proven_twins;
+
+-- WITH (lists = n) sets the segment's list count (0, the default: one list per 64 rows). With every
+-- list searched (proven.probes = 0) an index of 7 lists and one of the default count both return
+-- what a sequential scan does; a negative count is refused.
+DROP TABLE IF EXISTS proven_lists;
+CREATE TABLE proven_lists (id int, embedding vector(16));
+INSERT INTO proven_lists SELECT i, (SELECT array_agg(sin(i * 0.37 + j * 1.1) + (i % 11) * 0.2 * cos(j) ORDER BY j) FROM generate_series(1, 16) j)::vector(16) FROM generate_series(1, 5000) i;
+ANALYZE proven_lists;
+SET proven.probes = 0;
+SET enable_seqscan = off;
+CREATE INDEX proven_lists_seven ON proven_lists USING proven (embedding vector_l2_ops) WITH (lists = 7);
+SELECT pg_temp.check((SELECT max(lists) FROM proven_recall('proven_lists_seven'::regclass)) <= 7, 'WITH (lists = 7): an index of at most 7 lists') AS lists;
+SELECT pg_temp.differing('WITH (lists = 7)', op, 'proven_lists', 'vector', ARRAY['', 'WHERE id % 3 = 1 ']) FROM unnest(ARRAY['<->']) op;
+DROP INDEX proven_lists_seven;
+CREATE INDEX proven_lists_default ON proven_lists USING proven (embedding vector_l2_ops);
+SELECT pg_temp.check((SELECT max(lists) FROM proven_recall('proven_lists_default'::regclass)) > 7, 'by default: more than 7 lists for 5,000 rows') AS lists;
+SELECT pg_temp.differing('lists by default', op, 'proven_lists', 'vector', ARRAY['', 'WHERE id % 3 = 1 ']) FROM unnest(ARRAY['<->']) op;
+DO $$ BEGIN
+  CREATE INDEX ON proven_lists USING proven (embedding vector_l2_ops) WITH (lists = -1);
+  RAISE EXCEPTION 'a negative lists was taken';
+EXCEPTION WHEN invalid_parameter_value THEN NULL;
+END $$;
+RESET proven.probes;
+RESET enable_seqscan;
+DROP TABLE proven_lists;
