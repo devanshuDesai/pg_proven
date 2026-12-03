@@ -51,7 +51,7 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   from there to the index's pages through Postgres's bulk writer, so it is logged, replicated and
   backed up like any index. Searches do not read those pages: they read the cache, which every
   backend maps. A cache is derived data, made again from the pages by a node that has none (a
-  standby, a restored backup) or whose file fails the checksum the metapage keeps for it. So the
+  standby, a restored backup) or whose file fails the checksum it ends with. So the
   index takes its size twice on disk, and once in memory. Caches of dropped indexes and databases,
   and files left by a crash, are removed by the next build, fold or rebuild in the database.
 - **Filter columns.** Columns after the vector (`int4`, `int8`) are stored beside the codes. Their
