@@ -52,8 +52,21 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   backed up like any index. Searches do not read those pages: they read the cache, which every
   backend maps. A cache is derived data, made again from the pages by a node that has none (a
   standby, a restored backup) or whose file fails the checksum it ends with. So the
-  index takes its size twice on disk, and once in memory. Caches of dropped indexes and databases,
-  and files left by a crash, are removed by the next build, fold or rebuild in the database.
+  index takes its size twice on disk, and once in memory.
+- **Giving the disk back.** An index's cache file is removed as the transaction commits (or
+  prepares) that drops the index (`DROP INDEX`, `TABLE`, `SCHEMA`, `EXTENSION`, `OWNED`, and
+  `REINDEX CONCURRENTLY`'s old index), gives it a new file (`REINDEX`, `TRUNCATE`, `VACUUM FULL`,
+  `CLUSTER`, `SET TABLESPACE`) or drops its database; a rollback, of the transaction or of a
+  savepoint, keeps it. A build's file goes when the build is rolled back. Should a commit fail
+  after the file went (a check later in the commit, such as an `ON COMMIT` action, a serialization
+  failure, or a `ROLLBACK PREPARED`), the index's first search makes it again from the pages. A
+  backend that has a dropped index's cache mapped, which keeps its disk in use, lets go of it at the
+  end of its next transaction: an idle session holds it until then. What this misses is removed by
+  the next build, fold or rebuild in the database: files left by a crash; a standby's files (replay
+  runs no extension code, so a standby removes a dropped index's file when a backend that has it
+  mapped ends its next transaction, and otherwise at the next rebuild there); and a database dropped
+  by a backend that has not loaded pg_proven (one connected to another database:
+  `shared_preload_libraries = 'pg_proven'` loads it in every backend).
 - **halfvec.** `halfvec_l2_ops` and `halfvec_cosine_ops` (and `halfvec_set_l2_ops`,
   `halfvec_set_cosine_ops` for `halfvec[]`) index the floats a halfvec's halves stand for, which is
   exactly what pgvector's halfvec operators compute with: they convert each half to float4 and sum

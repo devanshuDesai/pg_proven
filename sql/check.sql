@@ -710,3 +710,167 @@ END $$;
 RESET proven.probes;
 RESET enable_seqscan;
 DROP TABLE proven_lists;
+
+-- An index's cache file (as large as the index) goes when the transaction that drops it, or gives
+-- it a new file, commits, and not before: a rollback, of the transaction or of a savepoint, keeps
+-- it. A build's file goes when the build is rolled back. Every backend that has the file mapped lets
+-- go of it at the end of its next transaction, so its disk is free.
+DROP TABLE IF EXISTS proven_drop;
+CREATE TABLE proven_drop (id int, embedding vector(16));
+INSERT INTO proven_drop SELECT i, (SELECT array_agg(cos(i * 0.21 + j * 0.7) + (i % 7) * 0.3 * sin(j) ORDER BY j) FROM generate_series(1, 16) j)::vector(16) FROM generate_series(1, 4000) i;
+ANALYZE proven_drop;
+-- The cache files of index `ix`, and the cache files that backend `pid` maps whose names are gone.
+CREATE FUNCTION pg_temp.files(ix oid) RETURNS text[] LANGUAGE sql AS $$
+  SELECT coalesce(array_agg(f ORDER BY f), '{}') FROM pg_ls_dir('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database())) f WHERE f LIKE ix || '-%' $$;
+CREATE FUNCTION pg_temp.deleted_maps(pid int) RETURNS int LANGUAGE sql AS $$
+  SELECT count(*)::int FROM regexp_split_to_table(pg_read_file('/proc/' || pid || '/maps'), E'\n') l WHERE l LIKE '%/pg_proven/%(deleted)' $$;
+CREATE FUNCTION pg_temp.make_a() RETURNS oid LANGUAGE plpgsql AS $$
+BEGIN
+  CREATE INDEX proven_drop_a ON proven_drop USING proven (embedding vector_l2_ops);
+  PERFORM pg_temp.differing('built', '<->', 'proven_drop', 'vector', ARRAY['']);  -- (which maps its file)
+  RETURN 'proven_drop_a'::regclass;
+END $$;
+SELECT pg_temp.make_a() AS a \gset
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 1, 'an index has one cache file') AS drop;
+DROP INDEX proven_drop_a;
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 0, 'DROP INDEX removes it') AS drop;
+SELECT pg_temp.check(pg_temp.deleted_maps(pg_backend_pid()) = 0, 'and the dropping backend maps no removed file') AS drop;
+-- Rolled back: the transaction, a savepoint, a savepoint inside a released one. The same file stays.
+SELECT pg_temp.make_a() AS a \gset
+SELECT pg_temp.files(:a) AS a_files \gset
+BEGIN; DROP INDEX proven_drop_a; ROLLBACK;
+BEGIN; SAVEPOINT s; DROP INDEX proven_drop_a; ROLLBACK TO s; COMMIT;
+BEGIN; SAVEPOINT s1; SAVEPOINT s2; DROP INDEX proven_drop_a; RELEASE s2; ROLLBACK TO s1; COMMIT;
+SELECT pg_temp.check(pg_temp.files(:a) = :'a_files', 'a DROP INDEX rolled back (transaction, savepoint, nested savepoint) keeps the file') AS drop;
+SELECT pg_temp.differing('after DROP INDEX rolled back', '<->', 'proven_drop', 'vector', ARRAY['']);
+-- A DROP in a released savepoint: the file stays until the commit.
+BEGIN;
+SAVEPOINT s; DROP INDEX proven_drop_a; RELEASE s;
+SELECT pg_temp.check(pg_temp.files(:a) = :'a_files', 'before the commit, the file stays') AS drop;
+COMMIT;
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 0, 'a DROP in a released savepoint removes it at the commit') AS drop;
+-- A commit that fails after the file went (an ON COMMIT check that comes later in the commit):
+-- the index is still there, and its first search makes the file again from the index's pages.
+SELECT pg_temp.make_a() AS a \gset
+BEGIN;
+DROP INDEX proven_drop_a;
+CREATE TEMP TABLE proven_pk (id int PRIMARY KEY) ON COMMIT DELETE ROWS;
+CREATE TEMP TABLE proven_fk (id int REFERENCES proven_pk);
+\set ON_ERROR_STOP 0
+\echo 'an ERROR "unsupported ON COMMIT and foreign key combination" is expected next:'
+COMMIT;
+\set ON_ERROR_STOP 1
+SELECT pg_temp.check(to_regclass('proven_drop_a') IS NOT NULL AND cardinality(pg_temp.files(:a)) = 0, 'a failed commit leaves the index without its file') AS drop;
+SELECT pg_temp.differing('after a failed commit of DROP INDEX', '<->', 'proven_drop', 'vector', ARRAY['']);
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 1, 'which its first search makes again') AS drop;
+-- REINDEX: the old file goes at the commit; rolled back, the new one goes and the old one stays.
+SELECT pg_temp.files(:a) AS a_files \gset
+REINDEX INDEX proven_drop_a;
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 1 AND pg_temp.files(:a) <> :'a_files', 'REINDEX leaves one file, a new one') AS drop;
+SELECT pg_temp.files(:a) AS a_files \gset
+BEGIN; REINDEX INDEX proven_drop_a; ROLLBACK;
+BEGIN; SAVEPOINT s; REINDEX TABLE proven_drop; ROLLBACK TO s; COMMIT;
+SELECT pg_temp.check(pg_temp.files(:a) = :'a_files', 'a REINDEX rolled back (transaction, savepoint) keeps the old file and leaves no new one') AS drop;
+SELECT pg_temp.differing('after REINDEX rolled back', '<->', 'proven_drop', 'vector', ARRAY['']);
+REINDEX TABLE proven_drop;
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 1 AND pg_temp.files(:a) <> :'a_files', 'REINDEX TABLE leaves one file, a new one') AS drop;
+REINDEX INDEX CONCURRENTLY proven_drop_a;
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 0 AND cardinality(pg_temp.files('proven_drop_a'::regclass)) = 1, 'REINDEX CONCURRENTLY removes the old index''s file') AS drop;
+SELECT pg_temp.differing('after REINDEX CONCURRENTLY', '<->', 'proven_drop', 'vector', ARRAY['']);
+SELECT 'proven_drop_a'::regclass::oid AS a \gset
+-- CREATE INDEX rolled back, in a transaction or a savepoint, leaves no file.
+BEGIN;
+CREATE INDEX proven_drop_b ON proven_drop USING proven (embedding vector_cosine_ops);
+SELECT 'proven_drop_b'::regclass::oid AS b \gset
+SELECT pg_temp.check(cardinality(pg_temp.files(:b)) = 1, 'a build makes a file') AS drop;
+ROLLBACK;
+BEGIN;
+SAVEPOINT s;
+CREATE INDEX proven_drop_b ON proven_drop USING proven (embedding vector_cosine_ops);
+SELECT 'proven_drop_b'::regclass::oid AS b2 \gset
+ROLLBACK TO s;
+SELECT pg_temp.check(cardinality(pg_temp.files(:b2)) = 0, 'a build rolled back to a savepoint leaves none') AS drop;
+COMMIT;
+SELECT pg_temp.check(cardinality(pg_temp.files(:b)) = 0, 'nor one rolled back with its transaction') AS drop;
+-- TRUNCATE: the index is empty and has no file; rows added again are found.
+TRUNCATE proven_drop;
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 0, 'TRUNCATE removes the file') AS drop;
+INSERT INTO proven_drop SELECT i, (SELECT array_agg(cos(i * 0.21 + j * 0.7) + (i % 7) * 0.3 * sin(j) ORDER BY j) FROM generate_series(1, 16) j)::vector(16) FROM generate_series(1, 4000) i;
+SELECT pg_temp.differing('after TRUNCATE and inserts', '<->', 'proven_drop', 'vector', ARRAY['']);
+REINDEX INDEX proven_drop_a;
+-- DROP INDEX CONCURRENTLY, DROP TABLE, DROP SCHEMA ... CASCADE.
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 1, 'REINDEX gives it a file again') AS drop;
+DROP INDEX CONCURRENTLY proven_drop_a;
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 0, 'DROP INDEX CONCURRENTLY removes it') AS drop;
+SELECT pg_temp.make_a() AS a \gset
+CREATE INDEX proven_drop_c ON proven_drop USING proven (embedding vector_cosine_ops);
+SELECT 'proven_drop_c'::regclass::oid AS c \gset
+DROP TABLE proven_drop;
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) + cardinality(pg_temp.files(:c)) = 0, 'DROP TABLE removes its indexes'' files') AS drop;
+CREATE SCHEMA proven_drop_schema;
+CREATE TABLE proven_drop_schema.t (id int, embedding vector(3));
+INSERT INTO proven_drop_schema.t SELECT i, ARRAY[i, i % 7, 1]::vector(3) FROM generate_series(1, 500) i;
+CREATE INDEX proven_drop_s ON proven_drop_schema.t USING proven (embedding);
+SELECT 'proven_drop_schema.proven_drop_s'::regclass::oid AS s \gset
+SELECT pg_temp.check(cardinality(pg_temp.files(:s)) = 1, 'an index in a schema has its file') AS drop;
+DROP SCHEMA proven_drop_schema CASCADE;
+SELECT pg_temp.check(cardinality(pg_temp.files(:s)) = 0, 'DROP SCHEMA ... CASCADE removes it') AS drop;
+SELECT pg_temp.check(pg_temp.deleted_maps(pg_backend_pid()) = 0, 'and this backend maps no removed file') AS drop;
+
+-- Through a second session: a PREPAREd DROP (the file goes at the PREPARE) committed or rolled back
+-- from another session; a DROP INDEX in a new session (which loads pg_proven only as it drops the
+-- index); a backend that mapped an index another one dropped lets go of it at its next
+-- transaction; DROP EXTENSION ... CASCADE and DROP DATABASE.
+SELECT count(*) = 1 AS have_dblink FROM pg_available_extensions WHERE name = 'dblink' \gset
+\if :have_dblink
+CREATE EXTENSION IF NOT EXISTS dblink;
+SELECT format('host=%s port=%s user=%s', coalesce(nullif(split_part(current_setting('unix_socket_directories'), ',', 1), ''), 'localhost'), current_setting('port'), current_user) AS conn \gset
+CREATE TABLE proven_drop (id int, embedding vector(16));
+INSERT INTO proven_drop SELECT i, (SELECT array_agg(cos(i * 0.21 + j * 0.7) + (i % 7) * 0.3 * sin(j) ORDER BY j) FROM generate_series(1, 16) j)::vector(16) FROM generate_series(1, 4000) i;
+ANALYZE proven_drop;
+SELECT current_setting('max_prepared_transactions')::int > 0 AS have_2pc \gset
+\if :have_2pc
+SELECT pg_temp.make_a() AS a \gset
+BEGIN; DROP INDEX proven_drop_a; PREPARE TRANSACTION 'proven_drop_rollback';
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 0, 'PREPARE TRANSACTION of a DROP INDEX removes the file') AS drop;
+SELECT dblink_exec(:'conn' || ' dbname=' || current_database(), 'ROLLBACK PREPARED ''proven_drop_rollback''') AS other_session;
+SELECT pg_temp.differing('after ROLLBACK PREPARED of DROP INDEX', '<->', 'proven_drop', 'vector', ARRAY['']);
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 1, 'rolled back, its first search makes it again') AS drop;
+BEGIN; DROP INDEX proven_drop_a; PREPARE TRANSACTION 'proven_drop_commit';
+SELECT dblink_exec(:'conn' || ' dbname=' || current_database(), 'COMMIT PREPARED ''proven_drop_commit''') AS other_session;
+SELECT pg_temp.check(to_regclass('proven_drop_a') IS NULL AND cardinality(pg_temp.files(:a)) = 0, 'COMMIT PREPARED from another session: the index and its file are gone') AS drop;
+\else
+\echo 'skipped (max_prepared_transactions = 0): DROP INDEX in a prepared transaction'
+\endif
+SELECT pg_temp.make_a() AS a \gset
+SELECT dblink_exec(:'conn' || ' dbname=' || current_database(), 'DROP INDEX proven_drop_a') AS new_session;
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 0, 'a DROP INDEX in a new session removes the file') AS drop;
+SELECT pg_temp.make_a() AS a \gset
+SELECT dblink_connect('proven_reader', :'conn' || ' dbname=' || current_database()) AS connected;
+SELECT pid AS reader FROM dblink('proven_reader', 'SET enable_seqscan = off; SELECT pg_backend_pid()') AS t(pid int) \gset
+SELECT n AS read FROM dblink('proven_reader', 'SELECT count(*) FROM (SELECT id FROM proven_drop ORDER BY embedding <-> (SELECT embedding FROM proven_drop WHERE id = 1) LIMIT 5) s') AS t(n int);
+DROP INDEX proven_drop_a;
+SELECT pg_temp.check(pg_temp.deleted_maps(:reader) >= 1, 'another backend that mapped the file still maps it') AS drop;
+SELECT n AS one FROM dblink('proven_reader', 'SELECT 1') AS t(n int);
+SELECT pg_temp.check(pg_temp.deleted_maps(:reader) = 0, 'until its next transaction') AS drop;
+SELECT dblink_disconnect('proven_reader') AS disconnected;
+DROP TABLE proven_drop;
+DROP DATABASE IF EXISTS proven_drop_db;
+CREATE DATABASE proven_drop_db;
+SELECT oid AS db FROM pg_database WHERE datname = 'proven_drop_db' \gset
+SELECT dblink_connect('proven_db', :'conn' || ' dbname=proven_drop_db') AS connected;
+SELECT dblink_exec('proven_db', $sql$
+  CREATE EXTENSION vector; CREATE EXTENSION pg_proven;
+  CREATE TABLE t AS SELECT i AS id, ARRAY[i, i % 7, 1]::vector(3) AS embedding FROM generate_series(1, 500) i;
+  CREATE INDEX ON t USING proven (embedding); CREATE INDEX ON t USING proven (embedding vector_cosine_ops) $sql$) AS made;
+SELECT pg_temp.check((SELECT count(*) FROM pg_ls_dir('pg_proven/' || :db) f) = 2, 'a database''s directory holds its indexes'' files') AS drop;
+SELECT dblink_exec('proven_db', 'DROP EXTENSION pg_proven CASCADE') AS dropped;
+SELECT pg_temp.check((SELECT count(*) FROM pg_ls_dir('pg_proven/' || :db) f) = 0, 'DROP EXTENSION ... CASCADE removes them') AS drop;
+SELECT dblink_exec('proven_db', 'CREATE EXTENSION pg_proven; CREATE INDEX ON t USING proven (embedding)') AS made;
+SELECT dblink_disconnect('proven_db') AS disconnected;
+SELECT pg_temp.check((SELECT count(*) FROM pg_ls_dir('pg_proven') d WHERE d = :'db') = 1, 'the database has its directory') AS drop;
+DROP DATABASE proven_drop_db WITH (FORCE);
+SELECT pg_temp.check((SELECT count(*) FROM pg_ls_dir('pg_proven') d WHERE d = :'db') = 0, 'DROP DATABASE removes it') AS drop;
+\else
+\echo 'skipped (no dblink): DROP INDEX in a prepared transaction or a new session, and DROP DATABASE'
+\endif

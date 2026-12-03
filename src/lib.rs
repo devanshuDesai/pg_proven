@@ -122,6 +122,7 @@ pub extern "C-unwind" fn _PG_init() {
             pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE,
         );
     }
+    store::install();
 }
 
 #[cfg(test)]

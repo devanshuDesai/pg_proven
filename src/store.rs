@@ -394,13 +394,17 @@ unsafe fn read_run(index: pg_sys::Relation, first: pg_sys::BlockNumber, from: us
 type Rel = (u32, u32);
 /// (generation, fold): which cache of it.
 type Key = (u64, u64);
+/// (index oid, tablespace as pg_class has it, file number): the index and file a cache is of, as
+/// its file's name says (see `cache_path`).
+type Ident = (u32, u32, u32);
 
 thread_local! {
     /// The cache this backend has mapped of each index; replaced (and unmapped once no scan holds
-    /// it) when a fold or a REINDEX makes another.
-    static MAPPED: RefCell<HashMap<Rel, (Key, Rc<Mapped>)>> = RefCell::new(HashMap::new());
+    /// it) when a fold makes another, and let go of at the end of a transaction once the index is
+    /// dropped or has another file (`at_commit`).
+    static MAPPED: RefCell<HashMap<Rel, (Key, Ident, Rc<Mapped>)>> = RefCell::new(HashMap::new());
     /// The delta past it as this backend last read it.
-    static LIVE: RefCell<HashMap<Rel, (Key, Rc<Live>)>> = RefCell::new(HashMap::new());
+    static LIVE: RefCell<HashMap<Rel, (Key, Ident, Rc<Live>)>> = RefCell::new(HashMap::new());
 }
 
 fn rel(index: pg_sys::Relation) -> Rel {
@@ -409,11 +413,17 @@ fn rel(index: pg_sys::Relation) -> Rel {
     (l.dbOid.to_u32(), l.relNumber.to_u32())
 }
 
+fn ident(index: pg_sys::Relation) -> Ident {
+    // SAFETY: an open relation and its pg_class row.
+    let (oid, spc) = unsafe { ((*index).rd_id.to_u32(), (*(*index).rd_rel).reltablespace.to_u32()) };
+    (oid, spc, rel(index).1)
+}
+
 /// The delta past the cache as of `meta`, reading from the pages only what this backend has not
 /// read yet. `mapped` is the index's cache, if it has one (its segment encodes the records).
 pub(crate) unsafe fn live(index: pg_sys::Relation, meta: &Meta, mapped: Option<&Mapped>) -> Rc<Live> {
     let (rel, key) = (rel(index), (meta.generation, meta.fold));
-    let mut live = LIVE.with(|m| m.borrow().get(&rel).filter(|(k, _)| *k == key).map(|(_, l)| l.clone())).unwrap_or_default();
+    let mut live = LIVE.with(|m| m.borrow().get(&rel).filter(|(k, ..)| *k == key).map(|(.., l)| l.clone())).unwrap_or_default();
     let want = (meta.delta_bytes - meta.folded) as usize;
     if live.delta.len() != want {
         let l = Rc::make_mut(&mut live);
@@ -433,7 +443,7 @@ pub(crate) unsafe fn live(index: pg_sys::Relation, meta: &Meta, mapped: Option<&
             }
         }
     }
-    LIVE.with(|m| m.borrow_mut().insert(rel, (key, live.clone())));
+    LIVE.with(|m| m.borrow_mut().insert(rel, (key, ident(index), live.clone())));
     live
 }
 
@@ -442,9 +452,7 @@ pub(crate) unsafe fn live(index: pg_sys::Relation, meta: &Meta, mapped: Option<&
 /// (0: the database's own), so the sweep can tell from the catalog whether the index still has
 /// that file.
 fn cache_path(index: pg_sys::Relation, generation: u64, fold: u64) -> PathBuf {
-    // SAFETY: an open relation and its pg_class row.
-    let (oid, spc) = unsafe { ((*index).rd_id.to_u32(), (*(*index).rd_rel).reltablespace.to_u32()) };
-    let (db, number) = rel(index);
+    let ((oid, spc, number), db) = (ident(index), rel(index).0);
     Path::new(ROOT).join(db.to_string()).join(format!("{oid}-{spc}-{number}-{generation:016x}-{fold}.seg"))
 }
 
@@ -590,18 +598,26 @@ pub(crate) fn create_mapped(tmp: &Path, len: usize) -> io::Result<MmapMut> {
     unsafe { MmapMut::map_mut(&file) }
 }
 
-/// Ends a cache written through `create_mapped` with its checksum, syncs it and gives it its name.
-/// Best effort: a search makes a missing cache again from the pages.
+/// Ends a build's cache, written through `create_mapped`, with its checksum, syncs it and gives it
+/// its name. Best effort: a search makes a missing cache again from the pages. The index's own
+/// other files (those of the file a REINDEX or TRUNCATE replaces) are left to the end of the
+/// transaction (`built`), which may yet roll the build back.
 pub(crate) fn finish_cache(map: MmapMut, tmp: &Path, path: &Path) -> io::Result<()> {
     let result = name_cache(map, tmp, path);
-    sweep(path.parent().expect("a file in a directory"));
+    let own = path.file_name().and_then(|n| n.to_str()).and_then(|n| ident_of(n.trim_end_matches(".seg")));
+    sweep(path.parent().expect("a file in a directory"), own.map(|id| id.0));
     result
 }
 
-/// Does the index the cache file `stem` names (see `cache_path`) still exist and have that file?
-fn alive(stem: &str) -> bool {
+/// The index and file a cache file's name (less `.seg`) says it is of; `None` for another name.
+fn ident_of(stem: &str) -> Option<Ident> {
     let parts: Vec<u32> = stem.splitn(5, '-').take(3).map_while(|p| p.parse().ok()).collect();
-    let [oid, spc, number] = parts[..] else { return false };
+    let [oid, spc, number] = parts[..] else { return None };
+    Some((oid, spc, number))
+}
+
+/// Does the catalog, as this transaction sees it, have index `oid` with that file?
+fn in_catalog((oid, spc, number): Ident) -> bool {
     // SAFETY: a catalog lookup by oid; the tuple is released before it returns.
     unsafe {
         let tuple = pg_sys::SearchSysCache1(pg_sys::SysCacheIdentifier::RELOID as i32, pg_sys::Oid::from(oid).into());
@@ -612,6 +628,28 @@ fn alive(stem: &str) -> bool {
         let class = data.cast::<u8>().add((*data).t_hoff as usize).cast::<pg_sys::FormData_pg_class>();
         let alive = (*class).relfilenode.to_u32() == number && (*class).reltablespace.to_u32() == spc;
         pg_sys::ReleaseSysCache(tuple);
+        alive
+    }
+}
+
+/// Does the index a cache file is of (`ident`) still exist and have that file, or may it yet? A
+/// transaction that creates an index or gives it a new file (CREATE INDEX, REINDEX, TRUNCATE, SET
+/// TABLESPACE) holds a lock on it until it ends, before which other transactions do not see the
+/// change in the catalog: a file the catalog does not account for is taken for gone only if the
+/// index's lock is free, and the catalog still does not once it is taken.
+fn alive(id: Ident) -> bool {
+    if in_catalog(id) {
+        return true;
+    }
+    let oid = pg_sys::Oid::from(id.0);
+    // SAFETY: a lock on an oid, taken without waiting and let go of at once; taking it reads the
+    // invalidations that came meanwhile, so the catalog is looked at again as of now.
+    unsafe {
+        if !pg_sys::ConditionalLockRelationOid(oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE) {
+            return true;
+        }
+        let alive = in_catalog(id);
+        pg_sys::UnlockRelationOid(oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
         alive
     }
 }
@@ -634,16 +672,15 @@ fn stale_temp(entry: &fs::DirEntry, pid: i32) -> bool {
 
 /// Removes what no backend will read again (best effort): in this database's directory `dir`, the
 /// caches of indexes that are gone or no longer have that file (dropped, REINDEXed, moved to
-/// another tablespace) and the temporary files of backends that are gone; and the directories of
-/// databases that are gone.
-// ponytail: a cache made by a CREATE INDEX or REINDEX that has not committed yet looks gone to
-// other backends and may be removed: it is made again from the pages, work wasted only.
-fn sweep(dir: &Path) {
+/// another tablespace), except index `own`'s, and the temporary files of backends that are gone;
+/// and the directories of databases that are gone.
+fn sweep(dir: &Path, own: Option<u32>) {
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let remove = match (name.rsplit_once("tmp."), name.strip_suffix(".seg")) {
+        let remove = match (name.rsplit_once("tmp."), name.strip_suffix(".seg").map(ident_of)) {
             (Some((_, pid)), _) => pid.parse().map_or(true, |pid| stale_temp(&entry, pid)),
-            (None, Some(stem)) => !alive(stem),
+            (None, Some(Some(id))) => own != Some(id.0) && !alive(id),
+            (None, Some(None)) => true,
             _ => false,
         };
         if remove {
@@ -721,7 +758,7 @@ pub(crate) unsafe fn mapped(index: pg_sys::Relation, meta: &mut Meta) -> Option<
         return None;
     }
     let rel = rel(index);
-    if let Some(m) = MAPPED.with(|m| m.borrow().get(&rel).filter(|(k, _)| *k == (meta.generation, meta.fold)).map(|(_, m)| m.clone())) {
+    if let Some(m) = MAPPED.with(|m| m.borrow().get(&rel).filter(|(k, ..)| *k == (meta.generation, meta.fold)).map(|(.., m)| m.clone())) {
         return Some(m);
     }
     let mapped = match open_verified(&cache_path(index, meta.generation, meta.fold), meta) {
@@ -737,7 +774,7 @@ pub(crate) unsafe fn mapped(index: pg_sys::Relation, meta: &mut Meta) -> Option<
             m
         },
     };
-    MAPPED.with(|m| m.borrow_mut().insert(rel, ((meta.generation, meta.fold), mapped.clone())));
+    MAPPED.with(|m| m.borrow_mut().insert(rel, ((meta.generation, meta.fold), ident(index), mapped.clone())));
     Some(mapped)
 }
 
@@ -768,7 +805,7 @@ unsafe fn rebuild(index: pg_sys::Relation, meta: &mut Meta) -> Rc<Mapped> {
         if len == meta.cache_bytes {
             tmp.publish(&path).unwrap_or_else(|e| error!("proven: could not write cache file {}: {e}", path.display()));
             remove_others(&path);
-            sweep(path.parent().expect("a file in a directory"));
+            sweep(path.parent().expect("a file in a directory"), None);
             let file = File::open(&path).unwrap_or_else(|e| error!("proven: could not open cache file {}: {e}", path.display()));
             return map_cache(&path, meta, &file, false, false).expect("a cache file just written");
         }
@@ -982,7 +1019,7 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
         if next.fold != meta.fold && mapped.is_some() {
             let path = cache_path(index, meta.generation, next.fold);
             remove_others(&path);
-            sweep(path.parent().expect("a file in a directory"));
+            sweep(path.parent().expect("a file in a directory"), None);
         }
         (removed as f64, left as f64)
     }
@@ -1106,4 +1143,212 @@ pub(crate) fn name_cache(map: MmapMut, tmp: &Path, path: &Path) -> io::Result<()
         let _ = fs::remove_file(tmp);
     }
     result
+}
+
+// Giving the disk back when an index goes.
+//
+// A cache file is as large as its index. When the transaction that drops an index (DROP INDEX,
+// TABLE, SCHEMA, EXTENSION, OWNED; REINDEX CONCURRENTLY's old index), gives it a new file (REINDEX,
+// TRUNCATE, VACUUM FULL, CLUSTER, SET TABLESPACE) or drops a database commits, the files that
+// no longer belong to an index go with it: at XACT_EVENT_PRE_COMMIT, when the catalog as the
+// transaction sees it is the one it commits, and `alive` keeps every file an index still has. Should
+// the commit fail after that (a deferred check that fails later in the commit), the index is
+// still there without its cache, and the first search makes it again from the pages (`rebuild`):
+// work, not a wrong answer. A file made by a build whose file number the transaction created goes
+// when the (sub)transaction that created it rolls back. Every backend that has a dropped index's
+// cache mapped (which keeps its disk in use, the file's name gone or not) lets go of it at the end
+// of its next transaction, when it reads the invalidation the drop sent.
+
+/// What the end of this backend's transaction has to do about cache files.
+#[derive(Default)]
+struct Pending {
+    /// Relations this transaction dropped or altered (oid, and whether dropped concurrently): their
+    /// cache files that no longer belong to the index go when it commits. A DROP INDEX
+    /// CONCURRENTLY drops the index in the last of its transactions, so its note is kept until then.
+    changed: Vec<(u32, bool)>,
+    /// Databases this transaction dropped: their directories go when it commits.
+    databases: Vec<u32>,
+    /// Cache files this transaction's builds made for a file number it created, with the
+    /// subtransaction that created that file number: removed if it rolls back, as the file
+    /// number is.
+    built: Vec<(PathBuf, Ident, pg_sys::SubTransactionId)>,
+    /// Indexes this backend has mapped for which an invalidation came (another backend, or replay
+    /// on a standby, may have dropped them or given them another file): looked at in the catalog
+    /// when this backend's transaction commits.
+    suspects: Vec<u32>,
+    /// The library was loaded inside this transaction, maybe by the DROP of an index whose drop
+    /// hook therefore never ran: sweep the database's directory when it commits.
+    sweep: bool,
+}
+
+thread_local! {
+    static PENDING: RefCell<Pending> = RefCell::new(Pending::default());
+}
+
+fn pending<R>(f: impl FnOnce(&mut Pending) -> R) -> Option<R> {
+    PENDING.with(|p| p.try_borrow_mut().ok().map(|mut p| f(&mut p)))
+}
+
+static mut PREV_OBJECT_ACCESS: pg_sys::object_access_hook_type = None;
+
+/// Notes the relations and databases a transaction drops or alters.
+#[pg_guard]
+unsafe extern "C-unwind" fn object_access(access: pg_sys::ObjectAccessType::Type, class: pg_sys::Oid, object: pg_sys::Oid, sub: std::ffi::c_int, arg: *mut std::ffi::c_void) {
+    // SAFETY: the hook that was installed before ours, called as Postgres would; `arg` is an
+    // ObjectAccessDrop for OAT_DROP (or NULL).
+    unsafe {
+        if let Some(prev) = PREV_OBJECT_ACCESS {
+            prev(access, class, object, sub, arg);
+        }
+        if sub != 0 {
+            return;
+        }
+        let flags = if access == pg_sys::ObjectAccessType::OAT_DROP && !arg.is_null() { (*arg.cast::<pg_sys::ObjectAccessDrop>()).dropflags } else { 0 };
+        let concurrent = flags & pg_sys::PERFORM_DELETION_CONCURRENTLY as std::ffi::c_int != 0;
+        match (access, class) {
+            (pg_sys::ObjectAccessType::OAT_DROP | pg_sys::ObjectAccessType::OAT_POST_ALTER, pg_sys::RelationRelationId) => pending(|p| p.changed.push((object.to_u32(), concurrent))),
+            (pg_sys::ObjectAccessType::OAT_DROP, pg_sys::DatabaseRelationId) => pending(|p| p.databases.push(object.to_u32())),
+            _ => None,
+        };
+    }
+}
+
+/// Notes that an invalidation came for a relation this backend has a cache or delta of (`relid`
+/// 0: for every relation).
+#[pg_guard]
+unsafe extern "C-unwind" fn relcache_changed(_arg: pg_sys::Datum, relid: pg_sys::Oid) {
+    let relid = relid.to_u32();
+    let mut hit = Vec::new();
+    MAPPED.with(|m| m.try_borrow().map(|m| hit.extend(m.values().map(|(_, id, _)| id.0).filter(|&o| relid == 0 || o == relid))).ok());
+    LIVE.with(|m| m.try_borrow().map(|m| hit.extend(m.values().map(|(_, id, _)| id.0).filter(|&o| relid == 0 || o == relid))).ok());
+    if !hit.is_empty() {
+        pending(|p| p.suspects.extend(hit));
+    }
+}
+
+/// Lets go of this backend's maps and deltas of the indexes `which` names.
+fn forget(which: impl Fn(&Ident) -> bool) {
+    MAPPED.with(|m| m.try_borrow_mut().map(|mut m| m.retain(|_, (_, id, _)| !which(id))).ok());
+    LIVE.with(|m| m.try_borrow_mut().map(|mut m| m.retain(|_, (_, id, _)| !which(id))).ok());
+}
+
+/// In this database's directory `dir`, removes the cache files of indexes `oids` that no longer
+/// belong to them.
+fn remove_dead(dir: &Path, oids: &std::collections::HashSet<u32>) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(id) = name.strip_suffix(".seg").and_then(ident_of) else { continue };
+        if oids.contains(&id.0) && !alive(id) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// As the transaction is about to commit (or prepare), with the catalog as it will commit it.
+fn at_commit() {
+    let Some((changed, databases, suspects, sweep_all)) = pending(|p| (std::mem::take(&mut p.changed), std::mem::take(&mut p.databases), std::mem::take(&mut p.suspects), std::mem::take(&mut p.sweep))) else { return };
+    if changed.is_empty() && databases.is_empty() && suspects.is_empty() && !sweep_all {
+        return;
+    }
+    // SAFETY: set before any transaction of a backend connected to a database.
+    let db = unsafe { pg_sys::MyDatabaseId }.to_u32();
+    if db == 0 {
+        return;
+    }
+    let dir = Path::new(ROOT).join(db.to_string());
+    if sweep_all {
+        sweep(&dir, None);
+    }
+    let oids: std::collections::HashSet<u32> = changed.iter().map(|c| c.0).chain(suspects).collect();
+    if !oids.is_empty() {
+        // (the idents are read first: `alive` may take a lock, which reads invalidations)
+        let mut held: Vec<Ident> = MAPPED.with(|m| m.borrow().values().map(|(_, id, _)| *id).collect());
+        held.extend(LIVE.with(|m| m.borrow().values().map(|(_, id, _)| *id).collect::<Vec<_>>()));
+        let gone: Vec<Ident> = held.into_iter().filter(|id| oids.contains(&id.0) && !alive(*id)).collect();
+        forget(|id| gone.contains(id));
+        remove_dead(&dir, &oids);
+    }
+    for db in databases {
+        // SAFETY: a catalog lookup by oid.
+        let exists = unsafe { pg_sys::SearchSysCacheExists(pg_sys::SysCacheIdentifier::DATABASEOID as i32, pg_sys::Oid::from(db).into(), 0.into(), 0.into(), 0.into()) };
+        if !exists {
+            let _ = fs::remove_dir_all(Path::new(ROOT).join(db.to_string()));
+        }
+    }
+    // An index being dropped concurrently is still there until the last of the DROP's transactions.
+    // SAFETY: catalog lookups by oid.
+    let later: Vec<(u32, bool)> = changed.into_iter().filter(|&(oid, concurrent)| concurrent && unsafe { pg_sys::SearchSysCacheExists(pg_sys::SysCacheIdentifier::RELOID as i32, pg_sys::Oid::from(oid).into(), 0.into(), 0.into(), 0.into()) }).collect();
+    pending(|p| p.changed.extend(later));
+}
+
+/// Removes the files of builds whose file numbers are being rolled back: those created in
+/// subtransaction `from` or later (`from` 0: all of them).
+fn roll_back_builds(from: pg_sys::SubTransactionId) {
+    let Some(undone) = pending(|p| {
+        let (undone, kept) = std::mem::take(&mut p.built).into_iter().partition(|b| b.2 >= from);
+        p.built = kept;
+        undone
+    }) else { return };
+    let undone: Vec<(PathBuf, Ident, pg_sys::SubTransactionId)> = undone;
+    for (path, ..) in &undone {
+        let _ = fs::remove_file(path);
+    }
+    forget(|id| undone.iter().any(|b| b.1 == *id));
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn xact_event(event: pg_sys::XactEvent::Type, _arg: *mut std::ffi::c_void) {
+    match event {
+        pg_sys::XactEvent::XACT_EVENT_PRE_COMMIT | pg_sys::XactEvent::XACT_EVENT_PRE_PREPARE => at_commit(),
+        // (a prepared transaction's builds are the sweep's, should it be rolled back)
+        pg_sys::XactEvent::XACT_EVENT_COMMIT | pg_sys::XactEvent::XACT_EVENT_PREPARE => {
+            pending(|p| p.built.clear());
+        }
+        pg_sys::XactEvent::XACT_EVENT_ABORT => {
+            roll_back_builds(0);
+            pending(|p| (p.changed.clear(), p.databases.clear()));
+        }
+        _ => {}
+    }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn subxact_event(event: pg_sys::SubXactEvent::Type, sub: pg_sys::SubTransactionId, _parent: pg_sys::SubTransactionId, _arg: *mut std::ffi::c_void) {
+    if event == pg_sys::SubXactEvent::SUBXACT_EVENT_ABORT_SUB {
+        // (subtransactions are numbered in the order they start, so those after `sub` that are
+        // still noted are its children, committed into it)
+        roll_back_builds(sub);
+    }
+}
+
+/// After a build of `index` that made the cache file `path` (or none): the index's files of the
+/// file number it replaced (REINDEX, TRUNCATE) go when the transaction commits, and `path` goes if
+/// the transaction, or the subtransaction that created the index's file number, rolls back.
+pub(crate) fn built(index: pg_sys::Relation, path: Option<&Path>) {
+    // SAFETY: an open relation.
+    let (created, new_file) = unsafe { ((*index).rd_createSubid, (*index).rd_newRelfilelocatorSubid) };
+    let sub = if new_file != 0 { new_file } else { created };
+    let id = ident(index);
+    pending(|p| {
+        p.changed.push((id.0, false));
+        if let Some(path) = path.filter(|_| sub != 0) {
+            p.built.push((path.to_path_buf(), id, sub));
+        }
+    });
+}
+
+/// Installs the hook and callbacks above (from `_PG_init`).
+pub(crate) fn install() {
+    // SAFETY: _PG_init runs once per process, before any of these can be called; the previous hook
+    // is kept and called first.
+    unsafe {
+        PREV_OBJECT_ACCESS = pg_sys::object_access_hook;
+        pg_sys::object_access_hook = Some(object_access);
+        pg_sys::RegisterXactCallback(Some(xact_event), std::ptr::null_mut());
+        pg_sys::RegisterSubXactCallback(Some(subxact_event), std::ptr::null_mut());
+        pg_sys::CacheRegisterRelcacheCallback(Some(relcache_changed), pg_sys::Datum::from(0));
+        if pg_sys::IsTransactionState() {
+            pending(|p| p.sweep = true);
+        }
+    }
 }
