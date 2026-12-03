@@ -1,6 +1,6 @@
 [package]
 name = "pg_proven"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Exact nearest-neighbour search for pgvector types: an index access method on the proven engine"
 license = "MIT OR Apache-2.0"
@@ -17,7 +17,7 @@ pg18 = ["pgrx/pg18", "pgrx-tests/pg18"]
 pg_test = []
 
 [dependencies]
-proven = { git = "https://github.com/devanshuDesai/proven", rev = "20f91184bb6bb9df8889afbaf3b1eeb7c7818300" }
+proven = { git = "https://github.com/devanshuDesai/proven", rev = "15fa276d2a4372483b9dc6957bba8be8367252ce" }
 memmap2 = "0.9.12"
 rayon = "1.12"  # (already the kernel's: a pool of the build's own size)
 pgrx = "=0.20.1"

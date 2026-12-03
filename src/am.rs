@@ -136,6 +136,19 @@ CREATE OPERATOR CLASS halfvec_set_l2_ops DEFAULT FOR TYPE halfvec[] USING proven
     OPERATOR 1 <-> (halfvec[], halfvec) FOR ORDER BY float_ops;
 CREATE OPERATOR CLASS halfvec_set_cosine_ops FOR TYPE halfvec[] USING proven AS
     OPERATOR 1 <=> (halfvec[], halfvec) FOR ORDER BY float_ops;
+-- sparsevec: indexed as the dense vector of its declared dimension (at most 16,000), rechecked
+-- with sparsevec's own operators; inner product as for vector (see Order::Ip).
+CREATE OPERATOR CLASS sparsevec_l2_ops DEFAULT FOR TYPE sparsevec USING proven AS
+    OPERATOR 1 <-> (sparsevec, sparsevec) FOR ORDER BY float_ops;
+CREATE OPERATOR CLASS sparsevec_cosine_ops FOR TYPE sparsevec USING proven AS
+    OPERATOR 1 <=> (sparsevec, sparsevec) FOR ORDER BY float_ops;
+CREATE OPERATOR CLASS sparsevec_ip_ops FOR TYPE sparsevec USING proven AS
+    OPERATOR 1 <#> (sparsevec, sparsevec) FOR ORDER BY float_ops;
+-- bit, by Hamming distance (<~>): indexed as a vector of 0s and 1s, whose squared Euclidean
+-- distance is the Hamming distance; rechecked with <~>. (Not the default for bit, so that a bit
+-- column is never taken for a filter column. Jaccard distance, <%>, is no Euclidean one.)
+CREATE OPERATOR CLASS bit_hamming_ops FOR TYPE bit USING proven AS
+    OPERATOR 1 <~> (bit, bit) FOR ORDER BY float_ops;
 -- Columns after the vector are filter columns: their comparisons (and IN lists, = ANY(array) and
 -- <>) are answered inside the index. Each type's values are kept as int8, in the same order.
 -- int2, int4 and int8 are one family, so a comparison across them (smallint_col = 3) is answered too.
@@ -195,27 +208,105 @@ fn half_to_f32(h: u16) -> f32 {
     if negative { -magnitude } else { magnitude }
 }
 
-/// The floats of a pgvector `vector` datum, a varlena of (int16 dim, int16 unused, float4[dim]), or
-/// with `half`, of a `halfvec` one, (int16 dim, int16 unused, half[dim]), whose halves become the
-/// floats they stand for. Either way the index sees exactly the numbers pgvector's own distance
-/// functions compute with, in float.
-pub(crate) unsafe fn floats(datum: pg_sys::Datum, half: bool, out: &mut Vec<f32>) -> usize {
-    // SAFETY: a non-null vector or halfvec datum (its length is checked against its dimension);
-    // detoasting gives a 4-byte-header varlena, so its data is aligned for the floats.
+/// The types of vectors an index reads, each as the floats it stands for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Kind {
+    /// pgvector's `vector`: (int16 dim, int16 unused, float4[dim]).
+    Vector,
+    /// `halfvec`: (int16 dim, int16 unused, half[dim]), each half as the float it stands for.
+    Half,
+    /// `sparsevec`: (int32 dim, int32 nnz, int32 unused, int32 indices[nnz], float4 values[nnz]),
+    /// as the dense vector of its declared dimension, zero where it has no element.
+    Sparse,
+    /// Postgres's `bit`: (int32 length, the bits, the first in the high bit of the first byte), as
+    /// a vector of 0s and 1s, whose squared Euclidean distance is the Hamming distance.
+    Bit,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Vector => "vector",
+            Kind::Half => "halfvec",
+            Kind::Sparse => "sparsevec",
+            Kind::Bit => "bit",
+        }
+    }
+}
+
+/// The most dimensions a `sparsevec` or `bit` row may have here. Each is indexed as that many
+/// floats, as a `vector` is, so the limit is the one pgvector sets on `vector` and `halfvec`.
+pub(crate) const DENSE_MAX_DIM: usize = 16_000;
+
+/// An error if a `sparsevec` or `bit` of `dim` dimensions is too long to be indexed as floats.
+fn check_dense_dim(dim: usize, kind: Kind) {
+    if dim > DENSE_MAX_DIM {
+        let (what, hint) = match kind {
+            Kind::Bit => (format!("a bit string of {dim} bits"), format!("Index bit strings of at most {DENSE_MAX_DIM} bits, as in bit({DENSE_MAX_DIM}).")),
+            _ => (format!("a sparsevec of {dim} dimensions"), format!("Index a sparsevec of at most {DENSE_MAX_DIM} dimensions, as in sparsevec({DENSE_MAX_DIM}), or a projection of these to fewer.")),
+        };
+        pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("proven: {what} is too long to index: each row is indexed as the dense vector it stands for, of at most {DENSE_MAX_DIM} dimensions"), pgrx::function_name!())
+            .set_detail("A segment is built from dense vectors, at a cost that grows with the square of their dimension in memory and its cube in time; pgvector's vector and halfvec stop at the same number.")
+            .set_hint(hint)
+            .report(PgLogLevel::ERROR);
+    }
+}
+
+/// The floats of a vector datum of type `kind`, appended to `out`, and their number. The index
+/// sees exactly the numbers pgvector's own distance functions compute with, in float.
+pub(crate) unsafe fn floats(datum: pg_sys::Datum, kind: Kind, out: &mut Vec<f32>) -> usize {
+    // SAFETY: a non-null datum of type `kind`, its length checked against its header before
+    // anything past the header is read; read unaligned throughout.
     unsafe {
         let orig = datum.cast_mut_ptr::<pg_sys::varlena>();
         let v = pg_sys::pg_detoast_datum(orig);
         let data = pg_sys::VARDATA_ANY!(v).get().cast::<u8>();
-        let dim = data.cast::<i16>().read_unaligned() as usize;
-        let width = if half { 2 } else { 4 };
-        if pg_sys::varsize_any(v.cast()) - data.offset_from(v.cast::<u8>()) as usize != 4 + width * dim {
-            error!("proven: expected a {} datum of {dim} dimensions", if half { "halfvec" } else { "vector" });
-        }
-        if half {
-            out.extend(std::slice::from_raw_parts(data.add(4).cast::<u16>(), dim).iter().map(|&h| half_to_f32(h)));
-        } else {
-            out.extend_from_slice(std::slice::from_raw_parts(data.add(4).cast::<f32>(), dim));
-        }
+        let len = pg_sys::varsize_any(v.cast()) - data.offset_from(v.cast::<u8>()) as usize;
+        let int = |at: usize| data.add(at).cast::<i32>().read_unaligned();
+        let damaged = |dim: i64| -> ! { error!("proven: expected a {} datum of {dim} dimensions", kind.name()) };
+        let dim = match kind {
+            Kind::Vector | Kind::Half => {
+                let dim = data.cast::<i16>().read_unaligned() as usize;
+                let width = if kind == Kind::Half { 2 } else { 4 };
+                if len != 4 + width * dim {
+                    damaged(dim as i64);
+                }
+                if kind == Kind::Half {
+                    out.extend((0..dim).map(|i| half_to_f32(data.add(4 + 2 * i).cast::<u16>().read_unaligned())));
+                } else {
+                    out.extend((0..dim).map(|i| data.add(4 + 4 * i).cast::<f32>().read_unaligned()));
+                }
+                dim
+            }
+            Kind::Sparse => {
+                let (dim, nnz) = (int(0), int(4));
+                if dim < 0 || nnz < 0 || len != 12 + 8 * nnz as usize {
+                    damaged(dim as i64);
+                }
+                let (dim, nnz) = (dim as usize, nnz as usize);
+                check_dense_dim(dim, kind);
+                let at = out.len();
+                out.resize(at + dim, 0.0);
+                for i in 0..nnz {
+                    let j = int(12 + 4 * i);
+                    if !(0..dim as i32).contains(&j) {
+                        damaged(dim as i64);
+                    }
+                    out[at + j as usize] = data.add(12 + 4 * nnz + 4 * i).cast::<f32>().read_unaligned();
+                }
+                dim
+            }
+            Kind::Bit => {
+                let bits = int(0);
+                if bits < 0 || len != 4 + (bits as usize).div_ceil(8) {
+                    damaged(bits as i64);
+                }
+                let bits = bits as usize;
+                check_dense_dim(bits, kind);
+                out.extend((0..bits).map(|i| (*data.add(4 + i / 8) >> (7 - i % 8) & 1) as f32));
+                bits
+            }
+        };
         if v != orig {
             pg_sys::pfree(v.cast());
         }
@@ -272,43 +363,54 @@ unsafe fn is_set(index: pg_sys::Relation) -> bool {
     unsafe { pg_sys::get_element_type(*(*index).rd_opcintype) != pg_sys::InvalidOid }
 }
 
-/// Is this type pgvector's `halfvec`? (By name: pgvector's types have no fixed oids.)
-pub(crate) unsafe fn is_halfvec(ty: pg_sys::Oid) -> bool {
-    // SAFETY: a syscache lookup, released below; the name is copied out first.
+/// Which kind of vector a type is: `bit` by its oid, pgvector's types by name (they have no fixed
+/// oids); anything else is read as a `vector`.
+pub(crate) unsafe fn kind_of(ty: pg_sys::Oid) -> Kind {
+    if ty == pg_sys::BITOID {
+        return Kind::Bit;
+    }
+    // SAFETY: a syscache lookup, released below; the name is compared before that.
     unsafe {
         let tuple = pg_sys::SearchSysCache1(pg_sys::SysCacheIdentifier::TYPEOID as std::ffi::c_int, ty.into());
         if tuple.is_null() {
-            return false;
+            return Kind::Vector;
         }
         let form = pg_sys::GETSTRUCT(tuple).cast::<pg_sys::FormData_pg_type>();
-        let half = std::ffi::CStr::from_ptr((*form).typname.data.as_ptr()).to_bytes() == b"halfvec";
+        let kind = match std::ffi::CStr::from_ptr((*form).typname.data.as_ptr()).to_bytes() {
+            b"halfvec" => Kind::Half,
+            b"sparsevec" => Kind::Sparse,
+            _ => Kind::Vector,
+        };
         pg_sys::ReleaseSysCache(tuple);
-        half
+        kind
     }
 }
 
-/// Does the index's first column hold `halfvec` (or `halfvec[]`) rather than `vector`?
-unsafe fn is_half(index: pg_sys::Relation) -> bool {
+/// The kind of vector the index's first column holds (or holds sets of).
+unsafe fn kind(index: pg_sys::Relation) -> Kind {
     // SAFETY: an open index.
     unsafe {
         let ty = *(*index).rd_opcintype;
         let element = pg_sys::get_element_type(ty);
-        is_halfvec(if element != pg_sys::InvalidOid { element } else { ty })
+        kind_of(if element != pg_sys::InvalidOid { element } else { ty })
     }
 }
 
-/// What an index orders by: pgvector's `<->`, `<=>` or `<#>`.
+/// What an index orders by: pgvector's `<->`, `<=>`, `<#>` or `<~>`.
 ///
 /// The kernel measures Euclidean distance (between unit vectors for cosine). Inner product is
 /// reduced to it exactly: with M at least the length of every indexed row, a row x is indexed as
 /// x' = (x, sqrt(M^2 - |x|^2)) and a query q searched as q' = (q, 0), so that
 /// |q' - x'|^2 = |q|^2 + M^2 - 2 q.x. That is increasing in `<#>` = -q.x, so a lower bound on the
-/// one is a lower bound on the other: -q.x >= (lower - |q|^2 - M^2) / 2.
+/// one is a lower bound on the other: -q.x >= (lower - |q|^2 - M^2) / 2. Hamming distance (`<~>`,
+/// between bit strings) is the squared Euclidean distance between their vectors of 0s and 1s, so
+/// the kernel's bound on that is a bound on it as it is.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Order {
     L2,
     Cosine,
     Ip,
+    Hamming,
 }
 
 impl Order {
@@ -330,6 +432,7 @@ unsafe fn order_of(index: pg_sys::Relation) -> Order {
             "<->" => Order::L2,
             "<=>" => Order::Cosine,
             "<#>" => Order::Ip,
+            "<~>" => Order::Hamming,
             other => error!("proven: no support for ordering by {other}"),
         }
     }
@@ -434,7 +537,7 @@ fn as_floats(map: &Option<memmap2::Mmap>) -> &[f32] {
 struct BuildState {
     index: pg_sys::Relation,
     is_set: bool,
-    half: bool,
+    kind: Kind,
     order: Order,
     d: usize,
     /// The vectors, as given.
@@ -453,7 +556,7 @@ unsafe extern "C-unwind" fn build_row(_index: pg_sys::Relation, tid: pg_sys::Ite
         }
         let s = &mut *state.cast::<BuildState>();
         // One indexed row for the vector, or for each member of the set, all under the heap row's ctid.
-        crate::vquery::each_vector(*values, s.is_set, s.half, |v| {
+        crate::vquery::each_vector(*values, s.is_set, s.kind, |v| {
             if s.d == 0 {
                 s.d = v.len();
             }
@@ -568,6 +671,49 @@ fn kernel_refuses(vectors: &[f32], d: usize, metric: Metric) -> Option<String> {
     (!(2e-12..=5e11).contains(&spread)).then(|| format!("its rows lie within {spread:e} of their mean, and a segment needs that between 1e-12 and 1e12"))
 }
 
+/// Sets a flag when dropped: on any way out of a scope, an error's unwinding included.
+struct SetOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Runs `work` (which must call nothing of Postgres's) on a thread of its own while this thread,
+/// the backend's, waits on its latch and services interrupts, as only it may. `work` is to return
+/// soon once `stop` is set. A cancel (`pg_cancel_backend`, statement_timeout, Ctrl-C) or a
+/// termination that Postgres would act on now sets it, and this returns once `work` has; the
+/// caller then raises the interrupt (`check_for_interrupts`) as Postgres would. Other interrupts
+/// are serviced as they come; should one raise an error, `stop` is set too, and the error goes on
+/// only once `work` has returned (a scope waits for its threads), so no thread of the build
+/// outlives the statement.
+fn wait_for<T: Send>(stop: &std::sync::atomic::AtomicBool, work: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(work);
+        let on_error = SetOnDrop(stop);
+        while !worker.is_finished() {
+            // SAFETY: this backend's own latch and interrupt state, read on its own thread; the
+            // signal handlers that set the flags set the latch too.
+            let cancel = unsafe {
+                pg_sys::WaitLatch(pg_sys::MyLatch, (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH) as i32, 10, pg_sys::PG_WAIT_EXTENSION);
+                pg_sys::ResetLatch(pg_sys::MyLatch);
+                let read = |flag: *const pg_sys::sig_atomic_t| std::ptr::read_volatile(flag) != 0;
+                let held = std::ptr::read_volatile(&raw const pg_sys::InterruptHoldoffCount) != 0 || std::ptr::read_volatile(&raw const pg_sys::CritSectionCount) != 0;
+                let cancel_held = std::ptr::read_volatile(&raw const pg_sys::QueryCancelHoldoffCount) != 0;
+                !held && (read(&raw const pg_sys::ProcDiePending) || read(&raw const pg_sys::QueryCancelPending) && !cancel_held)
+            };
+            if cancel {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
+            pgrx::check_for_interrupts();
+        }
+        std::mem::forget(on_error);
+        worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
 /// Why `make_segment` made nothing: the kernel would refuse the rows (`kernel_refuses`), or its
 /// build failed all the same.
 enum NotMade {
@@ -601,28 +747,41 @@ fn make_segment(index: pg_sys::Relation, vectors: &[f32], d: usize, ids: &[u64],
     let generation = store::new_generation();
     let (path, tmp) = store::cache_paths(index, generation);
     let mut o = BuildOptions::default();
-    o.metric = metric;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    (o.metric, o.cancel) = (metric, Some(stop.clone()));
     let words = n.div_ceil(64);
     let mut segment_bytes = 0;
     if progress {
         report_phase(3);
     }
     // The kernel's build runs on a pool of the build's own size (its threads call nothing of
-    // Postgres's: the closure that makes the file is plain I/O).
+    // Postgres's: the closure that makes the file is plain I/O), while this thread services
+    // interrupts: a cancel stops the build (see `wait_for`).
     // SAFETY: an open index.
     let threads = unsafe { build_threads(index) };
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap_or_else(|e| error!("proven: could not start the build's threads: {e}"));
-    let mut map = pool.install(|| {
-        if let Some(why) = kernel_refuses(vectors, d, metric) {
-            return Err(NotMade::Refused(why));
-        }
-        proven::build_to(vectors, d, ids, &o, |len| {
-            segment_bytes = len.next_multiple_of(8);
-            store::create_mapped(&tmp, segment_bytes + filter_columns * 8 * (n + words))
+    let built = wait_for(&stop, || {
+        pool.install(|| {
+            if let Some(why) = kernel_refuses(vectors, d, metric) {
+                return Err(NotMade::Refused(why));
+            }
+            proven::build_to(vectors, d, ids, &o, |len| {
+                segment_bytes = len.next_multiple_of(8);
+                store::create_mapped(&tmp, segment_bytes + filter_columns * 8 * (n + words))
+            })
+            .map_err(|e| NotMade::Failed(e.to_string()))
         })
-        .map_err(|e| NotMade::Failed(e.to_string()))
-    })?;
+    });
     drop(pool);
+    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+        // Stopped for an interrupt that is still pending: the build's file goes first (a FATAL
+        // exits without unwinding), then Postgres raises the interrupt's own error.
+        drop(built);
+        drop(tmp);
+        pgrx::check_for_interrupts();
+        ereport!(ERROR, PgSqlErrorCode::ERRCODE_QUERY_CANCELED, "proven: the build of the index's segment was cancelled");
+    }
+    let mut map = built?;
     if progress {
         report_phase(4);
     }
@@ -661,7 +820,13 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
         // says; the vectors and the index being made are in files, so they cost page cache.
         let filter_columns = (*(*index).rd_index).indnkeyatts as usize - 1;
         let order = order_of(index);
-        let mut state = BuildState { index, is_set: is_set(index), half: is_half(index), order, d: 0, vectors: TempFloats::new(), longest: 0.0, ids: Vec::new(), filters: vec![Vec::new(); filter_columns] };
+        // A column declared longer than a row can be is refused now, rows or none.
+        let kind = kind(index);
+        let typmod = (*pg_sys::TupleDescAttr((*index).rd_att, 0)).atttypmod;
+        if matches!(kind, Kind::Sparse | Kind::Bit) && typmod > 0 {
+            check_dense_dim(typmod as usize, kind);
+        }
+        let mut state = BuildState { index, is_set: is_set(index), kind, order, d: 0, vectors: TempFloats::new(), longest: 0.0, ids: Vec::new(), filters: vec![Vec::new(); filter_columns] };
         report_phase(2);
         let am = (*heap).rd_tableam;
         let heap_tuples = (*am).index_build_range_scan.expect("heap AM has index_build_range_scan")(
@@ -777,7 +942,7 @@ unsafe extern "C-unwind" fn aminsert(
         let mut mapped = if meta.levels > 0 { store::mapped(index, &mut meta) } else { None };
         let (mut now, mut appended) = (meta, 0);
         let mut lifted = Vec::new();
-        crate::vquery::each_vector(*values, is_set(index), is_half(index), |vector| {
+        crate::vquery::each_vector(*values, is_set(index), kind(index), |vector| {
             let dim = vector.len();
             if order == Order::Cosine {
                 if vector.iter().all(|&x| x == 0.0) {
@@ -1567,7 +1732,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             return; // nothing indexed yet
         }
         let dim = meta.dim as usize;
-        if ordered && floats((*(*scan).orderByData).sk_argument, is_half(index), &mut st.query) != dim {
+        if ordered && floats((*(*scan).orderByData).sk_argument, kind(index), &mut st.query) != dim {
             error!("proven: the query has {} dimensions, the index {dim}", st.query.len());
         }
         (st.metric, st.order, st.filter_columns, st.levels) = (meta.metric(), order_of(index), meta.filter_columns(), meta.levels as usize);
@@ -1584,7 +1749,8 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         st.unit = unit;
         st.tol = match st.order {
             // (The absolute part: a float4 square below the smallest normal number loses its low bits.)
-            Order::L2 => Tolerance { relative: unit, absolute: dim as f64 * f32::MIN_POSITIVE as f64 },
+            // (Under Hamming distance the executor's value is an exact count: the same allowance only widens the bounds.)
+            Order::L2 | Order::Hamming => Tolerance { relative: unit, absolute: dim as f64 * f32::MIN_POSITIVE as f64 },
             // pgvector's q.x is within unit |q| |x| <= unit |q| M of the true one, and the kernel's
             // distance is |q|^2 + M^2 - 2 q.x, so twice that, and what lifting rounded (ip_slack).
             // The executor's error is taken off once more as each bound is handed out (`ip_err`),
@@ -1690,6 +1856,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 // a larger search are all farther than the ones the smaller search returned).
                 let lower = match st.order {
                     Order::L2 => h.lower.sqrt().next_down().max(0.0),
+                    Order::Hamming => h.lower.max(0.0),
                     Order::Cosine => h.lower / 2.0,
                     Order::Ip if st.mapped.is_some() => ((h.lower - st.ip_c) / 2.0 - st.ip_err).next_down(),
                     Order::Ip => h.lower,

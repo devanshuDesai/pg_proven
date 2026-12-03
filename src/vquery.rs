@@ -258,16 +258,16 @@ pub(crate) unsafe fn array_elements(datum: pg_sys::Datum) -> Vec<pg_sys::Datum> 
     }
 }
 
-/// Calls `f` with each vector of a `vector` or `vector[]` datum, or with `half`, of a `halfvec` or
-/// `halfvec[]` one (NULL elements are skipped).
-pub(crate) unsafe fn each_vector(datum: pg_sys::Datum, is_set: bool, half: bool, mut f: impl FnMut(&[f32])) {
+/// Calls `f` with the floats of each vector of a datum that holds one vector of type `kind`, or
+/// (`is_set`) an array of them (NULL elements are skipped).
+pub(crate) unsafe fn each_vector(datum: pg_sys::Datum, is_set: bool, kind: crate::am::Kind, mut f: impl FnMut(&[f32])) {
     let mut buf = Vec::new();
     // SAFETY: a non-null datum of the type `is_set` says.
     let elements = if is_set { unsafe { array_elements(datum) } } else { vec![datum] };
     for e in elements {
         buf.clear();
         // SAFETY: a vector datum.
-        unsafe { crate::am::floats(e, half, &mut buf) };
+        unsafe { crate::am::floats(e, kind, &mut buf) };
         f(&buf);
     }
 }
@@ -289,7 +289,7 @@ pub(crate) unsafe fn read(datum: pg_sys::Datum, metric: Metric) -> Query {
         let text = |d: pg_sys::Datum| std::ffi::CStr::from_ptr(pg_sys::text_to_cstring(d.cast_mut_ptr())).to_string_lossy().into_owned();
         let names: Vec<String> = array_elements(field(2)).into_iter().map(text).collect();
         let mut vectors = Vec::new();
-        each_vector(field(3), true, false, |v| vectors.push(v.to_vec()));
+        each_vector(field(3), true, crate::am::Kind::Vector, |v| vectors.push(v.to_vec()));
         let radius = f64::from_datum(field(4), false).unwrap();
         if names.len() != vectors.len() || !(radius >= 0.0) {
             error!("proven: a vquery needs one vector for each name and a radius of 0 or more");
@@ -320,7 +320,7 @@ unsafe fn matches(fcinfo: pg_sys::FunctionCallInfo, metric: Metric) -> bool {
         let is_set = pg_sys::get_element_type(pg_sys::get_fn_expr_argtype((*fcinfo).flinfo, 0)) != pg_sys::InvalidOid;
         let query = read(args[1].value, metric);
         let (mut all, mut dim) = (Vec::new(), 0);
-        each_vector(args[0].value, is_set, false, |v| {
+        each_vector(args[0].value, is_set, crate::am::Kind::Vector, |v| {
             dim = v.len();
             all.extend_from_slice(v);
         });
@@ -346,10 +346,10 @@ unsafe fn nearest(fcinfo: pg_sys::FunctionCallInfo, metric: Metric) -> Option<f6
     // SAFETY: two non-null arguments, a vector[] and a vector or a halfvec[] and a halfvec.
     unsafe {
         let args = (*fcinfo).args.as_slice(2);
-        let half = crate::am::is_halfvec(pg_sys::get_fn_expr_argtype((*fcinfo).flinfo, 1));
+        let kind = crate::am::kind_of(pg_sys::get_fn_expr_argtype((*fcinfo).flinfo, 1));
         let (mut q, mut best) = (Vec::new(), None::<f64>);
-        crate::am::floats(args[1].value, half, &mut q);
-        each_vector(args[0].value, true, half, |v| {
+        crate::am::floats(args[1].value, kind, &mut q);
+        each_vector(args[0].value, true, kind, |v| {
             if v.len() != q.len() {
                 error!("proven: different vector dimensions {} and {}", v.len(), q.len());
             }

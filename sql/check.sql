@@ -445,3 +445,147 @@ RESET ROLE;
 DROP ROLE proven_check_reader;
 DROP TABLE proven_photos;
 
+
+-- sparsevec: indexed as the dense vector of its declared dimension, rechecked with sparsevec's own
+-- operators; inner product through the same lift as vector_ip_ops (here on rows whose lengths vary
+-- by a factor of 3). About a quarter of each row's coordinates are set.
+CREATE FUNCTION pg_temp.sparse(i int) RETURNS sparsevec LANGUAGE sql VOLATILE AS
+  $$ SELECT (SELECT array_agg(CASE WHEN random() < 0.25 THEN ((random() - 0.5) / (1 + j * 0.02) + (i % 17) * 0.05 * (j % 3)) * (1 + (i % 5) * 0.5) ELSE 0 END ORDER BY j) FROM generate_series(1, 200) j)::vector(200)::sparsevec(200) $$;
+DROP TABLE IF EXISTS proven_sparse;
+CREATE TABLE proven_sparse AS SELECT i AS id, pg_temp.sparse(i) AS embedding FROM generate_series(1, 12000) i;
+CREATE INDEX proven_sparse_l2 ON proven_sparse USING proven (embedding sparsevec_l2_ops, (id % 100), id);
+CREATE INDEX proven_sparse_cos ON proven_sparse USING proven (embedding sparsevec_cosine_ops, (id % 100), id);
+CREATE INDEX proven_sparse_ip ON proven_sparse USING proven (embedding sparsevec_ip_ops, (id % 100), id) WITH (norm_headroom = 1.5);
+ANALYZE proven_sparse;
+SELECT pg_temp.differing('sparsevec after build', op, 'proven_sparse', 'sparsevec') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+INSERT INTO proven_sparse SELECT 100000 + i, pg_temp.sparse(i + 7) FROM generate_series(1, 700) i;
+UPDATE proven_sparse SET embedding = pg_temp.sparse(id + 1) WHERE id % 50 = 1;
+DELETE FROM proven_sparse WHERE id % 9 = 4;
+SELECT pg_temp.differing('sparsevec after inserts, updates and deletes', op, 'proven_sparse', 'sparsevec') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+VACUUM proven_sparse;
+INSERT INTO proven_sparse SELECT 300000 + i, pg_temp.sparse(i) FROM generate_series(1, 11000) i;
+SELECT pg_temp.differing('sparsevec after vacuum and 11000 more, folded by an insert', op, 'proven_sparse', 'sparsevec') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+TRUNCATE proven_sparse;
+INSERT INTO proven_sparse SELECT i, pg_temp.sparse(i + 3) FROM generate_series(1, 3000) i;
+SELECT pg_temp.differing('sparsevec, an index built empty (or truncated)', op, 'proven_sparse', 'sparsevec') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+INSERT INTO proven_sparse SELECT 10000 + i, pg_temp.sparse(i + 11) FROM generate_series(1, 7500) i;
+SELECT count(*) > 0 AS sparse_index_grown_from_empty FROM proven_recall('proven_sparse_ip'::regclass);
+SELECT pg_temp.differing('sparsevec, grown from empty', op, 'proven_sparse', 'sparsevec') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+DROP TABLE proven_sparse;
+-- A sparsevec of more dimensions than a row can be indexed as is refused, with a HINT: when the
+-- column declares them (rows or none), and row by row when it does not.
+CREATE TABLE pg_temp.wide (id int, embedding sparsevec(20000));
+CREATE TABLE pg_temp.wide_any (id int, embedding sparsevec);
+INSERT INTO pg_temp.wide_any VALUES (1, '{1:1,19999:2}/20000');
+CREATE TABLE pg_temp.wide_later (id int, embedding sparsevec);
+CREATE INDEX ON pg_temp.wide_later USING proven (embedding);
+CREATE FUNCTION pg_temp.refused(statement text, expect text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE hint text; BEGIN
+  EXECUTE statement;
+  RAISE EXCEPTION 'not refused: %', statement;
+EXCEPTION WHEN program_limit_exceeded THEN
+  GET STACKED DIAGNOSTICS hint = PG_EXCEPTION_HINT;
+  IF SQLERRM NOT LIKE expect OR hint NOT LIKE '%at most 16000%' THEN RAISE; END IF;
+  RETURN 'refused: ' || statement;
+END $$;
+SELECT pg_temp.refused('CREATE INDEX ON pg_temp.wide USING proven (embedding sparsevec_l2_ops)', '%sparsevec of 20000 dimensions is too long to index%');
+SELECT pg_temp.refused('CREATE INDEX ON pg_temp.wide_any USING proven (embedding sparsevec_ip_ops)', '%sparsevec of 20000 dimensions is too long to index%');
+SELECT pg_temp.refused('INSERT INTO pg_temp.wide_later VALUES (1, ''{1:1}/16001'')', '%sparsevec of 16001 dimensions is too long to index%');
+
+-- bit, by Hamming distance (<~>): each bit string is indexed as its vector of 0s and 1s, whose
+-- squared Euclidean distance is the Hamming distance. Distances are small integers, so rows tie;
+-- the comparison takes the distances in order to be the sort's exactly, and the rows nearer than
+-- the tenth to be the same rows (which of the rows at the tenth distance come back is the
+-- executor's choice, with an index or without).
+CREATE FUNCTION pg_temp.bits(i int) RETURNS bit(256) LANGUAGE sql VOLATILE AS
+  $$ SELECT string_agg(CASE WHEN random() < 0.2 + 0.6 * (((i % 23) * 7 + j * (1 + i % 3)) % 5 = 0)::int THEN '1' ELSE '0' END, '' ORDER BY j)::bit(256) FROM generate_series(1, 256) j $$;
+CREATE FUNCTION pg_temp.hamming_differing(step text, tbl text,
+                                          filters text[] DEFAULT ARRAY['', 'WHERE id % 100 = 7 ', 'WHERE id % 100 = 7 AND id >= 2000 AND id < 15000 ']) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE q text; w text; plan text; sql text; ai int[]; ad float8[]; bi int[]; bd float8[]; bad int := 0; n int := 0; tied int := 0;
+BEGIN
+  FOR q IN EXECUTE format('SELECT embedding::text FROM %I WHERE id %% 487 = 3 ORDER BY id LIMIT 40', tbl) LOOP
+    FOREACH w IN ARRAY filters LOOP
+      sql := format('SELECT id, embedding <~> %L::bit(%s) AS d FROM %I %s ORDER BY embedding <~> %L::bit(%s) LIMIT 10', q, length(q), tbl, w, q, length(q));
+      PERFORM set_config('enable_indexscan', 'on', true);
+      EXECUTE 'EXPLAIN (FORMAT JSON) ' || sql INTO plan;
+      IF plan NOT LIKE '%"Index Name": "' || tbl || '_%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
+      EXECUTE format('SELECT array_agg(id ORDER BY o), array_agg(d ORDER BY o) FROM (SELECT row_number() OVER () AS o, * FROM (%s) s) s', sql) INTO ai, ad;
+      PERFORM set_config('enable_indexscan', 'off', true);
+      EXECUTE format('SELECT array_agg(id ORDER BY o), array_agg(d ORDER BY o) FROM (SELECT row_number() OVER () AS o, * FROM (%s) s) s', sql) INTO bi, bd;
+      n := n + 1;
+      IF ai IS DISTINCT FROM bi THEN tied := tied + 1; END IF;
+      IF ad IS DISTINCT FROM bd
+         OR (SELECT count(DISTINCT x) FROM unnest(ai) x) <> coalesce(array_length(ai, 1), 0)
+         OR (SELECT array_agg(x ORDER BY x) FROM unnest(ai, ad) u(x, y) WHERE y < ad[array_length(ad, 1)])
+            IS DISTINCT FROM (SELECT array_agg(x ORDER BY x) FROM unnest(bi, bd) u(x, y) WHERE y < bd[array_length(bd, 1)]) THEN
+        bad := bad + 1;
+      END IF;
+    END LOOP;
+  END LOOP;
+  PERFORM set_config('enable_indexscan', 'on', true);
+  IF bad > 0 THEN RAISE EXCEPTION '%s (<~>): % of % queries differ from the sequential scan', step, bad, n; END IF;
+  RETURN format('%s (<~>): %s of %s queries differ from the sequential scan (%s chose other rows among ties at the tenth distance)', step, bad, n, tied);
+END $$;
+DROP TABLE IF EXISTS proven_bits;
+CREATE TABLE proven_bits AS SELECT i AS id, pg_temp.bits(i) AS embedding FROM generate_series(1, 12000) i;
+CREATE INDEX proven_bits_hamming ON proven_bits USING proven (embedding bit_hamming_ops, (id % 100), id);
+ANALYZE proven_bits;
+SELECT pg_temp.hamming_differing('bit after build', 'proven_bits');
+INSERT INTO proven_bits SELECT 100000 + i, pg_temp.bits(i + 7) FROM generate_series(1, 700) i;
+UPDATE proven_bits SET embedding = pg_temp.bits(id + 1) WHERE id % 50 = 1;
+DELETE FROM proven_bits WHERE id % 9 = 4;
+SELECT pg_temp.hamming_differing('bit after inserts, updates and deletes', 'proven_bits');
+VACUUM proven_bits;
+INSERT INTO proven_bits SELECT 300000 + i, pg_temp.bits(i) FROM generate_series(1, 11000) i;
+SELECT pg_temp.hamming_differing('bit after vacuum and 11000 more, folded by an insert', 'proven_bits');
+TRUNCATE proven_bits;
+INSERT INTO proven_bits SELECT i, pg_temp.bits(i + 3) FROM generate_series(1, 3000) i;
+SELECT pg_temp.hamming_differing('bit, an index built empty (or truncated)', 'proven_bits');
+-- The values the index hands the executor are the distances' lower bounds as <~> counts them:
+-- with no recheck the order would be wrong; with it, every distance comes back as <~> computes it.
+SET enable_seqscan = off;
+SELECT bool_and(d = (SELECT embedding FROM proven_bits WHERE id = 5) <~> e) AS hamming_values_are_pgvectors
+  FROM (SELECT embedding AS e, embedding <~> (SELECT embedding FROM proven_bits WHERE id = 5) AS d FROM proven_bits ORDER BY embedding <~> (SELECT embedding FROM proven_bits WHERE id = 5) LIMIT 50) s;
+RESET enable_seqscan;
+DROP TABLE proven_bits;
+-- Longer bit strings than a row can be indexed as are refused; bit has no default class here.
+CREATE TABLE pg_temp.long_bits (id int, embedding bit(16001));
+SELECT pg_temp.refused('CREATE INDEX ON pg_temp.long_bits USING proven (embedding bit_hamming_ops)', '%bit string of 16001 bits is too long to index%');
+DO $$ BEGIN EXECUTE format('CREATE TABLE pg_temp.long_any AS SELECT 1 AS id, B%L AS embedding', repeat('10', 8001)); END $$;
+SELECT pg_temp.refused('CREATE INDEX ON pg_temp.long_any USING proven (embedding bit_hamming_ops)', '%bit string of 16002 bits is too long to index%');
+DO $$ BEGIN
+  CREATE INDEX ON pg_temp.long_bits USING proven (embedding);
+  RAISE EXCEPTION 'a bit column was indexed without bit_hamming_ops';
+EXCEPTION WHEN undefined_object THEN NULL;
+END $$;
+
+-- A cancel during CREATE INDEX (here statement_timeout) takes effect while the kernel builds the
+-- segment, within about a second, and leaves no file behind; the next CREATE INDEX works.
+-- 20,000 rows of 1,024 random coordinates take the kernel several seconds on one thread.
+DROP TABLE IF EXISTS proven_cancel;
+CREATE TABLE proven_cancel (id int, embedding vector(1024));
+ALTER TABLE proven_cancel ALTER COLUMN embedding SET STORAGE PLAIN;
+INSERT INTO proven_cancel SELECT i, (SELECT array_agg(random() - 0.5 + (i - i) + j * 0) FROM generate_series(1, 1024) j)::vector(1024) FROM generate_series(1, 20000) i;
+ANALYZE proven_cancel;
+CREATE TEMP TABLE cache_files AS SELECT pg_ls_dir(d) AS f FROM (SELECT 'pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()) AS d) s;
+SELECT clock_timestamp() AS cancel_t0 \gset
+SET statement_timeout = '1500ms';
+\set ON_ERROR_STOP 0
+\echo 'an ERROR "canceling statement due to statement timeout" is expected next:'
+CREATE INDEX proven_cancel_l2 ON proven_cancel USING proven (embedding) WITH (build_threads = 1);
+\set ON_ERROR_STOP 1
+RESET statement_timeout;
+SELECT extract(epoch FROM clock_timestamp() - :'cancel_t0') AS cancelled_after \gset
+SELECT (SELECT count(*) FROM pg_ls_dir('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database())) f WHERE f NOT IN (SELECT f FROM cache_files)) AS new_files_after_the_cancel,
+       (SELECT count(*) FROM pg_class WHERE relname = 'proven_cancel_l2') AS index_left;
+SELECT clock_timestamp() AS build_t0 \gset
+CREATE INDEX proven_cancel_l2 ON proven_cancel USING proven (embedding) WITH (build_threads = 1);
+SELECT extract(epoch FROM clock_timestamp() - :'build_t0') AS built_in \gset
+-- (A whole build outlasts the timeout by far, so the cancel came in the middle of it.)
+CREATE FUNCTION pg_temp.check(ok bool, what text) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN IF NOT ok THEN RAISE EXCEPTION 'failed: %', what; END IF; RETURN what; END $$;
+SELECT pg_temp.check(:cancelled_after <= 2.5 AND :built_in >= :cancelled_after + 1.5,
+  format('a cancel 1.5 s into CREATE INDEX ended it %s s in; a whole build takes %s s', round(:cancelled_after::numeric, 2), round(:built_in::numeric, 2))) AS cancel;
+SELECT count(*) AS stray_temporary_files FROM pg_ls_dir('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database())) f WHERE f LIKE '%tmp%';
+SELECT pg_temp.differing('built after a cancelled build', '<->', 'proven_cancel', 'vector', ARRAY['']);
+DROP TABLE proven_cancel;

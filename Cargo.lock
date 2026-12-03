@@ -943,7 +943,7 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "pg_proven"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "memmap2",
  "pgrx",
@@ -1120,7 +1120,7 @@ dependencies = [
 [[package]]
 name = "proven"
 version = "0.1.0"
-source = "git+https://github.com/devanshuDesai/proven?rev=20f91184bb6bb9df8889afbaf3b1eeb7c7818300#20f91184bb6bb9df8889afbaf3b1eeb7c7818300"
+source = "git+https://github.com/devanshuDesai/proven?rev=15fa276d2a4372483b9dc6957bba8be8367252ce#15fa276d2a4372483b9dc6957bba8be8367252ce"
 dependencies = [
  "faer",
  "rayon",

@@ -59,7 +59,24 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   exactly what pgvector's halfvec operators compute with: they convert each half to float4 and sum
   in float4, as for `vector`, so the bounds are widened the same way and the executor rechecks with
   halfvec's own operators.
-- **Inner product.** `vector_ip_ops` and `halfvec_ip_ops` order by `<#>` (which is -q.x) exactly.
+- **sparsevec.** `sparsevec_l2_ops`, `sparsevec_cosine_ops` and `sparsevec_ip_ops` index each
+  row as the dense vector of its declared dimension (zero where it has no element), which is what
+  pgvector's sparsevec operators compute with (float4 sums over the elements the rows have, so the
+  bounds are widened as for `vector`); the executor rechecks with sparsevec's own operators, and
+  inner product is lifted as below. A sparsevec of more than 16,000 dimensions (pgvector's limit
+  for `vector` and `halfvec`) is refused with an error and a HINT, at `CREATE INDEX` when the
+  column declares it, else row by row: the build's memory grows with the square of the dimension
+  and its time with the cube, so this is for sparse vectors of moderate dimension, not for
+  30,000-term vocabularies.
+- **bit.** `bit_hamming_ops` orders `bit` columns by Hamming distance (`<~>`), which is the squared
+  Euclidean distance between the bit strings' vectors of 0s and 1s: each row is indexed as that
+  vector, the kernel's bound on the squared distance is handed out as the bound on `<~>` as it is,
+  and the executor rechecks with `<~>`, so the rows and the distances are the sequential scan's
+  (among rows tied at the last distance, which come back is the executor's choice either way).
+  Bit strings of up to 16,000 bits; longer ones are refused with an error and a HINT. It is not
+  the default class for `bit` (name it). Jaccard distance (`<%>`) is no Euclidean distance between
+  fixed vectors of the rows, so it has no class here.
+- **Inner product.** `vector_ip_ops`, `halfvec_ip_ops` and `sparsevec_ip_ops` order by `<#>` (which is -q.x) exactly.
   The kernel measures Euclidean distance, and inner product reduces to it: with M at least as long
   as every row, a row x is indexed as (x, sqrt(M^2 - |x|^2)) and a query q is searched as (q, 0),
   whose squared distance is |q|^2 + M^2 - 2 q.x. A lower bound on it is a lower bound on `<#>`,
@@ -110,7 +127,14 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
 - **Build.** The segment is built by `max_parallel_maintenance_workers + 1` threads (as many as
   a parallel `CREATE INDEX` of Postgres's would use), or `WITH (build_threads = n)`. The table scan
   and the recall measurement run in the backend itself. `pg_stat_progress_create_index` shows the
-  phases: scanning table, building segment, measuring recall, writing index.
+  phases: scanning table, building segment, measuring recall, writing index. While the kernel's
+  threads build the segment, the backend waits on its latch (wait event `Extension`) and services
+  interrupts: a cancel, `statement_timeout` or `pg_terminate_backend` sets a flag the kernel reads
+  between blocks of rows and steps of its partition, the build stops, its file is removed, and the
+  statement fails as it would anywhere else. On 20,000 rows of 1,024 dimensions, one thread, a
+  timeout ended the build 10 to 60 ms after it fired (the build takes 7 s). The kernel's
+  eigendecomposition is the one step it does not divide: some 0.1 s at 768 dimensions, growing
+  with the cube of the dimension.
 - **Recall.** At build, up to 200 indexed rows are used as queries to measure what share of the
   true 10 nearest each number of lists finds; `proven.recall` picks from that table
   (`SELECT * FROM proven_recall('idx'::regclass)` shows it). It is a measurement on the index's own
@@ -149,15 +173,17 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
   then has to search again for more rows: still exact, several times slower.
 - `SELECT ctid ... ORDER BY ... LIMIT` returns invalid ctids for rows that passed through the
   executor's reorder queue: a Postgres quirk that affects every index using this protocol.
-- `sparsevec` and `bit`: the kernel codes dense coordinates in a PCA basis, which a sparse vector
-  of 100,000 dimensions or a Hamming distance does not fit.
+- `sparsevec` of more than 16,000 dimensions: the kernel codes dense coordinates in a PCA basis,
+  which a sparse vector of 100,000 dimensions does not fit. Jaccard distance on `bit`.
 - Under inner product, a row longer than the index admits (M: see Inner product) is refused until
   a `REINDEX`: it cannot be lifted, and the delta keeps no vectors once there is a segment.
 - An index with no segment keeps each row as 4-byte floats (a halfvec's too), so it takes rows of
   at most about 4,080 dimensions (fewer with filter columns); a longer row is refused with an error
   that says so. A built index encodes its rows, which are smaller.
-- Cancelling `CREATE INDEX` takes effect after the kernel's build of the segment, which does not
-  look for interrupts; the table scan and the recall measurement do.
+- Cancelling `CREATE INDEX` waits for the step of the kernel's build under way: a block of 4,096
+  rows (well under a second at 1,024 dimensions on one thread; four times as long at twice the
+  dimension), or the eigendecomposition. Writing the index's pages at the end does not look for
+  interrupts.
 - Building within `maintenance_work_mem`: the vectors (a Postgres temporary file) and the index
   being made (its cache file) are maps of files, so they cost page cache, but about 170 bytes a
   row of working data (the rows' leading coordinates as int8, their lists and places) and some
@@ -172,6 +198,15 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
 - Filter columns of other types (text, uuid, numeric: anything that does not order as an int8).
 - For `==>`: a selectivity estimate (the planner assumes few rows match); narrowing an ORDER BY
   scan to the rows that match (they are checked one by one on the heap); per-name radii.
+
+## Upgrading
+
+`ALTER EXTENSION pg_proven UPDATE` takes an install of 0.1.0 to 0.2.0
+(`sql/pg_proven--0.1.0--0.2.0.sql`, installed by `cargo pgrx install` beside the generated
+`pg_proven--0.2.0.sql`), and leaves the catalog as a fresh `CREATE EXTENSION` of 0.2.0 makes it.
+Indexes built by 0.1.0 go on answering, and the 0.2.0 library reads them before the update too.
+Sessions open during the update should reconnect: until they do, they keep the operator families
+they read before it, and leave a filter on an `int8` column to the executor.
 
 ## License
 
