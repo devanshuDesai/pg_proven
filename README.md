@@ -52,6 +52,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   backed up like any index. Searches do not read those pages: they read the cache, which every
   backend maps. A cache is derived data, made again from the pages by a node that has none (a
   standby, a restored backup). So the index takes its size twice on disk, and once in memory.
+- **halfvec.** `halfvec_l2_ops` and `halfvec_cosine_ops` (and `halfvec_set_l2_ops`,
+  `halfvec_set_cosine_ops` for `halfvec[]`) index the floats a halfvec's halves stand for, which is
+  exactly what pgvector's halfvec operators compute with: they convert each half to float4 and sum
+  in float4, as for `vector`, so the bounds are widened the same way and the executor rechecks with
+  halfvec's own operators.
 - **Filter columns.** Columns after the vector (`int4`, `int8`) are stored beside the codes. Their
   comparisons in WHERE become a bitmap of rows, and the search only considers those rows, so a
   filtered query is exact too and costs less the fewer rows pass.
@@ -106,7 +111,7 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
   then has to search again for more rows: still exact, several times slower.
 - `SELECT ctid ... ORDER BY ... LIMIT` returns invalid ctids for rows that passed through the
   executor's reorder queue: a Postgres quirk that affects every index using this protocol.
-- Inner product (`<#>`), `halfvec` and `sparsevec`.
+- Inner product (`<#>`) and `sparsevec`.
 - Building within `maintenance_work_mem`: the vectors (a Postgres temporary file) and the index
   being made (its cache file) are maps of files, so they cost page cache, but about 170 bytes a
   row of working data (the rows' leading coordinates as int8, their lists and places) and some

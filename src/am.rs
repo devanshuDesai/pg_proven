@@ -114,6 +114,21 @@ CREATE OPERATOR CLASS vector_set_l2_ops DEFAULT FOR TYPE vector[] USING proven A
 CREATE OPERATOR CLASS vector_set_cosine_ops FOR TYPE vector[] USING proven AS
     OPERATOR 1 <=> (vector[], vector) FOR ORDER BY float_ops,
     OPERATOR 10 ==> (vector[], vquery);
+-- halfvec: indexed as the floats its halves stand for, rechecked with halfvec's own operators.
+CREATE OPERATOR CLASS halfvec_l2_ops DEFAULT FOR TYPE halfvec USING proven AS
+    OPERATOR 1 <-> (halfvec, halfvec) FOR ORDER BY float_ops;
+CREATE OPERATOR CLASS halfvec_cosine_ops FOR TYPE halfvec USING proven AS
+    OPERATOR 1 <=> (halfvec, halfvec) FOR ORDER BY float_ops;
+CREATE FUNCTION proven_set_l2_distance(halfvec[], halfvec) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_set_l2_distance_wrapper';
+CREATE FUNCTION proven_set_cosine_distance(halfvec[], halfvec) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_set_cosine_distance_wrapper';
+CREATE OPERATOR <-> (LEFTARG = halfvec[], RIGHTARG = halfvec, FUNCTION = proven_set_l2_distance);
+CREATE OPERATOR <=> (LEFTARG = halfvec[], RIGHTARG = halfvec, FUNCTION = proven_set_cosine_distance);
+CREATE OPERATOR CLASS halfvec_set_l2_ops DEFAULT FOR TYPE halfvec[] USING proven AS
+    OPERATOR 1 <-> (halfvec[], halfvec) FOR ORDER BY float_ops;
+CREATE OPERATOR CLASS halfvec_set_cosine_ops FOR TYPE halfvec[] USING proven AS
+    OPERATOR 1 <=> (halfvec[], halfvec) FOR ORDER BY float_ops;
 -- Columns after the vector are filter columns: their comparisons are answered inside the index.
 CREATE OPERATOR CLASS int4_ops DEFAULT FOR TYPE int4 USING proven AS
     OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >;
@@ -135,16 +150,40 @@ fn unpack(id: u64) -> pg_sys::ItemPointerData {
     pg_sys::ItemPointerData { ip_blkid: pg_sys::BlockIdData { bi_hi: (block >> 16) as u16, bi_lo: block as u16 }, ip_posid: id as u16 }
 }
 
-/// The floats of a pgvector `vector` datum: a varlena of (int16 dim, int16 unused, float4[dim]).
-pub(crate) unsafe fn floats(datum: pg_sys::Datum, out: &mut Vec<f32>) -> usize {
-    // SAFETY: a non-null vector datum; detoasting gives a 4-byte-header varlena, so its data is
-    // aligned for the floats.
+/// A half-precision float as the float it stands for: exact (every half is a float), as pgvector's
+/// HalfToFloat4 converts it before any arithmetic.
+fn half_to_f32(h: u16) -> f32 {
+    let negative = h >> 15 == 1;
+    let (exponent, mantissa) = ((h >> 10) & 0x1f, (h & 0x3ff) as u32);
+    let magnitude = match exponent {
+        0 => mantissa as f32 * (1.0 / (1u32 << 24) as f32), // zero, or subnormal: mantissa * 2^-24
+        31 => f32::from_bits(0x7f80_0000 | mantissa << 13), // infinite or NaN (pgvector admits neither)
+        e => f32::from_bits((e as u32 + 112) << 23 | mantissa << 13),
+    };
+    if negative { -magnitude } else { magnitude }
+}
+
+/// The floats of a pgvector `vector` datum, a varlena of (int16 dim, int16 unused, float4[dim]), or
+/// with `half`, of a `halfvec` one, (int16 dim, int16 unused, half[dim]), whose halves become the
+/// floats they stand for. Either way the index sees exactly the numbers pgvector's own distance
+/// functions compute with, in float.
+pub(crate) unsafe fn floats(datum: pg_sys::Datum, half: bool, out: &mut Vec<f32>) -> usize {
+    // SAFETY: a non-null vector or halfvec datum (its length is checked against its dimension);
+    // detoasting gives a 4-byte-header varlena, so its data is aligned for the floats.
     unsafe {
         let orig = datum.cast_mut_ptr::<pg_sys::varlena>();
         let v = pg_sys::pg_detoast_datum(orig);
         let data = pg_sys::VARDATA_ANY!(v).get().cast::<u8>();
         let dim = data.cast::<i16>().read_unaligned() as usize;
-        out.extend_from_slice(std::slice::from_raw_parts(data.add(4).cast::<f32>(), dim));
+        let width = if half { 2 } else { 4 };
+        if pg_sys::varsize_any(v.cast()) - data.offset_from(v.cast::<u8>()) as usize != 4 + width * dim {
+            error!("proven: expected a {} datum of {dim} dimensions", if half { "halfvec" } else { "vector" });
+        }
+        if half {
+            out.extend(std::slice::from_raw_parts(data.add(4).cast::<u16>(), dim).iter().map(|&h| half_to_f32(h)));
+        } else {
+            out.extend_from_slice(std::slice::from_raw_parts(data.add(4).cast::<f32>(), dim));
+        }
         if v != orig {
             pg_sys::pfree(v.cast());
         }
@@ -177,6 +216,31 @@ unsafe fn is_set(index: pg_sys::Relation) -> bool {
     unsafe { pg_sys::get_element_type(*(*index).rd_opcintype) != pg_sys::InvalidOid }
 }
 
+/// Is this type pgvector's `halfvec`? (By name: pgvector's types have no fixed oids.)
+pub(crate) unsafe fn is_halfvec(ty: pg_sys::Oid) -> bool {
+    // SAFETY: a syscache lookup, released below; the name is copied out first.
+    unsafe {
+        let tuple = pg_sys::SearchSysCache1(pg_sys::SysCacheIdentifier::TYPEOID as std::ffi::c_int, ty.into());
+        if tuple.is_null() {
+            return false;
+        }
+        let form = pg_sys::GETSTRUCT(tuple).cast::<pg_sys::FormData_pg_type>();
+        let half = std::ffi::CStr::from_ptr((*form).typname.data.as_ptr()).to_bytes() == b"halfvec";
+        pg_sys::ReleaseSysCache(tuple);
+        half
+    }
+}
+
+/// Does the index's first column hold `halfvec` (or `halfvec[]`) rather than `vector`?
+unsafe fn is_half(index: pg_sys::Relation) -> bool {
+    // SAFETY: an open index.
+    unsafe {
+        let ty = *(*index).rd_opcintype;
+        let element = pg_sys::get_element_type(ty);
+        is_halfvec(if element != pg_sys::InvalidOid { element } else { ty })
+    }
+}
+
 /// Which distance the index's operator class orders by.
 unsafe fn metric_of(index: pg_sys::Relation) -> Metric {
     // SAFETY: an open index with one key column; the catalog lookups return palloc'd names.
@@ -196,6 +260,7 @@ unsafe fn metric_of(index: pg_sys::Relation) -> Metric {
 struct BuildState {
     index: pg_sys::Relation,
     is_set: bool,
+    half: bool,
     metric: Metric,
     d: usize,
     /// The vectors go to a temporary file of Postgres's (in its temporary tablespace, counted
@@ -233,7 +298,7 @@ unsafe extern "C-unwind" fn build_row(_index: pg_sys::Relation, tid: pg_sys::Ite
         }
         let s = &mut *state.cast::<BuildState>();
         // One indexed row for the vector, or for each member of the set, all under the heap row's ctid.
-        crate::vquery::each_vector(*values, s.is_set, |v| {
+        crate::vquery::each_vector(*values, s.is_set, s.half, |v| {
             if s.d == 0 {
                 s.d = v.len();
             }
@@ -313,7 +378,7 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
         // as int8, their lists and places, ids) is held in memory whatever maintenance_work_mem
         // says; the vectors and the index being made are in files, so they cost page cache.
         let filter_columns = (*(*index).rd_index).indnkeyatts as usize - 1;
-        let mut state = BuildState { index, is_set: is_set(index), metric: metric_of(index), d: 0, file: pg_sys::OpenTemporaryFile(false), written: 0, pending: Vec::new(), ids: Vec::new(), filters: vec![Vec::new(); filter_columns] };
+        let mut state = BuildState { index, is_set: is_set(index), half: is_half(index), metric: metric_of(index), d: 0, file: pg_sys::OpenTemporaryFile(false), written: 0, pending: Vec::new(), ids: Vec::new(), filters: vec![Vec::new(); filter_columns] };
         let am = (*heap).rd_tableam;
         let heap_tuples = (*am).index_build_range_scan.expect("heap AM has index_build_range_scan")(
             heap,
@@ -416,7 +481,7 @@ unsafe extern "C-unwind" fn aminsert(
         let mapped = if meta.levels > 0 { store::mapped(index, &meta) } else { None };
         let seg = mapped.as_ref().map(|m| &m.seg);
         let mut now = meta;
-        crate::vquery::each_vector(*values, is_set(index), |vector| {
+        crate::vquery::each_vector(*values, is_set(index), is_half(index), |vector| {
             let dim = vector.len();
             if metric == Metric::Cosine {
                 if vector.iter().all(|&x| x == 0.0) {
@@ -826,7 +891,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             return; // nothing indexed yet
         }
         let dim = meta.dim as usize;
-        if ordered && floats((*(*scan).orderByData).sk_argument, &mut st.query) != dim {
+        if ordered && floats((*(*scan).orderByData).sk_argument, is_half(index), &mut st.query) != dim {
             error!("proven: the query has {} dimensions, the index {dim}", st.query.len());
         }
         (st.metric, st.filter_columns, st.levels) = (meta.metric(), meta.filter_columns(), meta.levels as usize);

@@ -9,18 +9,22 @@ CREATE FUNCTION pg_temp.vec(i int) RETURNS vector LANGUAGE sql VOLATILE AS
   $$ SELECT array_agg((random() - 0.5) / (1 + j * 0.1) + (i % 17) * 0.05 * (j % 3))::vector(64) FROM generate_series(1, 64) j $$;
 CREATE TABLE proven_check AS SELECT i AS id, pg_temp.vec(i) AS embedding FROM generate_series(1, 20000) i;
 
--- Index scans against sequential scans for 40 queries, unfiltered and filtered, for one operator.
-CREATE FUNCTION pg_temp.differing(step text, op text) RETURNS text LANGUAGE plpgsql AS $$
-DECLARE q vector; a int[]; b int[]; bad int := 0; n int := 0; w text; plan text;
+-- Index scans against sequential scans for 40 queries, unfiltered and filtered, for one operator:
+-- the same rows with the same distances, in the same order. `tbl` is a table (id, embedding, ...)
+-- whose indexes are named after it; `typ` is its vector type.
+CREATE FUNCTION pg_temp.differing(step text, op text, tbl text DEFAULT 'proven_check', typ text DEFAULT 'vector',
+                                  filters text[] DEFAULT ARRAY['', 'WHERE id % 100 = 7 ', 'WHERE id % 100 = 7 AND id >= 2000 AND id < 15000 ']) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE q text; a text[]; b text[]; bad int := 0; n int := 0; w text; plan text; sql text;
 BEGIN
-  FOR q IN SELECT embedding FROM proven_check WHERE id % 487 = 3 ORDER BY id LIMIT 40 LOOP
-    FOREACH w IN ARRAY ARRAY['', 'WHERE id % 100 = 7 ', 'WHERE id % 100 = 7 AND id >= 2000 AND id < 15000 '] LOOP
+  FOR q IN EXECUTE format('SELECT embedding::text FROM %I WHERE id %% 487 = 3 ORDER BY id LIMIT 40', tbl) LOOP
+    FOREACH w IN ARRAY filters LOOP
+      sql := format('SELECT id, embedding %s %L::%s AS d FROM %I %s ORDER BY embedding %s %L::%s LIMIT 10', op, q, typ, tbl, w, op, q, typ);
       PERFORM set_config('enable_indexscan', 'on', true);
-      EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM proven_check %s ORDER BY embedding %s %L LIMIT 10', w, op, q) INTO plan;
-      IF plan NOT LIKE '%"Index Name": "proven_check_%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
-      EXECUTE format('SELECT array_agg(id) FROM (SELECT id FROM proven_check %s ORDER BY embedding %s %L LIMIT 10) s', w, op, q) INTO a;
+      EXECUTE 'EXPLAIN (FORMAT JSON) ' || sql INTO plan;
+      IF plan NOT LIKE '%"Index Name": "' || tbl || '_%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
+      EXECUTE format('SELECT array_agg(id || '':'' || d) FROM (%s) s', sql) INTO a;
       PERFORM set_config('enable_indexscan', 'off', true);
-      EXECUTE format('SELECT array_agg(id) FROM (SELECT id FROM proven_check %s ORDER BY embedding %s %L LIMIT 10) s', w, op, q) INTO b;
+      EXECUTE format('SELECT array_agg(id || '':'' || d) FROM (%s) s', sql) INTO b;
       n := n + 1;
       IF a IS DISTINCT FROM b THEN bad := bad + 1; END IF;
     END LOOP;
@@ -61,6 +65,24 @@ INSERT INTO pg_temp.late SELECT i, ARRAY[i, i * 2, 1, 0, 0, 0, 0, 0]::vector(8) 
 SET enable_seqscan = off;
 SELECT array_agg(id) = ARRAY[7, 6, 8] AS empty_index_then_inserts FROM (SELECT id FROM pg_temp.late ORDER BY embedding <-> '[7,14,1,0,0,0,0,0]' LIMIT 3) s;
 DROP TABLE proven_check;
+RESET enable_seqscan;
+
+-- halfvec: the index reads the floats the halves stand for; the executor rechecks with halfvec's
+-- own operators.
+DROP TABLE IF EXISTS proven_half;
+CREATE TABLE proven_half AS SELECT i AS id, pg_temp.vec(i)::halfvec(64) AS embedding FROM generate_series(1, 12000) i;
+CREATE INDEX proven_half_l2 ON proven_half USING proven (embedding halfvec_l2_ops, (id % 100), id);
+CREATE INDEX proven_half_cos ON proven_half USING proven (embedding halfvec_cosine_ops, (id % 100), id);
+ANALYZE proven_half;
+SELECT pg_temp.differing('halfvec after build', op, 'proven_half', 'halfvec') FROM unnest(ARRAY['<->', '<=>']) op;
+INSERT INTO proven_half SELECT 100000 + i, pg_temp.vec(i + 7)::halfvec(64) FROM generate_series(1, 700) i;
+UPDATE proven_half SET embedding = pg_temp.vec(id + 1)::halfvec(64) WHERE id % 50 = 1;
+DELETE FROM proven_half WHERE id % 9 = 4;
+SELECT pg_temp.differing('halfvec after inserts, updates and deletes', op, 'proven_half', 'halfvec') FROM unnest(ARRAY['<->', '<=>']) op;
+VACUUM proven_half;
+INSERT INTO proven_half SELECT 300000 + i, pg_temp.vec(i)::halfvec(64) FROM generate_series(1, 11000) i;
+SELECT pg_temp.differing('halfvec after vacuum and 11000 more, folded by an insert', op, 'proven_half', 'halfvec') FROM unnest(ARRAY['<->', '<=>']) op;
+DROP TABLE proven_half;
 
 -- Sets of vectors and TIN-like queries (==>): photos holding the faces of some of 40 people.
 -- Every line should again say 0 differ; the index's answer is compared with the heap's.
@@ -110,6 +132,22 @@ SELECT pg_temp.photos_differing('sets after vacuum');
 -- Nearest by a set's nearest member, against a sort.
 SELECT (SELECT array_agg(id) FROM (SELECT id FROM proven_photos ORDER BY faces <=> (SELECT embedding FROM pg_temp.people WHERE name = 'p7'), id LIMIT 15) s)
      = (SELECT array_agg(id) FROM (SELECT id FROM proven_photos ORDER BY proven_set_cosine_distance(faces, (SELECT embedding FROM pg_temp.people WHERE name = 'p7')), id LIMIT 15) s) AS nearest_by_set_member;
+-- A set of halfvecs, by its nearest member, against a sort.
+CREATE TABLE pg_temp.photos_half AS SELECT id, faces::halfvec(24)[] AS faces FROM proven_photos;
+CREATE INDEX ON pg_temp.photos_half USING proven (faces halfvec_set_cosine_ops);
+CREATE INDEX ON pg_temp.photos_half USING proven (faces halfvec_set_l2_ops);
+SELECT embedding::halfvec AS hq FROM pg_temp.people WHERE name = 'p7' \gset
+SET proven_check.hq = :'hq';
+SET enable_seqscan = off;
+SELECT (SELECT array_agg(id || ':' || d) FROM (SELECT id, faces <=> :'hq' AS d FROM pg_temp.photos_half ORDER BY faces <=> :'hq' LIMIT 15) s)
+     = (SELECT array_agg(id || ':' || d) FROM (SELECT id, proven_set_cosine_distance(faces, :'hq') AS d FROM pg_temp.photos_half ORDER BY 2 LIMIT 15) s)
+   AND (SELECT array_agg(id || ':' || d) FROM (SELECT id, faces <-> :'hq' AS d FROM pg_temp.photos_half ORDER BY faces <-> :'hq' LIMIT 15) s)
+     = (SELECT array_agg(id || ':' || d) FROM (SELECT id, proven_set_l2_distance(faces, :'hq') AS d FROM pg_temp.photos_half ORDER BY 2 LIMIT 15) s) AS halfvec_sets_nearest_by_member;
+DO $$ DECLARE plan text; BEGIN
+  EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM pg_temp.photos_half ORDER BY faces <-> %L::halfvec LIMIT 15', current_setting('proven_check.hq')) INTO plan;
+  IF plan NOT LIKE '%"Index Name": "photos_half_faces_idx%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
+END $$;
+RESET enable_seqscan;
 -- A single-vector column answers ==> too, and TIN's other constructs are refused by name.
 CREATE INDEX ON pg_temp.people USING proven (embedding vector_cosine_ops);
 SELECT array_agg(name ORDER BY name) = ARRAY['p3', 'p7'] AS one_vector_a_row FROM pg_temp.people WHERE embedding ==> vquery('p3 OR p7', 'pg_temp.people', 0.001);
