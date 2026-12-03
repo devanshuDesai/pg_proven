@@ -84,6 +84,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   lists stay the build's: on Cohere, an index built on 200k rows and grown to 400k this way was 7
   to 8% slower at equal recall than the same rows indexed afresh, and its exact search faster.
   `REINDEX` is for when that matters, or the data has drifted from what the basis was made on.
+  An index built on an empty table, or truncated, has no basis to encode rows with: it keeps their
+  vectors and scores them exactly, until it has 10,000. The insert that brings it there (or vacuum,
+  or `proven_fold`, if rows were removed meanwhile) builds a segment from them as `CREATE INDEX`
+  would, writes it after them in the index's pages, encodes the rows other sessions added while it
+  was built, and moves the metapage to it in one WAL record.
 - **Deletes.** Vacuum marks dead rows (a bit per built row, a tombstone per delta record) and folds,
   so no cache holds a row whose ctid may since belong to another.
 - **Recall.** At build, up to 200 indexed rows are used as queries to measure what share of the
@@ -136,8 +141,9 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
   more as the index grows: a fold writes the whole cache). Concurrent inserts take turns on the
   metapage (eight clients: 10,000 to 15,000 rows a second).
 - A node that makes a folded cache again reads every folded record into memory at once.
-- An index built on an empty table keeps the rows added to it as vectors, scored one by one,
-  until a `REINDEX`: it has no basis to encode them with, and nothing to fold them into.
+- An index built on an empty table (or truncated) keeps the rows added to it as vectors, scored
+  one by one, until it has 10,000 of them; then it is given a segment made from them (see
+  Inserts), and the delta those vectors filled stays in the index's file, unused, until a `REINDEX`.
 - Filter columns of other types (text, uuid, numeric: anything that does not order as an int8).
 - For `==>`: a selectivity estimate (the planner assumes few rows match); narrowing an ORDER BY
   scan to the rows that match (they are checked one by one on the heap); per-name radii.

@@ -651,10 +651,9 @@ unsafe extern "C-unwind" fn aminsert(
         // A built index encodes the row now, as the build would have, and files it under a list: a
         // scan then reads it as any other row. An index built empty has nothing to encode with and
         // keeps the vector.
-        let meta = store::read_meta(index);
-        let mapped = if meta.levels > 0 { store::mapped(index, &meta) } else { None };
-        let seg = mapped.as_ref().map(|m| &m.seg);
-        let mut now = meta;
+        let mut meta = store::read_meta(index);
+        let mut mapped = if meta.levels > 0 { store::mapped(index, &meta) } else { None };
+        let (mut now, mut appended) = (meta, 0);
         let mut lifted = Vec::new();
         crate::vquery::each_vector(*values, is_set(index), is_half(index), |vector| {
             let dim = vector.len();
@@ -664,8 +663,7 @@ unsafe extern "C-unwind" fn aminsert(
                 }
                 check_norm(vector);
             }
-            let size = { let mut m = meta; m.dim = dim as u32; m.record_len() };
-            let mut record = Vec::with_capacity(size);
+            let mut record = Vec::new();
             record.extend_from_slice(&pack(*tid).to_le_bytes());
             let nulls = (0..filter_columns).fold(0u64, |m, c| m | (*isnull.add(c + 1) as u64) << c);
             record.extend_from_slice(&nulls.to_le_bytes());
@@ -673,32 +671,42 @@ unsafe extern "C-unwind" fn aminsert(
                 let v = if *isnull.add(c + 1) { 0 } else { filter_value(index, c + 1, *values.add(c + 1)) };
                 record.extend_from_slice(&v.to_le_bytes());
             }
-            match seg {
-                Some(seg) => {
-                    if seg.dims() != dim + (order == Order::Ip) as usize {
-                        error!("proven: the row has {dim} dimensions, the index {}", meta.dim);
-                    }
-                    let vector = if order == Order::Ip {
-                        lifted.clear();
-                        if lift(vector, meta.norm_bound * meta.norm_bound, &mut lifted).is_none() {
-                            let length = vector.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt();
-                            ereport!(ERROR, PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
-                                format!("proven: an inner-product index admits rows up to {} long, and this one is {length}", meta.norm_bound),
-                                "REINDEX it, or create it WITH (norm_headroom = ...) for more room above the longest row it is built on.");
+            let header = record.len();
+            // (Made again if the index was given a segment since it was read: `grow`.)
+            loop {
+                record.truncate(header);
+                match mapped.as_ref().map(|m| &m.seg) {
+                    Some(seg) => {
+                        if seg.dims() != dim + (order == Order::Ip) as usize {
+                            error!("proven: the row has {dim} dimensions, the index {}", meta.dim);
                         }
-                        &lifted[..]
-                    } else {
-                        vector
-                    };
-                    let Some(row) = seg.encode(vector) else {
-                        ereport!(ERROR, PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "proven: cannot index a vector that is not finite or lies more than 1e12 from the others");
-                    };
-                    store::encoded_record(&mut record, &row);
+                        let vector = if order == Order::Ip {
+                            lifted.clear();
+                            if lift(vector, meta.norm_bound * meta.norm_bound, &mut lifted).is_none() {
+                                let length = vector.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt();
+                                ereport!(ERROR, PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+                                    format!("proven: an inner-product index admits rows up to {} long, and this one is {length}", meta.norm_bound),
+                                    "REINDEX it, or create it WITH (norm_headroom = ...) for more room above the longest row it is built on.");
+                            }
+                            &lifted[..]
+                        } else {
+                            vector
+                        };
+                        let Some(row) = seg.encode(vector) else {
+                            ereport!(ERROR, PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "proven: cannot index a vector that is not finite or lies more than 1e12 from the others");
+                        };
+                        store::encoded_record(&mut record, &row);
+                    }
+                    None => vector.iter().for_each(|x| record.extend_from_slice(&x.to_le_bytes())),
                 }
-                None => vector.iter().for_each(|x| record.extend_from_slice(&x.to_le_bytes())),
+                record.resize({ let mut m = meta; m.dim = dim as u32; m.record_len() }, 0);
+                if let Some(m) = store::append(index, &record, dim, meta.generation) {
+                    (now, appended) = (m, appended + 1);
+                    break;
+                }
+                meta = store::read_meta(index);
+                mapped = if meta.levels > 0 { store::mapped(index, &meta) } else { None };
             }
-            record.resize(size, 0);
-            now = store::append(index, &record, dim);
         });
         // Too many rows unfolded, and no fold under way: fold them now (as an insert into a GIN
         // index flushes its pending list).
@@ -708,6 +716,15 @@ unsafe extern "C-unwind" fn aminsert(
         if let Some(m) = &mapped {
             if now.unfolded() >= FOLD_ROWS.max(m.seg.rows() / 16) && pg_sys::ConditionalLockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) {
                 store::fold(index, None);
+                pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+            }
+        } else if now.levels == 0 {
+            // An index built empty: the insert that brings it to GROW_ROWS rows (or to each 1,024
+            // more, should that one find the fold lock taken or too many rows removed) gives it a
+            // segment made from them.
+            let n = now.unfolded();
+            if n >= GROW_ROWS && (n - GROW_ROWS) % 1024 < appended && pg_sys::ConditionalLockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) {
+                grow(index);
                 pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
             }
         }
@@ -749,6 +766,7 @@ unsafe extern "C-unwind" fn amvacuumcleanup(info: *mut pg_sys::IndexVacuumInfo, 
         }
         pg_sys::LockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
         let (_, left) = store::fold(index, None);
+        grow(index); // an index built empty, if it has rows enough
         pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
         let stats = if stats.is_null() { pg_sys::palloc0(size_of::<pg_sys::IndexBulkDeleteResult>()).cast::<pg_sys::IndexBulkDeleteResult>() } else { stats };
         (*stats).num_index_tuples = left;
@@ -840,6 +858,80 @@ unsafe extern "C-unwind" fn amvalidate(_opclass: pg_sys::Oid) -> bool {
 
 /// Unfolded rows at which an insert folds them, if they are also a sixteenth of the folded ones.
 const FOLD_ROWS: usize = 10_000;
+
+/// Rows (not removed by vacuum) at which an index built empty, or truncated, is given a segment.
+const GROW_ROWS: usize = 10_000;
+
+/// Gives an index that keeps its rows as vectors (one built empty, or truncated) a segment made from
+/// them, once it holds GROW_ROWS of them, as CREATE INDEX makes one (`make_segment`): the same
+/// basis, lists, recall measurement and filter columns, the rows encoded from the vectors they had.
+/// The segment goes to the index's pages after the delta (`store::adopt`); rows added meanwhile are
+/// encoded by it, and from then on the index grows by folds as a built one does. Returns whether
+/// it did. The caller holds the fold lock.
+unsafe fn grow(index: pg_sys::Relation) -> bool {
+    // SAFETY: an open index of ours, its fold lock held.
+    unsafe {
+        let meta = store::read_meta(index);
+        if meta.levels > 0 || meta.bytes > 0 || meta.dim == 0 || meta.unfolded() < GROW_ROWS {
+            return false;
+        }
+        let (order, set) = (order_of(index), is_set(index));
+        let (size, f, d) = (meta.record_len(), meta.filter_columns(), meta.dim as usize);
+        let records = store::records(index, &meta);
+        let live: Vec<&[u8]> = records.chunks_exact(size).filter(|r| store::word(r, 0) != store::GONE).collect();
+        if live.len() < GROW_ROWS {
+            return false;
+        }
+        let vector = |r: &[u8]| -> Vec<f32> { r[16 + 8 * f..][..4 * d].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect() };
+        // The rows as the kernel indexes them (lifted, under inner product: see Order).
+        let norm = match order {
+            Order::Ip => norm_bound(live.iter().map(|r| vector(r).iter().map(|&x| x as f64 * x as f64).sum::<f64>()).fold(0.0, f64::max).sqrt(), options(index).norm_headroom),
+            _ => 0.0,
+        };
+        let kd = d + (order == Order::Ip) as usize;
+        let mut rows = Vec::with_capacity(live.len() * kd);
+        for r in &live {
+            match order {
+                Order::Ip => lift(&vector(r), norm * norm, &mut rows).expect("M is at least every row's length"),
+                _ => rows.extend_from_slice(&vector(r)),
+            }
+        }
+        let ids: Vec<u64> = live.iter().map(|r| store::word(r, 0)).collect();
+        let filter = |c: usize, i: usize| (store::word(live[i], 1) >> c & 1 == 0).then(|| store::word(live[i], 2 + c) as i64);
+        let made = make_segment(index, &rows, kd, &ids, order.metric(), f, &filter, set);
+        drop(rows);
+        let seg = Segment::from_bytes(&made.map[..made.segment_bytes]).unwrap_or_else(|e| error!("proven: {e}"));
+        // A row appended after the rows were read, encoded by the new segment as an insert would.
+        let mut lifted = Vec::new();
+        let encode = |raw: &[u8]| -> Option<Vec<u8>> {
+            let v = vector(raw);
+            let row = match order {
+                Order::Ip => {
+                    lifted.clear();
+                    lift(&v, norm * norm, &mut lifted)?;
+                    seg.encode(&lifted)?
+                }
+                _ => seg.encode(&v)?,
+            };
+            let mut record = raw[..16 + 8 * f].to_vec();
+            store::encoded_record(&mut record, &row);
+            Some(record)
+        };
+        let n = ids.len();
+        let what = store::Made { bytes: &made.map[..], segment_bytes: made.segment_bytes as u64, rows: n, shape: made.shape, recall: made.recall, generation: made.generation, norm_bound: norm };
+        let adopted = store::adopt(index, &meta, &what, encode);
+        drop(seg);
+        let after = store::read_meta(index);
+        debug1!("proven: {} a segment of {n} rows for an index built empty ({} rows added meanwhile)", if adopted { "made" } else { "did not adopt" }, if adopted { after.unfolded() } else { 0 });
+        if adopted {
+            store::finish_cache(made.map, &made.tmp, &made.path).unwrap_or_else(|e| warning!("proven: could not write cache file {}: {e}", made.path.display()));
+        } else {
+            drop(made.map);
+            let _ = std::fs::remove_file(&made.tmp);
+        }
+        adopted
+    }
+}
 
 thread_local! {
     /// The LIMIT the planner last costed a scan of an index under: (index, rows; negative if unknown).
@@ -1428,6 +1520,7 @@ fn proven_fold(index: pg_sys::Oid) -> i64 {
         if unfolded > 0 {
             pg_sys::LockPage(rel, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
             store::fold(rel, None);
+            grow(rel); // an index built empty, if it has rows enough
             pg_sys::UnlockPage(rel, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
         }
         pg_sys::index_close(rel, pg_sys::RowExclusiveLock as pg_sys::LOCKMODE);

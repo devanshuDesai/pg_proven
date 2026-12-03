@@ -117,7 +117,49 @@ END $$;
 TRUNCATE proven_ip;
 INSERT INTO proven_ip SELECT i, pg_temp.scaled(pg_temp.vec(i), 0.5 + 1.5 * random()) FROM generate_series(1, 3000) i;
 SELECT pg_temp.differing('inner product, an index built empty (or truncated)', '<#>', 'proven_ip');
+-- ... and given a segment by the insert that brings it to 10,000 rows (with lengths up to 2.2).
+INSERT INTO proven_ip SELECT 10000 + i, pg_temp.scaled(pg_temp.vec(i + 11), 0.5 + 1.7 * random()) FROM generate_series(1, 7500) i;
+SELECT count(*) > 0 AS truncated_ip_index_has_a_segment FROM proven_recall('proven_ip_ip'::regclass);
+SELECT pg_temp.differing('inner product, grown from empty', '<#>', 'proven_ip');
 DROP TABLE proven_ip, proven_iph;
+
+-- An index built on an empty table keeps its rows as vectors until it has 10,000; the insert that
+-- brings it there gives it a segment made from them, as CREATE INDEX would. So does vacuum, or
+-- proven_fold, if that insert could not. Rows keep coming in through it, and are folded as usual.
+DROP TABLE IF EXISTS proven_grow;
+CREATE TABLE proven_grow (id int, embedding vector(64));
+CREATE INDEX proven_grow_l2 ON proven_grow USING proven (embedding vector_l2_ops, (id % 100), id);
+CREATE INDEX proven_grow_cos ON proven_grow USING proven (embedding vector_cosine_ops, (id % 100), id);
+INSERT INTO proven_grow SELECT i, pg_temp.vec(i) FROM generate_series(1, 9000) i;
+SELECT count(*) = 0 AS no_segment_yet FROM proven_recall('proven_grow_l2'::regclass);
+ANALYZE proven_grow;
+SELECT pg_temp.differing('built empty, 9000 rows as vectors', op, 'proven_grow') FROM unnest(ARRAY['<->', '<=>']) op;
+DELETE FROM proven_grow WHERE id % 10 = 3;
+VACUUM proven_grow;
+INSERT INTO proven_grow SELECT i, pg_temp.vec(i) FROM generate_series(9001, 12000) i;
+SELECT (SELECT count(*) > 0 FROM proven_recall('proven_grow_l2'::regclass)) AND (SELECT count(*) > 0 FROM proven_recall('proven_grow_cos'::regclass)) AS an_insert_gave_a_segment;
+SELECT pg_temp.differing('grown from empty by an insert', op, 'proven_grow') FROM unnest(ARRAY['<->', '<=>']) op;
+INSERT INTO proven_grow SELECT i, pg_temp.vec(i) FROM generate_series(12001, 13000) i;
+UPDATE proven_grow SET embedding = pg_temp.vec(id + 1) WHERE id % 50 = 1;
+DELETE FROM proven_grow WHERE id % 9 = 4;
+SELECT pg_temp.differing('grown, then inserts, updates and deletes', op, 'proven_grow') FROM unnest(ARRAY['<->', '<=>']) op;
+VACUUM proven_grow;
+INSERT INTO proven_grow SELECT i, pg_temp.vec(i) FROM generate_series(13001, 26000) i;
+SELECT pg_temp.differing('grown, vacuumed, then folded by an insert', op, 'proven_grow') FROM unnest(ARRAY['<->', '<=>']) op;
+TRUNCATE proven_grow;
+INSERT INTO proven_grow SELECT i, pg_temp.vec(i + 3) FROM generate_series(1, 10500) i;
+SELECT pg_temp.differing('truncated, grown again', op, 'proven_grow') FROM unnest(ARRAY['<->', '<=>']) op;
+-- By vacuum, when deletes kept the insert from it.
+TRUNCATE proven_grow;
+INSERT INTO proven_grow SELECT i, pg_temp.vec(i + 3) FROM generate_series(1, 9000) i;
+DELETE FROM proven_grow WHERE id <= 2000;
+VACUUM proven_grow;
+INSERT INTO proven_grow SELECT i, pg_temp.vec(i + 3) FROM generate_series(9001, 12000) i;
+SELECT count(*) = 0 AS too_few_rows_after_deletes FROM proven_recall('proven_grow_l2'::regclass);
+VACUUM proven_grow;
+SELECT count(*) > 0 AS vacuum_gave_a_segment FROM proven_recall('proven_grow_l2'::regclass);
+SELECT pg_temp.differing('grown by vacuum', op, 'proven_grow') FROM unnest(ARRAY['<->', '<=>']) op;
+DROP TABLE proven_grow;
 
 -- Filter columns of more types, and IN lists, = ANY(array) and <> answered in the index.
 DROP TABLE IF EXISTS proven_filt;
