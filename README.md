@@ -54,10 +54,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   standby, a restored backup) or whose file fails the checksum it ends with. So the
   index takes its size twice on disk, and once in memory.
 - **Giving the disk back.** An index's cache file is removed as the transaction commits (or
-  prepares) that drops the index (`DROP INDEX`, `TABLE`, `SCHEMA`, `EXTENSION`, `OWNED`, and
-  `REINDEX CONCURRENTLY`'s old index), gives it a new file (`REINDEX`, `TRUNCATE`, `VACUUM FULL`,
-  `CLUSTER`, `SET TABLESPACE`) or drops its database; a rollback, of the transaction or of a
-  savepoint, keeps it. A build's file goes when the build is rolled back. Should a commit fail
+  prepares) that drops the index (`DROP INDEX`, `TABLE`, `SCHEMA`, `EXTENSION`, `OWNED`, a
+  temporary table's `ON COMMIT DROP`, and `REINDEX CONCURRENTLY`'s old index), gives it a new file
+  (`REINDEX`, `TRUNCATE`, `VACUUM FULL`, `CLUSTER`, `SET TABLESPACE`), builds it again in its file
+  (`TRUNCATE` of a table created in the same transaction, `ON COMMIT DELETE ROWS`) or drops its
+  database; a rollback, of the transaction or of a savepoint, keeps it. A build's file goes when
+  the build is rolled back. Parallel workers remove no files. Should a commit fail
   after the file went (a check later in the commit, such as an `ON COMMIT` action, a serialization
   failure, or a `ROLLBACK PREPARED`), the index's first search makes it again from the pages. A
   backend that has a dropped index's cache mapped, which keeps its disk in use, lets go of it at the

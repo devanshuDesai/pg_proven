@@ -817,6 +817,128 @@ DROP SCHEMA proven_drop_schema CASCADE;
 SELECT pg_temp.check(cardinality(pg_temp.files(:s)) = 0, 'DROP SCHEMA ... CASCADE removes it') AS drop;
 SELECT pg_temp.check(pg_temp.deleted_maps(pg_backend_pid()) = 0, 'and this backend maps no removed file') AS drop;
 
+-- A parallel worker removes no file. It loads pg_proven (when not preloaded) in a transaction of
+-- its own, before it takes on its leader's: there it neither sees the leader's uncommitted catalog
+-- rows nor waits on the leader's locks. A stray cache file of no index (oid 4000000000) stays
+-- through a parallel query, and the next build's sweep removes it; the file of the leader's
+-- uncommitted CREATE INDEX, REINDEX, or TRUNCATE followed by inserts stays through one. (Run with
+-- pg_proven preloaded, a worker loads nothing, and these pass either way.)
+CREATE TABLE proven_drop2 (id int, embedding vector(16));
+INSERT INTO proven_drop2 SELECT i, (SELECT array_agg(cos(i * 0.21 + j * 0.7) + (i % 7) * 0.3 * sin(j) ORDER BY j) FROM generate_series(1, 16) j)::vector(16) FROM generate_series(1, 4000) i;
+ANALYZE proven_drop2;
+CREATE TABLE proven_drop_rows AS SELECT i AS id FROM generate_series(1, 20000) i;
+ANALYZE proven_drop_rows;
+-- Runs a query under debug_parallel_query, and says how many parallel workers it had.
+CREATE FUNCTION pg_temp.in_parallel(q text) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE plan json;
+BEGIN
+  PERFORM set_config('debug_parallel_query', 'on', true);
+  EXECUTE 'EXPLAIN (ANALYZE, FORMAT JSON) ' || q INTO plan;
+  PERFORM set_config('debug_parallel_query', 'off', true);
+  RETURN coalesce((plan->0->'Plan'->>'Workers Launched')::int, 0);
+END $$;
+SELECT current_setting('data_directory') || '/pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()) || '/4000000000-0-4000000000-0000000000000001-0.seg' AS stray \gset
+COPY (SELECT 1) TO :'stray';
+SELECT pg_temp.check(pg_temp.in_parallel('SELECT count(*) FROM proven_drop_rows') > 0, 'a parallel query had a worker') AS parallel;
+SELECT pg_temp.check(cardinality(pg_temp.files(4000000000)) = 1, 'a parallel worker sweeps nothing') AS drop;
+BEGIN;
+CREATE INDEX proven_drop2_p ON proven_drop2 USING proven (embedding);
+SELECT 'proven_drop2_p'::regclass::oid AS p \gset
+SELECT pg_temp.check(pg_temp.in_parallel('SELECT count(*) FROM proven_drop_rows') > 0, 'a parallel query had a worker') AS parallel;
+SELECT pg_temp.check(cardinality(pg_temp.files(:p)) = 1, 'a parallel query leaves the file of its transaction''s CREATE INDEX') AS drop;
+COMMIT;
+SELECT pg_temp.check(cardinality(pg_temp.files(4000000000)) = 0, 'the build''s sweep removed the stray file') AS drop;
+SELECT pg_temp.files(:p) AS p_files \gset
+BEGIN;
+REINDEX INDEX proven_drop2_p;
+SELECT pg_temp.check(pg_temp.in_parallel('SELECT count(*) FROM proven_drop_rows') > 0, 'a parallel query had a worker') AS parallel;
+SELECT pg_temp.check(cardinality(pg_temp.files(:p)) = 2, 'a parallel query leaves the file of its transaction''s REINDEX (and the old one)') AS drop;
+COMMIT;
+SELECT pg_temp.check(cardinality(pg_temp.files(:p)) = 1 AND pg_temp.files(:p) <> :'p_files', 'the REINDEX''s commit leaves its new file') AS drop;
+BEGIN;
+TRUNCATE proven_drop2;
+INSERT INTO proven_drop2 SELECT i, (SELECT array_agg(cos(i * 0.21 + j * 0.7) + (i % 7) * 0.3 * sin(j) ORDER BY j) FROM generate_series(1, 16) j)::vector(16) FROM generate_series(1, 10000) i;
+SELECT pg_temp.check(cardinality(pg_temp.files(:p)) = 2, 'TRUNCATE and 10,000 inserts give the index a segment, and a file') AS drop;
+SELECT pg_temp.check(pg_temp.in_parallel('SELECT count(*) FROM proven_drop_rows') > 0, 'a parallel query had a worker') AS parallel;
+SELECT pg_temp.check(cardinality(pg_temp.files(:p)) = 2, 'a parallel query leaves that file') AS drop;
+COMMIT;
+SELECT pg_temp.check(cardinality(pg_temp.files(:p)) = 1, 'the TRUNCATE''s commit leaves the new file') AS drop;
+SELECT pg_temp.differing('after a TRUNCATE, inserts and a parallel query', '<->', 'proven_drop2', 'vector', ARRAY['']);
+-- ON COMMIT DROP and ON COMMIT DELETE ROWS act after the pre-commit step: the file goes at that
+-- commit all the same, and stays gone when the next transaction aborts.
+BEGIN;
+CREATE TEMP TABLE proven_drop_tt ON COMMIT DROP AS SELECT * FROM proven_drop2 WHERE id <= 4000;
+CREATE INDEX proven_drop_tt_i ON proven_drop_tt USING proven (embedding);
+SELECT 'proven_drop_tt_i'::regclass::oid AS tt \gset
+SELECT pg_temp.check(cardinality(pg_temp.files(:tt)) = 1, 'an index of an ON COMMIT DROP table has its file') AS drop;
+COMMIT;
+BEGIN; ROLLBACK;
+SELECT pg_temp.check(cardinality(pg_temp.files(:tt)) = 0, 'ON COMMIT DROP removes it at the commit (the next transaction aborted)') AS drop;
+CREATE TEMP TABLE proven_drop_dr (id int, embedding vector(16)) ON COMMIT DELETE ROWS;
+CREATE INDEX proven_drop_dr_i ON proven_drop_dr USING proven (embedding);
+SELECT 'proven_drop_dr_i'::regclass::oid AS dr \gset
+BEGIN;
+INSERT INTO proven_drop_dr SELECT * FROM proven_drop2 WHERE id <= 4000;
+REINDEX INDEX proven_drop_dr_i;
+SELECT pg_temp.check(cardinality(pg_temp.files(:dr)) = 1, 'an index of an ON COMMIT DELETE ROWS table has its file') AS drop;
+COMMIT;
+BEGIN; ROLLBACK;
+SELECT pg_temp.check(cardinality(pg_temp.files(:dr)) = 0, 'ON COMMIT DELETE ROWS removes it at the commit (the next transaction aborted)') AS drop;
+BEGIN;
+INSERT INTO proven_drop_dr SELECT * FROM proven_drop2 WHERE id <= 4000;
+SELECT pg_temp.differing('ON COMMIT DELETE ROWS, filled again', '<->', 'proven_drop_dr', 'vector', ARRAY['']);
+COMMIT;
+DROP TABLE proven_drop_dr;
+-- A transaction that used a temporary table cannot be prepared: its DROP INDEX keeps the file.
+BEGIN;
+DROP INDEX proven_drop2_p;
+CREATE TEMP TABLE proven_drop_tmp (i int);
+\set ON_ERROR_STOP 0
+\echo 'an ERROR "cannot PREPARE a transaction that has operated on temporary objects" is expected next:'
+PREPARE TRANSACTION 'proven_drop_temp';
+\set ON_ERROR_STOP 1
+SELECT pg_temp.check(to_regclass('proven_drop2_p') IS NOT NULL AND cardinality(pg_temp.files(:p)) = 1, 'a PREPARE that fails for a temporary table keeps the file') AS drop;
+-- A TRUNCATE in place (of a table the transaction created) builds the index again under the same
+-- file number: the file of the build it replaced goes at the commit, the file of a segment the
+-- index was given after it stays, and a savepoint rolled back keeps what it needs.
+BEGIN;
+CREATE TABLE proven_drop3 AS SELECT * FROM proven_drop2 WHERE id <= 4000;
+CREATE INDEX proven_drop3_i ON proven_drop3 USING proven (embedding);
+SELECT 'proven_drop3_i'::regclass::oid AS t3 \gset
+TRUNCATE proven_drop3;
+COMMIT;
+SELECT pg_temp.check(cardinality(pg_temp.files(:t3)) = 0, 'a TRUNCATE in place removes the file of the build it emptied') AS drop;
+BEGIN;
+CREATE TABLE proven_drop4 AS SELECT * FROM proven_drop2 WHERE id <= 4000;
+CREATE INDEX proven_drop4_i ON proven_drop4 USING proven (embedding);
+SELECT 'proven_drop4_i'::regclass::oid AS t4 \gset
+TRUNCATE proven_drop4;
+INSERT INTO proven_drop4 SELECT * FROM proven_drop2;
+SELECT pg_temp.check(cardinality(pg_temp.files(:t4)) = 2, 'TRUNCATE in place and 10,000 inserts: the old build''s file and the new segment''s') AS drop;
+COMMIT;
+SELECT pg_temp.check(cardinality(pg_temp.files(:t4)) = 1, 'the commit leaves one file') AS drop;
+SELECT pg_temp.files(:t4) AS t4_files \gset
+SELECT pg_temp.differing('after a TRUNCATE in place and inserts', '<->', 'proven_drop4', 'vector', ARRAY['']);
+SELECT pg_temp.check(pg_temp.files(:t4) = :'t4_files', 'the one the index searches') AS drop;
+BEGIN;
+CREATE TABLE proven_drop5 AS SELECT * FROM proven_drop2 WHERE id <= 4000;
+CREATE INDEX proven_drop5_i ON proven_drop5 USING proven (embedding);
+SELECT 'proven_drop5_i'::regclass::oid AS t5 \gset
+SELECT pg_temp.files(:t5) AS t5_files \gset
+SAVEPOINT s5;
+TRUNCATE proven_drop5;
+ROLLBACK TO s5;
+SAVEPOINT s6;
+CREATE TABLE proven_drop6 AS SELECT * FROM proven_drop2 WHERE id <= 4000;
+CREATE INDEX proven_drop6_i ON proven_drop6 USING proven (embedding);
+SELECT 'proven_drop6_i'::regclass::oid AS t6 \gset
+TRUNCATE proven_drop6;
+ROLLBACK TO s6;
+COMMIT;
+SELECT pg_temp.check(pg_temp.files(:t5) = :'t5_files' AND cardinality(pg_temp.files(:t6)) = 0, 'a TRUNCATE rolled back to a savepoint keeps the file; one in place rolled back with its table leaves none') AS drop;
+SELECT pg_temp.differing('after a TRUNCATE rolled back', '<->', 'proven_drop5', 'vector', ARRAY['']);
+DROP TABLE proven_drop2, proven_drop3, proven_drop4, proven_drop5, proven_drop_rows;
+
 -- Through a second session: a PREPAREd DROP (the file goes at the PREPARE) committed or rolled back
 -- from another session; a DROP INDEX in a new session (which loads pg_proven only as it drops the
 -- index); a backend that mapped an index another one dropped lets go of it at its next

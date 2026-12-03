@@ -673,8 +673,11 @@ fn stale_temp(entry: &fs::DirEntry, pid: i32) -> bool {
 /// Removes what no backend will read again (best effort): in this database's directory `dir`, the
 /// caches of indexes that are gone or no longer have that file (dropped, REINDEXed, moved to
 /// another tablespace), except index `own`'s, and the temporary files of backends that are gone;
-/// and the directories of databases that are gone.
+/// and the directories of databases that are gone. Not in a parallel worker (`parallel_worker`).
 fn sweep(dir: &Path, own: Option<u32>) {
+    if parallel_worker() {
+        return;
+    }
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let remove = match (name.rsplit_once("tmp."), name.strip_suffix(".seg").map(ident_of)) {
@@ -700,8 +703,11 @@ fn sweep(dir: &Path, own: Option<u32>) {
 /// Removes the index's other cache files: those of other folds of its build. (A backend still
 /// mapping one keeps its bytes until it moves on to the new one. One that read the metapage just
 /// before the fold and opens the old file just after makes it again from the pages: work wasted,
-/// not a wrong answer.) Best effort.
+/// not a wrong answer.) Best effort; not in a parallel worker (`parallel_worker`).
 fn remove_others(path: &Path) {
+    if parallel_worker() {
+        return;
+    }
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
     let build = name.rsplit_once('-').map_or(String::new(), |(b, _)| b.to_owned() + "-");
     for entry in fs::read_dir(path.parent().unwrap()).into_iter().flatten().flatten() {
@@ -798,8 +804,11 @@ unsafe fn rebuild(index: pg_sys::Relation, meta: &mut Meta) -> Rc<Mapped> {
         if let Some(m) = open_verified(&path, meta) {
             return m; // made by another backend while this one waited
         }
-        // (a file of that name that failed the check is damaged: no backend should map it)
-        let _ = fs::remove_file(&path);
+        // (a file of that name that failed the check is damaged: no backend should map it; a
+        // parallel worker leaves it to be replaced by the rename below)
+        if !parallel_worker() {
+            let _ = fs::remove_file(&path);
+        }
         // SAFETY: as above.
         let (tmp, len) = unsafe { make_cache(index, meta, &path) }.unwrap_or_else(|e| error!("proven: could not build cache file {}: {e}", path.display()));
         if len == meta.cache_bytes {
@@ -1125,6 +1134,7 @@ pub(crate) unsafe fn adopt(index: pg_sys::Relation, meta: &Meta, made: &Made, mu
         let header = page.cast::<pg_sys::PageHeaderData>();
         (*header).pd_lower = (*header).pd_lower.max((DATA_START + size_of::<Meta>()) as u16);
         pg_sys::GenericXLogFinish(state);
+        adopted(index, made.generation);
         true
     }
 }
@@ -1149,15 +1159,23 @@ pub(crate) fn name_cache(map: MmapMut, tmp: &Path, path: &Path) -> io::Result<()
 //
 // A cache file is as large as its index. When the transaction that drops an index (DROP INDEX,
 // TABLE, SCHEMA, EXTENSION, OWNED; REINDEX CONCURRENTLY's old index), gives it a new file (REINDEX,
-// TRUNCATE, VACUUM FULL, CLUSTER, SET TABLESPACE) or drops a database commits, the files that
-// no longer belong to an index go with it: at XACT_EVENT_PRE_COMMIT, when the catalog as the
-// transaction sees it is the one it commits, and `alive` keeps every file an index still has. Should
-// the commit fail after that (a deferred check that fails later in the commit), the index is
-// still there without its cache, and the first search makes it again from the pages (`rebuild`):
-// work, not a wrong answer. A file made by a build whose file number the transaction created goes
-// when the (sub)transaction that created it rolls back. Every backend that has a dropped index's
-// cache mapped (which keeps its disk in use, the file's name gone or not) lets go of it at the end
-// of its next transaction, when it reads the invalidation the drop sent.
+// TRUNCATE, VACUUM FULL, CLUSTER, SET TABLESPACE), builds it again in place (a TRUNCATE of a table
+// whose file the transaction created) or drops a database commits, the files that no longer
+// belong to an index go with it: at XACT_EVENT_PRE_COMMIT, when the catalog as the transaction sees
+// it is the one it commits, and `alive` keeps every file an index still has. Should the commit
+// fail after that (a deferred check that fails later in the commit), the index is still there
+// without its cache, and the first search makes it again from the pages (`rebuild`): work, not a
+// wrong answer. A file made by a build whose file number the transaction created goes when the
+// (sub)transaction that created it rolls back. Every backend that has a dropped index's cache
+// mapped (which keeps its disk in use, the file's name gone or not) lets go of it at the end of
+// its next transaction, when it reads the invalidation the drop sent.
+//
+// The ON COMMIT actions of temporary tables (DROP, DELETE ROWS) run after the pre-commit step.
+// What they drop or build again is noted as it happens, while the catalog can still be read, and
+// its files are removed at XACT_EVENT_COMMIT, after the commit record, by name alone: nothing
+// there reads the catalog or can raise an ERROR, which would be a PANIC by then.
+//
+// A parallel worker removes no file but its own temporary ones (`parallel_worker`).
 
 /// What the end of this backend's transaction has to do about cache files.
 #[derive(Default)]
@@ -1166,12 +1184,22 @@ struct Pending {
     /// cache files that no longer belong to the index go when it commits. A DROP INDEX
     /// CONCURRENTLY drops the index in the last of its transactions, so its note is kept until then.
     changed: Vec<(u32, bool)>,
+    /// Notes of `changed` that a committed (or prepared) transaction passed on to the next one to
+    /// commit: DROP INDEX CONCURRENTLY's, and any that came after the pre-commit step. They are
+    /// about what that transaction did, so an abort of a later one does not take them back.
+    carried: Vec<(u32, bool)>,
     /// Databases this transaction dropped: their directories go when it commits.
     databases: Vec<u32>,
     /// Cache files this transaction's builds made for a file number it created, with the
     /// subtransaction that created that file number: removed if it rolls back, as the file
     /// number is.
     built: Vec<(PathBuf, Ident, pg_sys::SubTransactionId)>,
+    /// The generation that the indexes this transaction built have now, with the subtransaction
+    /// that created the file number (later entries win). An index built again under the same file
+    /// number (a TRUNCATE in place, which Postgres does only to a file the same subtransaction
+    /// created, so rolling the build back rolls the file number back too) has files of an earlier
+    /// generation under that number: they go when it commits.
+    generations: Vec<(Ident, u64, pg_sys::SubTransactionId)>,
     /// Indexes this backend has mapped for which an invalidation came (another backend, or replay
     /// on a standby, may have dropped them or given them another file): looked at in the catalog
     /// when this backend's transaction commits.
@@ -1179,6 +1207,14 @@ struct Pending {
     /// The library was loaded inside this transaction, maybe by the DROP of an index whose drop
     /// hook therefore never ran: sweep the database's directory when it commits.
     sweep: bool,
+    /// Past the pre-commit step: what is dropped or built from now on (ON COMMIT DROP and DELETE
+    /// ROWS) is noted below, for XACT_EVENT_COMMIT.
+    late: bool,
+    /// Indexes dropped after the pre-commit step: all their files go at the commit.
+    late_drops: Vec<u32>,
+    /// Indexes built again in place after the pre-commit step (ON COMMIT DELETE ROWS), with their
+    /// new generation: their files of other generations go at the commit.
+    late_generations: Vec<(Ident, u64)>,
 }
 
 thread_local! {
@@ -1189,16 +1225,27 @@ fn pending<R>(f: impl FnOnce(&mut Pending) -> R) -> Option<R> {
     PENDING.with(|p| p.try_borrow_mut().ok().map(|mut p| f(&mut p)))
 }
 
+/// Is this a parallel worker, or a process starting as one? A worker runs inside its leader's
+/// transaction, but loads its libraries in a transaction of its own before it takes that one on, and
+/// the leader's locks never conflict with its own: what it sees of the catalog does not tell it
+/// whether its leader still needs a file. It removes none (but its own temporary files), and it
+/// does nothing at the ends of transactions.
+fn parallel_worker() -> bool {
+    // SAFETY: set by Postgres as the worker starts, before it loads any library.
+    unsafe { pg_sys::ParallelWorkerNumber >= 0 || pg_sys::InitializingParallelWorker }
+}
+
 static mut PREV_OBJECT_ACCESS: pg_sys::object_access_hook_type = None;
 
 /// Notes the relations and databases a transaction drops or alters.
 #[pg_guard]
 unsafe extern "C-unwind" fn object_access(access: pg_sys::ObjectAccessType::Type, class: pg_sys::Oid, object: pg_sys::Oid, sub: std::ffi::c_int, arg: *mut std::ffi::c_void) {
-    // SAFETY: the hook that was installed before ours, called as Postgres would; `arg` is an
-    // ObjectAccessDrop for OAT_DROP (or NULL).
+    // SAFETY: the hook that was installed before ours, called as Postgres would, behind a boundary
+    // that turns an ERROR it raises into a Rust panic (and back into the ERROR past our frames);
+    // `arg` is an ObjectAccessDrop for OAT_DROP (or NULL).
     unsafe {
         if let Some(prev) = PREV_OBJECT_ACCESS {
-            prev(access, class, object, sub, arg);
+            pg_sys::ffi::pg_guard_ffi_boundary(|| prev(access, class, object, sub, arg));
         }
         if sub != 0 {
             return;
@@ -1206,7 +1253,11 @@ unsafe extern "C-unwind" fn object_access(access: pg_sys::ObjectAccessType::Type
         let flags = if access == pg_sys::ObjectAccessType::OAT_DROP && !arg.is_null() { (*arg.cast::<pg_sys::ObjectAccessDrop>()).dropflags } else { 0 };
         let concurrent = flags & pg_sys::PERFORM_DELETION_CONCURRENTLY as std::ffi::c_int != 0;
         match (access, class) {
-            (pg_sys::ObjectAccessType::OAT_DROP | pg_sys::ObjectAccessType::OAT_POST_ALTER, pg_sys::RelationRelationId) => pending(|p| p.changed.push((object.to_u32(), concurrent))),
+            (pg_sys::ObjectAccessType::OAT_DROP, pg_sys::RelationRelationId) => pending(|p| match p.late {
+                true => p.late_drops.push(object.to_u32()),
+                false => p.changed.push((object.to_u32(), concurrent)),
+            }),
+            (pg_sys::ObjectAccessType::OAT_POST_ALTER, pg_sys::RelationRelationId) => pending(|p| p.changed.push((object.to_u32(), false))),
             (pg_sys::ObjectAccessType::OAT_DROP, pg_sys::DatabaseRelationId) => pending(|p| p.databases.push(object.to_u32())),
             _ => None,
         };
@@ -1217,6 +1268,9 @@ unsafe extern "C-unwind" fn object_access(access: pg_sys::ObjectAccessType::Type
 /// 0: for every relation).
 #[pg_guard]
 unsafe extern "C-unwind" fn relcache_changed(_arg: pg_sys::Datum, relid: pg_sys::Oid) {
+    if parallel_worker() {
+        return;
+    }
     let relid = relid.to_u32();
     let mut hit = Vec::new();
     MAPPED.with(|m| m.try_borrow().map(|m| hit.extend(m.values().map(|(_, id, _)| id.0).filter(|&o| relid == 0 || o == relid))).ok());
@@ -1226,19 +1280,32 @@ unsafe extern "C-unwind" fn relcache_changed(_arg: pg_sys::Datum, relid: pg_sys:
     }
 }
 
-/// Lets go of this backend's maps and deltas of the indexes `which` names.
-fn forget(which: impl Fn(&Ident) -> bool) {
-    MAPPED.with(|m| m.try_borrow_mut().map(|mut m| m.retain(|_, (_, id, _)| !which(id))).ok());
-    LIVE.with(|m| m.try_borrow_mut().map(|mut m| m.retain(|_, (_, id, _)| !which(id))).ok());
+/// Lets go of this backend's maps and deltas that `which` names (by which cache and of which index
+/// and file they are). Raises no ERROR.
+fn forget(which: impl Fn(&Key, &Ident) -> bool) {
+    MAPPED.with(|m| m.try_borrow_mut().map(|mut m| m.retain(|_, (key, id, _)| !which(key, id))).ok());
+    LIVE.with(|m| m.try_borrow_mut().map(|mut m| m.retain(|_, (key, id, _)| !which(key, id))).ok());
+}
+
+/// The generation a cache file's name (less `.seg`) says it is of.
+fn generation_of(stem: &str) -> Option<u64> {
+    u64::from_str_radix(stem.splitn(5, '-').nth(3)?, 16).ok()
+}
+
+/// Is the cache file `stem` (its name less `.seg`) of an index in `current` (index and file, and
+/// the generation it has now) but of another generation?
+fn superseded(stem: &str, id: Ident, current: &[(Ident, u64)]) -> bool {
+    current.iter().any(|&(c, generation)| c == id && generation_of(stem) != Some(generation))
 }
 
 /// In this database's directory `dir`, removes the cache files of indexes `oids` that no longer
-/// belong to them.
-fn remove_dead(dir: &Path, oids: &std::collections::HashSet<u32>) {
+/// belong to them, and those that `current` supersedes.
+fn remove_dead(dir: &Path, oids: &std::collections::HashSet<u32>, current: &[(Ident, u64)]) {
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(id) = name.strip_suffix(".seg").and_then(ident_of) else { continue };
-        if oids.contains(&id.0) && !alive(id) {
+        let Some(stem) = name.strip_suffix(".seg") else { continue };
+        let Some(id) = ident_of(stem) else { continue };
+        if superseded(stem, id, current) || (oids.contains(&id.0) && !alive(id)) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -1246,8 +1313,13 @@ fn remove_dead(dir: &Path, oids: &std::collections::HashSet<u32>) {
 
 /// As the transaction is about to commit (or prepare), with the catalog as it will commit it.
 fn at_commit() {
-    let Some((changed, databases, suspects, sweep_all)) = pending(|p| (std::mem::take(&mut p.changed), std::mem::take(&mut p.databases), std::mem::take(&mut p.suspects), std::mem::take(&mut p.sweep))) else { return };
-    if changed.is_empty() && databases.is_empty() && suspects.is_empty() && !sweep_all {
+    let Some((changed, databases, suspects, sweep_all, generations)) = pending(|p| {
+        p.late = true;
+        let mut changed = std::mem::take(&mut p.carried);
+        changed.append(&mut p.changed);
+        (changed, std::mem::take(&mut p.databases), std::mem::take(&mut p.suspects), std::mem::take(&mut p.sweep), std::mem::take(&mut p.generations))
+    }) else { return };
+    if changed.is_empty() && databases.is_empty() && suspects.is_empty() && !sweep_all && generations.is_empty() {
         return;
     }
     // SAFETY: set before any transaction of a backend connected to a database.
@@ -1259,14 +1331,22 @@ fn at_commit() {
     if sweep_all {
         sweep(&dir, None);
     }
+    // The generation each index this transaction built has as it commits, if it still has that file.
+    let mut current: Vec<(Ident, u64)> = Vec::new();
+    for (id, generation, _) in generations.into_iter().rev() {
+        if !current.iter().any(|c| c.0 == id) {
+            current.push((id, generation));
+        }
+    }
+    current.retain(|c| in_catalog(c.0));
     let oids: std::collections::HashSet<u32> = changed.iter().map(|c| c.0).chain(suspects).collect();
-    if !oids.is_empty() {
+    if !oids.is_empty() || !current.is_empty() {
         // (the idents are read first: `alive` may take a lock, which reads invalidations)
         let mut held: Vec<Ident> = MAPPED.with(|m| m.borrow().values().map(|(_, id, _)| *id).collect());
         held.extend(LIVE.with(|m| m.borrow().values().map(|(_, id, _)| *id).collect::<Vec<_>>()));
         let gone: Vec<Ident> = held.into_iter().filter(|id| oids.contains(&id.0) && !alive(*id)).collect();
-        forget(|id| gone.contains(id));
-        remove_dead(&dir, &oids);
+        forget(|key, id| gone.contains(id) || current.iter().any(|&(c, generation)| c == *id && key.0 != generation));
+        remove_dead(&dir, &oids, &current);
     }
     for db in databases {
         // SAFETY: a catalog lookup by oid.
@@ -1278,7 +1358,37 @@ fn at_commit() {
     // An index being dropped concurrently is still there until the last of the DROP's transactions.
     // SAFETY: catalog lookups by oid.
     let later: Vec<(u32, bool)> = changed.into_iter().filter(|&(oid, concurrent)| concurrent && unsafe { pg_sys::SearchSysCacheExists(pg_sys::SysCacheIdentifier::RELOID as i32, pg_sys::Oid::from(oid).into(), 0.into(), 0.into(), 0.into()) }).collect();
-    pending(|p| p.changed.extend(later));
+    pending(|p| p.carried.extend(later));
+}
+
+/// After the commit record: removes the files of what the ON COMMIT actions dropped or built again
+/// after `at_commit`, by their names alone. Nothing here reads the catalog or raises an ERROR.
+fn after_commit() {
+    let Some((drops, generations)) = pending(|p| {
+        p.late = false;
+        p.built.clear();
+        p.generations.clear();
+        let changed = std::mem::take(&mut p.changed);
+        p.carried.extend(changed);
+        (std::mem::take(&mut p.late_drops), std::mem::take(&mut p.late_generations))
+    }) else { return };
+    if drops.is_empty() && generations.is_empty() {
+        return;
+    }
+    // SAFETY: set before any transaction of a backend connected to a database.
+    let db = unsafe { pg_sys::MyDatabaseId }.to_u32();
+    if db == 0 {
+        return;
+    }
+    forget(|key, id| drops.contains(&id.0) || generations.iter().any(|&(c, generation)| c == *id && key.0 != generation));
+    for entry in fs::read_dir(Path::new(ROOT).join(db.to_string())).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(stem) = name.strip_suffix(".seg") else { continue };
+        let Some(id) = ident_of(stem) else { continue };
+        if drops.contains(&id.0) || superseded(stem, id, &generations) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Removes the files of builds whose file numbers are being rolled back: those created in
@@ -1287,26 +1397,56 @@ fn roll_back_builds(from: pg_sys::SubTransactionId) {
     let Some(undone) = pending(|p| {
         let (undone, kept) = std::mem::take(&mut p.built).into_iter().partition(|b| b.2 >= from);
         p.built = kept;
+        p.generations.retain(|g| g.2 < from);
         undone
     }) else { return };
     let undone: Vec<(PathBuf, Ident, pg_sys::SubTransactionId)> = undone;
     for (path, ..) in &undone {
         let _ = fs::remove_file(path);
     }
-    forget(|id| undone.iter().any(|b| b.1 == *id));
+    forget(|_, id| undone.iter().any(|b| b.1 == *id));
 }
 
 #[pg_guard]
 unsafe extern "C-unwind" fn xact_event(event: pg_sys::XactEvent::Type, _arg: *mut std::ffi::c_void) {
+    if parallel_worker() {
+        return;
+    }
     match event {
-        pg_sys::XactEvent::XACT_EVENT_PRE_COMMIT | pg_sys::XactEvent::XACT_EVENT_PRE_PREPARE => at_commit(),
-        // (a prepared transaction's builds are the sweep's, should it be rolled back)
-        pg_sys::XactEvent::XACT_EVENT_COMMIT | pg_sys::XactEvent::XACT_EVENT_PREPARE => {
-            pending(|p| p.built.clear());
+        pg_sys::XactEvent::XACT_EVENT_PRE_COMMIT => at_commit(),
+        // A transaction that used a temporary table cannot be prepared: the PREPARE fails after
+        // this, so nothing is removed. (Every ON COMMIT action is on a temporary table, so none
+        // runs after the pre-prepare step of a PREPARE that succeeds.)
+        // SAFETY: this backend's own flags.
+        pg_sys::XactEvent::XACT_EVENT_PRE_PREPARE => {
+            if unsafe { pg_sys::MyXactFlags } & pg_sys::XACT_FLAGS_ACCESSEDTEMPNAMESPACE as std::ffi::c_int == 0 {
+                at_commit();
+            }
+        }
+        pg_sys::XactEvent::XACT_EVENT_COMMIT => after_commit(),
+        // (a prepared transaction's builds are the sweep's, should it be rolled back; and nothing
+        // is removed for what came after its pre-prepare step, which ROLLBACK PREPARED may undo)
+        pg_sys::XactEvent::XACT_EVENT_PREPARE => {
+            pending(|p| {
+                p.late = false;
+                p.built.clear();
+                p.generations.clear();
+                p.late_drops.clear();
+                p.late_generations.clear();
+                let changed = std::mem::take(&mut p.changed);
+                p.carried.extend(changed);
+            });
         }
         pg_sys::XactEvent::XACT_EVENT_ABORT => {
             roll_back_builds(0);
-            pending(|p| (p.changed.clear(), p.databases.clear()));
+            pending(|p| {
+                p.late = false;
+                p.changed.clear();
+                p.databases.clear();
+                p.generations.clear();
+                p.late_drops.clear();
+                p.late_generations.clear();
+            });
         }
         _ => {}
     }
@@ -1314,25 +1454,44 @@ unsafe extern "C-unwind" fn xact_event(event: pg_sys::XactEvent::Type, _arg: *mu
 
 #[pg_guard]
 unsafe extern "C-unwind" fn subxact_event(event: pg_sys::SubXactEvent::Type, sub: pg_sys::SubTransactionId, _parent: pg_sys::SubTransactionId, _arg: *mut std::ffi::c_void) {
-    if event == pg_sys::SubXactEvent::SUBXACT_EVENT_ABORT_SUB {
+    if event == pg_sys::SubXactEvent::SUBXACT_EVENT_ABORT_SUB && !parallel_worker() {
         // (subtransactions are numbered in the order they start, so those after `sub` that are
         // still noted are its children, committed into it)
         roll_back_builds(sub);
     }
 }
 
-/// After a build of `index` that made the cache file `path` (or none): the index's files of the
-/// file number it replaced (REINDEX, TRUNCATE) go when the transaction commits, and `path` goes if
-/// the transaction, or the subtransaction that created the index's file number, rolls back.
-pub(crate) fn built(index: pg_sys::Relation, path: Option<&Path>) {
+/// After a build of `index` that gave it generation `generation` and made the cache file `path` (or
+/// none): the index's files of the file number it replaced (REINDEX, TRUNCATE) go when the
+/// transaction commits, and so do those of another generation under its file number (a build in
+/// place); `path` goes if the transaction, or the subtransaction that created the index's file
+/// number, rolls back.
+pub(crate) fn built(index: pg_sys::Relation, path: Option<&Path>, generation: u64) {
     // SAFETY: an open relation.
     let (created, new_file) = unsafe { ((*index).rd_createSubid, (*index).rd_newRelfilelocatorSubid) };
     let sub = if new_file != 0 { new_file } else { created };
     let id = ident(index);
     pending(|p| {
+        if p.late {
+            // (ON COMMIT DELETE ROWS: in place, past any rollback but the whole transaction's)
+            p.late_generations.push((id, generation));
+            return;
+        }
         p.changed.push((id.0, false));
+        p.generations.push((id, generation, sub));
         if let Some(path) = path.filter(|_| sub != 0) {
             p.built.push((path.to_path_buf(), id, sub));
+        }
+    });
+}
+
+/// After `adopt` gave `index` a segment of generation `generation`: if this transaction built the
+/// index, that is the generation it has now (see `Pending::generations`).
+fn adopted(index: pg_sys::Relation, generation: u64) {
+    let id = ident(index);
+    pending(|p| {
+        if let Some(&(_, _, sub)) = p.generations.iter().rev().find(|g| g.0 == id) {
+            p.generations.push((id, generation, sub));
         }
     });
 }
@@ -1347,7 +1506,7 @@ pub(crate) fn install() {
         pg_sys::RegisterXactCallback(Some(xact_event), std::ptr::null_mut());
         pg_sys::RegisterSubXactCallback(Some(subxact_event), std::ptr::null_mut());
         pg_sys::CacheRegisterRelcacheCallback(Some(relcache_changed), pg_sys::Datum::from(0));
-        if pg_sys::IsTransactionState() {
+        if pg_sys::IsTransactionState() && !parallel_worker() {
             pending(|p| p.sweep = true);
         }
     }

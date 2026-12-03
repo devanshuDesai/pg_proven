@@ -998,9 +998,11 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
                 None
             }
         };
+        let mut generation = 0;
         if made.is_none() && n > 0 {
             check_raw_dims(state.d, filter_columns);
             let meta = store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &[], 0, filter_columns, 0, state.d, (0, 0, 0), order.metric(), [(0, 0.0); 16], store::new_generation(), 0.0);
+            generation = meta.generation;
             let (mut record, mut v) = (Vec::with_capacity(meta.record_len()), vec![0f32; state.d]);
             let plain = Kept { m2: None, ..rows };
             for i in 0..n {
@@ -1022,12 +1024,13 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
         pg_sys::FileClose(state.vectors.file);
         let path = made.as_ref().map(|m| m.path.clone());
         if let Some(m) = made {
+            generation = m.generation;
             store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &m.map[..], m.segment_bytes as u64, filter_columns, n, state.d, m.shape, order.metric(), m.recall, m.generation, norm);
             store::finish_cache(m.map, &m.tmp, &m.path).unwrap_or_else(|e| warning!("proven: could not write cache file {}: {e}", m.path.display()));
         } else if n == 0 {
-            store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &[], 0, filter_columns, 0, state.d, (0, 0, 0), order.metric(), [(0, 0.0); 16], store::new_generation(), 0.0);
+            generation = store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &[], 0, filter_columns, 0, state.d, (0, 0, 0), order.metric(), [(0, 0.0); 16], store::new_generation(), 0.0).generation;
         }
-        store::built(index, path.as_deref());
+        store::built(index, path.as_deref(), generation);
         let mut result = PgBox::<pg_sys::IndexBuildResult>::alloc0();
         (result.heap_tuples, result.index_tuples) = (heap_tuples, n as f64);
         result.into_pg()
