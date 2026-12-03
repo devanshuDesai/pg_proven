@@ -589,3 +589,52 @@ SELECT pg_temp.check(:cancelled_after <= 2.5 AND :built_in >= :cancelled_after +
 SELECT count(*) AS stray_temporary_files FROM pg_ls_dir('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database())) f WHERE f LIKE '%tmp%';
 SELECT pg_temp.differing('built after a cancelled build', '<->', 'proven_cancel', 'vector', ARRAY['']);
 DROP TABLE proven_cancel;
+
+-- A halfvec column's index is the index of the same numbers in a vector column: the build keeps a
+-- halfvec's rows in 16 bits and reads them back as the floats they are, and lifts rows for inner
+-- product as it reads them. One table holds both columns, so the rows have the same ctids: the
+-- segments match byte for byte, and so do the rows they return (each with the distance its own
+-- type's sequential scan gives: pgvector computes a halfvec's in an order of its own).
+DROP TABLE IF EXISTS proven_twins;
+CREATE TABLE proven_twins (id int, h halfvec(96), v vector(96));
+INSERT INTO proven_twins SELECT i, e, e::vector(96) FROM (
+  SELECT i, (SELECT array_agg(((i % 23) * 0.04 + sin(i * 0.37 + j * 1.1) * 0.6 + (i % 7) * 0.03 * cos(j * 0.5))::real ORDER BY j) FROM generate_series(1, 96) j)::halfvec(96) AS e
+  FROM generate_series(1, 8000) i) s;
+ANALYZE proven_twins;
+CREATE INDEX proven_twins_h_l2 ON proven_twins USING proven (h halfvec_l2_ops);
+CREATE INDEX proven_twins_v_l2 ON proven_twins USING proven (v vector_l2_ops);
+CREATE INDEX proven_twins_h_cos ON proven_twins USING proven (h halfvec_cosine_ops);
+CREATE INDEX proven_twins_v_cos ON proven_twins USING proven (v vector_cosine_ops);
+CREATE INDEX proven_twins_h_ip ON proven_twins USING proven (h halfvec_ip_ops);
+CREATE INDEX proven_twins_v_ip ON proven_twins USING proven (v vector_ip_ops);
+CREATE FUNCTION pg_temp.segment(ix text) RETURNS bytea LANGUAGE sql AS $$
+  SELECT pg_read_binary_file(d || '/' || f) FROM (SELECT 'pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()) AS d) s, pg_ls_dir(s.d) f
+  WHERE f LIKE (SELECT oid FROM pg_class WHERE relname = ix) || '-%' $$;
+CREATE FUNCTION pg_temp.twins(op text, kind text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE q record; a text[]; b text[]; a0 text[]; b0 text[]; plan text; n int := 0; sql text;
+BEGIN
+  IF pg_temp.segment('proven_twins_h_' || kind) IS NULL OR pg_temp.segment('proven_twins_h_' || kind) IS DISTINCT FROM pg_temp.segment('proven_twins_v_' || kind) THEN
+    RAISE EXCEPTION 'the halfvec and vector indexes (%) hold different segments', kind;
+  END IF;
+  FOR q IN SELECT h::text AS t FROM proven_twins WHERE id % 211 = 5 LOOP
+    FOREACH plan IN ARRAY ARRAY['h', 'v'] LOOP
+      EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM proven_twins ORDER BY %s %s %L::%s LIMIT 10', plan, op, q.t, CASE plan WHEN 'h' THEN 'halfvec' ELSE 'vector' END) INTO plan;
+      IF plan NOT LIKE '%"Index Name": "proven_twins_%' || kind || '"%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
+    END LOOP;
+    sql := 'SELECT array_agg(id || '':'' || d) FROM (SELECT id, %s %s %L::%s AS d FROM proven_twins ORDER BY %s %s %L::%s LIMIT 10) s';
+    EXECUTE format(sql, 'h', op, q.t, 'halfvec', 'h', op, q.t, 'halfvec') INTO a;
+    EXECUTE format(sql, 'v', op, q.t, 'vector', 'v', op, q.t, 'vector') INTO b;
+    PERFORM set_config('enable_indexscan', 'off', true);
+    EXECUTE format(sql, 'h', op, q.t, 'halfvec', 'h', op, q.t, 'halfvec') INTO a0;
+    EXECUTE format(sql, 'v', op, q.t, 'vector', 'v', op, q.t, 'vector') INTO b0;
+    PERFORM set_config('enable_indexscan', 'on', true);
+    IF a IS DISTINCT FROM a0 OR b IS DISTINCT FROM b0 THEN RAISE EXCEPTION 'an index (%) differs from the sequential scan: % against %, % against %', op, a, a0, b, b0; END IF;
+    IF (SELECT array_agg(split_part(x, ':', 1)) FROM unnest(a) x) IS DISTINCT FROM (SELECT array_agg(split_part(x, ':', 1)) FROM unnest(b) x) THEN
+      RAISE EXCEPTION 'halfvec and vector return different rows (%): % against %', op, a, b;
+    END IF;
+    n := n + 1;
+  END LOOP;
+  RETURN format('halfvec and vector (%s): the same segment, and the same rows (each as its sequential scan gives them) for %s queries', op, n);
+END $$;
+SELECT pg_temp.twins('<->', 'l2') AS twins UNION ALL SELECT pg_temp.twins('<=>', 'cos') UNION ALL SELECT pg_temp.twins('<#>', 'ip');
+DROP TABLE proven_twins;

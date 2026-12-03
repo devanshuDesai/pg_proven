@@ -17,7 +17,7 @@ pg18 = ["pgrx/pg18", "pgrx-tests/pg18"]
 pg_test = []
 
 [dependencies]
-proven = { git = "https://github.com/devanshuDesai/proven", rev = "15fa276d2a4372483b9dc6957bba8be8367252ce" }
+proven = { git = "https://github.com/devanshuDesai/proven", rev = "12db8787835cbd38af1f60630b89747779229149" }
 memmap2 = "0.9.12"
 rayon = "1.12"  # (already the kernel's: a pool of the build's own size)
 pgrx = "=0.20.1"

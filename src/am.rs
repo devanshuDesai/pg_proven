@@ -208,6 +208,27 @@ fn half_to_f32(h: u16) -> f32 {
     if negative { -magnitude } else { magnitude }
 }
 
+/// Every half-precision float as a float (`half_to_f32`), by its bits: what reading a build's
+/// spooled halves costs, a lookup.
+static HALVES: std::sync::LazyLock<Vec<f32>> = std::sync::LazyLock::new(|| (0..=u16::MAX).map(half_to_f32).collect());
+
+/// The half-precision float that `x` is, which came from one (by `half_to_f32`); an error if it
+/// did not, so a value the build spools as 16 bits is read back as exactly the float it was.
+fn f32_to_half(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = (bits >> 16 & 0x8000) as u16;
+    let h = match bits >> 23 & 0xff {
+        e @ 113..=142 => sign | ((e - 112) as u16) << 10 | (bits >> 13 & 0x3ff) as u16,
+        // zero or subnormal: |x| / 2^-24 (below 1024 for anything a half can be); what is
+        // neither fails the check below
+        _ => sign | (x.abs() * (1u32 << 24) as f32).min(u16::MAX as f32) as u16,
+    };
+    if half_to_f32(h).to_bits() != bits {
+        error!("proven: {x:e} is not a half-precision float, as a halfvec's elements are");
+    }
+    h
+}
+
 /// The types of vectors an index reads, each as the floats it stands for.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Kind {
@@ -441,13 +462,16 @@ unsafe fn order_of(index: pg_sys::Relation) -> Order {
 /// `x` as the kernel indexes it under inner product: (x, sqrt(M^2 - |x|^2)), with `m2` = M^2; `None`
 /// if x is longer than M. (The last coordinate is rounded to a float: `ip_slack` allows for it.)
 fn lift(x: &[f32], m2: f64, out: &mut Vec<f32>) -> Option<()> {
-    let n2: f64 = x.iter().map(|&v| v as f64 * v as f64).sum();
-    if !(n2 <= m2) {
-        return None;
-    }
+    let last = lifted(x, m2)?;
     out.extend_from_slice(x);
-    out.push((m2 - n2).sqrt() as f32);
+    out.push(last);
     Some(())
+}
+
+/// The coordinate `lift` adds to `x`: sqrt(M^2 - |x|^2), or `None` if x is longer than M.
+fn lifted(x: &[f32], m2: f64) -> Option<f32> {
+    let n2: f64 = x.iter().map(|&v| v as f64 * v as f64).sum();
+    (n2 <= m2).then(|| (m2 - n2).sqrt() as f32)
 }
 
 /// What the kernel's squared distance between (q, 0) and a lifted row can be off from
@@ -481,39 +505,46 @@ fn check_raw_dims(dim: usize, filter_columns: usize) {
     }
 }
 
-/// Floats on their way to a temporary file of Postgres's (in its temporary tablespace, counted
-/// against temp_file_limit, removed when the transaction ends however it ends), which is then
-/// mapped: they cost page cache that can be dropped, not memory that has to be swapped.
-struct TempFloats {
+/// A build's rows on their way to a temporary file of Postgres's (in its temporary tablespace,
+/// counted against temp_file_limit, removed when the transaction ends however it ends), which is
+/// then mapped: they cost page cache that can be dropped, not memory that has to be swapped. Each
+/// value is kept in as few bytes as hold it exactly: a halfvec's (and a bit string's 0s and 1s)
+/// in 2, as the column does, anything else as a 4-byte float.
+struct Spool {
     file: pg_sys::File,
-    written: usize,    // floats in the file
-    pending: Vec<f32>, // floats on their way to it
+    half: bool,
+    written: usize,    // bytes in the file
+    pending: Vec<u8>, // bytes on their way to it
 }
 
-impl TempFloats {
-    unsafe fn new() -> TempFloats {
+impl Spool {
+    unsafe fn new(half: bool) -> Spool {
         // SAFETY: a new temporary file of this transaction's.
-        TempFloats { file: unsafe { pg_sys::OpenTemporaryFile(false) }, written: 0, pending: Vec::new() }
+        Spool { file: unsafe { pg_sys::OpenTemporaryFile(false) }, half, written: 0, pending: Vec::new() }
     }
 
     unsafe fn push(&mut self, v: &[f32]) {
-        self.pending.extend_from_slice(v);
-        if self.pending.len() >= 1 << 18 {
+        if self.half {
+            v.iter().for_each(|&x| self.pending.extend_from_slice(&f32_to_half(x).to_ne_bytes()));
+        } else {
+            v.iter().for_each(|x| self.pending.extend_from_slice(&x.to_ne_bytes()));
+        }
+        if self.pending.len() >= 1 << 20 {
             // SAFETY: our own file.
             unsafe { self.flush() };
         }
     }
 
-    /// Writes the pending floats to the file.
+    /// Writes the pending bytes to the file.
     unsafe fn flush(&mut self) {
-        let bytes = self.pending.len() * 4;
+        let bytes = self.pending.len();
         let iov = pg_sys::iovec { iov_base: self.pending.as_mut_ptr().cast(), iov_len: bytes };
         // SAFETY: our own open temporary file and a buffer of `bytes` bytes.
-        let wrote = unsafe { pg_sys::FileWriteV(self.file, &iov, 1, (self.written * 4) as _, pg_sys::WaitEventIO::WAIT_EVENT_BUFFILE_WRITE) };
+        let wrote = unsafe { pg_sys::FileWriteV(self.file, &iov, 1, self.written as _, pg_sys::WaitEventIO::WAIT_EVENT_BUFFILE_WRITE) };
         if wrote != bytes as isize {
             error!("proven: could not write the build's temporary file: {}", std::io::Error::last_os_error());
         }
-        self.written += self.pending.len();
+        self.written += bytes;
         self.pending.clear();
     }
 
@@ -523,15 +554,63 @@ impl TempFloats {
         // SAFETY: our own file, flushed; mapped read-only.
         unsafe {
             self.flush();
-            (self.written > 0).then(|| memmap2::MmapOptions::new().len(self.written * 4).map(pg_sys::FileGetRawDesc(self.file)).unwrap_or_else(|e| error!("proven: could not map the build's temporary file: {e}")))
+            (self.written > 0).then(|| memmap2::MmapOptions::new().len(self.written).map(pg_sys::FileGetRawDesc(self.file)).unwrap_or_else(|e| error!("proven: could not map the build's temporary file: {e}")))
         }
+    }
+
+    /// The rows in `map` (this spool's, of `d` values each).
+    fn rows<'a>(&self, map: &'a Option<memmap2::Mmap>) -> Source<'a> {
+        let bytes = map.as_deref().unwrap_or(&[]);
+        if self.half { Source::Halves(bytes) } else { Source::Floats(bytes) }
     }
 }
 
-/// A map of floats as a slice.
-fn as_floats(map: &Option<memmap2::Mmap>) -> &[f32] {
-    // SAFETY: a page-aligned map of whole floats.
-    map.as_ref().map_or(&[], |m| unsafe { std::slice::from_raw_parts(m.as_ptr().cast::<f32>(), m.len() / 4) })
+/// Where a build's rows are kept.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    /// A spool of 16-bit floats.
+    Halves(&'a [u8]),
+    /// A spool of 4-byte floats.
+    Floats(&'a [u8]),
+    /// An index's records (`store::append`), each a row's vector as little-endian floats at this offset.
+    Records(&'a [&'a [u8]], usize),
+}
+
+/// A build's rows as the kernel reads them (`proven::Rows`), each as the floats the index sees
+/// (`floats`), read where they are kept, and under inner product lifted as it is read (`lift`,
+/// with `m2` = M^2), not kept again lifted.
+struct Kept<'a> {
+    from: Source<'a>,
+    d: usize, // the rows' dimensions, before any lift
+    m2: Option<f64>,
+}
+
+impl proven::Rows for Kept<'_> {
+    fn len(&self) -> usize {
+        match self.from {
+            _ if self.d == 0 => 0,
+            Source::Halves(b) => b.len() / (2 * self.d),
+            Source::Floats(b) => b.len() / (4 * self.d),
+            Source::Records(r, _) => r.len(),
+        }
+    }
+
+    fn dim(&self) -> usize {
+        self.d + self.m2.is_some() as usize
+    }
+
+    fn row(&self, r: usize, out: &mut [f32]) {
+        let (d, halves) = (self.d, &*HALVES);
+        let (x, last) = out.split_at_mut(d);
+        match self.from {
+            Source::Halves(b) => x.iter_mut().zip(b[2 * d * r..][..2 * d].as_chunks().0).for_each(|(o, &h)| *o = halves[u16::from_ne_bytes(h) as usize]),
+            Source::Floats(b) => x.iter_mut().zip(b[4 * d * r..][..4 * d].as_chunks().0).for_each(|(o, &f)| *o = f32::from_ne_bytes(f)),
+            Source::Records(rows, at) => x.iter_mut().zip(rows[r][at..][..4 * d].as_chunks().0).for_each(|(o, &f)| *o = f32::from_le_bytes(f)),
+        }
+        if let Some(m2) = self.m2 {
+            last[0] = lifted(x, m2).expect("M is at least every row's length");
+        }
+    }
 }
 
 struct BuildState {
@@ -541,7 +620,7 @@ struct BuildState {
     order: Order,
     d: usize,
     /// The vectors, as given.
-    vectors: TempFloats,
+    vectors: Spool,
     longest: f64, // the largest |x|^2 among them
     ids: Vec<u64>,
     filters: Vec<Vec<Option<i64>>>, // per filter column, per indexed row
@@ -584,7 +663,7 @@ unsafe extern "C-unwind" fn build_row(_index: pg_sys::Relation, tid: pg_sys::Ite
 /// How much of the true top 10 a search of only the nearest lists finds, for a ladder of list
 /// counts: measured on up to 200 of the indexed rows used as queries (each row's own match set
 /// aside), against the exact answer the same index gives. This is what `proven.recall` consults.
-fn measure_recall(seg: &Segment, vectors: &[f32], d: usize, ids: &[u64], row_of: &dyn Fn(u64) -> usize, tail: f64) -> [(u32, f32); 16] {
+fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &dyn Fn(u64) -> usize, tail: f64) -> [(u32, f32); 16] {
     // The squared distance the index ranks by: between the vectors, or between their directions.
     let unit = |v: &[f32]| match seg.metric() {
         Metric::L2 => 1.0,
@@ -598,14 +677,18 @@ fn measure_recall(seg: &Segment, vectors: &[f32], d: usize, ids: &[u64], row_of:
     let ladder: Vec<usize> = (0..16).map(|i| 1usize << i).take_while(|&p| p < seg.lists()).collect();
     let mut found = vec![0usize; ladder.len()];
     let (mut scratch, mut asked) = (Scratch::default(), 0);
+    let (mut query, mut other) = (vec![0f32; rows.dim()], vec![0f32; rows.dim()]);
     // The other rows nearest to row `q`, by exact distance among what a search of `probes` lists returns.
     let mut nearest = |q: usize, probes: usize| -> Vec<u64> {
-        let query = &vectors[q * d..][..d];
+        rows.row(q, &mut query);
         let mut scored: Vec<(f64, u64)> = seg
-            .search_with(query, K + 1, probes, Tolerance::default(), None, if probes == 0 { 1.0 } else { tail }, &mut scratch)
+            .search_with(&query, K + 1, probes, Tolerance::default(), None, if probes == 0 { 1.0 } else { tail }, &mut scratch)
             .iter()
             .filter(|h| h.id != ids[q])
-            .map(|h| (distance(&vectors[row_of(h.id) * d..][..d], query), h.id))
+            .map(|h| {
+                rows.row(row_of(h.id), &mut other);
+                (distance(&other, &query), h.id)
+            })
             .collect();
         scored.sort_by(|a, b| a.partial_cmp(b).unwrap());
         scored.truncate(K);
@@ -635,34 +718,39 @@ fn measure_recall(seg: &Segment, vectors: &[f32], d: usize, ids: &[u64], row_of:
 /// needs finite values, and the rows' largest distance from their mean (between their directions,
 /// under cosine) within 1e-12..1e12: rows that are all alike (or a single row) are not. Measured
 /// here in f64 as the kernel measures it, with a margin of a factor of 2 either way.
-fn kernel_refuses(vectors: &[f32], d: usize, metric: Metric) -> Option<String> {
+fn kernel_refuses(rows: &dyn proven::Rows, metric: Metric) -> Option<String> {
     use rayon::prelude::*;
-    let n = vectors.len() / d.max(1);
+    let (n, d) = (rows.len(), rows.dim());
     if n == 0 {
         return Some("it has no rows".into());
     }
-    if !vectors.par_iter().all(|v| v.is_finite()) {
+    // Each pass reads the rows in parallel, a row at a time into a buffer of the task's.
+    let read = |v: &mut Vec<f32>, r: usize| rows.row(r, v);
+    if !(0..n).into_par_iter().map_init(|| vec![0f32; d], |v, r| { read(v, r); v.iter().all(|x| x.is_finite()) }).all(|finite| finite) {
         return Some("a vector is not finite".into());
     }
     let scale = |v: &[f32]| match metric {
         Metric::L2 => 1.0,
         Metric::Cosine => 1.0 / v.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt().max(f64::MIN_POSITIVE),
     };
-    let sum = vectors
-        .par_chunks_exact(d)
-        .fold(|| vec![0f64; d], |mut m, v| {
-            let s = scale(v);
-            m.iter_mut().zip(v).for_each(|(m, &x)| *m += x as f64 * s);
-            m
+    let sum = (0..n)
+        .into_par_iter()
+        .fold(|| (vec![0f64; d], vec![0f32; d]), |(mut m, mut v), r| {
+            read(&mut v, r);
+            let s = scale(&v);
+            m.iter_mut().zip(&v).for_each(|(m, &x)| *m += x as f64 * s);
+            (m, v)
         })
+        .map(|(m, _)| m)
         .reduce(|| vec![0f64; d], |mut a, b| {
             a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
             a
         });
     let mean: Vec<f64> = sum.iter().map(|m| (m / n as f64) as f32 as f64).collect();
-    let spread = vectors
-        .par_chunks_exact(d)
-        .map(|v| {
+    let spread = (0..n)
+        .into_par_iter()
+        .map_init(|| vec![0f32; d], |v, r| {
+            read(v, r);
             let s = scale(v);
             v.iter().zip(&mean).map(|(&x, m)| (x as f64 * s - m).powi(2)).sum::<f64>()
         })
@@ -733,14 +821,14 @@ struct Made {
     recall: [(u32, f32); 16],
 }
 
-/// Builds a segment over `ids.len()` rows of `d` floats (as the kernel indexes them: lifted, under
-/// inner product) into a new cache file of the index, then each filter column after it in the
+/// Builds a segment over `rows` (as the kernel indexes them: lifted, under inner product), row i
+/// named `ids[i]`, into a new cache file of the index, then each filter column after it in the
 /// segment's row order, `filter(c, r)` being the value of row `r` (in `ids`' order) in column `c`.
 /// Measures recall, unless the rows are members of sets. What CREATE INDEX and an index built
 /// empty, once it has enough rows, both do. Why not, if the kernel refuses the rows or its build
 /// fails, having made nothing (and left no file).
 #[allow(clippy::too_many_arguments)]
-fn make_segment(index: pg_sys::Relation, vectors: &[f32], d: usize, ids: &[u64], metric: Metric, filter_columns: usize, filter: &dyn Fn(usize, usize) -> Option<i64>, is_set: bool, progress: bool) -> Result<Made, NotMade> {
+fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], metric: Metric, filter_columns: usize, filter: &dyn Fn(usize, usize) -> Option<i64>, is_set: bool, progress: bool) -> Result<Made, NotMade> {
     let n = ids.len();
     // The segment is built straight into its cache file, then the filter columns after it, in
     // the segment's row order: the build's memory is its working data, not the index it makes.
@@ -762,10 +850,10 @@ fn make_segment(index: pg_sys::Relation, vectors: &[f32], d: usize, ids: &[u64],
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap_or_else(|e| error!("proven: could not start the build's threads: {e}"));
     let built = wait_for(&stop, || {
         pool.install(|| {
-            if let Some(why) = kernel_refuses(vectors, d, metric) {
+            if let Some(why) = kernel_refuses(rows, metric) {
                 return Err(NotMade::Refused(why));
             }
-            proven::build_to(vectors, d, ids, &o, |len| {
+            proven::build_rows(rows, ids, &o, |len| {
                 segment_bytes = len.next_multiple_of(8);
                 store::create_mapped(&tmp, segment_bytes + filter_columns * 8 * (n + words))
             })
@@ -794,7 +882,7 @@ fn make_segment(index: pg_sys::Relation, vectors: &[f32], d: usize, ids: &[u64],
     by_id.sort_unstable_by_key(|&i| ids[i as usize]);
     let row_of = |id: u64| by_id[by_id.partition_point(|&i| ids[i as usize] < id)] as usize;
     // (Not for sets: several indexed rows share a ctid, and the measurement names rows by it.)
-    let recall = if is_set { [(0u32, 0f32); 16] } else { measure_recall(&seg, vectors, d, ids, &row_of, crate::TAIL.get()) };
+    let recall = if is_set { [(0u32, 0f32); 16] } else { measure_recall(&seg, rows, ids, &row_of, crate::TAIL.get()) };
     if progress {
         report_phase(5);
     }
@@ -826,7 +914,7 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
         if matches!(kind, Kind::Sparse | Kind::Bit) && typmod > 0 {
             check_dense_dim(typmod as usize, kind);
         }
-        let mut state = BuildState { index, is_set: is_set(index), kind, order, d: 0, vectors: TempFloats::new(), longest: 0.0, ids: Vec::new(), filters: vec![Vec::new(); filter_columns] };
+        let mut state = BuildState { index, is_set: is_set(index), kind, order, d: 0, vectors: Spool::new(matches!(kind, Kind::Half | Kind::Bit)), longest: 0.0, ids: Vec::new(), filters: vec![Vec::new(); filter_columns] };
         report_phase(2);
         let am = (*heap).rd_tableam;
         let heap_tuples = (*am).index_build_range_scan.expect("heap AM has index_build_range_scan")(
@@ -844,26 +932,11 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
         );
         let map = state.vectors.map();
         let n = state.ids.len();
-        // Under inner product the kernel indexes each row lifted by one coordinate, so the rows go
-        // to a second temporary file (mapped as the first is).
-        let (mut lifted, mut norm) = (None, 0.0);
-        if order == Order::Ip && n > 0 {
-            norm = norm_bound(state.longest.sqrt(), options(index).norm_headroom);
-            let mut file = TempFloats::new();
-            let mut row = Vec::with_capacity(state.d + 1);
-            for x in as_floats(&map).chunks_exact(state.d) {
-                row.clear();
-                lift(x, norm * norm, &mut row).expect("M is at least every row's length");
-                file.push(&row);
-            }
-            let m = file.map();
-            lifted = Some((m, file));
-        }
-        let (vectors, d) = match &lifted {
-            Some((m, _)) => (as_floats(m), state.d + 1),
-            None => (as_floats(&map), state.d),
-        };
-        let made = match (n > 0).then(|| make_segment(index, vectors, d, &state.ids, order.metric(), filter_columns, &|c, r| state.filters[c][r], state.is_set, true)) {
+        // Under inner product the kernel indexes each row lifted by one coordinate: lifted as the
+        // kernel reads it, not spooled again.
+        let norm = if order == Order::Ip && n > 0 { norm_bound(state.longest.sqrt(), options(index).norm_headroom) } else { 0.0 };
+        let rows = Kept { from: state.vectors.rows(&map), d: state.d, m2: (order == Order::Ip).then_some(norm * norm) };
+        let made = match (n > 0).then(|| make_segment(index, &rows, &state.ids, order.metric(), filter_columns, &|c, r| state.filters[c][r], state.is_set, true)) {
             None => None,
             Some(Ok(made)) => Some(made),
             Some(Err(NotMade::Failed(e))) => error!("proven: {e}"),
@@ -874,15 +947,13 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
                 None
             }
         };
-        if let Some((m, file)) = lifted {
-            drop(m);
-            pg_sys::FileClose(file.file);
-        }
         if made.is_none() && n > 0 {
             check_raw_dims(state.d, filter_columns);
             let meta = store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &[], 0, filter_columns, 0, state.d, (0, 0, 0), order.metric(), [(0, 0.0); 16], store::new_generation(), 0.0);
-            let mut record = Vec::with_capacity(meta.record_len());
-            for (i, v) in as_floats(&map).chunks_exact(state.d).enumerate() {
+            let (mut record, mut v) = (Vec::with_capacity(meta.record_len()), vec![0f32; state.d]);
+            let plain = Kept { m2: None, ..rows };
+            for i in 0..n {
+                proven::Rows::row(&plain, i, &mut v);
                 record.clear();
                 record.extend_from_slice(&state.ids[i].to_le_bytes());
                 let nulls = (0..filter_columns).fold(0u64, |m, c| m | (state.filters[c][i].is_none() as u64) << c);
@@ -1258,18 +1329,10 @@ unsafe fn grow_once(index: pg_sys::Relation, meta: &store::Meta) -> Result<bool,
             Order::Ip => norm_bound(live.iter().map(|r| vector(r).iter().map(|&x| x as f64 * x as f64).sum::<f64>()).fold(0.0, f64::max).sqrt(), options(index).norm_headroom.max(GROWN_HEADROOM)),
             _ => 0.0,
         };
-        let kd = d + (order == Order::Ip) as usize;
-        let mut rows = Vec::with_capacity(live.len() * kd);
-        for r in &live {
-            match order {
-                Order::Ip => lift(&vector(r), norm * norm, &mut rows).expect("M is at least every row's length"),
-                _ => rows.extend_from_slice(&vector(r)),
-            }
-        }
+        let rows = Kept { from: Source::Records(&live, 16 + 8 * f), d, m2: (order == Order::Ip).then_some(norm * norm) };
         let ids: Vec<u64> = live.iter().map(|r| store::word(r, 0)).collect();
         let filter = |c: usize, i: usize| (store::word(live[i], 1) >> c & 1 == 0).then(|| store::word(live[i], 2 + c) as i64);
-        let made = make_segment(index, &rows, kd, &ids, order.metric(), f, &filter, set, false)?;
-        drop(rows);
+        let made = make_segment(index, &rows, &ids, order.metric(), f, &filter, set, false)?;
         let seg = Segment::from_bytes(&made.map[..made.segment_bytes]).unwrap_or_else(|e| error!("proven: {e}"));
         // A row appended after the rows were read, encoded by the new segment as an insert would.
         let mut lifted = Vec::new();

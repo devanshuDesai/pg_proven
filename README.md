@@ -187,7 +187,11 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
 - Building within `maintenance_work_mem`: the vectors (a Postgres temporary file) and the index
   being made (its cache file) are maps of files, so they cost page cache, but about 170 bytes a
   row of working data (the rows' leading coordinates as int8, their lists and places) and some
-  200 MB of buffers are held in memory whatever the setting says.
+  200 MB of buffers are held in memory whatever the setting says. The temporary file holds each
+  row once, as the column does: 2 bytes a dimension for `halfvec` (and for `bit`), 4 for `vector`
+  and `sparsevec` (densified), so 20,000 rows of `halfvec(768)` take 30.7 MB of it and 10 million
+  15.4 GB (`temp_file_limit` applies). Inner product adds nothing: the kernel lifts each row as it
+  reads it.
 - Folding in the background: the insert that crosses the line folds (about 0.1 s at 50k rows,
   more as the index grows: a fold writes the whole cache). Concurrent inserts take turns on the
   metapage (eight clients: 10,000 to 15,000 rows a second).
