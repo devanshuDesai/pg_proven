@@ -161,6 +161,57 @@ SELECT count(*) > 0 AS vacuum_gave_a_segment FROM proven_recall('proven_grow_l2'
 SELECT pg_temp.differing('grown by vacuum', op, 'proven_grow') FROM unnest(ARRAY['<->', '<=>']) op;
 DROP TABLE proven_grow;
 
+-- Rows a segment cannot be made from (all alike, or a single row) are kept as vectors, as in an index
+-- built empty, and searched exactly: CREATE INDEX, inserts and vacuum all go on without an error,
+-- and the index is given a segment once its rows differ (a backend that tried tries again at twice
+-- the rows). Ties make the order among equal distances arbitrary, so the distances are compared.
+CREATE FUNCTION pg_temp.same_distances(step text, op text, tbl text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE q text; a float8[]; b float8[]; bad int := 0; n int := 0; plan text; sql text;
+BEGIN
+  FOR q IN SELECT pg_temp.vec(k)::text FROM generate_series(1, 8) k UNION ALL SELECT array_fill(0, ARRAY[64])::vector::text WHERE op <> '<=>' LOOP
+    sql := format('SELECT embedding %s %L::vector AS d FROM %I ORDER BY embedding %s %L::vector LIMIT 10', op, q, tbl, op, q);
+    PERFORM set_config('enable_indexscan', 'on', true);
+    EXECUTE 'EXPLAIN (FORMAT JSON) ' || sql INTO plan;
+    IF plan NOT LIKE '%"Index Name": "' || tbl || '_%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
+    EXECUTE format('SELECT array_agg(d) FROM (%s) s', sql) INTO a;
+    PERFORM set_config('enable_indexscan', 'off', true);
+    EXECUTE format('SELECT array_agg(d) FROM (%s) s', sql) INTO b;
+    n := n + 1;
+    IF a IS DISTINCT FROM b OR coalesce(array_length(a, 1), 0) <> 10 THEN bad := bad + 1; END IF;
+  END LOOP;
+  PERFORM set_config('enable_indexscan', 'on', true);
+  RETURN format('%s (%s): %s of %s queries differ from the sequential scan', step, op, bad, n);
+END $$;
+CREATE TABLE proven_alike (id int, embedding vector(64));
+CREATE INDEX proven_alike_l2 ON proven_alike USING proven (embedding vector_l2_ops, id);
+CREATE INDEX proven_alike_ip ON proven_alike USING proven (embedding vector_ip_ops);
+INSERT INTO proven_alike SELECT i, '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]' FROM generate_series(1, 11000) i;
+DELETE FROM proven_alike WHERE id % 10 = 0;
+VACUUM proven_alike;
+INSERT INTO proven_alike SELECT i, '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]' FROM generate_series(11001, 12100) i;
+SELECT pg_temp.same_distances('identical rows, kept as vectors', op, 'proven_alike') FROM unnest(ARRAY['<->', '<#>']) op;
+CREATE INDEX proven_alike_cos ON proven_alike USING proven (embedding vector_cosine_ops);
+REINDEX INDEX proven_alike_l2; -- (a NOTICE says why it has no segment)
+VACUUM proven_alike;
+-- (Under cosine the kernel measures the rows' directions, which a float rounds apart: it takes them.)
+SELECT (SELECT count(*) FROM proven_recall('proven_alike_l2'::regclass)) + (SELECT count(*) FROM proven_recall('proven_alike_ip'::regclass)) = 0 AS identical_rows_have_no_segment;
+SELECT pg_temp.same_distances('identical rows, built and vacuumed', op, 'proven_alike') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+INSERT INTO proven_alike SELECT i, pg_temp.vec(i) FROM generate_series(20001, 33000) i;
+SELECT (SELECT count(*) > 0 FROM proven_recall('proven_alike_l2'::regclass)) AND (SELECT count(*) > 0 FROM proven_recall('proven_alike_ip'::regclass)) AND (SELECT count(*) > 0 FROM proven_recall('proven_alike_cos'::regclass)) AS rows_that_differ_give_a_segment;
+SELECT pg_temp.same_distances('identical rows, then rows that differ', op, 'proven_alike') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+-- Zero vectors (not indexed under cosine distance, which they have none of).
+TRUNCATE proven_alike;
+INSERT INTO proven_alike SELECT i, array_fill(0, ARRAY[64])::vector FROM generate_series(1, 11000) i;
+VACUUM proven_alike;
+SELECT pg_temp.same_distances('zero vectors', op, 'proven_alike') FROM unnest(ARRAY['<->', '<#>']) op;
+DROP TABLE proven_alike;
+-- A single row, indexed.
+CREATE TABLE pg_temp.one_row AS SELECT 1 AS id, '[1,2,3]'::vector AS embedding;
+CREATE INDEX ON pg_temp.one_row USING proven (embedding vector_l2_ops);
+SET enable_seqscan = off;
+SELECT (SELECT array_agg(id) FROM (SELECT id FROM pg_temp.one_row ORDER BY embedding <-> '[3,2,1]' LIMIT 5) s) = ARRAY[1] AS one_row_indexed;
+RESET enable_seqscan;
+
 -- Filter columns of more types, and IN lists, = ANY(array) and <> answered in the index.
 DROP TABLE IF EXISTS proven_filt;
 CREATE TABLE proven_filt AS SELECT i AS id, pg_temp.vec(i) AS embedding, CASE WHEN i % 31 = 0 THEN NULL ELSE (i % 13)::int2 END AS small,

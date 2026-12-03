@@ -37,7 +37,7 @@ const BLCKSZ: usize = pg_sys::BLCKSZ as usize;
 /// Where a page's data starts: right after its header.
 const DATA_START: usize = std::mem::offset_of!(pg_sys::PageHeaderData, pd_linp);
 /// Bytes of data a page holds (a multiple of 8, so an 8-byte field at a multiple of 8 never straddles pages).
-const CAPACITY: usize = (BLCKSZ - DATA_START) / 8 * 8;
+pub(crate) const CAPACITY: usize = (BLCKSZ - DATA_START) / 8 * 8;
 const MAGIC: u64 = u64::from_le_bytes(*b"PGPROVN4");
 const ROOT: &str = "pg_proven";
 /// A delta record's ctid once vacuum has removed the row.
@@ -873,4 +873,19 @@ pub(crate) unsafe fn adopt(index: pg_sys::Relation, meta: &Meta, made: &Made, mu
         pg_sys::GenericXLogFinish(state);
         true
     }
+}
+
+/// `finish_cache` without the sweep, for a cache made by an insert or vacuum (`am::grow`): their
+/// catalog snapshot does not see an index another transaction is still creating, so a sweep from
+/// there could take its file. Best effort, as `finish_cache` is.
+pub(crate) fn name_cache(map: MmapMut, tmp: &Path, path: &Path) -> io::Result<()> {
+    let result = map.flush().and_then(|()| {
+        drop(map);
+        File::open(tmp)?.sync_all()?;
+        fs::rename(tmp, path)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }

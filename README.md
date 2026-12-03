@@ -88,7 +88,13 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   vectors and scores them exactly, until it has 10,000. The insert that brings it there (or vacuum,
   or `proven_fold`, if rows were removed meanwhile) builds a segment from them as `CREATE INDEX`
   would, writes it after them in the index's pages, encodes the rows other sessions added while it
-  was built, and moves the metapage to it in one WAL record.
+  was built, and moves the metapage to it in one WAL record. (Under inner product, if one of those
+  rows is longer than M, the segment is made again from all the rows, up to three times.) The
+  kernel needs rows that differ: their largest distance from their mean between 1e-12 and 1e12.
+  Rows that do not (all the same vector, or a single row) are kept as vectors, by `CREATE INDEX`
+  too, which says so in a NOTICE; the insert or vacuum that finds them so leaves the index as it
+  is, without an error (the server log says why), and that backend tries again once the index has
+  twice the rows.
 - **Deletes.** Vacuum marks dead rows (a bit per built row, a tombstone per delta record) and folds,
   so no cache holds a row whose ctid may since belong to another.
 - **Build.** The segment is built by `max_parallel_maintenance_workers + 1` threads (as many as
@@ -137,6 +143,11 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
   of 100,000 dimensions or a Hamming distance does not fit.
 - Under inner product, a row longer than the index admits (`norm_headroom`) is refused until a
   `REINDEX`: it cannot be lifted, and the delta keeps no vectors once there is a segment.
+- An index with no segment keeps each row as 4-byte floats (a halfvec's too), so it takes rows of
+  at most about 4,080 dimensions (fewer with filter columns); a longer row is refused with an error
+  that says so. A built index encodes its rows, which are smaller.
+- Cancelling `CREATE INDEX` takes effect after the kernel's build of the segment, which does not
+  look for interrupts; the table scan and the recall measurement do.
 - Building within `maintenance_work_mem`: the vectors (a Postgres temporary file) and the index
   being made (its cache file) are maps of files, so they cost page cache, but about 170 bytes a
   row of working data (the rows' leading coordinates as int8, their lists and places) and some
