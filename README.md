@@ -126,7 +126,9 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   so no cache holds a row whose ctid may since belong to another: it writes a new cache whenever
   any row of the current one is dead, including rows a fold cut short by a crash had marked.
 - **Build.** The segment is built by `max_parallel_maintenance_workers + 1` threads (as many as
-  a parallel `CREATE INDEX` of Postgres's would use), or `WITH (build_threads = n)`. The table scan
+  a parallel `CREATE INDEX` of Postgres's would use), or `WITH (build_threads = n)`. `WITH (lists = n)`
+  sets the segment's list count (default: one list per 64 rows); fewer, larger lists rank fewer
+  centres per query and build faster, which matters past a few million rows. The table scan
   and the recall measurement run in the backend itself. `pg_stat_progress_create_index` shows the
   phases: scanning table, building segment, measuring recall, writing index. While the kernel's
   threads build the segment, the backend waits on its latch (wait event `Extension`) and services

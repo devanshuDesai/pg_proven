@@ -879,6 +879,8 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     let generation = store::new_generation();
     let (path, tmp) = store::cache_paths(index, generation);
     let mut o = BuildOptions::default();
+    // SAFETY: an open index. (The kernel takes at most one list per row.)
+    o.lists = unsafe { options(index).lists }.max(0) as usize;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     (o.metric, o.cancel) = (metric, Some(stop.clone()));
     let words = n.div_ceil(64);
@@ -1247,6 +1249,8 @@ struct Options {
     /// Threads that build a segment; 0 for max_parallel_maintenance_workers + 1.
     build_threads: i32,
     norm_headroom: f64,
+    /// Lists the segment is made of; 0 for the kernel's choice (one per 64 rows).
+    lists: i32,
 }
 
 /// The index's options, or the defaults.
@@ -1254,7 +1258,7 @@ unsafe fn options(index: pg_sys::Relation) -> Options {
     // SAFETY: an open index; rd_options is NULL or what amoptions made.
     unsafe {
         let o = (*index).rd_options.cast::<Options>();
-        if o.is_null() { Options { vl_len_: 0, build_threads: 0, norm_headroom: NORM_HEADROOM } } else { o.read() }
+        if o.is_null() { Options { vl_len_: 0, build_threads: 0, norm_headroom: NORM_HEADROOM, lists: 0 } } else { o.read() }
     }
 }
 
@@ -1291,6 +1295,7 @@ unsafe extern "C-unwind" fn amoptions(reloptions: pg_sys::Datum, validate: bool)
     let table = [
         option(c"norm_headroom", pg_sys::relopt_type::RELOPT_TYPE_REAL, std::mem::offset_of!(Options, norm_headroom)),
         option(c"build_threads", pg_sys::relopt_type::RELOPT_TYPE_INT, std::mem::offset_of!(Options, build_threads)),
+        option(c"lists", pg_sys::relopt_type::RELOPT_TYPE_INT, std::mem::offset_of!(Options, lists)),
     ];
     // SAFETY: Postgres's arguments passed on, with our options' layout.
     unsafe { pg_sys::build_reloptions(reloptions, validate, crate::relopt_kind(), size_of::<Options>(), table.as_ptr(), table.len() as i32).cast() }

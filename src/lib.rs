@@ -112,6 +112,15 @@ pub extern "C-unwind" fn _PG_init() {
             1024,
             pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE,
         );
+        pg_sys::add_int_reloption(
+            RELOPT_KIND as pg_sys::bits32,
+            c"lists".as_ptr(),
+            c"Lists the index's segment is made of; 0 for one per 64 rows. Taken at CREATE INDEX, REINDEX, and when an index built empty gets its segment".as_ptr(),
+            0,
+            0,
+            i32::MAX,
+            pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE,
+        );
     }
 }
 
