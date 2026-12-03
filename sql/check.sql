@@ -287,6 +287,40 @@ DELETE FROM proven_photos WHERE id % 7 = 2;
 SELECT pg_temp.photos_differing('sets after inserts and deletes');
 VACUUM proven_photos;
 SELECT pg_temp.photos_differing('sets after vacuum');
+-- ==> ANY(an array of queries), and two ==> keys at once, as a bitmap scan and as a plain index
+-- scan, against the heap's answer.
+CREATE FUNCTION pg_temp.any_differing() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE w text; mode text; a int[]; b int[]; plan text; bad int := 0; n int := 0; total int := 0;
+BEGIN
+  FOREACH w IN ARRAY ARRAY[
+      'faces ==> ANY(ARRAY[vquery(''p3'', ''pg_temp.people'', 0.02), vquery(''p5 AND p9'', ''pg_temp.people'', 0.02)])',
+      'faces ==> ANY(ARRAY[vquery(''p3 AND NOT p16'', ''pg_temp.people'', 0.02), NULL, vquery(''p16'', ''pg_temp.people'', 0.02)])',
+      'faces ==> ANY(ARRAY[vquery_l2(''p7'', ''pg_temp.people'', 0.9), vquery_l2(''p8 OR p30'', ''pg_temp.people'', 0.9)])',
+      'faces ==> ANY(ARRAY[NULL::vquery])',
+      'faces ==> vquery(''p3 OR p16'', ''pg_temp.people'', 0.02) AND faces ==> vquery(''p16 OR p7'', ''pg_temp.people'', 0.02)',
+      'faces ==> ANY(ARRAY[vquery(''p3'', ''pg_temp.people'', 0.02), vquery(''p7'', ''pg_temp.people'', 0.02)]) AND faces ==> vquery(''p3 OR p8'', ''pg_temp.people'', 0.02)'] LOOP
+    PERFORM set_config('enable_indexscan', 'off', true);
+    PERFORM set_config('enable_bitmapscan', 'off', true);
+    EXECUTE 'SELECT array_agg(id ORDER BY id) FROM proven_photos WHERE ' || w INTO b;
+    total := total + coalesce(array_length(b, 1), 0);
+    PERFORM set_config('enable_seqscan', 'off', true);
+    FOREACH mode IN ARRAY ARRAY['Bitmap Index Scan', 'Index Scan'] LOOP
+      PERFORM set_config('enable_indexscan', (mode = 'Index Scan')::text, true);
+      PERFORM set_config('enable_bitmapscan', (mode <> 'Index Scan')::text, true);
+      EXECUTE 'EXPLAIN (FORMAT JSON) SELECT id FROM proven_photos WHERE ' || w INTO plan;
+      IF plan NOT LIKE '%"Node Type": "' || mode || '"%"Index Name": "proven_photos_%' THEN RAISE EXCEPTION 'no % of the index for %: %', mode, w, plan; END IF;
+      EXECUTE 'SELECT array_agg(id ORDER BY id) FROM proven_photos WHERE ' || w INTO a;
+      n := n + 1;
+      IF a IS DISTINCT FROM b THEN bad := bad + 1; RAISE NOTICE '% (%): % rows, the heap %', w, mode, coalesce(array_length(a, 1), 0), coalesce(array_length(b, 1), 0); END IF;
+    END LOOP;
+    PERFORM set_config('enable_seqscan', 'on', true);
+    PERFORM set_config('enable_indexscan', 'on', true);
+    PERFORM set_config('enable_bitmapscan', 'on', true);
+  END LOOP;
+  IF total < 200 THEN RAISE EXCEPTION 'the queries match too few rows (%) to test anything', total; END IF;
+  RETURN format('==> ANY and two ==> keys: %s of %s scans differ from the heap''s answer (%s rows matched in all)', bad, n, total);
+END $$;
+SELECT pg_temp.any_differing();
 -- Nearest by a set's nearest member, against a sort.
 SELECT (SELECT array_agg(id) FROM (SELECT id FROM proven_photos ORDER BY faces <=> (SELECT embedding FROM pg_temp.people WHERE name = 'p7'), id LIMIT 15) s)
      = (SELECT array_agg(id) FROM (SELECT id FROM proven_photos ORDER BY proven_set_cosine_distance(faces, (SELECT embedding FROM pg_temp.people WHERE name = 'p7')), id LIMIT 15) s) AS nearest_by_set_member;

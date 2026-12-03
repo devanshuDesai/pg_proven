@@ -1232,7 +1232,7 @@ struct ScanState {
     searches: usize, // made by this scan so far
     levels: usize,   // how the delta's rows are kept: 0 as vectors, else encoded (see store::Meta)
     added: Vec<Option<Vec<u64>>>, // per batch of encoded delta rows, a bit per row a search may return (None: all of them)
-    asked: Option<crate::vquery::Query>, // the ==> query, if the scan has one
+    asked: Vec<Vec<crate::vquery::Query>>, // the scan's ==> keys, each one query or (`==> ANY`) any of several
     matching: Option<Vec<(u64, bool)>>,  // a scan with no ORDER BY: the rows that may match, in ctid order, and whether each surely does
     guessed: bool,   // did a search drop rows without proof (some lists only, proven.tail below 1)?
     scratch: Scratch,
@@ -1283,13 +1283,11 @@ impl ScanState {
         hits
     }
 
-    /// The heap rows that may satisfy the scan's ==> query, in ctid order, each with whether it
-    /// surely does. Per term: every indexed row the engine cannot prove to be outside the radius,
-    /// surely inside when its upper bound is (the delta's rows are measured); then the query's own
-    /// logic over those sets. Only the rows that are not sure are checked again on the heap.
+    /// The heap rows that may satisfy the scan's ==> keys, in ctid order, each with whether it surely
+    /// does: those of every key (and of any of a key's queries, for `==> ANY`). Only the rows that are
+    /// not sure are checked again on the heap.
     fn rows_that_may_match(&mut self, d: usize) -> Vec<(u64, bool)> {
-        let f = self.filter_columns;
-        let Some(asked) = &self.asked else {
+        if self.asked.is_empty() {
             // No ==> query: the planner wants the rows the filter columns' quals keep, and nothing
             // else is known to cost more through this index. Correct all the same.
             let kept = |r: usize| self.include.as_ref().is_none_or(|b| b[r / 64] >> (r % 64) & 1 == 1);
@@ -1300,7 +1298,33 @@ impl ScanState {
             rows.sort_unstable();
             rows.dedup();
             return rows.into_iter().map(|id| (id, false)).collect();
-        };
+        }
+        let asked = std::mem::take(&mut self.asked);
+        let mut both: Option<(HashSet<u64>, HashSet<u64>)> = None;
+        for any in &asked {
+            let (mut may, mut sure) = (HashSet::new(), HashSet::new());
+            for query in any {
+                let (m, s) = self.query_rows(query, d);
+                may.extend(m);
+                sure.extend(s);
+            }
+            both = Some(match both {
+                None => (may, sure),
+                Some((m, s)) => (m.intersection(&may).copied().collect(), s.intersection(&sure).copied().collect()),
+            });
+        }
+        self.asked = asked;
+        let (may, sure) = both.expect("a key at least");
+        let mut rows: Vec<(u64, bool)> = may.into_iter().map(|id| (id, sure.contains(&id))).collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    /// The rows that may match one ==> query, and those that surely do. Per term: every indexed row
+    /// the engine cannot prove to be outside the radius, surely inside when its upper bound is (the
+    /// delta's rows are measured); then the query's own logic over those sets.
+    fn query_rows(&mut self, asked: &crate::vquery::Query, d: usize) -> (HashSet<u64>, HashSet<u64>) {
+        let f = self.filter_columns;
         // The check on the heap is our own arithmetic in f64: no more than rounding apart.
         let tol = Tolerance { relative: 1e-9, absolute: 1e-12 };
         let (mut may, mut sure) = (Vec::with_capacity(asked.vectors.len()), Vec::with_capacity(asked.vectors.len()));
@@ -1338,10 +1362,7 @@ impl ScanState {
             sure.push(inside);
             pgrx::check_for_interrupts();
         }
-        let (may, sure) = asked.root.rows(&may, &sure);
-        let mut rows: Vec<(u64, bool)> = may.into_iter().map(|id| (id, sure.contains(&id))).collect();
-        rows.sort_unstable();
-        rows
+        asked.root.rows(&may, &sure)
     }
 
     /// Searches for `k` rows: the segment by its bounds, the delta exactly, merged nearest lower bound first.
@@ -1413,7 +1434,7 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             guessed: false,
             levels: 0,
             added: Vec::new(),
-            asked: None,
+            asked: Vec::new(),
             matching: None,
             scratch: Scratch::default(),
         };
@@ -1439,7 +1460,8 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         }
         let (index, st) = ((*scan).indexRelation, &mut *(*scan).opaque.cast::<ScanState>());
         (st.active, st.mapped, st.live, st.include, st.k, st.at, st.done, st.last) = (false, None, None, None, 0, 0, true, f64::NEG_INFINITY);
-        (st.searches, st.guessed, st.asked, st.matching) = (0, false, None, None);
+        (st.searches, st.guessed, st.matching) = (0, false, None);
+        st.asked.clear();
         st.added.clear();
         st.hits.clear();
         st.returned.clear();
@@ -1505,11 +1527,21 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
                 return; // a comparison with NULL keeps no row
             }
             if key.sk_attno == 1 {
-                let asked = crate::vquery::read(key.sk_argument, st.metric);
-                if asked.vectors.iter().any(|v| v.len() != dim) {
-                    error!("proven: the query's vectors have {} dimensions, the index {dim}", asked.vectors.first().map_or(0, Vec::len));
+                // `==> q`, or `==> ANY(array)`: a row matches any of the array's queries (a NULL one
+                // matches no row).
+                let datums = if key.sk_flags & pg_sys::SK_SEARCHARRAY as i32 != 0 { crate::vquery::array_elements(key.sk_argument) } else { vec![key.sk_argument] };
+                if datums.is_empty() {
+                    return; // = ANY of an array with no query but NULL keeps no row
                 }
-                st.asked = Some(asked);
+                let mut any = Vec::with_capacity(datums.len());
+                for datum in datums {
+                    let asked = crate::vquery::read(datum, st.metric);
+                    if asked.vectors.iter().any(|v| v.len() != dim) {
+                        error!("proven: the query's vectors have {} dimensions, the index {dim}", asked.vectors.first().map_or(0, Vec::len));
+                    }
+                    any.push(asked);
+                }
+                st.asked.push(any);
                 continue;
             }
             let Some(qual) = Qual::new(key.sk_attno as usize - 2, key.sk_strategy, key_values(index, key)) else {
@@ -1621,7 +1653,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 // ponytail: with an ORDER BY, a ==> query is only checked on the heap, row by row as
                 // they come out by distance. Narrow the search to the rows that may match (as the
                 // filter columns do) when queries that match few rows are also ordered.
-                ((*scan).xs_recheck, (*scan).xs_recheckorderby) = (st.asked.is_some(), true);
+                ((*scan).xs_recheck, (*scan).xs_recheckorderby) = (!st.asked.is_empty(), true);
                 return true;
             }
             if st.done {
