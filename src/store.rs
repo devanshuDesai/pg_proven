@@ -15,9 +15,10 @@
 //! every backend maps: the built segment with the delta's first `folded` bytes folded in (each
 //! list's rows followed by the rows added to it) and every row vacuum removed left out. A cache is
 //! derived data, named by the build and the number of folds since: a node without it (a standby, a
-//! restored backup) makes it again from the pages, as does one whose file has not the length and
-//! checksum the metapage gives the cache. The rest of the delta, the rows not folded yet, each
-//! backend reads from the pages and lays out in batches beside the segment.
+//! restored backup) makes it again from the pages, as does one whose file has not the length the
+//! metapage gives the cache or fails the checksum the file ends with. The rest of the delta, the
+//! rows not folded yet, each backend reads from the pages and lays out in batches beside the
+//! segment.
 //!
 //! A fold writes the cache anew and moves `folded` to the end of the delta. Vacuum folds whenever it
 //! removes rows, so no cache holds a row vacuum has removed; vacuum's cleanup folds what is left, as
@@ -40,7 +41,11 @@ const BLCKSZ: usize = pg_sys::BLCKSZ as usize;
 const DATA_START: usize = std::mem::offset_of!(pg_sys::PageHeaderData, pd_linp);
 /// Bytes of data a page holds (a multiple of 8, so an 8-byte field at a multiple of 8 never straddles pages).
 const CAPACITY: usize = (BLCKSZ - DATA_START) / 8 * 8;
-const MAGIC: u64 = u64::from_le_bytes(*b"PGPROVN5");
+const MAGIC: u64 = u64::from_le_bytes(*b"PGPROVN4");
+/// Ends every cache file, after its checksum (see `checksum`).
+const TRAILER: u64 = u64::from_le_bytes(*b"PGPVSUM1");
+/// Bytes of a cache file after the cache: its checksum, then `TRAILER`.
+const TRAILER_LEN: usize = 16;
 const ROOT: &str = "pg_proven";
 /// A delta record's ctid once vacuum has removed the row.
 pub(crate) const GONE: u64 = u64::MAX;
@@ -63,8 +68,6 @@ pub(crate) struct Meta {
     fold: u64,
     /// The cache's length (the built bytes until the first fold).
     cache_bytes: u64,
-    /// The cache's checksum (see `checksum`): a backend maps a cache file only if it matches.
-    checksum: u64,
     filter_columns: u32,
     /// The vectors' dimension; 0 until a row is indexed.
     pub(crate) dim: u32,
@@ -269,7 +272,6 @@ pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber
             folded: 0,
             fold: 0,
             cache_bytes: bytes.len() as u64,
-            checksum: checksum(bytes),
             filter_columns: filter_columns as u32,
             dim: dim as u32,
             metric: metric as u32,
@@ -417,7 +419,7 @@ fn cache_path(index: pg_sys::Relation, generation: u64, fold: u64) -> PathBuf {
 /// A 64-bit checksum of a cache's bytes: four lanes of xor, multiply and rotate over 8-byte words
 /// (each step a bijection of the lane, so no damage cancels out by accident), then the tail and
 /// the length. Not cryptographic: it catches a damaged, truncated or stale file.
-pub(crate) fn checksum(bytes: &[u8]) -> u64 {
+fn checksum(bytes: &[u8]) -> u64 {
     const K: [u64; 4] = [0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9, 0xD6E8_FEB8_6659_FD93];
     let mut h = K;
     let mut chunks = bytes.chunks_exact(32);
@@ -472,20 +474,37 @@ impl Drop for TempFile {
     }
 }
 
-/// Writes a file of `len` bytes at `to` by filling a map of it (so it costs page cache, not
-/// memory), and syncs it. Returns its checksum.
-fn write_mapped(to: &Path, len: usize, fill: impl FnOnce(&mut [u8])) -> io::Result<u64> {
+/// The end of a cache file whose cache has checksum `sum`.
+fn trailer(sum: u64) -> [u8; TRAILER_LEN] {
+    let mut t = [0u8; TRAILER_LEN];
+    t[..8].copy_from_slice(&sum.to_le_bytes());
+    t[8..].copy_from_slice(&TRAILER.to_le_bytes());
+    t
+}
+
+/// Ends the file `to`, which holds a cache of `len` bytes, with its checksum, and syncs it.
+fn seal(to: &Path, len: usize) -> io::Result<()> {
+    let file = OpenOptions::new().read(true).write(true).open(to)?;
+    // SAFETY: our own file, written by nothing else now.
+    let sum = checksum(&unsafe { Mmap::map(&file)? }[..len]);
+    std::os::unix::fs::FileExt::write_all_at(&file, &trailer(sum), len as u64)?;
+    file.sync_all()
+}
+
+/// Writes a cache file of a `len`-byte cache at `to` by filling a map of it (so it costs page
+/// cache, not memory), ends it with its checksum, and syncs it.
+fn write_mapped(to: &Path, len: usize, fill: impl FnOnce(&mut [u8])) -> io::Result<()> {
     fs::create_dir_all(to.parent().expect("a file in a directory"))?;
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(to)?;
-    file.set_len(len as u64)?;
+    file.set_len((len + TRAILER_LEN) as u64)?;
     // SAFETY: our own new file, mapped by nothing else.
     let mut map = unsafe { MmapMut::map_mut(&file)? };
-    fill(&mut map);
-    let sum = checksum(&map);
+    fill(&mut map[..len]);
+    let sum = checksum(&map[..len]);
+    map[len..].copy_from_slice(&trailer(sum));
     map.flush()?;
     drop(map);
-    file.sync_all()?;
-    Ok(sum)
+    file.sync_all()
 }
 
 /// A new build's name for its cache files.
@@ -513,12 +532,13 @@ pub(crate) fn create_mapped(tmp: &Path, len: usize) -> io::Result<MmapMut> {
     unsafe { MmapMut::map_mut(&file) }
 }
 
-/// Syncs a cache written through `create_mapped` and gives it its name. Best effort: a search
-/// makes a missing cache again from the pages.
+/// Ends a cache written through `create_mapped` with its checksum, syncs it and gives it its name.
+/// Best effort: a search makes a missing cache again from the pages.
 pub(crate) fn finish_cache(map: MmapMut, tmp: &Path, path: &Path) -> io::Result<()> {
+    let len = map.len();
     let result = map.flush().and_then(|()| {
         drop(map);
-        File::open(tmp)?.sync_all()?;
+        seal(tmp, len)?;
         fs::rename(tmp, path)
     });
     if result.is_err() {
@@ -605,17 +625,18 @@ fn remove_others(path: &Path) {
     }
 }
 
-/// Maps a cache file and reads it as a segment and its filter columns; `None` if `sum` is given and
-/// the file's bytes do not have that checksum.
-fn map_cache(path: &Path, meta: &Meta, file: &File, sum: Option<u64>, private: bool) -> Option<Rc<Mapped>> {
+/// Maps a cache file and reads it as a segment and its filter columns; `None` if the file does not
+/// end as a cache file does, or (`verify`) its cache has not the checksum it ends with.
+fn map_cache(path: &Path, meta: &Meta, file: &File, verify: bool, private: bool) -> Option<Rc<Mapped>> {
     // SAFETY: a read-only map of a file that is only ever replaced by rename, never rewritten.
     let map = unsafe { Mmap::map(file) }.unwrap_or_else(|e| error!("proven: could not map {}: {e}", path.display()));
-    if sum.is_some_and(|s| checksum(&map) != s) {
+    let len = map.len().checked_sub(TRAILER_LEN)?;
+    if map[len + 8..] != TRAILER.to_le_bytes() || verify && map[len..len + 8] != checksum(&map[..len]).to_le_bytes() {
         return None;
     }
     // SAFETY: the views below borrow the map's bytes, which stay where they are for as long as the
     // map lives, and `Mapped` drops them before it.
-    let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), map.len()) };
+    let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), len) };
     let seg = Segment::from_bytes(bytes).unwrap_or_else(|e| error!("proven: {e} ({})", path.display()));
     let (columns, n) = (meta.filter_columns(), seg.rows());
     let (words, seg_bytes) = (n.div_ceil(64), bytes.len() - columns * 8 * (n + n.div_ceil(64)));
@@ -632,18 +653,19 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, sum: Option<u64>, private: b
     Some(Rc::new(Mapped { seg, columns, bytes, private, _map: map }))
 }
 
-/// The cache file `meta` names, mapped, if it has the length and checksum the metapage gives it.
+/// The cache file `meta` names, mapped, if its cache has the length the metapage gives it and the
+/// checksum the file ends with.
 fn open_verified(path: &Path, meta: &Meta) -> Option<Rc<Mapped>> {
     let file = File::open(path).ok()?;
-    if file.metadata().ok()?.len() != meta.cache_bytes {
+    if file.metadata().ok()?.len() != meta.cache_bytes + TRAILER_LEN as u64 {
         return None;
     }
-    map_cache(path, meta, &file, Some(meta.checksum), false)
+    map_cache(path, meta, &file, true, false)
 }
 
 /// The index's cache, mapped; `None` for an index with no segment. A node without the cache file,
-/// or with one that fails its checksum, makes it again from the pages first; that can move `meta`
-/// on to a later fold (it is then the metapage as read later).
+/// or with one of another length or that fails its checksum, makes it again from the pages first;
+/// that can move `meta` on to a later fold (it is then the metapage as read later).
 pub(crate) unsafe fn mapped(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>> {
     if meta.bytes == 0 {
         return None;
@@ -670,13 +692,14 @@ pub(crate) unsafe fn mapped(index: pg_sys::Relation, meta: &mut Meta) -> Option<
 }
 
 /// Makes the index's cache from the pages and maps it; the caller holds the fold lock. It makes
-/// the latest fold's cache (moving `meta` on to it), which is the one other backends will want,
-/// and publishes it only if it is byte for byte the cache that fold made (its length and
-/// checksum). It may not be: a fold writes vacuum's verdict (the dead-row bits, the records'
-/// marks) before it moves the metapage on, so a rebuild during a standby's replay of a fold, or
-/// after a crash between the two, sees rows the cache still holds marked dead. That cache is still
-/// sound (it leaves out only rows whose heap tuples are dead to every snapshot); this backend uses
-/// it alone until the next fold, and the next fold writes a new cache.
+/// the latest fold's cache (moving `meta` on to it), which is the one other backends will want.
+/// (Its bytes need not be the ones the fold wrote, which folded rows into the cache before it a
+/// few at a time; its rows are, so it has the length the metapage gives.) It publishes it only
+/// if it has that length. It may not: a fold writes vacuum's verdict (the dead-row bits, the
+/// records' marks) before it moves the metapage on, so a rebuild during a standby's replay of a
+/// fold, or after a crash between the two, sees rows the cache still holds marked dead, and leaves
+/// them out. That cache is still sound (it leaves out only rows whose heap tuples are dead to every
+/// snapshot); this backend uses it alone until the next fold, which writes a new cache.
 unsafe fn rebuild(index: pg_sys::Relation, meta: &mut Meta) -> Rc<Mapped> {
     for attempt in 1.. {
         // SAFETY: an open index of ours.
@@ -691,13 +714,13 @@ unsafe fn rebuild(index: pg_sys::Relation, meta: &mut Meta) -> Rc<Mapped> {
         // (a file of that name that failed the check is damaged: no backend should map it)
         let _ = fs::remove_file(&path);
         // SAFETY: as above.
-        let (tmp, len, sum) = unsafe { make_cache(index, meta, &path) }.unwrap_or_else(|e| error!("proven: could not build cache file {}: {e}", path.display()));
-        if (len, sum) == (meta.cache_bytes, meta.checksum) {
+        let (tmp, len) = unsafe { make_cache(index, meta, &path) }.unwrap_or_else(|e| error!("proven: could not build cache file {}: {e}", path.display()));
+        if len == meta.cache_bytes {
             tmp.publish(&path).unwrap_or_else(|e| error!("proven: could not write cache file {}: {e}", path.display()));
             remove_others(&path);
             sweep(path.parent().expect("a file in a directory"));
             let file = File::open(&path).unwrap_or_else(|e| error!("proven: could not open cache file {}: {e}", path.display()));
-            return map_cache(&path, meta, &file, None, false).expect("no checksum asked");
+            return map_cache(&path, meta, &file, false, false).expect("a cache file just written");
         }
         // SAFETY: as above.
         let later = unsafe { read_meta(index) };
@@ -709,13 +732,13 @@ unsafe fn rebuild(index: pg_sys::Relation, meta: &mut Meta) -> Rc<Mapped> {
             warning!("proven: the index's pages do not give the cache its build made (REINDEX it)");
         }
         let file = File::open(&*tmp).unwrap_or_else(|e| error!("proven: could not open cache file {}: {e}", tmp.display()));
-        return map_cache(&tmp, meta, &file, None, true).expect("no checksum asked");
+        return map_cache(&tmp, meta, &file, false, true).expect("a cache file just written");
         // (the temporary file is removed here; its map lives on)
     }
     unreachable!()
 }
 
-/// The built bytes, read from the pages, to `to`.
+/// The built bytes, read from the pages, to `to`, as a cache file.
 unsafe fn write_built(index: pg_sys::Relation, meta: &Meta, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to.parent().expect("a file in a directory"))?;
     let mut w = BufWriter::new(File::create(to)?);
@@ -727,21 +750,22 @@ unsafe fn write_built(index: pg_sys::Relation, meta: &Meta, to: &Path) -> io::Re
         w.write_all(&chunk)?;
         pgrx::check_for_interrupts();
     }
-    w.flush()
+    w.flush()?;
+    drop(w);
+    seal(to, meta.bytes as usize)
 }
 
 /// Makes the cache `meta` names from the pages, in a temporary file of this backend's: the built
 /// bytes, then (after a fold) those bytes with the folded records added and every row the pages
-/// say vacuum removed left out. Returns the file, its length and its checksum.
-unsafe fn make_cache(index: pg_sys::Relation, meta: &Meta, path: &Path) -> io::Result<(TempFile, u64, u64)> {
+/// say vacuum removed left out. Returns the file and its cache's length.
+unsafe fn make_cache(index: pg_sys::Relation, meta: &Meta, path: &Path) -> io::Result<(TempFile, u64)> {
     let built = TempFile::new(path, "built");
     // SAFETY: an open index and its metapage.
     unsafe { write_built(index, meta, &built)? };
-    let base = map_cache(&built, &Meta { cache_bytes: meta.bytes, ..*meta }, &File::open(&*built)?, None, true).expect("no checksum asked");
+    let base = map_cache(&built, &Meta { cache_bytes: meta.bytes, ..*meta }, &File::open(&*built)?, false, true).expect("a cache file just written");
     if meta.fold == 0 {
-        let sum = checksum(base.bytes);
         drop(base);
-        return Ok((built, meta.bytes, sum));
+        return Ok((built, meta.bytes));
     }
     // ponytail: the folded records are read into memory at once (about 0.9 KB a row at 768
     // dimensions): fine for what one node rebuilds now and then; fold in pieces if that grows.
@@ -753,14 +777,14 @@ unsafe fn make_cache(index: pg_sys::Relation, meta: &Meta, path: &Path) -> io::R
     // SAFETY: as above.
     unsafe { read_run(index, meta.delta_start, 0, meta.folded as usize, &mut records) };
     let out = TempFile::new(path, "");
-    let (len, _, sum) = write_fold(meta, &base, Some(&keep), &records, |_| false, &out)?;
-    Ok((out, len, sum))
+    let (len, _) = write_fold(meta, &base, Some(&keep), &records, |_| false, &out)?;
+    Ok((out, len))
 }
 
 /// Writes to `to` (synced) the cache that holds `from`'s rows whose `keep` bit is set and the
 /// encoded `records` that are not marked gone nor named by `gone`: the folded segment, then its
-/// filter columns. Returns its length, rows and checksum.
-fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], mut gone: impl FnMut(u64) -> bool, to: &Path) -> io::Result<(u64, usize, u64)> {
+/// filter columns. Returns its length and rows.
+fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], mut gone: impl FnMut(u64) -> bool, to: &Path) -> io::Result<(u64, usize)> {
     let size = meta.record_len();
     let extra = extra_of(meta, &from.seg, records);
     let mut bits = vec![0u64; extra.rows().div_ceil(64)];
@@ -774,7 +798,7 @@ fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], 
     let (n, columns) = (fold.rows(), meta.filter_columns());
     let (seg_bytes, words) = (fold.len().next_multiple_of(8), n.div_ceil(64));
     let len = seg_bytes + columns * 8 * (n + words);
-    let sum = write_mapped(to, len, |out| {
+    write_mapped(to, len, |out| {
         fold.write(&mut out[..fold.len()]);
         let (values, nulls) = out[seg_bytes..].split_at_mut(columns * 8 * n);
         for i in 0..n {
@@ -793,7 +817,7 @@ fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], 
             }
         }
     })?;
-    Ok((len as u64, n, sum))
+    Ok((len as u64, n))
 }
 
 /// Folds the whole delta into a new cache, leaving out every row `gone` names (vacuum's verdict, if
@@ -874,8 +898,8 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
                 let path = cache_path(index, meta.generation, meta.fold + 1);
                 let tmp = TempFile::new(&path, "");
                 let written = write_fold(&meta, from, keep.as_deref(), &unfolded, &mut dead, &tmp).and_then(|w| tmp.publish(&path).map(|()| w));
-                let (bytes, rows, sum) = written.unwrap_or_else(|e| error!("proven: could not write cache file {}: {e}", path.display()));
-                (next.cache_bytes, next.checksum, next.folded, next.fold, left) = (bytes, sum, end as u64, meta.fold + 1, rows);
+                let (bytes, rows) = written.unwrap_or_else(|e| error!("proven: could not write cache file {}: {e}", path.display()));
+                (next.cache_bytes, next.folded, next.fold, left) = (bytes, end as u64, meta.fold + 1, rows);
             }
         } else if removed > 0 {
             next.fold = meta.fold + 1; // an index of vectors: its backends read the delta again
