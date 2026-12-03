@@ -26,6 +26,7 @@ BEGIN
     END LOOP;
   END LOOP;
   PERFORM set_config('enable_indexscan', 'on', true);
+  IF bad > 0 THEN RAISE EXCEPTION '%s (%s): % of % queries differ from the sequential scan', step, op, bad, n; END IF;
   RETURN format('%s (%s): %s of %s queries differ from the sequential scan', step, op, bad, n);
 END $$;
 
@@ -61,6 +62,58 @@ INSERT INTO pg_temp.late SELECT i, ARRAY[i, i * 2, 1, 0, 0, 0, 0, 0]::vector(8) 
 SET enable_seqscan = off;
 SELECT array_agg(id) = ARRAY[7, 6, 8] AS empty_index_then_inserts FROM (SELECT id FROM pg_temp.late ORDER BY embedding <-> '[7,14,1,0,0,0,0,0]' LIMIT 3) s;
 DROP TABLE proven_check;
+RESET enable_seqscan;
+
+-- A fold that wrote vacuum's verdict to the pages but did not move the metapage on, as a crash
+-- between the two leaves it (here an injected ERROR there, which leaves the same pages). The next
+-- vacuum must still leave those rows out of the cache: once it is done their ctids are given to
+-- new rows, which a filter column must not see with the old rows' values.
+DROP TABLE IF EXISTS proven_crash;
+CREATE TABLE proven_crash (id int, cat int, embedding vector(4)) WITH (autovacuum_enabled = off, fillfactor = 100);
+INSERT INTO proven_crash SELECT i, i % 10, ARRAY[sin(i), cos(i * 1.3), sin(i * 0.7), 1]::vector(4) FROM generate_series(1, 5000) i;
+CREATE INDEX proven_crash_idx ON proven_crash USING proven (embedding vector_l2_ops, cat);
+DELETE FROM proven_crash WHERE cat = 3;
+SET proven.inject_fault = 'fold_before_metapage';
+\set ON_ERROR_STOP 0
+\echo 'an ERROR "injected fault" is expected next:'
+VACUUM (INDEX_CLEANUP ON) proven_crash;
+\set ON_ERROR_STOP 1
+RESET proven.inject_fault;
+VACUUM (INDEX_CLEANUP ON) proven_crash;
+-- (the freed ctids go to new rows, none of them in cat 3)
+INSERT INTO proven_crash SELECT 10000 + i, 5, ARRAY[sin(10000 + i), cos((10000 + i) * 1.3), sin((10000 + i) * 0.7), 1]::vector(4) FROM generate_series(1, 500) i;
+SET enable_seqscan = off;
+SET enable_bitmapscan = off;
+DO $$ DECLARE plan jsonb; found numeric; removed numeric; q vector; w text; a int[]; b int[]; BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, FORMAT JSON) SELECT id FROM proven_crash WHERE cat = 3 ORDER BY embedding <-> ''[0,0,0,1]'' LIMIT 100' INTO plan;
+  IF plan::text NOT LIKE '%"Node Type": "Index Scan"%"Index Name": "proven_crash_idx"%' THEN RAISE EXCEPTION 'the index scan was not used: %', plan; END IF;
+  found := jsonb_path_query_first(plan, 'strict $.**."Actual Rows"');
+  removed := jsonb_path_query_first(plan, 'strict $.**."Rows Removed by Index Recheck"');
+  -- no row is in cat 3 now: the index must return none, and (its cache holding none) give the
+  -- heap check none to remove either
+  IF found <> 0 OR removed <> 0 THEN RAISE EXCEPTION 'after a fold cut short, the index returned % rows of cat 3, and % more were caught on the heap', found, removed; END IF;
+  -- and every other query gives what a sort gives
+  FOR q IN SELECT embedding FROM proven_crash WHERE id % 211 = 5 LOOP
+    FOREACH w IN ARRAY ARRAY['', 'WHERE cat = 5', 'WHERE cat = 3', 'WHERE cat >= 4'] LOOP
+      PERFORM set_config('enable_indexscan', 'on', true);
+      EXECUTE format('SELECT array_agg(id) FROM (SELECT id FROM proven_crash %s ORDER BY embedding <-> %L LIMIT 20) s', w, q) INTO a;
+      PERFORM set_config('enable_indexscan', 'off', true);
+      PERFORM set_config('enable_seqscan', 'on', true);
+      EXECUTE format('SELECT array_agg(id) FROM (SELECT id FROM proven_crash %s ORDER BY embedding <-> %L LIMIT 20) s', w, q) INTO b;
+      PERFORM set_config('enable_indexscan', 'on', true);
+      PERFORM set_config('enable_seqscan', 'off', true);
+      IF a IS DISTINCT FROM b THEN RAISE EXCEPTION 'after a fold cut short, % differs from a sort: % against %', w, a, b; END IF;
+    END LOOP;
+  END LOOP;
+END $$;
+-- Index scans are counted, as other access methods count them (pg_stat_user_indexes.idx_scan).
+SELECT pg_stat_force_next_flush();
+DO $$ BEGIN
+  IF (SELECT idx_scan FROM pg_stat_user_indexes WHERE indexrelname = 'proven_crash_idx') = 0 THEN RAISE EXCEPTION 'idx_scan stayed 0'; END IF;
+END $$;
+DROP TABLE proven_crash;
+RESET enable_seqscan;
+RESET enable_bitmapscan;
 
 -- Sets of vectors and TIN-like queries (==>): photos holding the faces of some of 40 people.
 -- Every line should again say 0 differ; the index's answer is compared with the heap's.
@@ -96,6 +149,7 @@ BEGIN
     END LOOP;
   END LOOP;
   IF total < 200 THEN RAISE EXCEPTION 'the queries match too few rows (%) to test anything', total; END IF;
+  IF bad > 0 THEN RAISE EXCEPTION '%: % of % ==> queries differ from the heap''s answer', step, bad, n; END IF;
   RETURN format('%s: %s of %s ==> queries differ from the heap''s answer (%s rows matched in all)', step, bad, n, total);
 END $$;
 CREATE INDEX proven_photos_cosine ON proven_photos USING proven (faces vector_set_cosine_ops);
