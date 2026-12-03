@@ -78,6 +78,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   type does. Their comparisons in WHERE (`<`, `<=`, `=`, `>=`, `>`, `<>`, and `IN` lists or
   `= ANY(array)`; across int2, int4 and int8 too) become a bitmap of rows, and the search only
   considers those rows, so a filtered query is exact too and costs less the fewer rows pass.
+  (A backend keeps the bitmaps of its last eight sets of filter values, so a filter it has seen
+  does not read the columns, 8 bytes a row each, again.)
   (`NOT IN`, and a bare boolean column without `= true`, are left to the executor.) The executor
   checks them again on each heap row it fetches (a comparison a row), as a safety net.
 - **Inserts.** A row added after the build is encoded with the segment's basis, filed under its

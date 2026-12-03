@@ -1191,6 +1191,83 @@ impl Qual {
     }
 }
 
+/// The segment rows a search may return under `quals` (at least one): a bit a row, cleared by each
+/// qual. (The cache holds no row vacuum has removed.) Made once a map for the last few sets of
+/// quals: a column is 8 bytes a row, and reading all of it costs more than a filtered search of
+/// a few lists does (1M rows on a 2.3 GHz Xeon: 0.7 ms a qual, 0.35 with AVX2, against 0.5 ms
+/// for the search of 1,024 lists at one row in ten).
+fn kept(quals: &[Qual], mapped: &store::Mapped) -> std::rc::Rc<[u64]> {
+    /// Sets of quals kept a map, and bytes of bits (the newest is kept whatever its size).
+    const SETS: usize = 8;
+    const BYTES: usize = 64 << 20;
+    let key: store::QualsKey = quals.iter().map(|q| (q.column, q.strategy, q.values.clone())).collect();
+    let mut cache = mapped.kept.borrow_mut();
+    if let Some(at) = cache.iter().position(|(k, _)| *k == key) {
+        let hit = cache.remove(at);
+        let bits = hit.1.clone();
+        cache.insert(0, hit);
+        return bits;
+    }
+    let words = mapped.seg.rows().div_ceil(64);
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: the machine has AVX2 (checked).
+    let bits = if is_x86_feature_detected!("avx2") { unsafe { kept_bits_avx2(quals, &mapped.columns, words) } } else { kept_bits(quals, &mapped.columns, words) };
+    #[cfg(not(target_arch = "x86_64"))]
+    let bits = kept_bits(quals, &mapped.columns, words);
+    let bits: std::rc::Rc<[u64]> = bits.into();
+    cache.insert(0, (key, bits.clone()));
+    let mut total = 0;
+    let keep = cache.iter().take(SETS).take_while(|(_, b)| {
+        total += 8 * b.len();
+        total <= BYTES
+    });
+    let keep = keep.count().max(1);
+    cache.truncate(keep);
+    bits
+}
+
+/// `kept`'s bits, compiled for AVX2: the comparisons go four values a vector instead of two.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn kept_bits_avx2(quals: &[Qual], columns: &[(&[i64], &[u64])], words: usize) -> Vec<u64> {
+    kept_bits(quals, columns, words)
+}
+
+#[inline(always)]
+fn kept_bits(quals: &[Qual], columns: &[(&[i64], &[u64])], words: usize) -> Vec<u64> {
+    let mut bits = vec![!0u64; words];
+    for q in quals {
+        let (values, nulls) = columns[q.column];
+        // One loop per comparison, so each compiles to a vector compare over the column.
+        macro_rules! keep {
+            ($v:ident, $test:expr) => {
+                for ((word, chunk), null) in bits.iter_mut().zip(values.chunks(64)).zip(nulls) {
+                    *word &= !null & chunk.iter().enumerate().fold(0u64, |w, (i, &$v)| w | ($test as u64) << i);
+                }
+            };
+        }
+        let x = q.values[0];
+        match (q.strategy, q.values.len()) {
+            (1, _) => keep!(v, v < x),
+            (2, _) => keep!(v, v <= x),
+            (3, 1) => keep!(v, v == x),
+            (4, _) => keep!(v, v >= x),
+            (5, _) => keep!(v, v > x),
+            (6, 1) => keep!(v, v != x),
+            (6, _) => keep!(_v, true), // any value differs from one of two different values
+            // `=` a short list: a compare per value, OR'd; a long one: a search per row
+            (_, n) if n <= 16 => {
+                for ((word, chunk), null) in bits.iter_mut().zip(values.chunks(64)).zip(nulls) {
+                    let any = q.values.iter().fold(0u64, |m, &x| m | chunk.iter().enumerate().fold(0u64, |w, (i, &v)| w | ((v == x) as u64) << i));
+                    *word &= !null & any;
+                }
+            }
+            _ => keep!(v, q.passes(v)),
+        }
+    }
+    bits
+}
+
 /// Is a delta record's row one a search may return: not removed by vacuum, and kept by the quals?
 fn record_kept(quals: &[Qual], record: &[u8]) -> bool {
     let nulls = store::word(record, 1);
@@ -1218,7 +1295,7 @@ struct ScanState {
     ip_err: f64,
     filter_columns: usize,
     quals: Vec<Qual>,
-    include: Option<Vec<u64>>, // the segment rows a search may return: those the quals keep
+    include: Option<std::rc::Rc<[u64]>>, // the segment rows a search may return: those the quals keep
     query: Vec<f32>,
     tol: Tolerance,
     k: usize,
@@ -1562,40 +1639,8 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         let mapped = store::mapped(index, &mut meta);
         let live = store::live(index, &meta, mapped.as_deref());
         st.size = meta.record_len();
-        if let Some(mapped) = &mapped {
-            // The segment rows a search may return: a bit a row, cleared by each qual. (The cache
-            // holds no row vacuum has removed.)
-            let words = mapped.seg.rows().div_ceil(64);
-            for q in &st.quals {
-                let (values, nulls) = mapped.columns[q.column];
-                let bits = st.include.get_or_insert_with(|| vec![!0u64; words]);
-                // One loop per comparison, so each compiles to a vector compare over the column.
-                macro_rules! keep {
-                    ($v:ident, $test:expr) => {
-                        for ((word, chunk), null) in bits.iter_mut().zip(values.chunks(64)).zip(nulls) {
-                            *word &= !null & chunk.iter().enumerate().fold(0u64, |w, (i, &$v)| w | ($test as u64) << i);
-                        }
-                    };
-                }
-                let x = q.values[0];
-                match (q.strategy, q.values.len()) {
-                    (1, _) => keep!(v, v < x),
-                    (2, _) => keep!(v, v <= x),
-                    (3, 1) => keep!(v, v == x),
-                    (4, _) => keep!(v, v >= x),
-                    (5, _) => keep!(v, v > x),
-                    (6, 1) => keep!(v, v != x),
-                    (6, _) => keep!(_v, true), // any value differs from one of two different values
-                    // `=` a short list: a compare per value, OR'd; a long one: a search per row
-                    (_, n) if n <= 16 => {
-                        for ((word, chunk), null) in bits.iter_mut().zip(values.chunks(64)).zip(nulls) {
-                            let any = q.values.iter().fold(0u64, |m, &x| m | chunk.iter().enumerate().fold(0u64, |w, (i, &v)| w | ((v == x) as u64) << i));
-                            *word &= !null & any;
-                        }
-                    }
-                    _ => keep!(v, q.passes(v)),
-                }
-            }
+        if let Some(mapped) = mapped.as_deref().filter(|_| !st.quals.is_empty()) {
+            st.include = Some(kept(&st.quals, mapped));
         }
         // The encoded delta rows a search may return: not those a qual drops (nor any vacuum
         // removed, though rows past the cache are only ever removed in an index of vectors).

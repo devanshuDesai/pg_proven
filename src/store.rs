@@ -166,8 +166,15 @@ pub(crate) struct Mapped {
     pub(crate) bytes: &'static [u8],
     /// Made by this backend from pages that were ahead of the metapage, and used by it alone.
     pub(crate) private: bool,
+    /// The rows that the filter quals of recent scans kept, a bit a row, newest first (`am::kept`):
+    /// the columns never change under a map, so a scan with the same quals as one before reads
+    /// its bits instead of the columns again.
+    pub(crate) kept: RefCell<Vec<(QualsKey, Rc<[u64]>)>>,
     _map: Mmap,
 }
+
+/// A scan's filter quals as `Mapped::kept` knows them: (column, strategy, values) each.
+pub(crate) type QualsKey = Vec<(usize, u16, Vec<i64>)>;
 
 /// The delta's records past the cache, as this backend last read them.
 #[derive(Clone, Default)]
@@ -667,7 +674,7 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, verify: bool, private: bool)
             (std::slice::from_raw_parts(base.add(c * 8 * n).cast::<i64>(), n), std::slice::from_raw_parts(base.add(columns * 8 * n + c * 8 * words).cast::<u64>(), words))
         })
         .collect();
-    Some(Rc::new(Mapped { seg, columns, bytes, private, _map: map }))
+    Some(Rc::new(Mapped { seg, columns, bytes, private, kept: RefCell::new(Vec::new()), _map: map }))
 }
 
 /// The cache file `meta` names, mapped, if its cache has the length the metapage gives it and the
