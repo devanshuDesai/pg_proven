@@ -26,6 +26,13 @@ pub(crate) static RECALL: GucSetting<f64> = GucSetting::<f64>::new(1.0);
 pub(crate) static TAIL: GucSetting<f64> = GucSetting::<f64>::new(0.5);
 /// Rows the first search of a scan aims for; 0 takes the query's LIMIT as the planner saw it.
 pub(crate) static K: GucSetting<i32> = GucSetting::<i32>::new(0);
+/// For tests: the point at which a proven operation fails on purpose (see `fault`).
+static FAULT: GucSetting<Option<std::ffi::CString>> = GucSetting::<Option<std::ffi::CString>>::new(None);
+
+/// Is `proven.inject_fault` set to `point`?
+pub(crate) fn fault(point: &str) -> bool {
+    FAULT.get().is_some_and(|f| f.as_bytes() == point.as_bytes())
+}
 
 static mut RELOPT_KIND: pg_sys::relopt_kind::Type = 0;
 
@@ -75,6 +82,14 @@ pub extern "C-unwind" fn _PG_init() {
         1_000_000,
         GucContext::Userset,
         GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
+        c"proven.inject_fault",
+        c"For tests: makes a proven operation fail at the named point.",
+        c"fold_before_metapage: a fold that removes rows raises an ERROR after writing vacuum's verdict to the index's pages and before moving the metapage on, which leaves the pages as a crash there would.",
+        &FAULT,
+        GucContext::Suset,
+        GucFlags::NO_SHOW_ALL,
     );
     // SAFETY: _PG_init runs once per backend.
     unsafe { RELOPT_KIND = pg_sys::add_reloption_kind() };

@@ -731,6 +731,9 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
         for (block, starts) in &mark_pages {
             change(*block, &|data| starts.iter().for_each(|&s| data.add(s).cast::<u64>().write_unaligned(GONE)));
         }
+        if (!bit_pages.is_empty() || !mark_pages.is_empty()) && crate::fault("fold_before_metapage") {
+            error!("proven: injected fault fold_before_metapage");
+        }
         if next.fold != meta.fold {
             // (appenders may have added records since it was read: they stay unfolded)
             let written = Meta { delta_bytes: meta_of(meta_buf.page()).delta_bytes, ..next };
