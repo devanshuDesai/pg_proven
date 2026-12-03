@@ -57,6 +57,16 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   exactly what pgvector's halfvec operators compute with: they convert each half to float4 and sum
   in float4, as for `vector`, so the bounds are widened the same way and the executor rechecks with
   halfvec's own operators.
+- **Inner product.** `vector_ip_ops` and `halfvec_ip_ops` order by `<#>` (which is -q.x) exactly.
+  The kernel measures Euclidean distance, and inner product reduces to it: with M at least as long
+  as every row, a row x is indexed as (x, sqrt(M^2 - |x|^2)) and a query q is searched as (q, 0),
+  whose squared distance is |q|^2 + M^2 - 2 q.x. A lower bound on it is a lower bound on `<#>`,
+  widened by pgvector's float4 rounding of q.x (at most about dim * 2^-24 |q| M) and by the float
+  rounding of the added coordinate. M is the longest row at build times `norm_headroom` (an index
+  option, default 1.1; `WITH (norm_headroom = 2)`); a longer row added later is refused with an
+  error. More room costs speed: the query lies about M from the rows along the added coordinate,
+  which widens every bound. On 20,000 Cohere rows scaled by 0.5 to 2, an exact scan checked 54 rows
+  on the heap at 1.0, 73 at 1.1, 135 at 1.5 and 286 at 3.
 - **Filter columns.** Columns after the vector (`int4`, `int8`) are stored beside the codes. Their
   comparisons in WHERE become a bitmap of rows, and the search only considers those rows, so a
   filtered query is exact too and costs less the fewer rows pass.
@@ -111,7 +121,10 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
   then has to search again for more rows: still exact, several times slower.
 - `SELECT ctid ... ORDER BY ... LIMIT` returns invalid ctids for rows that passed through the
   executor's reorder queue: a Postgres quirk that affects every index using this protocol.
-- Inner product (`<#>`) and `sparsevec`.
+- `sparsevec` and `bit`: the kernel codes dense coordinates in a PCA basis, which a sparse vector
+  of 100,000 dimensions or a Hamming distance does not fit.
+- Under inner product, a row longer than the index admits (`norm_headroom`) is refused until a
+  `REINDEX`: it cannot be lifted, and the delta keeps no vectors once there is a segment.
 - Building within `maintenance_work_mem`: the vectors (a Postgres temporary file) and the index
   being made (its cache file) are maps of files, so they cost page cache, but about 170 bytes a
   row of working data (the rows' leading coordinates as int8, their lists and places) and some

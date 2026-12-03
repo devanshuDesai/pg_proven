@@ -77,7 +77,13 @@ pub(crate) struct Meta {
     /// Measured at build: (lists searched, share of the true 10 nearest found), fewest lists first;
     /// unused entries are (0, 0).
     pub(crate) recall: [(u32, f32); 16],
+    _pad: u32,
+    /// Under inner product, M: no indexed row is longer, and each is indexed as (x, sqrt(M^2 - |x|^2)).
+    pub(crate) norm_bound: f64,
 }
+
+/// A metapage written before the fields from `_pad` on existed is shorter: they read as zeros.
+const OLD_META: usize = std::mem::offset_of!(Meta, _pad);
 
 impl Meta {
     pub(crate) fn metric(&self) -> Metric {
@@ -230,11 +236,17 @@ impl Drop for Locked {
 unsafe fn meta_of(page: *const u8) -> Meta {
     // SAFETY: a page of one of our indexes.
     let data = unsafe { page_data(page) };
-    if data.len() < size_of::<Meta>() {
+    if data.len() < OLD_META {
         error!("proven: the index's metapage is damaged");
     }
-    // SAFETY: at least a Meta's bytes, read unaligned.
-    let meta = unsafe { data.as_ptr().cast::<Meta>().read_unaligned() };
+    let mut bytes = [0u8; size_of::<Meta>()];
+    if data.len() >= size_of::<Meta>() {
+        bytes.copy_from_slice(&data[..size_of::<Meta>()]);
+    } else {
+        bytes[..OLD_META].copy_from_slice(&data[..OLD_META]);
+    }
+    // SAFETY: a Meta's bytes, read unaligned; every field is plain data.
+    let meta = unsafe { bytes.as_ptr().cast::<Meta>().read_unaligned() };
     if meta.magic != MAGIC {
         error!("proven: not a proven index, or one from another version of the extension (REINDEX it)");
     }
@@ -250,7 +262,7 @@ pub(crate) unsafe fn read_meta(index: pg_sys::Relation) -> Meta {
 /// relation needs it): the metapage, `bytes`, and zeroed dead-row bits for `rows` rows. `shape` is
 /// how rows added later are kept: (levels, coded coordinates, sketch bytes); all 0 for vectors.
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber::Type, bytes: &[u8], segment_bytes: u64, filter_columns: usize, rows: usize, dim: usize, shape: (usize, usize, usize), metric: Metric, recall: [(u32, f32); 16], generation: u64) -> Meta {
+pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber::Type, bytes: &[u8], segment_bytes: u64, filter_columns: usize, rows: usize, dim: usize, shape: (usize, usize, usize), metric: Metric, recall: [(u32, f32); 16], generation: u64, norm_bound: f64) -> Meta {
     let (data_pages, dead_pages) = (bytes.len().div_ceil(CAPACITY), rows.div_ceil(8).div_ceil(CAPACITY));
     // SAFETY: the index is being created by this backend, so the bulk writer owns its pages.
     unsafe {
@@ -273,6 +285,8 @@ pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber
             coded: shape.1 as u32,
             sketch: shape.2 as u32,
             recall,
+            _pad: 0,
+            norm_bound,
         };
         let state = pg_sys::smgr_bulk_start_rel(index, fork);
         let put = |block: usize, data: &[u8]| {

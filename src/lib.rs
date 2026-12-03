@@ -76,8 +76,19 @@ pub extern "C-unwind" fn _PG_init() {
         GucContext::Userset,
         GucFlags::default(),
     );
-    // SAFETY: _PG_init runs once per backend.
-    unsafe { RELOPT_KIND = pg_sys::add_reloption_kind() };
+    // SAFETY: _PG_init runs once per backend; the option is registered for our kind alone.
+    unsafe {
+        RELOPT_KIND = pg_sys::add_reloption_kind();
+        pg_sys::add_real_reloption(
+            RELOPT_KIND as pg_sys::bits32,
+            c"norm_headroom".as_ptr(),
+            c"Under inner product, how much longer than the longest row at build a row added later may be".as_ptr(),
+            am::NORM_HEADROOM,
+            1.0,
+            1e6,
+            pg_sys::AccessExclusiveLock as pg_sys::LOCKMODE,
+        );
+    }
 }
 
 #[cfg(test)]

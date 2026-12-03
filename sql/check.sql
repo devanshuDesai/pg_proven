@@ -84,6 +84,41 @@ INSERT INTO proven_half SELECT 300000 + i, pg_temp.vec(i)::halfvec(64) FROM gene
 SELECT pg_temp.differing('halfvec after vacuum and 11000 more, folded by an insert', op, 'proven_half', 'halfvec') FROM unnest(ARRAY['<->', '<=>']) op;
 DROP TABLE proven_half;
 
+-- Inner product (<#>), on vectors of lengths from 0.5 to 2 times their direction's: not cosine in
+-- disguise. A longer row than the index admits is refused, and an index built empty measures <#>.
+CREATE FUNCTION pg_temp.scaled(v vector, s float8) RETURNS vector LANGUAGE sql AS
+  $$ SELECT (SELECT array_agg(e * s ORDER BY j) FROM unnest(v::real[]) WITH ORDINALITY u(e, j))::vector $$;
+DROP TABLE IF EXISTS proven_ip, proven_iph;
+CREATE TABLE proven_ip AS SELECT i AS id, pg_temp.scaled(pg_temp.vec(i), 0.5 + 1.5 * random()) AS embedding FROM generate_series(1, 12000) i;
+CREATE INDEX proven_ip_ip ON proven_ip USING proven (embedding vector_ip_ops, (id % 100), id);
+CREATE TABLE proven_iph AS SELECT id, embedding::halfvec(64) AS embedding FROM proven_ip;
+CREATE INDEX proven_iph_ip ON proven_iph USING proven (embedding halfvec_ip_ops, (id % 100), id) WITH (norm_headroom = 1.2);
+ANALYZE proven_ip, proven_iph;
+SELECT pg_temp.differing('inner product after build, ' || ty, '<#>', t, ty) FROM (VALUES ('proven_ip', 'vector'), ('proven_iph', 'halfvec')) v(t, ty);
+INSERT INTO proven_ip SELECT 100000 + i, pg_temp.scaled(pg_temp.vec(i + 3), 0.5 + 1.6 * random()) FROM generate_series(1, 700) i;
+INSERT INTO proven_iph SELECT 100000 + i, pg_temp.scaled(pg_temp.vec(i + 3), 0.5 + 1.6 * random())::halfvec(64) FROM generate_series(1, 700) i;
+SELECT pg_temp.differing('inner product after 700 inserts, ' || ty, '<#>', t, ty) FROM (VALUES ('proven_ip', 'vector'), ('proven_iph', 'halfvec')) v(t, ty);
+SELECT proven_fold('proven_ip_ip'::regclass) AS folded, proven_fold('proven_iph_ip'::regclass) AS folded_half;
+UPDATE proven_ip SET embedding = pg_temp.scaled(pg_temp.vec(id + 1), 1.3) WHERE id % 50 = 1;
+UPDATE proven_iph SET embedding = pg_temp.scaled(pg_temp.vec(id + 1), 1.3)::halfvec(64) WHERE id % 50 = 1;
+DELETE FROM proven_ip WHERE id % 9 = 4;
+DELETE FROM proven_iph WHERE id % 9 = 4;
+SELECT pg_temp.differing('inner product after folding, updates and deletes, ' || ty, '<#>', t, ty) FROM (VALUES ('proven_ip', 'vector'), ('proven_iph', 'halfvec')) v(t, ty);
+VACUUM proven_ip, proven_iph;
+INSERT INTO proven_ip SELECT 300000 + i, pg_temp.scaled(pg_temp.vec(i), 0.5 + 1.5 * random()) FROM generate_series(1, 11000) i;
+INSERT INTO proven_iph SELECT 300000 + i, pg_temp.scaled(pg_temp.vec(i), 0.5 + 1.5 * random())::halfvec(64) FROM generate_series(1, 11000) i;
+SELECT pg_temp.differing('inner product after vacuum and 11000 more, folded by an insert, ' || ty, '<#>', t, ty) FROM (VALUES ('proven_ip', 'vector'), ('proven_iph', 'halfvec')) v(t, ty);
+DO $$ BEGIN
+  INSERT INTO proven_ip SELECT -1, pg_temp.scaled(embedding, 100) FROM proven_ip WHERE id = 3;
+  RAISE EXCEPTION 'a row longer than the index admits was taken';
+EXCEPTION WHEN numeric_value_out_of_range THEN
+  IF SQLERRM NOT LIKE '%inner-product index admits rows up to%' THEN RAISE; END IF;
+END $$;
+TRUNCATE proven_ip;
+INSERT INTO proven_ip SELECT i, pg_temp.scaled(pg_temp.vec(i), 0.5 + 1.5 * random()) FROM generate_series(1, 3000) i;
+SELECT pg_temp.differing('inner product, an index built empty (or truncated)', '<#>', 'proven_ip');
+DROP TABLE proven_ip, proven_iph;
+
 -- Sets of vectors and TIN-like queries (==>): photos holding the faces of some of 40 people.
 -- Every line should again say 0 differ; the index's answer is compared with the heap's.
 RESET enable_seqscan;
