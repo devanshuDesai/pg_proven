@@ -64,11 +64,15 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   as every row, a row x is indexed as (x, sqrt(M^2 - |x|^2)) and a query q is searched as (q, 0),
   whose squared distance is |q|^2 + M^2 - 2 q.x. A lower bound on it is a lower bound on `<#>`,
   widened by pgvector's float4 rounding of q.x (at most about dim * 2^-24 |q| M) and by the float
-  rounding of the added coordinate. M is the longest row at build times `norm_headroom` (an index
-  option, default 1.1; `WITH (norm_headroom = 2)`); a longer row added later is refused with an
-  error. More room costs speed: the query lies about M from the rows along the added coordinate,
-  which widens every bound. On 20,000 Cohere rows scaled by 0.5 to 2, an exact scan checked 54 rows
-  on the heap at 1.0, 73 at 1.1, 135 at 1.5 and 286 at 3.
+  rounding of the added coordinate. M is set when the index is given its segment: by `CREATE INDEX`
+  or `REINDEX`, the longest row then in the table times `norm_headroom` (an index option, default
+  1.1; `WITH (norm_headroom = 2)`); by the insert or vacuum that gives an index built empty its
+  segment (see Inserts), the longest of its rows then times the larger of `norm_headroom` and 2,
+  since its first rows say less about the rows to come. An insert is refused, with an error, exactly
+  when the index has a segment and the row is longer than M; an index with no segment yet admits
+  rows of any length. More room costs speed: the query lies about M from the rows along the added
+  coordinate, which widens every bound. On 20,000 Cohere rows scaled by 0.5 to 2, an exact scan
+  checked 54 rows on the heap at 1.0, 73 at 1.1, 135 at 1.5 and 286 at 3.
 - **Filter columns.** Columns after the vector (`int2`, `int4`, `int8`, `bool`, `date`,
   `timestamp`, `timestamptz`) are stored beside the codes, each as an int8 that orders as its
   type does. Their comparisons in WHERE (`<`, `<=`, `=`, `>=`, `>`, `<>`, and `IN` lists or
@@ -91,7 +95,13 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   vectors and scores them exactly, until it has 10,000. The insert that brings it there (or vacuum,
   or `proven_fold`, if rows were removed meanwhile) builds a segment from them as `CREATE INDEX`
   would, writes it after them in the index's pages, encodes the rows other sessions added while it
-  was built, and moves the metapage to it in one WAL record.
+  was built, and moves the metapage to it in one WAL record. (Under inner product, if one of those
+  rows is longer than M, the segment is made again from all the rows, up to three times.) The
+  kernel needs rows that differ: their largest distance from their mean between 1e-12 and 1e12.
+  Rows that do not (all the same vector, or a single row) are kept as vectors, by `CREATE INDEX`
+  too, which says so in a NOTICE; the insert or vacuum that finds them so leaves the index as it
+  is, without an error (the server log says why), and that backend tries again once the index has
+  twice the rows.
 - **Deletes.** Vacuum marks dead rows (a bit per built row, a tombstone per delta record) and folds,
   so no cache holds a row whose ctid may since belong to another: it writes a new cache whenever
   any row of the current one is dead, including rows a fold cut short by a crash had marked.
@@ -139,8 +149,13 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
   executor's reorder queue: a Postgres quirk that affects every index using this protocol.
 - `sparsevec` and `bit`: the kernel codes dense coordinates in a PCA basis, which a sparse vector
   of 100,000 dimensions or a Hamming distance does not fit.
-- Under inner product, a row longer than the index admits (`norm_headroom`) is refused until a
-  `REINDEX`: it cannot be lifted, and the delta keeps no vectors once there is a segment.
+- Under inner product, a row longer than the index admits (M: see Inner product) is refused until
+  a `REINDEX`: it cannot be lifted, and the delta keeps no vectors once there is a segment.
+- An index with no segment keeps each row as 4-byte floats (a halfvec's too), so it takes rows of
+  at most about 4,080 dimensions (fewer with filter columns); a longer row is refused with an error
+  that says so. A built index encodes its rows, which are smaller.
+- Cancelling `CREATE INDEX` takes effect after the kernel's build of the segment, which does not
+  look for interrupts; the table scan and the recall measurement do.
 - Building within `maintenance_work_mem`: the vectors (a Postgres temporary file) and the index
   being made (its cache file) are maps of files, so they cost page cache, but about 170 bytes a
   row of working data (the rows' leading coordinates as int8, their lists and places) and some

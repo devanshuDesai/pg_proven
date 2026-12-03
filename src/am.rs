@@ -360,6 +360,24 @@ fn norm_bound(longest: f64, headroom: f64) -> f64 {
     (longest * headroom * (1.0 + 1e-9)).max(f64::MIN_POSITIVE)
 }
 
+/// An index with no segment (built empty, truncated, or over rows the kernel refuses) keeps each
+/// row's vector as it is, in 4-byte floats (a halfvec's too), in a record of at most two pages
+/// (`store::append`): this many dimensions at most, with `filter_columns` filter columns.
+fn raw_dims(filter_columns: usize) -> usize {
+    (2 * store::CAPACITY - 16 - 8 * filter_columns) / 4
+}
+
+/// An error if an index with no segment cannot keep a row of `dim` dimensions.
+fn check_raw_dims(dim: usize, filter_columns: usize) {
+    let most = raw_dims(filter_columns);
+    if dim > most {
+        pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("proven: an index with no segment yet keeps each row as 4-byte floats, up to {most} dimensions, and this row has {dim}"), pgrx::function_name!())
+            .set_detail("An index has no segment when it was built on an empty table, or truncated, or its rows were all alike; it keeps rows as they are until it has 10,000.")
+            .set_hint("Create the index (or REINDEX it) once the table holds rows that differ: a segment encodes its rows, and they fit.")
+            .report(PgLogLevel::ERROR);
+    }
+}
+
 /// Floats on their way to a temporary file of Postgres's (in its temporary tablespace, counted
 /// against temp_file_limit, removed when the transaction ends however it ends), which is then
 /// mapped: they cost page cache that can be dropped, not memory that has to be swapped.
@@ -505,6 +523,59 @@ fn measure_recall(seg: &Segment, vectors: &[f32], d: usize, ids: &[u64], row_of:
     out
 }
 
+/// A cache file on its way to its name, removed when this is dropped: once it has its name (there
+/// is then nothing to remove), or on any other path, an error's included (an error unwinds Rust's
+/// frames, as a panic does, on its way to Postgres).
+/// Why the kernel's build would refuse `n` rows of `d` floats (as it indexes them), if it would. It
+/// checks after doing the work, so a build checks first; and an index whose rows it refuses keeps
+/// them as vectors (as one built empty does), searched exactly, rather than failing. The kernel
+/// needs finite values, and the rows' largest distance from their mean (between their directions,
+/// under cosine) within 1e-12..1e12: rows that are all alike (or a single row) are not. Measured
+/// here in f64 as the kernel measures it, with a margin of a factor of 2 either way.
+fn kernel_refuses(vectors: &[f32], d: usize, metric: Metric) -> Option<String> {
+    use rayon::prelude::*;
+    let n = vectors.len() / d.max(1);
+    if n == 0 {
+        return Some("it has no rows".into());
+    }
+    if !vectors.par_iter().all(|v| v.is_finite()) {
+        return Some("a vector is not finite".into());
+    }
+    let scale = |v: &[f32]| match metric {
+        Metric::L2 => 1.0,
+        Metric::Cosine => 1.0 / v.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt().max(f64::MIN_POSITIVE),
+    };
+    let sum = vectors
+        .par_chunks_exact(d)
+        .fold(|| vec![0f64; d], |mut m, v| {
+            let s = scale(v);
+            m.iter_mut().zip(v).for_each(|(m, &x)| *m += x as f64 * s);
+            m
+        })
+        .reduce(|| vec![0f64; d], |mut a, b| {
+            a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
+            a
+        });
+    let mean: Vec<f64> = sum.iter().map(|m| (m / n as f64) as f32 as f64).collect();
+    let spread = vectors
+        .par_chunks_exact(d)
+        .map(|v| {
+            let s = scale(v);
+            v.iter().zip(&mean).map(|(&x, m)| (x as f64 * s - m).powi(2)).sum::<f64>()
+        })
+        .reduce(|| 0.0, f64::max)
+        .sqrt();
+    (!(2e-12..=5e11).contains(&spread)).then(|| format!("its rows lie within {spread:e} of their mean, and a segment needs that between 1e-12 and 1e12"))
+}
+
+/// Why `make_segment` made nothing: the kernel would refuse the rows (`kernel_refuses`), or its
+/// build failed all the same.
+enum NotMade {
+    Refused(String),
+    Failed(String),
+    TooFew, // (`grow`: fewer than GROW_ROWS rows left)
+}
+
 /// A segment, and the filter columns after it, built into a new cache file.
 struct Made {
     map: memmap2::MmapMut,
@@ -520,9 +591,10 @@ struct Made {
 /// inner product) into a new cache file of the index, then each filter column after it in the
 /// segment's row order, `filter(c, r)` being the value of row `r` (in `ids`' order) in column `c`.
 /// Measures recall, unless the rows are members of sets. What CREATE INDEX and an index built
-/// empty, once it has enough rows, both do.
+/// empty, once it has enough rows, both do. Why not, if the kernel refuses the rows or its build
+/// fails, having made nothing (and left no file).
 #[allow(clippy::too_many_arguments)]
-fn make_segment(index: pg_sys::Relation, vectors: &[f32], d: usize, ids: &[u64], metric: Metric, filter_columns: usize, filter: &dyn Fn(usize, usize) -> Option<i64>, is_set: bool, progress: bool) -> Made {
+fn make_segment(index: pg_sys::Relation, vectors: &[f32], d: usize, ids: &[u64], metric: Metric, filter_columns: usize, filter: &dyn Fn(usize, usize) -> Option<i64>, is_set: bool, progress: bool) -> Result<Made, NotMade> {
     let n = ids.len();
     // The segment is built straight into its cache file, then the filter columns after it, in
     // the segment's row order: the build's memory is its working data, not the index it makes.
@@ -540,14 +612,16 @@ fn make_segment(index: pg_sys::Relation, vectors: &[f32], d: usize, ids: &[u64],
     // SAFETY: an open index.
     let threads = unsafe { build_threads(index) };
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap_or_else(|e| error!("proven: could not start the build's threads: {e}"));
-    let mut map = pool
-        .install(|| {
-            proven::build_to(vectors, d, ids, &o, |len| {
-                segment_bytes = len.next_multiple_of(8);
-                store::create_mapped(&tmp, segment_bytes + filter_columns * 8 * (n + words))
-            })
+    let mut map = pool.install(|| {
+        if let Some(why) = kernel_refuses(vectors, d, metric) {
+            return Err(NotMade::Refused(why));
+        }
+        proven::build_to(vectors, d, ids, &o, |len| {
+            segment_bytes = len.next_multiple_of(8);
+            store::create_mapped(&tmp, segment_bytes + filter_columns * 8 * (n + words))
         })
-        .unwrap_or_else(|e| error!("proven: {e}"));
+        .map_err(|e| NotMade::Failed(e.to_string()))
+    })?;
     drop(pool);
     if progress {
         report_phase(4);
@@ -575,7 +649,7 @@ fn make_segment(index: pg_sys::Relation, vectors: &[f32], d: usize, ids: &[u64],
         }
     }
     drop(seg);
-    Made { map, tmp, path, generation, segment_bytes, shape, recall }
+    Ok(Made { map, tmp, path, generation, segment_bytes, shape, recall })
 }
 
 #[pg_guard]
@@ -624,18 +698,46 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
             Some((m, _)) => (as_floats(m), state.d + 1),
             None => (as_floats(&map), state.d),
         };
-        let made = (n > 0).then(|| make_segment(index, vectors, d, &state.ids, order.metric(), filter_columns, &|c, r| state.filters[c][r], state.is_set, true));
+        let made = match (n > 0).then(|| make_segment(index, vectors, d, &state.ids, order.metric(), filter_columns, &|c, r| state.filters[c][r], state.is_set, true)) {
+            None => None,
+            Some(Ok(made)) => Some(made),
+            Some(Err(NotMade::Failed(e))) => error!("proven: {e}"),
+            Some(Err(NotMade::TooFew)) => unreachable!("only grow counts rows"),
+            Some(Err(NotMade::Refused(why))) => {
+                // The rows are kept as vectors, as in an index built empty, until they allow a segment.
+                notice!("proven: the index keeps its rows as vectors, each measured exactly by a search, since {why}; an insert or VACUUM gives it a segment once its rows allow one");
+                None
+            }
+        };
         if let Some((m, file)) = lifted {
             drop(m);
             pg_sys::FileClose(file.file);
         }
+        if made.is_none() && n > 0 {
+            check_raw_dims(state.d, filter_columns);
+            let meta = store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &[], 0, filter_columns, 0, state.d, (0, 0, 0), order.metric(), [(0, 0.0); 16], store::new_generation(), 0.0);
+            let mut record = Vec::with_capacity(meta.record_len());
+            for (i, v) in as_floats(&map).chunks_exact(state.d).enumerate() {
+                record.clear();
+                record.extend_from_slice(&state.ids[i].to_le_bytes());
+                let nulls = (0..filter_columns).fold(0u64, |m, c| m | (state.filters[c][i].is_none() as u64) << c);
+                record.extend_from_slice(&nulls.to_le_bytes());
+                (0..filter_columns).for_each(|c| record.extend_from_slice(&state.filters[c][i].unwrap_or(0).to_le_bytes()));
+                v.iter().for_each(|x| record.extend_from_slice(&x.to_le_bytes()));
+                record.resize(meta.record_len(), 0);
+                store::append(index, &record, state.d, meta.generation).expect("the index's own generation");
+                if i % 1024 == 0 {
+                    pgrx::check_for_interrupts();
+                }
+            }
+        }
         drop(map);
         pg_sys::FileClose(state.vectors.file);
-        let bytes: &[u8] = made.as_ref().map_or(&[], |m| &m.map[..]);
-        let (segment_bytes, shape, recall, generation) = made.as_ref().map_or((0, (0, 0, 0), [(0, 0.0); 16], store::new_generation()), |m| (m.segment_bytes, m.shape, m.recall, m.generation));
-        store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, bytes, segment_bytes as u64, filter_columns, n, state.d, shape, order.metric(), recall, generation, norm);
         if let Some(m) = made {
+            store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &m.map[..], m.segment_bytes as u64, filter_columns, n, state.d, m.shape, order.metric(), m.recall, m.generation, norm);
             store::finish_cache(m.map, &m.tmp, &m.path).unwrap_or_else(|e| warning!("proven: could not write cache file {}: {e}", m.path.display()));
+        } else if n == 0 {
+            store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &[], 0, filter_columns, 0, state.d, (0, 0, 0), order.metric(), [(0, 0.0); 16], store::new_generation(), 0.0);
         }
         let mut result = PgBox::<pg_sys::IndexBuildResult>::alloc0();
         (result.heap_tuples, result.index_tuples) = (heap_tuples, n as f64);
@@ -704,9 +806,11 @@ unsafe extern "C-unwind" fn aminsert(
                             lifted.clear();
                             if lift(vector, meta.norm_bound * meta.norm_bound, &mut lifted).is_none() {
                                 let length = vector.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt();
-                                ereport!(ERROR, PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
-                                    format!("proven: an inner-product index admits rows up to {} long, and this one is {length}", meta.norm_bound),
-                                    "REINDEX it, or create it WITH (norm_headroom = ...) for more room above the longest row it is built on.");
+                                pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, format!("proven: an inner-product index admits rows up to {} long, and this one is {length}", meta.norm_bound), pgrx::function_name!())
+                                    .set_detail("The length an inner-product index admits is set when it is given its segment: the longest row it then holds, times its norm_headroom (at least 2 for an index given its segment by an insert or VACUUM).")
+                                    .set_hint("REINDEX it, which admits the rows it then holds; or create it WITH (norm_headroom = ...) for more room above them.")
+                                    .report(PgLogLevel::ERROR);
+                                unreachable!();
                             }
                             &lifted[..]
                         } else {
@@ -717,7 +821,10 @@ unsafe extern "C-unwind" fn aminsert(
                         };
                         store::encoded_record(&mut record, &row);
                     }
-                    None => vector.iter().for_each(|x| record.extend_from_slice(&x.to_le_bytes())),
+                    None => {
+                        check_raw_dims(dim, filter_columns);
+                        vector.iter().for_each(|x| record.extend_from_slice(&x.to_le_bytes()));
+                    }
                 }
                 record.resize({ let mut m = meta; m.dim = dim as u32; m.record_len() }, 0);
                 if let Some(m) = store::append(index, &record, dim, meta.generation) {
@@ -915,30 +1022,75 @@ const FOLD_ROWS: usize = 10_000;
 /// Rows (not removed by vacuum) at which an index built empty, or truncated, is given a segment.
 const GROW_ROWS: usize = 10_000;
 
-/// Gives an index that keeps its rows as vectors (one built empty, or truncated) a segment made from
-/// them, once it holds GROW_ROWS of them, as CREATE INDEX makes one (`make_segment`): the same
-/// basis, lists, recall measurement and filter columns, the rows encoded from the vectors they had.
-/// The segment goes to the index's pages after the delta (`store::adopt`); rows added meanwhile are
-/// encoded by it, and from then on the index grows by folds as a built one does. Returns whether
-/// it did. The caller holds the fold lock.
+/// The least norm_headroom of an inner-product index given its segment by `grow`: M is set from its
+/// first rows, which may well be shorter than the rows that come after them.
+const GROWN_HEADROOM: f64 = 2.0;
+
+thread_local! {
+    /// Indexes (by file number) this backend could not give a segment, with their rows then: it tries
+    /// again once they have twice as many.
+    static GROW_FAILED: std::cell::RefCell<std::collections::HashMap<u32, usize>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Gives an index that keeps its rows as vectors (one built empty, or truncated, or over rows the
+/// kernel refused) a segment made from them, once it holds GROW_ROWS of them, as CREATE INDEX makes
+/// one (`make_segment`): the same basis, lists, recall measurement and filter columns, the rows
+/// encoded from the vectors they had. The segment goes to the index's pages after the delta
+/// (`store::adopt`); rows added meanwhile are encoded by it, and from then on the index grows by
+/// folds as a built one does. Returns whether it did. The caller holds the fold lock.
+///
+/// It never fails the insert or vacuum that calls it: if the kernel refuses the rows (all alike, say)
+/// or the build fails, the index goes on as it was, and this backend tries again once the index has
+/// twice the rows. Under inner product M (`norm_bound`) is the longest row times the larger of
+/// norm_headroom and GROWN_HEADROOM; a row added meanwhile that is longer still has the segment
+/// made again, from every row (up to three tries).
 unsafe fn grow(index: pg_sys::Relation) -> bool {
     // SAFETY: an open index of ours, its fold lock held.
     unsafe {
-        let meta = store::read_meta(index);
-        if meta.levels > 0 || meta.bytes > 0 || meta.dim == 0 || meta.unfolded() < GROW_ROWS {
-            return false;
+        let number = (*index).rd_locator.relNumber.to_u32();
+        let tried = GROW_FAILED.with(|f| f.borrow().get(&number).copied().unwrap_or(0));
+        let mut why = String::new();
+        for _ in 0..3 {
+            let meta = store::read_meta(index);
+            if meta.levels > 0 || meta.bytes > 0 || meta.dim == 0 || meta.unfolded() < GROW_ROWS.max(2 * tried) {
+                return false;
+            }
+            match grow_once(index, &meta) {
+                Ok(true) => {
+                    GROW_FAILED.with(|f| f.borrow_mut().remove(&number));
+                    return true;
+                }
+                Ok(false) => why = "a row added meanwhile was refused by the new segment".into(),
+                Err(NotMade::TooFew) => return false,
+                Err(NotMade::Refused(w) | NotMade::Failed(w)) => {
+                    why = w;
+                    break;
+                }
+            }
         }
+        let rows = store::read_meta(index).unfolded();
+        log!("proven: index \"{}\" keeps its {rows} rows as vectors, since {why}; this backend tries again at {} rows", std::ffi::CStr::from_ptr(pg_sys::get_rel_name((*index).rd_id)).to_string_lossy(), 2 * rows);
+        GROW_FAILED.with(|f| f.borrow_mut().insert(number, rows));
+        false
+    }
+}
+
+/// One try of `grow`, on the rows `meta` counts: whether the index adopted the segment made from
+/// them, or why none was made.
+unsafe fn grow_once(index: pg_sys::Relation, meta: &store::Meta) -> Result<bool, NotMade> {
+    // SAFETY: an open index of ours, its fold lock held.
+    unsafe {
         let (order, set) = (order_of(index), is_set(index));
         let (size, f, d) = (meta.record_len(), meta.filter_columns(), meta.dim as usize);
-        let records = store::records(index, &meta);
+        let records = store::records(index, meta);
         let live: Vec<&[u8]> = records.chunks_exact(size).filter(|r| store::word(r, 0) != store::GONE).collect();
         if live.len() < GROW_ROWS {
-            return false;
+            return Err(NotMade::TooFew); // (vacuum removed some, though not from the count yet)
         }
         let vector = |r: &[u8]| -> Vec<f32> { r[16 + 8 * f..][..4 * d].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect() };
         // The rows as the kernel indexes them (lifted, under inner product: see Order).
         let norm = match order {
-            Order::Ip => norm_bound(live.iter().map(|r| vector(r).iter().map(|&x| x as f64 * x as f64).sum::<f64>()).fold(0.0, f64::max).sqrt(), options(index).norm_headroom),
+            Order::Ip => norm_bound(live.iter().map(|r| vector(r).iter().map(|&x| x as f64 * x as f64).sum::<f64>()).fold(0.0, f64::max).sqrt(), options(index).norm_headroom.max(GROWN_HEADROOM)),
             _ => 0.0,
         };
         let kd = d + (order == Order::Ip) as usize;
@@ -951,7 +1103,7 @@ unsafe fn grow(index: pg_sys::Relation) -> bool {
         }
         let ids: Vec<u64> = live.iter().map(|r| store::word(r, 0)).collect();
         let filter = |c: usize, i: usize| (store::word(live[i], 1) >> c & 1 == 0).then(|| store::word(live[i], 2 + c) as i64);
-        let made = make_segment(index, &rows, kd, &ids, order.metric(), f, &filter, set, false);
+        let made = make_segment(index, &rows, kd, &ids, order.metric(), f, &filter, set, false)?;
         drop(rows);
         let seg = Segment::from_bytes(&made.map[..made.segment_bytes]).unwrap_or_else(|e| error!("proven: {e}"));
         // A row appended after the rows were read, encoded by the new segment as an insert would.
@@ -972,16 +1124,15 @@ unsafe fn grow(index: pg_sys::Relation) -> bool {
         };
         let n = ids.len();
         let what = store::Made { bytes: &made.map[..], segment_bytes: made.segment_bytes as u64, rows: n, shape: made.shape, recall: made.recall, generation: made.generation, norm_bound: norm };
-        let adopted = store::adopt(index, &meta, &what, encode);
+        let adopted = store::adopt(index, meta, &what, encode);
         drop(seg);
-        let after = store::read_meta(index);
-        debug1!("proven: {} a segment of {n} rows for an index built empty ({} rows added meanwhile)", if adopted { "made" } else { "did not adopt" }, if adopted { after.unfolded() } else { 0 });
         if adopted {
-            store::finish_cache(made.map, &made.tmp, &made.path).unwrap_or_else(|e| warning!("proven: could not write cache file {}: {e}", made.path.display()));
-        } else {
-            drop(made.map); // (dropping made.tmp removes the file)
+            debug1!("proven: made a segment of {n} rows for an index built empty ({} rows added meanwhile)", store::read_meta(index).unfolded());
+            // (Named without sweeping the directory for dropped indexes' files: an insert's catalog
+            // snapshot does not see an index another transaction is creating.)
+            store::name_cache(made.map, &made.tmp, &made.path).unwrap_or_else(|e| warning!("proven: could not write cache file {}: {e}", made.path.display()));
         }
-        adopted
+        Ok(adopted)
     }
 }
 
@@ -1079,7 +1230,7 @@ struct ScanState {
     searches: usize, // made by this scan so far
     levels: usize,   // how the delta's rows are kept: 0 as vectors, else encoded (see store::Meta)
     added: Vec<Option<Vec<u64>>>, // per batch of encoded delta rows, a bit per row a search may return (None: all of them)
-    asked: Option<crate::vquery::Query>, // the ==> query, if the scan has one
+    asked: Vec<Vec<crate::vquery::Query>>, // the scan's ==> keys, each one query or (`==> ANY`) any of several
     matching: Option<Vec<(u64, bool)>>,  // a scan with no ORDER BY: the rows that may match, in ctid order, and whether each surely does
     guessed: bool,   // did a search drop rows without proof (some lists only, proven.tail below 1)?
     scratch: Scratch,
@@ -1130,13 +1281,11 @@ impl ScanState {
         hits
     }
 
-    /// The heap rows that may satisfy the scan's ==> query, in ctid order, each with whether it
-    /// surely does. Per term: every indexed row the engine cannot prove to be outside the radius,
-    /// surely inside when its upper bound is (the delta's rows are measured); then the query's own
-    /// logic over those sets. Only the rows that are not sure are checked again on the heap.
+    /// The heap rows that may satisfy the scan's ==> keys, in ctid order, each with whether it surely
+    /// does: those of every key (and of any of a key's queries, for `==> ANY`). Only the rows that are
+    /// not sure are checked again on the heap.
     fn rows_that_may_match(&mut self, d: usize) -> Vec<(u64, bool)> {
-        let f = self.filter_columns;
-        let Some(asked) = &self.asked else {
+        if self.asked.is_empty() {
             // No ==> query: the planner wants the rows the filter columns' quals keep, and nothing
             // else is known to cost more through this index. Correct all the same.
             let kept = |r: usize| self.include.as_ref().is_none_or(|b| b[r / 64] >> (r % 64) & 1 == 1);
@@ -1147,7 +1296,33 @@ impl ScanState {
             rows.sort_unstable();
             rows.dedup();
             return rows.into_iter().map(|id| (id, false)).collect();
-        };
+        }
+        let asked = std::mem::take(&mut self.asked);
+        let mut both: Option<(HashSet<u64>, HashSet<u64>)> = None;
+        for any in &asked {
+            let (mut may, mut sure) = (HashSet::new(), HashSet::new());
+            for query in any {
+                let (m, s) = self.query_rows(query, d);
+                may.extend(m);
+                sure.extend(s);
+            }
+            both = Some(match both {
+                None => (may, sure),
+                Some((m, s)) => (m.intersection(&may).copied().collect(), s.intersection(&sure).copied().collect()),
+            });
+        }
+        self.asked = asked;
+        let (may, sure) = both.expect("a key at least");
+        let mut rows: Vec<(u64, bool)> = may.into_iter().map(|id| (id, sure.contains(&id))).collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    /// The rows that may match one ==> query, and those that surely do. Per term: every indexed row
+    /// the engine cannot prove to be outside the radius, surely inside when its upper bound is (the
+    /// delta's rows are measured); then the query's own logic over those sets.
+    fn query_rows(&mut self, asked: &crate::vquery::Query, d: usize) -> (HashSet<u64>, HashSet<u64>) {
+        let f = self.filter_columns;
         // The check on the heap is our own arithmetic in f64: no more than rounding apart.
         let tol = Tolerance { relative: 1e-9, absolute: 1e-12 };
         let (mut may, mut sure) = (Vec::with_capacity(asked.vectors.len()), Vec::with_capacity(asked.vectors.len()));
@@ -1185,10 +1360,7 @@ impl ScanState {
             sure.push(inside);
             pgrx::check_for_interrupts();
         }
-        let (may, sure) = asked.root.rows(&may, &sure);
-        let mut rows: Vec<(u64, bool)> = may.into_iter().map(|id| (id, sure.contains(&id))).collect();
-        rows.sort_unstable();
-        rows
+        asked.root.rows(&may, &sure)
     }
 
     /// Searches for `k` rows: the segment by its bounds, the delta exactly, merged nearest lower bound first.
@@ -1260,7 +1432,7 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             guessed: false,
             levels: 0,
             added: Vec::new(),
-            asked: None,
+            asked: Vec::new(),
             matching: None,
             scratch: Scratch::default(),
         };
@@ -1298,7 +1470,8 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             (*(*scan).instrument).nsearches += 1;
         }
         (st.active, st.mapped, st.live, st.include, st.k, st.at, st.done, st.last) = (false, None, None, None, 0, 0, true, f64::NEG_INFINITY);
-        (st.searches, st.guessed, st.asked, st.matching) = (0, false, None, None);
+        (st.searches, st.guessed, st.matching) = (0, false, None);
+        st.asked.clear();
         st.added.clear();
         st.hits.clear();
         st.returned.clear();
@@ -1364,11 +1537,21 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
                 return; // a comparison with NULL keeps no row
             }
             if key.sk_attno == 1 {
-                let asked = crate::vquery::read(key.sk_argument, st.metric);
-                if asked.vectors.iter().any(|v| v.len() != dim) {
-                    error!("proven: the query's vectors have {} dimensions, the index {dim}", asked.vectors.first().map_or(0, Vec::len));
+                // `==> q`, or `==> ANY(array)`: a row matches any of the array's queries (a NULL one
+                // matches no row).
+                let datums = if key.sk_flags & pg_sys::SK_SEARCHARRAY as i32 != 0 { crate::vquery::array_elements(key.sk_argument) } else { vec![key.sk_argument] };
+                if datums.is_empty() {
+                    return; // = ANY of an array with no query but NULL keeps no row
                 }
-                st.asked = Some(asked);
+                let mut any = Vec::with_capacity(datums.len());
+                for datum in datums {
+                    let asked = crate::vquery::read(datum, st.metric);
+                    if asked.vectors.iter().any(|v| v.len() != dim) {
+                        error!("proven: the query's vectors have {} dimensions, the index {dim}", asked.vectors.first().map_or(0, Vec::len));
+                    }
+                    any.push(asked);
+                }
+                st.asked.push(any);
                 continue;
             }
             let Some(qual) = Qual::new(key.sk_attno as usize - 2, key.sk_strategy, key_values(index, key)) else {
@@ -1482,7 +1665,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 // filter columns do) when queries that match few rows are also ordered.
                 // The filter columns' quals are answered from the cache, and checked on the heap too:
                 // a safety net should the cache ever hold a row whose ctid was given to another.
-                ((*scan).xs_recheck, (*scan).xs_recheckorderby) = (st.asked.is_some() || !st.quals.is_empty(), true);
+                ((*scan).xs_recheck, (*scan).xs_recheckorderby) = (!st.asked.is_empty() || !st.quals.is_empty(), true);
                 return true;
             }
             if st.done {

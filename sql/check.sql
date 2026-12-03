@@ -173,6 +173,18 @@ SELECT pg_temp.differing('inner product, an index built empty (or truncated)', '
 INSERT INTO proven_ip SELECT 10000 + i, pg_temp.scaled(pg_temp.vec(i + 11), 0.5 + 1.7 * random()) FROM generate_series(1, 7500) i;
 SELECT count(*) > 0 AS truncated_ip_index_has_a_segment FROM proven_recall('proven_ip_ip'::regclass);
 SELECT pg_temp.differing('inner product, grown from empty', '<#>', 'proven_ip');
+-- Grown from its first rows, it admits rows up to twice as long as the longest of them (not
+-- norm_headroom's 1.1), and refuses a longer one with a HINT to REINDEX.
+CREATE TEMP TABLE longest AS SELECT max(sqrt(-(embedding <#> embedding))) AS n FROM proven_ip;
+INSERT INTO proven_ip SELECT -2, pg_temp.scaled(embedding, 1.8 * (SELECT n FROM longest) / sqrt(-(embedding <#> embedding))) FROM proven_ip WHERE id = 3;
+DO $$ DECLARE hint text; BEGIN
+  INSERT INTO proven_ip SELECT -3, pg_temp.scaled(embedding, 2.3 * (SELECT n FROM longest) / sqrt(-(embedding <#> embedding))) FROM proven_ip WHERE id = 3;
+  RAISE EXCEPTION 'a row longer than the index admits was taken';
+EXCEPTION WHEN numeric_value_out_of_range THEN
+  GET STACKED DIAGNOSTICS hint = PG_EXCEPTION_HINT;
+  IF SQLERRM NOT LIKE '%inner-product index admits rows up to%' OR hint NOT LIKE 'REINDEX it%' THEN RAISE; END IF;
+END $$;
+SELECT pg_temp.differing('inner product, grown, then a row 1.8 times the longest', '<#>', 'proven_ip');
 DROP TABLE proven_ip, proven_iph;
 
 -- An index built on an empty table keeps its rows as vectors until it has 10,000; the insert that
@@ -212,6 +224,57 @@ VACUUM proven_grow;
 SELECT count(*) > 0 AS vacuum_gave_a_segment FROM proven_recall('proven_grow_l2'::regclass);
 SELECT pg_temp.differing('grown by vacuum', op, 'proven_grow') FROM unnest(ARRAY['<->', '<=>']) op;
 DROP TABLE proven_grow;
+
+-- Rows a segment cannot be made from (all alike, or a single row) are kept as vectors, as in an index
+-- built empty, and searched exactly: CREATE INDEX, inserts and vacuum all go on without an error,
+-- and the index is given a segment once its rows differ (a backend that tried tries again at twice
+-- the rows). Ties make the order among equal distances arbitrary, so the distances are compared.
+CREATE FUNCTION pg_temp.same_distances(step text, op text, tbl text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE q text; a float8[]; b float8[]; bad int := 0; n int := 0; plan text; sql text;
+BEGIN
+  FOR q IN SELECT pg_temp.vec(k)::text FROM generate_series(1, 8) k UNION ALL SELECT array_fill(0, ARRAY[64])::vector::text WHERE op <> '<=>' LOOP
+    sql := format('SELECT embedding %s %L::vector AS d FROM %I ORDER BY embedding %s %L::vector LIMIT 10', op, q, tbl, op, q);
+    PERFORM set_config('enable_indexscan', 'on', true);
+    EXECUTE 'EXPLAIN (FORMAT JSON) ' || sql INTO plan;
+    IF plan NOT LIKE '%"Index Name": "' || tbl || '_%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
+    EXECUTE format('SELECT array_agg(d) FROM (%s) s', sql) INTO a;
+    PERFORM set_config('enable_indexscan', 'off', true);
+    EXECUTE format('SELECT array_agg(d) FROM (%s) s', sql) INTO b;
+    n := n + 1;
+    IF a IS DISTINCT FROM b OR coalesce(array_length(a, 1), 0) <> 10 THEN bad := bad + 1; END IF;
+  END LOOP;
+  PERFORM set_config('enable_indexscan', 'on', true);
+  RETURN format('%s (%s): %s of %s queries differ from the sequential scan', step, op, bad, n);
+END $$;
+CREATE TABLE proven_alike (id int, embedding vector(64));
+CREATE INDEX proven_alike_l2 ON proven_alike USING proven (embedding vector_l2_ops, id);
+CREATE INDEX proven_alike_ip ON proven_alike USING proven (embedding vector_ip_ops);
+INSERT INTO proven_alike SELECT i, '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]' FROM generate_series(1, 11000) i;
+DELETE FROM proven_alike WHERE id % 10 = 0;
+VACUUM proven_alike;
+INSERT INTO proven_alike SELECT i, '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]' FROM generate_series(11001, 12100) i;
+SELECT pg_temp.same_distances('identical rows, kept as vectors', op, 'proven_alike') FROM unnest(ARRAY['<->', '<#>']) op;
+CREATE INDEX proven_alike_cos ON proven_alike USING proven (embedding vector_cosine_ops);
+REINDEX INDEX proven_alike_l2; -- (a NOTICE says why it has no segment)
+VACUUM proven_alike;
+-- (Under cosine the kernel measures the rows' directions, which a float rounds apart: it takes them.)
+SELECT (SELECT count(*) FROM proven_recall('proven_alike_l2'::regclass)) + (SELECT count(*) FROM proven_recall('proven_alike_ip'::regclass)) = 0 AS identical_rows_have_no_segment;
+SELECT pg_temp.same_distances('identical rows, built and vacuumed', op, 'proven_alike') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+INSERT INTO proven_alike SELECT i, pg_temp.vec(i) FROM generate_series(20001, 33000) i;
+SELECT (SELECT count(*) > 0 FROM proven_recall('proven_alike_l2'::regclass)) AND (SELECT count(*) > 0 FROM proven_recall('proven_alike_ip'::regclass)) AND (SELECT count(*) > 0 FROM proven_recall('proven_alike_cos'::regclass)) AS rows_that_differ_give_a_segment;
+SELECT pg_temp.same_distances('identical rows, then rows that differ', op, 'proven_alike') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+-- Zero vectors (not indexed under cosine distance, which they have none of).
+TRUNCATE proven_alike;
+INSERT INTO proven_alike SELECT i, array_fill(0, ARRAY[64])::vector FROM generate_series(1, 11000) i;
+VACUUM proven_alike;
+SELECT pg_temp.same_distances('zero vectors', op, 'proven_alike') FROM unnest(ARRAY['<->', '<#>']) op;
+DROP TABLE proven_alike;
+-- A single row, indexed.
+CREATE TABLE pg_temp.one_row AS SELECT 1 AS id, '[1,2,3]'::vector AS embedding;
+CREATE INDEX ON pg_temp.one_row USING proven (embedding vector_l2_ops);
+SET enable_seqscan = off;
+SELECT (SELECT array_agg(id) FROM (SELECT id FROM pg_temp.one_row ORDER BY embedding <-> '[3,2,1]' LIMIT 5) s) = ARRAY[1] AS one_row_indexed;
+RESET enable_seqscan;
 
 -- Filter columns of more types, and IN lists, = ANY(array) and <> answered in the index.
 DROP TABLE IF EXISTS proven_filt;
@@ -289,6 +352,40 @@ DELETE FROM proven_photos WHERE id % 7 = 2;
 SELECT pg_temp.photos_differing('sets after inserts and deletes');
 VACUUM proven_photos;
 SELECT pg_temp.photos_differing('sets after vacuum');
+-- ==> ANY(an array of queries), and two ==> keys at once, as a bitmap scan and as a plain index
+-- scan, against the heap's answer.
+CREATE FUNCTION pg_temp.any_differing() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE w text; mode text; a int[]; b int[]; plan text; bad int := 0; n int := 0; total int := 0;
+BEGIN
+  FOREACH w IN ARRAY ARRAY[
+      'faces ==> ANY(ARRAY[vquery(''p3'', ''pg_temp.people'', 0.02), vquery(''p5 AND p9'', ''pg_temp.people'', 0.02)])',
+      'faces ==> ANY(ARRAY[vquery(''p3 AND NOT p16'', ''pg_temp.people'', 0.02), NULL, vquery(''p16'', ''pg_temp.people'', 0.02)])',
+      'faces ==> ANY(ARRAY[vquery_l2(''p7'', ''pg_temp.people'', 0.9), vquery_l2(''p8 OR p30'', ''pg_temp.people'', 0.9)])',
+      'faces ==> ANY(ARRAY[NULL::vquery])',
+      'faces ==> vquery(''p3 OR p16'', ''pg_temp.people'', 0.02) AND faces ==> vquery(''p16 OR p7'', ''pg_temp.people'', 0.02)',
+      'faces ==> ANY(ARRAY[vquery(''p3'', ''pg_temp.people'', 0.02), vquery(''p7'', ''pg_temp.people'', 0.02)]) AND faces ==> vquery(''p3 OR p8'', ''pg_temp.people'', 0.02)'] LOOP
+    PERFORM set_config('enable_indexscan', 'off', true);
+    PERFORM set_config('enable_bitmapscan', 'off', true);
+    EXECUTE 'SELECT array_agg(id ORDER BY id) FROM proven_photos WHERE ' || w INTO b;
+    total := total + coalesce(array_length(b, 1), 0);
+    PERFORM set_config('enable_seqscan', 'off', true);
+    FOREACH mode IN ARRAY ARRAY['Bitmap Index Scan', 'Index Scan'] LOOP
+      PERFORM set_config('enable_indexscan', (mode = 'Index Scan')::text, true);
+      PERFORM set_config('enable_bitmapscan', (mode <> 'Index Scan')::text, true);
+      EXECUTE 'EXPLAIN (FORMAT JSON) SELECT id FROM proven_photos WHERE ' || w INTO plan;
+      IF plan NOT LIKE '%"Node Type": "' || mode || '"%"Index Name": "proven_photos_%' THEN RAISE EXCEPTION 'no % of the index for %: %', mode, w, plan; END IF;
+      EXECUTE 'SELECT array_agg(id ORDER BY id) FROM proven_photos WHERE ' || w INTO a;
+      n := n + 1;
+      IF a IS DISTINCT FROM b THEN bad := bad + 1; RAISE NOTICE '% (%): % rows, the heap %', w, mode, coalesce(array_length(a, 1), 0), coalesce(array_length(b, 1), 0); END IF;
+    END LOOP;
+    PERFORM set_config('enable_seqscan', 'on', true);
+    PERFORM set_config('enable_indexscan', 'on', true);
+    PERFORM set_config('enable_bitmapscan', 'on', true);
+  END LOOP;
+  IF total < 200 THEN RAISE EXCEPTION 'the queries match too few rows (%) to test anything', total; END IF;
+  RETURN format('==> ANY and two ==> keys: %s of %s scans differ from the heap''s answer (%s rows matched in all)', bad, n, total);
+END $$;
+SELECT pg_temp.any_differing();
 -- Nearest by a set's nearest member, against a sort.
 SELECT (SELECT array_agg(id) FROM (SELECT id FROM proven_photos ORDER BY faces <=> (SELECT embedding FROM pg_temp.people WHERE name = 'p7'), id LIMIT 15) s)
      = (SELECT array_agg(id) FROM (SELECT id FROM proven_photos ORDER BY proven_set_cosine_distance(faces, (SELECT embedding FROM pg_temp.people WHERE name = 'p7')), id LIMIT 15) s) AS nearest_by_set_member;

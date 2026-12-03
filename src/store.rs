@@ -40,7 +40,7 @@ const BLCKSZ: usize = pg_sys::BLCKSZ as usize;
 /// Where a page's data starts: right after its header.
 const DATA_START: usize = std::mem::offset_of!(pg_sys::PageHeaderData, pd_linp);
 /// Bytes of data a page holds (a multiple of 8, so an 8-byte field at a multiple of 8 never straddles pages).
-const CAPACITY: usize = (BLCKSZ - DATA_START) / 8 * 8;
+pub(crate) const CAPACITY: usize = (BLCKSZ - DATA_START) / 8 * 8;
 const MAGIC: u64 = u64::from_le_bytes(*b"PGPROVN4");
 /// Ends every cache file, after its checksum (see `checksum`).
 const TRAILER: u64 = u64::from_le_bytes(*b"PGPVSUM1");
@@ -560,15 +560,7 @@ pub(crate) fn create_mapped(tmp: &Path, len: usize) -> io::Result<MmapMut> {
 /// Ends a cache written through `create_mapped` with its checksum, syncs it and gives it its name.
 /// Best effort: a search makes a missing cache again from the pages.
 pub(crate) fn finish_cache(map: MmapMut, tmp: &Path, path: &Path) -> io::Result<()> {
-    let len = map.len();
-    let result = map.flush().and_then(|()| {
-        drop(map);
-        seal(tmp, len)?;
-        fs::rename(tmp, path)
-    });
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
+    let result = name_cache(map, tmp, path);
     sweep(path.parent().expect("a file in a directory"));
     result
 }
@@ -1065,4 +1057,20 @@ pub(crate) unsafe fn adopt(index: pg_sys::Relation, meta: &Meta, made: &Made, mu
         pg_sys::GenericXLogFinish(state);
         true
     }
+}
+
+/// `finish_cache` without the sweep, for a cache made by an insert or vacuum (`am::grow`): their
+/// catalog snapshot does not see an index another transaction is still creating, so a sweep from
+/// there could take its file. Best effort, as `finish_cache` is.
+pub(crate) fn name_cache(map: MmapMut, tmp: &Path, path: &Path) -> io::Result<()> {
+    let len = map.len();
+    let result = map.flush().and_then(|()| {
+        drop(map);
+        seal(tmp, len)?; // the checksum a backend verifies when it maps the file
+        fs::rename(tmp, path)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
