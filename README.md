@@ -36,6 +36,18 @@ cargo pgrx init --pg18 $(which pg_config)
 cargo pgrx install --release --pg-config $(which pg_config)
 ```
 
+The crate builds for Postgres 18 by default. For Postgres 17, initialize pgrx with `--pg17` and
+build without the default feature:
+
+```bash
+cargo pgrx init --pg17 $(which pg_config)
+cargo pgrx install --release --no-default-features --features pg17 --pg-config $(which pg_config)
+```
+
+On 17, EXPLAIN ANALYZE shows no "Index Searches" for a proven scan (Postgres 18 added that
+count), and a proven index path the planner should not take (no ORDER BY by distance and no `==>`
+query) is priced out rather than also marked disabled, as 17's planner has no disabled-node count.
+
 The kernel is a Git dependency pinned to a revision (`Cargo.toml`). How the kernel bounds a row is
 in its [README](https://github.com/devanshuDesai/proven#how-it-works).
 

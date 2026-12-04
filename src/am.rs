@@ -9,7 +9,7 @@
 
 use crate::store;
 use pgrx::prelude::*;
-use pgrx::{PgBox, PgMemoryContexts};
+use pgrx::{PgBox, PgMemoryContexts, PgTupleDesc};
 use proven::{BuildOptions, Hit, Metric, Scratch, Segment, Tolerance};
 use std::collections::HashSet;
 
@@ -400,7 +400,7 @@ pub(crate) unsafe fn kind_of(ty: pg_sys::Oid) -> Kind {
         if tuple.is_null() {
             return Kind::Vector;
         }
-        let form = pg_sys::GETSTRUCT(tuple).cast::<pg_sys::FormData_pg_type>();
+        let form = pg_sys::GETSTRUCT!(tuple).get().cast::<pg_sys::FormData_pg_type>();
         let kind = match std::ffi::CStr::from_ptr((*form).typname.data.as_ptr()).to_bytes() {
             b"halfvec" => Kind::Half,
             b"sparsevec" => Kind::Sparse,
@@ -961,7 +961,7 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
         let order = order_of(index);
         // A column declared longer than a row can be is refused now, rows or none.
         let kind = kind(index);
-        let typmod = (*pg_sys::TupleDescAttr((*index).rd_att, 0)).atttypmod;
+        let typmod = PgTupleDesc::from_pg_unchecked((*index).rd_att).get(0).map_or(-1, |a| a.atttypmod);
         if matches!(kind, Kind::Sparse | Kind::Bit) && typmod > 0 {
             check_dense_dim(typmod as usize, kind);
         }
@@ -1296,7 +1296,7 @@ fn report_phase(phase: i64) {
 
 #[pg_guard]
 unsafe extern "C-unwind" fn amoptions(reloptions: pg_sys::Datum, validate: bool) -> *mut pg_sys::bytea {
-    let option = |name: &'static std::ffi::CStr, opttype, offset: usize| pg_sys::relopt_parse_elt { optname: name.as_ptr(), opttype, offset: offset as i32, isset_offset: 0 };
+    let option = |name: &'static std::ffi::CStr, opttype, offset: usize| pg_sys::relopt_parse_elt { optname: name.as_ptr(), opttype, offset: offset as i32, #[cfg(feature = "pg18")] isset_offset: 0 };
     let table = [
         option(c"norm_headroom", pg_sys::relopt_type::RELOPT_TYPE_REAL, std::mem::offset_of!(Options, norm_headroom)),
         option(c"build_threads", pg_sys::relopt_type::RELOPT_TYPE_INT, std::mem::offset_of!(Options, build_threads)),
