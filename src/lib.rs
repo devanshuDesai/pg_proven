@@ -21,7 +21,7 @@ mod vquery;
 /// The tail and hedge the recall table is measured with, at build and whenever the index grows,
 /// whatever the session has set; a search whose lists `proven.recall` chose uses them too, so it
 /// finds what the table says. (They are proven.tail's and proven.hedge's defaults.)
-pub(crate) const MEASURED: proven::Tail = proven::Tail { share: 0.5, hedge: 0.25 };
+pub(crate) const MEASURED: proven::Tail = proven::Tail { share: 0.5, hedge: 0.4 };
 
 /// Lists a search scans, nearest first; 0 scans them all, which makes the result exact.
 pub(crate) static PROBES: GucSetting<i32> = GucSetting::<i32>::new(0);
@@ -30,7 +30,7 @@ pub(crate) static RECALL: GucSetting<f64> = GucSetting::<f64>::new(1.0);
 /// How much of its worst case the unread part of a row is weighed at when only some lists are read:
 /// the sketch and the levels past the first use this share, the first level halfway from it to 1.
 pub(crate) static TAIL: GucSetting<f64> = GucSetting::<f64>::new(MEASURED.share);
-/// When only some lists are read, the share of each row's bounds' half-width that counts as
+/// When only some lists are read, the least share of each row's bounds' half-width that counts as
 /// overlap with the k-th row's: more hands the executor more rows to check and misses fewer.
 pub(crate) static HEDGE: GucSetting<f64> = GucSetting::<f64>::new(MEASURED.hedge);
 /// Rows the first search of a scan aims for; 0 takes the query's LIMIT as the planner saw it.
@@ -65,7 +65,7 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_float_guc(
         c"proven.recall",
         c"The share of the true nearest rows a proven index scan should find; 1 finds them all.",
-        c"Below 1, a scan searches the fewest lists that found this share of the true 10 nearest when the index was built (measured on its own rows). It was measured at proven.tail 0.5 and proven.hedge 0.25, whatever the session building the index had set, and such a scan searches those lists with the same 0.5 and 0.25, ignoring the session's proven.tail and proven.hedge. Rows added since, and queries unlike the rows, can do worse. proven.probes, if set, takes precedence (and then proven.tail and proven.hedge apply).",
+        c"Below 1, a scan searches the fewest lists that found this share of the true 10 nearest when the index was built (measured on its own rows). It was measured at proven.tail 0.5 and proven.hedge 0.4, whatever the session building the index had set, and such a scan searches those lists with the same 0.5 and 0.4, ignoring the session's proven.tail and proven.hedge. An index built before proven.hedge's default became 0.4 keeps the table it measured at 0.25 until it is rebuilt (its scans run at 0.4, which finds at least as much as a rule). Rows added since, and queries unlike the rows, can do worse. proven.probes, if set, takes precedence (and then proven.tail and proven.hedge apply).",
         &RECALL,
         0.0,
         1.0,
@@ -75,7 +75,7 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_float_guc(
         c"proven.tail",
         c"In a search of only some lists, the weight given to the part of a row not yet read; 1 is its worst case and proves.",
-        c"A search of every list always proves each row it drops. A search of some lists has already given up rows, so it drops a row once the part not yet read cannot bring it into the result: the sketch and the levels past the first weigh that part at this share of its worst case, the first level at halfway from it to 1 (0.75 at the default 0.5). Used by a search whose lists proven.probes named; one whose lists proven.recall chose uses 0.5, the share its table was measured with.",
+        c"A search of every list always proves each row it drops. A search of some lists has already given up rows, so it drops a row once the part not yet read cannot bring it into the result: the sketch and the levels past the first weigh that part at this share of its worst case, the first level at halfway from it to 1 (0.75 at the default 0.5). It goes toward 1 with the cube of the share of the lists searched, so that a search of nearly every list nearly proves. Used by a search whose lists proven.probes named; one whose lists proven.recall chose uses 0.5, the share its table was measured with.",
         &TAIL,
         0.05,
         1.0,
@@ -84,8 +84,8 @@ pub extern "C-unwind" fn _PG_init() {
     );
     GucRegistry::define_float_guc(
         c"proven.hedge",
-        c"In a search of only some lists, the share of each row's bounds that counts as overlap with the k-th nearest; more finds more and hands the executor more rows to check.",
-        c"A row's bounds hold its true distance, which sits near their centre. A search of some lists returns the rows whose bounds, narrowed around their centre to this share, overlap the k-th row's (and sets its bar to halfway from this share to 1). 1 returns every overlap. On Cohere's 10M embeddings at 512 lists, 0.25 found 97.7% of the true 10 nearest with the executor checking 16 rows, 0.4 found 98.8% with 21 rows, and 0.5 found 98.9% (what a search that proves finds in those lists) with 25 rows. A search of every list ignores it, and so does one whose lists proven.recall chose: that uses 0.25, the hedge its table was measured with.",
+        c"In a search of only some lists, the least share of each row's bounds that counts as overlap with the k-th nearest; more finds more and hands the executor more rows to check.",
+        c"A row's bounds hold its true distance, which sits near their centre. A search of some lists returns the rows whose bounds, narrowed around their centre to this share, overlap the k-th row's (and sets its bar to halfway from this share to 1). A row keeps more when two standard deviations of what its codes got wrong are more: in few dimensions they can be all of its bounds, and a fixed share then misses neighbours however many lists are searched. The share goes toward 1 with the cube of the share of the lists searched. 1 returns every overlap. On Cohere's 10M embeddings at 512 lists, 0.25 found 97.7% of the true 10 nearest with the executor checking 16 rows, 0.4 found 98.8% with 21 rows, and 0.5 found 98.9% (what a search that proves finds in those lists) with 25 rows. A search of every list ignores it, and so does one whose lists proven.recall chose: that uses 0.4, the hedge its table was measured with.",
         &HEDGE,
         0.0,
         1.0,

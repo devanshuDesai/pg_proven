@@ -17,7 +17,7 @@ SELECT id FROM items ORDER BY embedding <=> $1 LIMIT 10;                     -- 
 SELECT id FROM items WHERE tenant_id = 7 ORDER BY embedding <=> $1 LIMIT 10; -- exact, filtered in the index
 SET proven.recall = 0.95;   -- about 95% of the true nearest, faster
 SET proven.probes = 128;    -- or name the number of lists to search (there is one for every 64 rows)
-SET proven.hedge = 0.4;     -- with proven.probes: the executor checks a few more rows and fewer neighbours are missed (default 0.25)
+SET proven.hedge = 0.5;     -- with proven.probes: the executor checks a few more rows and fewer neighbours are missed (default 0.4)
 SET proven.k = 100;         -- rows a scan prepares for (default 0: the query's LIMIT, or 10 if the planner saw none)
 
 -- Rows that hold sets of vectors, and queries over named vectors in TIN's words:
@@ -170,11 +170,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   true 10 nearest each number of lists finds; `proven.recall` picks from that table
   (`SELECT * FROM proven_recall('idx'::regclass)` shows it). It is a measurement on the index's own
   rows, not a guarantee: queries unlike the rows, and rows added later, can do worse. The table is
-  always measured at `proven.tail` 0.5 and `proven.hedge` 0.25 (their defaults), whatever the
+  always measured at `proven.tail` 0.5 and `proven.hedge` 0.4 (their defaults), whatever the
   session that builds the index, or grows one built empty, has set; and a scan whose list count
-  `proven.recall` chose searches at 0.5 and 0.25 too, ignoring the session's `proven.tail` and
+  `proven.recall` chose searches at 0.5 and 0.4 too, ignoring the session's `proven.tail` and
   `proven.hedge`, so it finds what the table says. Those two settings apply to scans whose list
-  count `proven.probes` names.
+  count `proven.probes` names. (An index built when the hedge's default was 0.25 keeps the table
+  measured then until it is rebuilt; its scans run at 0.4, which as a rule finds at least as much.)
 - **Store the vectors inline.** The executor checks about a dozen candidates a query against the
   heap, and Postgres TOASTs a vector of more than about 500 floats by default, which makes each
   check a TOAST index lookup and several chunk fetches. `ALTER TABLE t ALTER COLUMN embedding SET

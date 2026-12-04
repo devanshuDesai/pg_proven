@@ -748,13 +748,14 @@ EXCEPTION WHEN invalid_parameter_value THEN NULL;
 END $$;
 RESET enable_seqscan;
 
--- proven.recall's table is measured at proven.tail 0.5 and proven.hedge 0.25, whatever the session
+-- proven.recall's table is measured at proven.tail 0.5 and proven.hedge 0.4, whatever the session
 -- that builds the index (or grows one built empty) has set, and a search whose lists proven.recall
--- chose runs at 0.5 and 0.25 too, whatever the searching session has set. Built (or grown) at
+-- chose runs at 0.5 and 0.4 too, whatever the searching session has set. Built (or grown) at
 -- hedge 1 and tail 1, an index records the table one built at the defaults does; proven.recall
 -- 0.95 and 0.8 then find the same rows at any hedge and tail, and at least the share asked for
--- (less 0.05: the table's queries are not these). Measured at the building session's hedge 1, the
--- table promised 0.95 from 4 lists, and a search at the default hedge found 0.817 of the true 10.
+-- (less 0.05: the table's queries are not these). (When the table was measured at the building
+-- session's hedge 1 and proven's hedge was a fixed share, it promised 0.95 from 4 lists, and a
+-- search at the default hedge found 0.817 of the true 10.)
 SET proven.hedge = 1;
 SET proven.tail = 1;
 CREATE INDEX proven_hedge_wide ON proven_hedge USING proven (embedding vector_l2_ops);
@@ -765,6 +766,28 @@ CREATE FUNCTION pg_temp.recall_table(idx regclass) RETURNS text LANGUAGE sql AS
 SELECT pg_temp.check(pg_temp.recall_table('proven_hedge_wide') = pg_temp.recall_table('proven_hedge_idx'),
   format('an index built at proven.hedge 1 and proven.tail 1 measures recall as one built at the defaults (%s; %s)',
          pg_temp.recall_table('proven_hedge_wide'), pg_temp.recall_table('proven_hedge_idx'))) AS recall_table;
+-- On these rows what a row's codes got wrong is most of its bounds (16 dimensions, rank 3). When
+-- the hedge kept a fixed share of every row's bounds, the table stalled at 0.857 from 8 lists to
+-- 64 of 93 (0.6925 on the grown index below), and only a search of every list found them all. A
+-- row now keeps two standard deviations of that error, and the hedge and tail go toward 1 with
+-- the share of lists searched: the table rises with the lists and reaches 0.99 by 16 of them, and
+-- searches of 2, 8, 46 and 92 lists at the defaults find more and more of the true 10 nearest,
+-- 99% of them by 46.
+CREATE FUNCTION pg_temp.rises(idx regclass) RETURNS bool LANGUAGE sql AS $$
+  SELECT bool_and(recall >= coalesce(before, 0) - 0.005) AND min(lists) FILTER (WHERE recall >= 0.99) <= 16
+  FROM (SELECT lists, recall, lag(recall) OVER (ORDER BY lists) AS before FROM proven_recall(idx)) t $$;
+SELECT pg_temp.check(pg_temp.rises('proven_hedge_idx'),
+  format('the recall table rises with the lists and reaches 0.99 by 16 of %s (%s)',
+         (SELECT count(*) FROM proven_hedge) / 64, pg_temp.recall_table('proven_hedge_idx'))) AS recall_rises;
+SET enable_seqscan = off;
+BEGIN;
+SELECT pg_temp.hedged(0.4, 2) AS p2, pg_temp.hedged(0.4, 8) AS p8, pg_temp.hedged(0.4, 46) AS p46, pg_temp.hedged(0.4, 92) AS p92 \gset
+COMMIT;
+SELECT pg_temp.check((:'p2'::int[])[1] <= (:'p8'::int[])[1] AND (:'p8'::int[])[1] <= (:'p46'::int[])[1] AND (:'p46'::int[])[1] <= (:'p92'::int[])[1]
+                     AND (:'p46'::int[])[1] >= 297,
+  format('at the default hedge, 2, 8, 46 and 92 lists find %s, %s, %s and %s of the true 300 nearest',
+         (:'p2'::int[])[1], (:'p8'::int[])[1], (:'p46'::int[])[1], (:'p92'::int[])[1])) AS recall_rises;
+RESET enable_seqscan;
 CREATE TABLE proven_hedge_grown (id int, embedding vector(16));
 CREATE TABLE proven_hedge_grown_wide (LIKE proven_hedge_grown);
 CREATE INDEX proven_hedge_grown_idx ON proven_hedge_grown USING proven (embedding vector_l2_ops);
@@ -778,6 +801,8 @@ RESET proven.tail;
 SELECT pg_temp.check(pg_temp.recall_table('proven_hedge_grown_wide_idx') = pg_temp.recall_table('proven_hedge_grown_idx') AND pg_temp.recall_table('proven_hedge_grown_idx') IS NOT NULL,
   format('an index grown by an insert at proven.hedge 1 and proven.tail 1 measures recall as one grown at the defaults (%s; %s)',
          pg_temp.recall_table('proven_hedge_grown_wide_idx'), pg_temp.recall_table('proven_hedge_grown_idx'))) AS recall_table;
+SELECT pg_temp.check(pg_temp.rises('proven_hedge_grown_idx'),
+  format('the grown index''s recall table rises with the lists and reaches 0.99 by 16 (%s)', pg_temp.recall_table('proven_hedge_grown_idx'))) AS recall_rises;
 DROP TABLE proven_hedge_grown, proven_hedge_grown_wide;
 DROP INDEX proven_hedge_idx;
 SET enable_seqscan = off;
