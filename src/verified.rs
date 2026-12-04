@@ -41,6 +41,9 @@ use std::sync::atomic::{fence, AtomicU64, Ordering};
 /// Slots of the table, in groups of `WAYS` that a file's device and inode choose between.
 const SLOTS: usize = 4096;
 const WAYS: usize = 8;
+/// The table's name in the DSM registry: a library of another layout, loaded by new backends
+/// while older ones still run, must not take this one's segment for its own (change the number).
+const NAME: &std::ffi::CStr = c"pg_proven verified caches 1";
 
 /// A slot: its sequence number (odd while being written, 0 if never), then a `Seen`.
 #[repr(C)]
@@ -92,7 +95,7 @@ fn table() -> Option<&'static [Slot]> {
     // mapped in this backend until it exits, and every word of it is only read and written as an
     // atomic.
     let t = unsafe {
-        let p = pg_sys::GetNamedDSMSegment(c"pg_proven verified caches".as_ptr(), SLOTS * size_of::<Slot>(), Some(init), &mut found);
+        let p = pg_sys::GetNamedDSMSegment(NAME.as_ptr(), SLOTS * size_of::<Slot>(), Some(init), &mut found);
         std::slice::from_raw_parts(p.cast::<Slot>(), SLOTS)
     };
     TABLE.set(Some(t));
