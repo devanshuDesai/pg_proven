@@ -880,7 +880,7 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     let generation = store::new_generation();
     // (a place in each root, the first that takes the file used: see `store::roots`)
     let places = store::cache_paths(index, generation);
-    let mut chosen = 0;
+    let (mut chosen, mut passed_on) = (0, None);
     let mut o = BuildOptions::default();
     // SAFETY: an open index. (The kernel takes at most one list per row.)
     o.lists = unsafe { options(index).lists }.max(0) as usize;
@@ -918,7 +918,10 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
                             chosen = i;
                             return Ok(map);
                         }
-                        Err(e) => failed = Some(e),
+                        Err(e) => {
+                            passed_on = Some(format!("{}: {e}", tmp.display()));
+                            failed = Some(e);
+                        }
                     }
                 }
                 Err(failed.expect("at least one root"))
@@ -937,6 +940,9 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     }
     let mut map = built?;
     let (path, tmp) = places.into_iter().nth(chosen).expect("the place the build took");
+    if chosen > 0 {
+        warning!("proven: the index's cache went to {} (could not write {})", path.display(), passed_on.unwrap_or_default());
+    }
     if progress {
         report_phase(4);
     }

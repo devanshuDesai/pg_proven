@@ -894,6 +894,9 @@ unsafe fn rebuild(index: pg_sys::Relation, meta: &mut Meta) -> Rc<Mapped> {
             }
         }
         let Some((path, (tmp, len))) = made else { error!("proven: {}", failed.unwrap_or_default()) };
+        if let Some(why) = failed {
+            log!("proven: the index's cache went to {} ({why})", path.display());
+        }
         if len == meta.cache_bytes {
             tmp.publish(&path).unwrap_or_else(|e| error!("proven: could not write cache file {}: {e}", path.display()));
             remove_others(&path);
@@ -1085,6 +1088,9 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
                     match write_fold(&meta, from, keep.as_deref(), &unfolded, &mut dead, &tmp).and_then(|w| tmp.publish(&path).map(|()| w)) {
                         Ok((bytes, rows)) => {
                             (next.cache_bytes, next.folded, next.fold, left) = (bytes, end as u64, meta.fold + 1, rows);
+                            if let Some(why) = &failed {
+                                log!("proven: the index's cache went to {} ({why})", path.display());
+                            }
                             written = Some(path);
                             break;
                         }
