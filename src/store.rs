@@ -507,16 +507,39 @@ fn db_of(path: &Path) -> Option<u32> {
 }
 
 /// Reserves a file's blocks, so that writing it through a map cannot fault for want of space (a
-/// SIGBUS, where a full disk or RAM file system would otherwise be met).
+/// SIGBUS, where a full disk or RAM file system would otherwise be met). A RAM-backed file system
+/// (tmpfs) in Linux before 6.6 stops at any signal with EINTR, and a backend is sent many (a latch
+/// set, a catch-up interrupt, a timeout), so this thread holds them meanwhile but SIGQUIT and
+/// tries again, as Postgres does when it allocates its own shared memory there.
 fn reserve(file: &File, len: usize) -> io::Result<()> {
     unsafe extern "C" {
         fn posix_fallocate(fd: i32, offset: i64, len: i64) -> i32;
+        fn sigfillset(set: *mut pg_sys::__sigset_t) -> i32;
+        fn sigdelset(set: *mut pg_sys::__sigset_t, signal: i32) -> i32;
+        fn pthread_sigmask(how: i32, set: *const pg_sys::__sigset_t, old: *mut pg_sys::__sigset_t) -> i32;
     }
+    const EINTR: i32 = 4;
     if len == 0 {
         return Ok(());
     }
-    // SAFETY: our own open file.
-    match unsafe { posix_fallocate(std::os::fd::AsRawFd::as_raw_fd(file), 0, len as i64) } {
+    let (mut held, mut before) = (pg_sys::__sigset_t::default(), pg_sys::__sigset_t::default());
+    // SAFETY: our own open file, and this thread's own signal mask, set back before returning.
+    let rc = unsafe {
+        sigfillset(&mut held);
+        sigdelset(&mut held, pg_sys::SIGQUIT as i32);
+        let masked = pthread_sigmask(pg_sys::SIG_SETMASK as i32, &held, &mut before) == 0;
+        let rc = loop {
+            match posix_fallocate(std::os::fd::AsRawFd::as_raw_fd(file), 0, len as i64) {
+                EINTR => continue,
+                rc => break rc,
+            }
+        };
+        if masked {
+            pthread_sigmask(pg_sys::SIG_SETMASK as i32, &before, std::ptr::null_mut());
+        }
+        rc
+    };
+    match rc {
         0 => Ok(()),
         e => Err(io::Error::from_raw_os_error(e)),
     }
