@@ -64,7 +64,10 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   from there to the index's pages through Postgres's bulk writer, so it is logged, replicated and
   backed up like any index. Searches do not read those pages: they read the cache, which every
   backend maps. A cache is derived data, made again from the pages by a node that has none (a
-  standby, a restored backup) or whose file fails the checksum it ends with. So by default the
+  standby, a restored backup) or whose file fails the checksum it ends with. Each fold names its
+  file by a number it draws and logs with the metapage, so a file that a fold left and that the
+  pages do not name (the fold's WAL record lost in a crash, its timeline left by `pg_rewind` or a
+  restore) is never taken for the cache of a fold done again. So by default the
   index takes its size twice on disk, and once in memory. `proven.cache_dir` (set in
   `postgresql.conf`) puts the cache files in another directory, under one of this cluster's own:
   on a RAM-backed file system (`proven.cache_dir = '/dev/shm/pg_proven'`) the index is on disk
@@ -74,7 +77,9 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   counts), all of it, where a file on disk holds page cache only for what searches read (an exact
   search reads a quarter of it). A cache that does not
   fit there goes to `$PGDATA/pg_proven`, and a cache in either place is used. Files under a
-  directory it no longer names are not removed.
+  directory it no longer names are not removed, nor is the cluster's directory there once its
+  name changes (it is named by the system identifier and the data directory's path: so after
+  `pg_upgrade`, or once the data directory has moved).
 - **Giving the disk back.** An index's cache file is removed as the transaction commits (or
   prepares) that drops the index (`DROP INDEX`, `TABLE`, `SCHEMA`, `EXTENSION`, `OWNED`, a
   temporary table's `ON COMMIT DROP`, and `REINDEX CONCURRENTLY`'s old index), gives it a new file

@@ -943,6 +943,43 @@ SELECT pg_temp.check(current_setting('proven.cache_dir') = '', 'proven.cache_dir
 SELECT 'proven_ram_old'::regclass::oid AS ram_old, 'proven_ram_fallback'::regclass::oid AS ram_fallback \gset
 DROP TABLE proven_ram;
 SELECT pg_temp.check(cardinality(pg_temp.disk_files(:ram_old)) + cardinality(pg_temp.disk_files(:ram_fallback)) = 0, 'DROP TABLE removes the caches') AS cache_dir;
+-- A fold that wrote its cache file but did not move the metapage on (an ERROR between the two, as
+-- here; a crash that loses its WAL record, or a timeline that pg_rewind or a restore leaves, does
+-- as much) is done again later, from other rows, under the same fold number. The file it left in
+-- cache_dir is not taken for the cache of the fold done again, which went to pg_proven (here with
+-- cache_dir unset meanwhile; a cache_dir that was full, or a backend that had not read its new
+-- value yet, does as much), though it has the length the metapage gives.
+DROP TABLE IF EXISTS proven_undone;
+CREATE TABLE proven_undone (id int, embedding vector(64)) WITH (autovacuum_enabled = off);
+INSERT INTO proven_undone SELECT i, pg_temp.vec(i) FROM generate_series(1, 3000) i;
+ALTER SYSTEM SET proven.cache_dir = 'pg_proven_check_ram';
+SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
+CREATE INDEX proven_undone_i ON proven_undone USING proven (embedding vector_l2_ops);
+ANALYZE proven_undone;
+INSERT INTO proven_undone SELECT 10000 + i, pg_temp.vec(i + 5) FROM generate_series(1, 1500) i;
+DELETE FROM proven_undone WHERE id % 10 = 0;
+SET proven.inject_fault = 'fold_before_metapage';
+\set ON_ERROR_STOP 0
+\echo 'an ERROR "injected fault" is expected next:'
+VACUUM proven_undone;
+\set ON_ERROR_STOP 1
+RESET proven.inject_fault;
+SELECT pg_temp.check(cardinality(pg_temp.ram_files('proven_undone_i'::regclass)) = 2, 'the undone fold left its file in cache_dir') AS cache_dir;
+ALTER SYSTEM RESET proven.cache_dir;
+SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
+-- (a cache as long as the undone fold's: added rows, queries among them, moved to new ctids)
+INSERT INTO proven_undone SELECT id + 487000, embedding FROM proven_undone WHERE id BETWEEN 10000 AND 20000 AND (id % 487 = 3 OR id % 5 = 2);
+DELETE FROM proven_undone WHERE id BETWEEN 10000 AND 20000 AND (id % 487 = 3 OR id % 5 = 2);
+VACUUM proven_undone;
+SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_undone_i'::regclass)) = 1, 'the fold done again wrote to pg_proven') AS cache_dir;
+ALTER SYSTEM SET proven.cache_dir = 'pg_proven_check_ram';
+SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
+SELECT pg_temp.differing('a fold done again, the undone one''s file left in cache_dir', '<->', 'proven_undone', 'vector', ARRAY['']);
+SELECT 'proven_undone_i'::regclass::oid AS undone \gset
+DROP TABLE proven_undone;
+SELECT pg_temp.check(cardinality(pg_temp.ram_files(:undone)) + cardinality(pg_temp.disk_files(:undone)) = 0, 'DROP TABLE removes the caches, the undone fold''s too') AS cache_dir;
+ALTER SYSTEM RESET proven.cache_dir;
+SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
 
 -- An index's cache file (as large as the index) goes when the transaction that drops it, or gives
 -- it a new file, commits, and not before: a rollback, of the transaction or of a savepoint, keeps
