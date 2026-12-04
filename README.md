@@ -17,6 +17,7 @@ SELECT id FROM items ORDER BY embedding <=> $1 LIMIT 10;                     -- 
 SELECT id FROM items WHERE tenant_id = 7 ORDER BY embedding <=> $1 LIMIT 10; -- exact, filtered in the index
 SET proven.recall = 0.95;   -- about 95% of the true nearest, faster
 SET proven.probes = 128;    -- or name the number of lists to search (there is one for every 64 rows)
+SET proven.hedge = 0.4;     -- with some lists: the executor checks a few more rows and fewer neighbours are missed (default 0.25)
 SET proven.k = 100;         -- rows a scan prepares for (default 0: the query's LIMIT, or 10 if the planner saw none)
 
 -- Rows that hold sets of vectors, and queries over named vectors in TIN's words:

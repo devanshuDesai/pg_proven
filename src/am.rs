@@ -667,7 +667,7 @@ unsafe extern "C-unwind" fn build_row(_index: pg_sys::Relation, tid: pg_sys::Ite
 /// How much of the true top 10 a search of only the nearest lists finds, for a ladder of list
 /// counts: measured on up to 200 of the indexed rows used as queries (each row's own match set
 /// aside), against the exact answer the same index gives. This is what `proven.recall` consults.
-fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &dyn Fn(u64) -> usize, tail: f64) -> [(u32, f32); 16] {
+fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &dyn Fn(u64) -> usize, tail: proven::Tail) -> [(u32, f32); 16] {
     // The squared distance the index ranks by: between the vectors, or between their directions.
     let unit = |v: &[f32]| match seg.metric() {
         Metric::L2 => 1.0,
@@ -686,7 +686,7 @@ fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &
     let mut nearest = |q: usize, probes: usize| -> Vec<u64> {
         rows.row(q, &mut query);
         let mut scored: Vec<(f64, u64)> = seg
-            .search_with(&query, K + 1, probes, Tolerance::default(), None, if probes == 0 { 1.0 } else { tail }, &mut scratch)
+            .search_with(&query, K + 1, probes, Tolerance::default(), None, if probes == 0 { 1.0.into() } else { tail }, &mut scratch)
             .iter()
             .filter(|h| h.id != ids[q])
             .map(|h| {
@@ -933,7 +933,7 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     by_id.sort_unstable_by_key(|&i| ids[i as usize]);
     let row_of = |id: u64| by_id[by_id.partition_point(|&i| ids[i as usize] < id)] as usize;
     // (Not for sets: several indexed rows share a ctid, and the measurement names rows by it.)
-    let recall = if is_set { [(0u32, 0f32); 16] } else { measure_recall(&seg, rows, ids, &row_of, crate::TAIL.get()) };
+    let recall = if is_set { [(0u32, 0f32); 16] } else { measure_recall(&seg, rows, ids, &row_of, proven::Tail { share: crate::TAIL.get(), hedge: crate::HEDGE.get() }) };
     if progress {
         report_phase(5);
     }
@@ -1731,9 +1731,10 @@ impl ScanState {
     fn search(&mut self, k: usize, probes: usize) {
         let mut hits = match &self.mapped {
             Some(m) => {
-                // Every list: each row dropped is dropped with proof. Some lists: by proven.tail.
+                // Every list: each row dropped is dropped with proof. Some lists: by proven.tail and proven.hedge.
                 let tail = if probes == 0 || probes >= m.seg.lists() { 1.0 } else { crate::TAIL.get() };
                 self.guessed |= tail < 1.0;
+                let tail = proven::Tail { share: tail, hedge: crate::HEDGE.get() };
                 // (rows added since the last fold, encoded: read beside the segment's own, list by list)
                 let also = also(&self.live, &self.added);
                 m.seg.search_also(&self.query, k, probes, self.tol, self.include.as_deref(), tail, &also, &mut self.scratch)

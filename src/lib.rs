@@ -23,8 +23,11 @@ pub(crate) static PROBES: GucSetting<i32> = GucSetting::<i32>::new(0);
 /// The share of the true nearest rows a scan should find; 1 means all of them, exactly.
 pub(crate) static RECALL: GucSetting<f64> = GucSetting::<f64>::new(1.0);
 /// How much of its worst case the unread part of a row is weighed at when only some lists are read:
-/// the sketch uses this share, the levels halfway from it to 1.
+/// the sketch and the levels past the first use this share, the first level halfway from it to 1.
 pub(crate) static TAIL: GucSetting<f64> = GucSetting::<f64>::new(0.5);
+/// When only some lists are read, the share of each row's bounds' half-width that counts as
+/// overlap with the k-th row's: more hands the executor more rows to check and misses fewer.
+pub(crate) static HEDGE: GucSetting<f64> = GucSetting::<f64>::new(0.25);
 /// Rows the first search of a scan aims for; 0 takes the query's LIMIT as the planner saw it.
 pub(crate) static K: GucSetting<i32> = GucSetting::<i32>::new(0);
 /// For tests: the point at which a proven operation fails on purpose (see `fault`).
@@ -67,9 +70,19 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_float_guc(
         c"proven.tail",
         c"In a search of only some lists, the weight given to the part of a row not yet read; 1 is its worst case and proves.",
-        c"A search of every list always proves each row it drops. A search of some lists has already given up rows, so it drops a row once the part not yet read cannot bring it into the result: the sketch weighs that part at this share of its worst case, the levels at halfway from it to 1 (0.75 at the default 0.5). What that costs in rows found is part of what proven.recall was measured with.",
+        c"A search of every list always proves each row it drops. A search of some lists has already given up rows, so it drops a row once the part not yet read cannot bring it into the result: the sketch and the levels past the first weigh that part at this share of its worst case, the first level at halfway from it to 1 (0.75 at the default 0.5). What that costs in rows found is part of what proven.recall was measured with.",
         &TAIL,
         0.05,
+        1.0,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_float_guc(
+        c"proven.hedge",
+        c"In a search of only some lists, the share of each row's bounds that counts as overlap with the k-th nearest; more finds more and hands the executor more rows to check.",
+        c"A row's bounds hold its true distance, which sits near their centre. A search of some lists returns the rows whose bounds, narrowed around their centre to this share, overlap the k-th row's (and sets its bar to halfway from this share to 1). 1 returns every overlap. On Cohere's 10M embeddings at 512 lists, 0.25 found 97.7% of the true 10 nearest with the executor checking 16 rows, 0.4 found 98.8% with 21 rows, and 0.5 found 98.9% (what a search that proves finds in those lists) with 25 rows. A search of every list ignores it. What proven.recall reports was measured with the setting at build time.",
+        &HEDGE,
+        0.0,
         1.0,
         GucContext::Userset,
         GucFlags::default(),

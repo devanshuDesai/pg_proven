@@ -711,6 +711,61 @@ RESET proven.probes;
 RESET enable_seqscan;
 DROP TABLE proven_lists;
 
+-- proven.hedge: with some lists searched, the share of each row's bounds that counts as overlap
+-- with the k-th row's. Over 30 queries of 3 lists each, 1 finds at least as many of the true 10
+-- nearest as 0, every query gets 10 rows either way, and with every list searched it changes
+-- nothing (a search of every list proves). A value outside 0..1 is refused.
+DROP TABLE IF EXISTS proven_hedge;
+CREATE TABLE proven_hedge (id int, embedding vector(16));
+INSERT INTO proven_hedge SELECT i, (SELECT array_agg(sin(i * 0.53 + j * 0.9) + (i % 13) * 0.25 * cos(j * 1.3) ORDER BY j) FROM generate_series(1, 16) j)::vector(16) FROM generate_series(1, 6000) i;
+ANALYZE proven_hedge;
+CREATE INDEX proven_hedge_idx ON proven_hedge USING proven (embedding vector_l2_ops);
+SET enable_seqscan = off;
+-- (found of the true 10 nearest, queries that got fewer than 10 rows) at a hedge and a list count
+CREATE FUNCTION pg_temp.hedged(hedge float8, probes int) RETURNS int[] LANGUAGE plpgsql AS $$
+DECLARE q vector; got int[]; truth int[]; found int := 0; short int := 0;
+BEGIN
+  PERFORM set_config('proven.hedge', hedge::text, true), set_config('proven.probes', probes::text, true);
+  FOR i IN 1..30 LOOP
+    q := (SELECT embedding + '[0.01,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0.02]' FROM proven_hedge WHERE id = i * 191);
+    got := ARRAY(SELECT id FROM proven_hedge ORDER BY embedding <-> q LIMIT 10);
+    truth := ARRAY(SELECT id FROM proven_hedge ORDER BY (embedding <-> q) + 0, id LIMIT 10); -- (not an order the index serves)
+    found := found + cardinality(ARRAY(SELECT unnest(got) INTERSECT SELECT unnest(truth)));
+    short := short + (cardinality(got) < 10)::int;
+  END LOOP;
+  RETURN ARRAY[found, short];
+END $$;
+BEGIN;
+SELECT pg_temp.hedged(0, 3) AS narrow, pg_temp.hedged(1, 3) AS whole, pg_temp.hedged(0, 0) AS proof0, pg_temp.hedged(1, 0) AS proof1 \gset
+COMMIT;
+SELECT pg_temp.check((:'narrow'::int[])[1] <= (:'whole'::int[])[1] AND (:'narrow'::int[])[2] + (:'whole'::int[])[2] = 0,
+  'proven.hedge 1 finds as many of the true nearest as 0 in 3 lists, and every query gets 10 rows') AS hedge;
+SELECT pg_temp.check((:'proof0'::int[])[1] = 300 AND (:'proof1'::int[])[1] = 300, 'with every list searched, any hedge finds all 300') AS hedge;
+DO $$ BEGIN
+  SET proven.hedge = 1.5;
+  RAISE EXCEPTION 'a hedge above 1 was taken';
+EXCEPTION WHEN invalid_parameter_value THEN NULL;
+END $$;
+RESET enable_seqscan;
+DROP TABLE proven_hedge;
+
+-- Lists can be empty (a centre no row chose keeps its place), and a query far from the rows can
+-- rank those nearest. A search of one list does not spend it on an empty one: 600 copies each of
+-- five points in 64 lists, and queries far from them, get 10 rows.
+DROP TABLE IF EXISTS proven_far;
+CREATE TABLE proven_far (id int, embedding vector(8));
+INSERT INTO proven_far SELECT i, (SELECT array_agg(sin((i % 5) * 1.7 + j * 0.8) ORDER BY j) FROM generate_series(1, 8) j)::vector(8) FROM generate_series(1, 3000) i;
+ANALYZE proven_far;
+CREATE INDEX proven_far_idx ON proven_far USING proven (embedding vector_l2_ops) WITH (lists = 64);
+SET enable_seqscan = off;
+SET proven.probes = 1;
+SELECT pg_temp.check(bool_and((SELECT count(*) FROM (SELECT id FROM proven_far ORDER BY embedding <-> q LIMIT 10) a) = 10),
+  'a query far from the rows, one list: 10 rows') AS far
+FROM (SELECT (SELECT array_agg(40 * cos(k * 2.3 + j * 1.9) ORDER BY j) FROM generate_series(1, 8) j)::vector(8) AS q FROM generate_series(1, 20) k) qs;
+RESET proven.probes;
+RESET enable_seqscan;
+DROP TABLE proven_far;
+
 -- An index's cache file (as large as the index) goes when the transaction that drops it, or gives
 -- it a new file, commits, and not before: a rollback, of the transaction or of a savepoint, keeps
 -- it. A build's file goes when the build is rolled back. Every backend that has the file mapped lets
