@@ -920,7 +920,7 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
                         }
                         Err(e) => {
                             passed_on = Some(format!("{}: {e}", tmp.display()));
-                            failed = Some(e);
+                            failed = Some(std::io::Error::new(e.kind(), format!("could not write cache file {}: {e}", tmp.display())));
                         }
                     }
                 }

@@ -76,7 +76,9 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   The cache then holds memory that cannot be evicted (and that a container's memory limit
   counts), all of it, where a file on disk holds page cache only for what searches read (an exact
   search reads a quarter of it). A cache that does not
-  fit there goes to `$PGDATA/pg_proven`, and a cache in either place is used. Files under a
+  fit there, or that the server cannot write there, goes to `$PGDATA/pg_proven` (the server makes
+  the directory if it is missing, for its own OS user only: clusters run by other users need
+  directories of their own), and a cache in either place is used. Files under a
   directory it no longer names are not removed, nor is the cluster's directory there once its
   name changes (it is named by the system identifier and the data directory's path: so after
   `pg_upgrade`, or once the data directory has moved).
