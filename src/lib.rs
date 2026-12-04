@@ -14,6 +14,7 @@ use pgrx::prelude::*;
 
 mod am;
 mod store;
+mod verified;
 mod vquery;
 
 ::pgrx::pg_module_magic!(name, version);

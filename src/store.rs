@@ -17,9 +17,10 @@
 //! vacuum removed left out. A cache is derived data, named by the build, the number of folds since
 //! and a number the last of them drew (`Meta::fold_nonce`): a node without it (a standby, a
 //! restored backup) makes it again from the pages, as does one whose file has not the length the
-//! metapage gives the cache or fails the checksum the file ends with. The rest of the delta, the
-//! rows not folded yet, each backend reads from the pages and lays out in batches beside the
-//! segment.
+//! metapage gives the cache or fails the checksum the file ends with. (That checksum is read once
+//! a file in each run of the server, by the backend that writes the file or the first that maps it:
+//! see `verified`.) The rest of the delta, the rows not folded yet, each backend reads from the
+//! pages and lays out in batches beside the segment.
 //!
 //! A fold writes the cache anew and moves `folded` to the end of the delta. Vacuum folds whenever it
 //! removes rows, so no cache holds a row vacuum has removed; vacuum's cleanup folds what is left, as
@@ -27,12 +28,13 @@
 //! a lock on the metapage's block number (as GIN's pending-list cleanup does), and so do backends
 //! that make a cache again from the pages.
 
+use crate::verified::{self, Seen};
 use memmap2::{Mmap, MmapMut};
 use pgrx::prelude::*;
 use proven::{Added, Extra, Metric, Segment, Source};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -460,7 +462,8 @@ pub(crate) unsafe fn live(index: pg_sys::Relation, meta: &Meta, mapped: Option<&
 /// `proven.cache_dir` if it is set (a RAM-backed file system, say, so that the index's bytes are on
 /// disk once, in its pages), then `$PGDATA/pg_proven`. A cache is written to the first that takes
 /// it, and looked for, and removed, in all of them. (Every file is named by the index, its build and
-/// its fold, and checked for length and checksum when mapped, so a file in either is as good.)
+/// its fold, and checked for length and checksum (`verified`) when mapped, so a file in either is
+/// as good.)
 pub(crate) fn roots() -> Vec<PathBuf> {
     let mut roots = Vec::with_capacity(2);
     if let Some(dir) = crate::CACHE_DIR.get().and_then(|d| d.to_str().ok().map(str::to_owned)).filter(|d| !d.is_empty()) {
@@ -605,10 +608,14 @@ impl TempFile {
         unnamed().push(path.clone());
         TempFile { path, published: false }
     }
-    /// Gives the (synced) file its name.
+    /// Gives the (synced) cache file its name, and notes it as sound (`written`).
     fn publish(mut self, path: &Path) -> io::Result<()> {
+        let file = File::open(&self.path);
         fs::rename(&self.path, path)?;
         self.published = true;
+        if let Ok(file) = file {
+            written(&file, path);
+        }
         Ok(())
     }
 }
@@ -635,6 +642,17 @@ fn trailer(sum: u64) -> [u8; TRAILER_LEN] {
     t[..8].copy_from_slice(&sum.to_le_bytes());
     t[8..].copy_from_slice(&TRAILER.to_le_bytes());
     t
+}
+
+/// Notes the cache file this backend just wrote, checksummed and named `path` (open as `file`),
+/// as sound (`verified`), so that other backends map it without reading it whole. Best effort.
+fn written(file: &File, path: &Path) {
+    let mut end = [0u8; TRAILER_LEN];
+    let Ok(stat) = file.metadata() else { return };
+    let Some(at) = stat.len().checked_sub(TRAILER_LEN as u64) else { return };
+    if std::os::unix::fs::FileExt::read_exact_at(file, &mut end, at).is_ok() && end[8..] == TRAILER.to_le_bytes() {
+        verified::note(&Seen::of(&stat, u64::from_le_bytes(end[..8].try_into().unwrap()), path.file_name().unwrap_or_default().as_encoded_bytes()));
+    }
 }
 
 /// Ends the file `to`, which holds a cache of `len` bytes, with its checksum, and syncs it.
@@ -826,14 +844,44 @@ fn remove_others(path: &Path) {
     }
 }
 
+/// How `map_cache` checks a file.
+enum Check {
+    /// A cache file as found, `fstat`ed (before mapping) as this: its cache must have the checksum
+    /// it ends with, which is read whole unless this server noted the file as sound (`verified`).
+    Sum(Metadata),
+    /// One this backend wrote.
+    Own,
+}
+
 /// Maps a cache file and reads it as a segment and its filter columns; `None` if the file does not
-/// end as a cache file does, or (`verify`) its cache has not the checksum it ends with.
-fn map_cache(path: &Path, meta: &Meta, file: &File, verify: bool, private: bool) -> Option<Rc<Mapped>> {
+/// end as a cache file does, or (`Check::Sum`) its cache has not the checksum it ends with.
+fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool) -> Option<Rc<Mapped>> {
+    let t0 = std::time::Instant::now();
     // SAFETY: a read-only map of a file that is only ever replaced by rename, never rewritten.
     let map = unsafe { Mmap::map(file) }.unwrap_or_else(|e| error!("proven: could not map {}: {e}", path.display()));
     let len = map.len().checked_sub(TRAILER_LEN)?;
-    if map[len + 8..] != TRAILER.to_le_bytes() || verify && map[len..len + 8] != checksum(&map[..len]).to_le_bytes() {
+    if map[len + 8..] != TRAILER.to_le_bytes() {
         return None;
+    }
+    if let Check::Sum(before) = check {
+        let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+        let (name, mapped) = (path.file_name().unwrap_or_default().as_encoded_bytes(), ms(t0));
+        let sum = u64::from_le_bytes(map[len..len + 8].try_into().unwrap());
+        let seen = Seen::of(&before, sum, name);
+        if verified::holds(&seen) {
+            debug1!("proven: mapped {} ({} MB) in {mapped:.2} ms, without reading it: this server found it sound before", path.display(), len >> 20);
+        } else {
+            let t1 = std::time::Instant::now();
+            if checksum(&map[..len]) != sum {
+                return None;
+            }
+            debug1!("proven: mapped {} ({} MB) in {mapped:.2} ms, read it whole and found it sound in {:.1} ms", path.display(), len >> 20, ms(t1));
+            // (noted only if nothing changed the file while it was read: a change after the
+            // first `fstat` shows in this one)
+            if file.metadata().is_ok_and(|after| Seen::of(&after, sum, name) == seen) {
+                verified::note(&seen);
+            }
+        }
     }
     // SAFETY: the views below borrow the map's bytes, which stay where they are for as long as the
     // map lives, and `Mapped` drops them before it.
@@ -855,13 +903,14 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, verify: bool, private: bool)
 }
 
 /// The cache file `meta` names, mapped, if its cache has the length the metapage gives it and the
-/// checksum the file ends with.
+/// checksum the file ends with (read whole once in each run of the server: `verified`).
 fn open_verified(path: &Path, meta: &Meta) -> Option<Rc<Mapped>> {
     let file = File::open(path).ok()?;
-    if file.metadata().ok()?.len() != meta.cache_bytes + TRAILER_LEN as u64 {
+    let stat = file.metadata().ok()?;
+    if stat.len() != meta.cache_bytes + TRAILER_LEN as u64 {
         return None;
     }
-    map_cache(path, meta, &file, true, false)
+    map_cache(path, meta, &file, Check::Sum(stat), false)
 }
 
 /// The index's cache, mapped; `None` for an index with no segment. A node without the cache file,
@@ -915,7 +964,9 @@ unsafe fn rebuild(index: pg_sys::Relation, meta: &mut Meta) -> Rc<Mapped> {
         // (a file of that name that failed the check is damaged: no backend should map it; a
         // parallel worker leaves it to be replaced by the rename below)
         if !parallel_worker() {
-            paths.iter().for_each(|path| drop(fs::remove_file(path)));
+            for path in paths.iter().filter(|path| fs::remove_file(path).is_ok()) {
+                log!("proven: the cache file {} has not the length or the checksum it should: it is made again from the index's pages", path.display());
+            }
         }
         // In the first root that takes it (a RAM file system that is full, say, passes it on).
         let mut failed = None;
@@ -941,7 +992,7 @@ unsafe fn rebuild(index: pg_sys::Relation, meta: &mut Meta) -> Rc<Mapped> {
                 sweep(db, None);
             }
             let file = File::open(&path).unwrap_or_else(|e| error!("proven: could not open cache file {}: {e}", path.display()));
-            return map_cache(&path, meta, &file, false, false).expect("a cache file just written");
+            return map_cache(&path, meta, &file, Check::Own, false).expect("a cache file just written");
         }
         // SAFETY: as above.
         let later = unsafe { read_meta(index) };
@@ -953,7 +1004,7 @@ unsafe fn rebuild(index: pg_sys::Relation, meta: &mut Meta) -> Rc<Mapped> {
             warning!("proven: the index's pages do not give the cache its build made (REINDEX it)");
         }
         let file = File::open(&*tmp).unwrap_or_else(|e| error!("proven: could not open cache file {}: {e}", tmp.display()));
-        return map_cache(&tmp, meta, &file, false, true).expect("a cache file just written");
+        return map_cache(&tmp, meta, &file, Check::Own, true).expect("a cache file just written");
         // (the temporary file is removed here; its map lives on)
     }
     unreachable!()
@@ -983,7 +1034,7 @@ unsafe fn make_cache(index: pg_sys::Relation, meta: &Meta, path: &Path) -> io::R
     let built = TempFile::new(path, "built");
     // SAFETY: an open index and its metapage.
     unsafe { write_built(index, meta, &built)? };
-    let base = map_cache(&built, &Meta { cache_bytes: meta.bytes, ..*meta }, &File::open(&*built)?, false, true).expect("a cache file just written");
+    let base = map_cache(&built, &Meta { cache_bytes: meta.bytes, ..*meta }, &File::open(&*built)?, Check::Own, true).expect("a cache file just written");
     if meta.fold == 0 {
         drop(base);
         return Ok((built, meta.bytes));
@@ -1295,7 +1346,10 @@ pub(crate) fn name_cache(map: MmapMut, tmp: &Path, path: &Path) -> io::Result<()
     let result = map.flush().and_then(|()| {
         drop(map);
         seal(tmp, len)?; // the checksum a backend verifies when it maps the file
-        fs::rename(tmp, path)
+        let file = File::open(tmp)?;
+        fs::rename(tmp, path)?;
+        written(&file, path);
+        Ok(())
     });
     if result.is_err() {
         let _ = fs::remove_file(tmp);

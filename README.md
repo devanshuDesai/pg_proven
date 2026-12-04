@@ -64,7 +64,18 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   from there to the index's pages through Postgres's bulk writer, so it is logged, replicated and
   backed up like any index. Searches do not read those pages: they read the cache, which every
   backend maps. A cache is derived data, made again from the pages by a node that has none (a
-  standby, a restored backup) or whose file fails the checksum it ends with. Each fold names its
+  standby, a restored backup) or whose file fails the checksum it ends with. That checksum is read
+  once a file in each run of the server: the backend that writes a file (and sums it as it does), or
+  else the first that maps it (and reads it whole), notes it in shared memory by its inode, length,
+  modification and change times and checksum (`shared_preload_libraries` is not needed), and a
+  backend that finds the file as noted maps it without reading it. So a new connection's first query
+  no longer reads the whole cache first: on Cohere 1M (608 MB) it took 19 to 44 ms with the file in
+  the page cache, against 100 to 190 ms, its search alone 15 to 20 ms; and 170 to 360 ms with the
+  file out of it, against 260 to 380 (what is left is the search's own reads). A file changed
+  through the file system since it was noted (written, truncated, replaced) has other times and is
+  read whole again; bytes that change under the file system without its knowing (bad media) are not
+  looked for again until the server restarts, as a backend that has the file mapped never looks for
+  them. Each fold names its
   file by a number it draws and logs with the metapage, so a file that a fold left and that the
   pages do not name (the fold's WAL record lost in a crash, its timeline left by `pg_rewind` or a
   restore) is never taken for the cache of a fold done again. So by default the
