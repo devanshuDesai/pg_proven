@@ -666,7 +666,8 @@ unsafe extern "C-unwind" fn build_row(_index: pg_sys::Relation, tid: pg_sys::Ite
 
 /// How much of the true top 10 a search of only the nearest lists finds, for a ladder of list
 /// counts: measured on up to 200 of the indexed rows used as queries (each row's own match set
-/// aside), against the exact answer the same index gives. This is what `proven.recall` consults.
+/// aside), against the exact answer the same index gives, each search of some lists weighing what
+/// it has not read by `tail` (`MEASURED`). This is what `proven.recall` consults.
 fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &dyn Fn(u64) -> usize, tail: proven::Tail) -> [(u32, f32); 16] {
     // The squared distance the index ranks by: between the vectors, or between their directions.
     let unit = |v: &[f32]| match seg.metric() {
@@ -933,7 +934,9 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     by_id.sort_unstable_by_key(|&i| ids[i as usize]);
     let row_of = |id: u64| by_id[by_id.partition_point(|&i| ids[i as usize] < id)] as usize;
     // (Not for sets: several indexed rows share a ctid, and the measurement names rows by it.)
-    let recall = if is_set { [(0u32, 0f32); 16] } else { measure_recall(&seg, rows, ids, &row_of, proven::Tail { share: crate::TAIL.get(), hedge: crate::HEDGE.get() }) };
+    // (With the fixed tail and hedge a search whose lists proven.recall chose uses, whatever the
+    // session building or growing the index has set: the table and the searches it picks for agree.)
+    let recall = if is_set { [(0u32, 0f32); 16] } else { measure_recall(&seg, rows, ids, &row_of, crate::MEASURED) };
     if progress {
         report_phase(5);
     }
@@ -1569,6 +1572,7 @@ fn also<'a>(live: &'a Option<std::rc::Rc<store::Live>>, added: &'a [Option<Vec<u
 struct ScanState {
     active: bool,
     probes: usize, // lists to search; 0 for all
+    measured: bool, // were they chosen by proven.recall (so searched with the tail they were measured at)?
     mapped: Option<std::rc::Rc<store::Mapped>>,
     live: Option<std::rc::Rc<store::Live>>,
     size: usize, // bytes of a delta record
@@ -1596,7 +1600,7 @@ struct ScanState {
     added: Vec<Option<Vec<u64>>>, // per batch of encoded delta rows, a bit per row a search may return (None: all of them)
     asked: Vec<Vec<crate::vquery::Query>>, // the scan's ==> keys, each one query or (`==> ANY`) any of several
     matching: Option<Vec<(u64, bool)>>,  // a scan with no ORDER BY: the rows that may match, in ctid order, and whether each surely does
-    guessed: bool,   // did a search drop rows without proof (some lists only, proven.tail below 1)?
+    guessed: bool,   // did a search drop rows without proof (some lists only, a tail below 1)?
     scratch: Scratch,
 }
 
@@ -1731,10 +1735,17 @@ impl ScanState {
     fn search(&mut self, k: usize, probes: usize) {
         let mut hits = match &self.mapped {
             Some(m) => {
-                // Every list: each row dropped is dropped with proof. Some lists: by proven.tail and proven.hedge.
-                let tail = if probes == 0 || probes >= m.seg.lists() { 1.0 } else { crate::TAIL.get() };
-                self.guessed |= tail < 1.0;
-                let tail = proven::Tail { share: tail, hedge: crate::HEDGE.get() };
+                // Every list: each row dropped is dropped with proof. Some lists: by proven.tail and
+                // proven.hedge, or, when proven.recall chose how many, by the tail and hedge its table
+                // was measured with (`MEASURED`), so that the search finds what the table promised.
+                let tail = if probes == 0 || probes >= m.seg.lists() {
+                    1.0.into()
+                } else if self.measured {
+                    crate::MEASURED
+                } else {
+                    proven::Tail { share: crate::TAIL.get(), hedge: crate::HEDGE.get() }
+                };
+                self.guessed |= tail.share < 1.0;
                 // (rows added since the last fold, encoded: read beside the segment's own, list by list)
                 let also = also(&self.live, &self.added);
                 m.seg.search_also(&self.query, k, probes, self.tol, self.include.as_deref(), tail, &also, &mut self.scratch)
@@ -1774,6 +1785,7 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
         let state = ScanState {
             active: false,
             probes: 0,
+            measured: false,
             mapped: None,
             size: 0,
             live: None,
@@ -1860,11 +1872,12 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         }
         (st.metric, st.order, st.filter_columns, st.levels) = (meta.metric(), order_of(index), meta.filter_columns(), meta.levels as usize);
         // proven.probes if set; else the fewest lists that reached proven.recall when the index was
-        // built; else (the default, and whenever no measured count reached the target) every list.
+        // built (searched as they were measured: see `search`); else (the default, and whenever no
+        // measured count reached the target) every list.
         let target = crate::RECALL.get() as f32;
-        st.probes = match crate::PROBES.get() {
-            0 if target < 1.0 => meta.recall.iter().find(|&&(p, r)| p > 0 && r >= target).map_or(0, |&(p, _)| p as usize),
-            p => p.max(0) as usize,
+        (st.probes, st.measured) = match crate::PROBES.get() {
+            0 if target < 1.0 => (meta.recall.iter().find(|&&(p, r)| p > 0 && r >= target).map_or(0, |&(p, _)| p as usize), true),
+            p => (p.max(0) as usize, false),
         };
         // What pgvector's float4 arithmetic can add to or take from the squared distance: its sums
         // run in single precision over `dim` terms.

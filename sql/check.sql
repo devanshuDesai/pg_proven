@@ -747,6 +747,65 @@ DO $$ BEGIN
 EXCEPTION WHEN invalid_parameter_value THEN NULL;
 END $$;
 RESET enable_seqscan;
+
+-- proven.recall's table is measured at proven.tail 0.5 and proven.hedge 0.25, whatever the session
+-- that builds the index (or grows one built empty) has set, and a search whose lists proven.recall
+-- chose runs at 0.5 and 0.25 too, whatever the searching session has set. Built (or grown) at
+-- hedge 1 and tail 1, an index records the table one built at the defaults does; proven.recall
+-- 0.95 and 0.8 then find the same rows at any hedge and tail, and at least the share asked for
+-- (less 0.05: the table's queries are not these). Measured at the building session's hedge 1, the
+-- table promised 0.95 from 4 lists, and a search at the default hedge found 0.817 of the true 10.
+SET proven.hedge = 1;
+SET proven.tail = 1;
+CREATE INDEX proven_hedge_wide ON proven_hedge USING proven (embedding vector_l2_ops);
+RESET proven.hedge;
+RESET proven.tail;
+CREATE FUNCTION pg_temp.recall_table(idx regclass) RETURNS text LANGUAGE sql AS
+  $$ SELECT string_agg(lists || ':' || recall, ' ' ORDER BY lists) FROM proven_recall(idx) $$;
+SELECT pg_temp.check(pg_temp.recall_table('proven_hedge_wide') = pg_temp.recall_table('proven_hedge_idx'),
+  format('an index built at proven.hedge 1 and proven.tail 1 measures recall as one built at the defaults (%s; %s)',
+         pg_temp.recall_table('proven_hedge_wide'), pg_temp.recall_table('proven_hedge_idx'))) AS recall_table;
+CREATE TABLE proven_hedge_grown (id int, embedding vector(16));
+CREATE TABLE proven_hedge_grown_wide (LIKE proven_hedge_grown);
+CREATE INDEX proven_hedge_grown_idx ON proven_hedge_grown USING proven (embedding vector_l2_ops);
+CREATE INDEX proven_hedge_grown_wide_idx ON proven_hedge_grown_wide USING proven (embedding vector_l2_ops);
+INSERT INTO proven_hedge_grown SELECT i, (SELECT array_agg(sin(i * 0.53 + j * 0.9) + (i % 13) * 0.25 * cos(j * 1.3) ORDER BY j) FROM generate_series(1, 16) j)::vector(16) FROM generate_series(1, 10000) i;
+SET proven.hedge = 1;
+SET proven.tail = 1;
+INSERT INTO proven_hedge_grown_wide SELECT * FROM proven_hedge_grown ORDER BY id;
+RESET proven.hedge;
+RESET proven.tail;
+SELECT pg_temp.check(pg_temp.recall_table('proven_hedge_grown_wide_idx') = pg_temp.recall_table('proven_hedge_grown_idx') AND pg_temp.recall_table('proven_hedge_grown_idx') IS NOT NULL,
+  format('an index grown by an insert at proven.hedge 1 and proven.tail 1 measures recall as one grown at the defaults (%s; %s)',
+         pg_temp.recall_table('proven_hedge_grown_wide_idx'), pg_temp.recall_table('proven_hedge_grown_idx'))) AS recall_table;
+DROP TABLE proven_hedge_grown, proven_hedge_grown_wide;
+DROP INDEX proven_hedge_idx;
+SET enable_seqscan = off;
+-- (found of the true 10 nearest over 100 queries, and the rows found) at proven.recall `target`
+CREATE FUNCTION pg_temp.recalled(target float8, hedge float8, tail float8) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE q vector; got int[]; truth int[]; found int := 0; seen text := '';
+BEGIN
+  PERFORM set_config('proven.hedge', hedge::text, true), set_config('proven.tail', tail::text, true), set_config('proven.recall', target::text, true);
+  FOR i IN 1..100 LOOP
+    q := (SELECT embedding FROM proven_hedge WHERE id = i * 59);
+    got := ARRAY(SELECT id FROM proven_hedge WHERE id <> i * 59 ORDER BY embedding <-> q LIMIT 10);
+    truth := ARRAY(SELECT id FROM proven_hedge WHERE id <> i * 59 ORDER BY (embedding <-> q) + 0, id LIMIT 10);
+    found := found + cardinality(ARRAY(SELECT unnest(got) INTERSECT SELECT unnest(truth)));
+    seen := seen || got::text;
+  END LOOP;
+  RETURN found || ' ' || md5(seen);
+END $$;
+BEGIN;
+SELECT pg_temp.recalled(0.95, 0.25, 0.5) AS r95, pg_temp.recalled(0.95, 1, 1) AS r95_wide, pg_temp.recalled(0.95, 0, 0.05) AS r95_narrow,
+       pg_temp.recalled(0.8, 0.25, 0.5) AS r80, pg_temp.recalled(0.8, 1, 1) AS r80_wide, pg_temp.recalled(0.8, 0, 0.05) AS r80_narrow \gset
+COMMIT;
+SELECT pg_temp.check(:'r95' = :'r95_wide' AND :'r95' = :'r95_narrow' AND split_part(:'r95', ' ', 1)::int >= 900,
+  format('proven.recall 0.95 finds %s of 1000 at the default hedge and tail, %s at 1 and 1, %s at 0 and 0.05',
+         split_part(:'r95', ' ', 1), split_part(:'r95_wide', ' ', 1), split_part(:'r95_narrow', ' ', 1))) AS recall;
+SELECT pg_temp.check(:'r80' = :'r80_wide' AND :'r80' = :'r80_narrow' AND split_part(:'r80', ' ', 1)::int >= 750,
+  format('proven.recall 0.8 finds %s of 1000 at the default hedge and tail, %s at 1 and 1, %s at 0 and 0.05',
+         split_part(:'r80', ' ', 1), split_part(:'r80_wide', ' ', 1), split_part(:'r80_narrow', ' ', 1))) AS recall;
+RESET enable_seqscan;
 DROP TABLE proven_hedge;
 
 -- Lists can be empty (a centre no row chose keeps its place), and a query far from the rows can
