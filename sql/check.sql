@@ -850,6 +850,137 @@ RESET proven.probes;
 RESET enable_seqscan;
 DROP TABLE proven_far;
 
+-- WITH (coded_dims = n) keeps int8 codes for only the n leading coordinates of the index's basis
+-- (rounded down to 16; the rest are one norm a row, which bounds their part of a distance): a
+-- smaller index, still exact, whose search hands the executor more rows to check. Through inserts,
+-- a fold, updates, deletes, vacuum and REINDEX (which keeps the option) each operator returns what
+-- a sequential scan does; more than the dimension codes all of it; a negative count is refused.
+DROP TABLE IF EXISTS proven_coded;
+CREATE TABLE proven_coded AS SELECT i AS id, pg_temp.vec(i) AS embedding FROM generate_series(1, 6000) i;
+CREATE INDEX proven_coded_full ON proven_coded USING proven (embedding vector_l2_ops);
+SELECT pg_relation_size('proven_coded_full') AS full_size \gset
+DROP INDEX proven_coded_full;
+CREATE INDEX proven_coded_l2 ON proven_coded USING proven (embedding vector_l2_ops, (id % 100), id) WITH (coded_dims = 16);
+CREATE INDEX proven_coded_cos ON proven_coded USING proven (embedding vector_cosine_ops, (id % 100), id) WITH (coded_dims = 40);
+CREATE INDEX proven_coded_ip ON proven_coded USING proven (embedding vector_ip_ops, (id % 100), id) WITH (coded_dims = 16);
+ANALYZE proven_coded;
+SELECT pg_temp.check(pg_relation_size('proven_coded_l2') < 0.6 * :full_size AND pg_relation_size('proven_coded_cos') < 0.8 * :full_size,
+  format('WITH (coded_dims = 16): %s bytes, 40: %s bytes, against %s by default', pg_relation_size('proven_coded_l2'), pg_relation_size('proven_coded_cos'), :full_size)) AS coded_dims;
+SELECT pg_temp.differing('coded_dims, after build', op, 'proven_coded') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+INSERT INTO proven_coded SELECT 100000 + i, pg_temp.vec(i + 7) FROM generate_series(1, 700) i;
+SELECT pg_temp.differing('coded_dims, after 700 inserts', op, 'proven_coded') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+SELECT proven_fold('proven_coded_l2'::regclass) AS folded_l2, proven_fold('proven_coded_cos'::regclass) AS folded_cos, proven_fold('proven_coded_ip'::regclass) AS folded_ip;
+UPDATE proven_coded SET embedding = pg_temp.vec(id + 3) WHERE id % 40 = 1;
+DELETE FROM proven_coded WHERE id % 11 = 5;
+VACUUM proven_coded;
+SELECT pg_temp.differing('coded_dims, after a fold, updates, deletes and vacuum', op, 'proven_coded') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+SET proven.probes = 4;
+SELECT pg_temp.check((SELECT count(*) FROM (SELECT id FROM proven_coded ORDER BY embedding <-> (SELECT embedding FROM proven_coded WHERE id = 100) LIMIT 10) s) = 10,
+  'coded_dims, a search of 4 lists: 10 rows') AS coded_dims;
+RESET proven.probes;
+REINDEX TABLE proven_coded;
+SELECT pg_temp.check(pg_relation_size('proven_coded_l2') < 0.6 * :full_size AND (SELECT reloptions FROM pg_class WHERE relname = 'proven_coded_l2') = '{coded_dims=16}',
+  'REINDEX keeps coded_dims') AS coded_dims;
+SELECT pg_temp.differing('coded_dims, after reindex', op, 'proven_coded') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+ALTER INDEX proven_coded_l2 SET (coded_dims = 1000);
+REINDEX INDEX proven_coded_l2;
+SELECT pg_temp.check(pg_relation_size('proven_coded_l2') >= 0.95 * :full_size, 'coded_dims past the dimension codes all of it') AS coded_dims;
+SELECT pg_temp.differing('coded_dims past the dimension', op, 'proven_coded') FROM unnest(ARRAY['<->']) op;
+DO $$ BEGIN
+  CREATE INDEX ON proven_coded USING proven (embedding vector_l2_ops) WITH (coded_dims = -16);
+  RAISE EXCEPTION 'a negative coded_dims was taken';
+EXCEPTION WHEN invalid_parameter_value THEN NULL;
+END $$;
+DROP TABLE proven_coded;
+
+-- proven.cache_dir puts the caches in another directory than pg_proven (one on a RAM-backed file
+-- system keeps the index on disk once, in its pages), under a directory for this cluster: a build,
+-- a fold and a search that makes a missing cache write there; a cache already in pg_proven is
+-- still found, and a fold moves it; DROP INDEX removes the files there; and a directory that cannot
+-- be made leaves the caches in pg_proven. (A relative path is taken from the data directory.)
+DROP TABLE IF EXISTS proven_ram;
+CREATE TABLE proven_ram AS SELECT i AS id, pg_temp.vec(i) AS embedding FROM generate_series(1, 4000) i;
+CREATE INDEX proven_ram_old ON proven_ram USING proven (embedding vector_l2_ops);
+ANALYZE proven_ram;
+-- The cache files of index `ix` in pg_proven, and in the cache_dir of this check.
+CREATE FUNCTION pg_temp.disk_files(ix oid) RETURNS text[] LANGUAGE sql AS $$
+  SELECT coalesce(array_agg(f ORDER BY f), '{}') FROM pg_ls_dir('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()), true, false) f WHERE f LIKE ix || '-%' $$;
+CREATE FUNCTION pg_temp.ram_files(ix oid) RETURNS text[] LANGUAGE sql AS $$
+  SELECT coalesce(array_agg(f ORDER BY f), '{}') FROM pg_ls_dir('pg_proven_check_ram', true, false) c,
+    pg_ls_dir('pg_proven_check_ram/' || c || '/' || (SELECT oid FROM pg_database WHERE datname = current_database()), true, false) f WHERE f LIKE ix || '-%' $$;
+ALTER SYSTEM SET proven.cache_dir = 'pg_proven_check_ram';
+SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
+SELECT pg_temp.check(current_setting('proven.cache_dir') = 'pg_proven_check_ram', 'proven.cache_dir is set') AS cache_dir;
+SELECT pg_temp.differing('cache_dir, a cache made before it was set', '<->', 'proven_ram', 'vector', ARRAY['']);
+SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_ram_old'::regclass)) = 1 AND cardinality(pg_temp.ram_files('proven_ram_old'::regclass)) = 0,
+  'a cache in pg_proven is found there') AS cache_dir;
+CREATE INDEX proven_ram_new ON proven_ram USING proven (embedding vector_cosine_ops);
+SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_ram_new'::regclass)) = 0 AND cardinality(pg_temp.ram_files('proven_ram_new'::regclass)) = 1,
+  'a build writes its cache to cache_dir') AS cache_dir;
+SELECT pg_temp.check((SELECT count(*) FROM pg_ls_dir('pg_proven_check_ram') c) = 1, 'under one directory for the cluster') AS cache_dir;
+SELECT pg_temp.differing('cache_dir, built there', '<=>', 'proven_ram', 'vector', ARRAY['']);
+INSERT INTO proven_ram SELECT 10000 + i, pg_temp.vec(i + 11) FROM generate_series(1, 500) i;
+SELECT proven_fold('proven_ram_old'::regclass) AS folded_old, proven_fold('proven_ram_new'::regclass) AS folded_new;
+SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_ram_old'::regclass)) = 0 AND cardinality(pg_temp.ram_files('proven_ram_old'::regclass)) = 1
+  AND cardinality(pg_temp.ram_files('proven_ram_new'::regclass)) = 1, 'a fold writes the new cache to cache_dir and removes the old one, wherever it was') AS cache_dir;
+SELECT pg_temp.differing('cache_dir, after a fold', op, 'proven_ram', 'vector', ARRAY['']) FROM unnest(ARRAY['<->', '<=>']) op;
+SELECT 'proven_ram_new'::regclass::oid AS ram_new \gset
+DROP INDEX proven_ram_new;
+SELECT pg_temp.check(cardinality(pg_temp.ram_files(:ram_new)) = 0, 'DROP INDEX removes its cache from cache_dir') AS cache_dir;
+-- A directory that cannot be made: builds and folds write to pg_proven instead.
+ALTER SYSTEM SET proven.cache_dir = '/proc/pg_proven_check_cannot_be_made';
+SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
+CREATE INDEX proven_ram_fallback ON proven_ram USING proven (embedding vector_cosine_ops);
+SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_ram_fallback'::regclass)) = 1, 'a cache_dir that cannot be made: the build''s cache goes to pg_proven') AS cache_dir;
+INSERT INTO proven_ram SELECT 20000 + i, pg_temp.vec(i + 13) FROM generate_series(1, 300) i;
+SELECT proven_fold('proven_ram_fallback'::regclass) AS folded, proven_fold('proven_ram_old'::regclass) AS folded_old;
+SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_ram_fallback'::regclass)) = 1 AND cardinality(pg_temp.disk_files('proven_ram_old'::regclass)) = 1,
+  '... and so do folds') AS cache_dir;
+SELECT pg_temp.differing('cache_dir that cannot be made', op, 'proven_ram', 'vector', ARRAY['']) FROM unnest(ARRAY['<->', '<=>']) op;
+ALTER SYSTEM RESET proven.cache_dir;
+SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
+SELECT pg_temp.check(current_setting('proven.cache_dir') = '', 'proven.cache_dir is reset') AS cache_dir;
+SELECT 'proven_ram_old'::regclass::oid AS ram_old, 'proven_ram_fallback'::regclass::oid AS ram_fallback \gset
+DROP TABLE proven_ram;
+SELECT pg_temp.check(cardinality(pg_temp.disk_files(:ram_old)) + cardinality(pg_temp.disk_files(:ram_fallback)) = 0, 'DROP TABLE removes the caches') AS cache_dir;
+-- A fold that wrote its cache file but did not move the metapage on (an ERROR between the two, as
+-- here; a crash that loses its WAL record, or a timeline that pg_rewind or a restore leaves, does
+-- as much) is done again later, from other rows, under the same fold number. The file it left in
+-- cache_dir is not taken for the cache of the fold done again, which went to pg_proven (here with
+-- cache_dir unset meanwhile; a cache_dir that was full, or a backend that had not read its new
+-- value yet, does as much), though it has the length the metapage gives.
+DROP TABLE IF EXISTS proven_undone;
+CREATE TABLE proven_undone (id int, embedding vector(64)) WITH (autovacuum_enabled = off);
+INSERT INTO proven_undone SELECT i, pg_temp.vec(i) FROM generate_series(1, 3000) i;
+ALTER SYSTEM SET proven.cache_dir = 'pg_proven_check_ram';
+SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
+CREATE INDEX proven_undone_i ON proven_undone USING proven (embedding vector_l2_ops);
+ANALYZE proven_undone;
+INSERT INTO proven_undone SELECT 10000 + i, pg_temp.vec(i + 5) FROM generate_series(1, 1500) i;
+DELETE FROM proven_undone WHERE id % 10 = 0;
+SET proven.inject_fault = 'fold_before_metapage';
+\set ON_ERROR_STOP 0
+\echo 'an ERROR "injected fault" is expected next:'
+VACUUM proven_undone;
+\set ON_ERROR_STOP 1
+RESET proven.inject_fault;
+SELECT pg_temp.check(cardinality(pg_temp.ram_files('proven_undone_i'::regclass)) = 2, 'the undone fold left its file in cache_dir') AS cache_dir;
+ALTER SYSTEM RESET proven.cache_dir;
+SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
+-- (a cache as long as the undone fold's: added rows, queries among them, moved to new ctids)
+INSERT INTO proven_undone SELECT id + 487000, embedding FROM proven_undone WHERE id BETWEEN 10000 AND 20000 AND (id % 487 = 3 OR id % 5 = 2);
+DELETE FROM proven_undone WHERE id BETWEEN 10000 AND 20000 AND (id % 487 = 3 OR id % 5 = 2);
+VACUUM proven_undone;
+SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_undone_i'::regclass)) = 1, 'the fold done again wrote to pg_proven') AS cache_dir;
+ALTER SYSTEM SET proven.cache_dir = 'pg_proven_check_ram';
+SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
+SELECT pg_temp.differing('a fold done again, the undone one''s file left in cache_dir', '<->', 'proven_undone', 'vector', ARRAY['']);
+SELECT 'proven_undone_i'::regclass::oid AS undone \gset
+DROP TABLE proven_undone;
+SELECT pg_temp.check(cardinality(pg_temp.ram_files(:undone)) + cardinality(pg_temp.disk_files(:undone)) = 0, 'DROP TABLE removes the caches, the undone fold''s too') AS cache_dir;
+ALTER SYSTEM RESET proven.cache_dir;
+SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
+
 -- An index's cache file (as large as the index) goes when the transaction that drops it, or gives
 -- it a new file, commits, and not before: a rollback, of the transaction or of a savepoint, keeps
 -- it. A build's file goes when the build is rolled back. Every backend that has the file mapped lets
@@ -1135,3 +1266,121 @@ SELECT pg_temp.check((SELECT count(*) FROM pg_ls_dir('pg_proven') d WHERE d = :'
 \else
 \echo 'skipped (no dblink): DROP INDEX in a prepared transaction or a new session, and DROP DATABASE'
 \endif
+
+-- A damaged cache file. A backend checks the checksum a cache file ends with once a file in each
+-- run of the server (the backend that writes the file, or the first that maps it, reads it whole
+-- and notes it by its inode, length, times and checksum in shared memory); another backend that
+-- finds the file as noted maps it without reading it. Damage done through the file system (here a
+-- rewrite in place of the file by lo_export: same inode, new times) must not be taken for the
+-- noted file: the next query, in a new backend, makes the cache again from the index's pages and
+-- answers as a sequential scan does. Zeroed blocks, truncations, and a bit flipped in the middle
+-- of the cache, in its last byte, in the checksum and in the file's last byte; the index's cache
+-- written by its build, by a backend that made it again, by one that read it whole, and by a fold.
+-- (The helpers live in a schema of their own: each case reconnects, which drops pg_temp.)
+DROP SCHEMA IF EXISTS proven_damage CASCADE;
+CREATE SCHEMA proven_damage;
+CREATE TABLE proven_damage.t AS SELECT i AS id, pg_temp.vec(i) AS embedding FROM generate_series(1, 20000) i;
+CREATE INDEX t_l2 ON proven_damage.t USING proven (embedding vector_l2_ops);
+ANALYZE proven_damage.t;
+-- The index's cache file, by its full path.
+CREATE FUNCTION proven_damage.path() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE dir text := 'pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()); f text[];
+BEGIN
+  f := ARRAY(SELECT x FROM pg_ls_dir(dir) x WHERE x LIKE 'proven_damage.t_l2'::regclass::oid || '-%.seg');
+  IF cardinality(f) <> 1 THEN RAISE EXCEPTION 'the index has % cache files: %', cardinality(f), f; END IF;
+  RETURN current_setting('data_directory') || '/' || dir || '/' || f[1];
+END $$;
+-- Writes `bytes` over the file at `path`, in place (open with O_TRUNC: the same inode).
+CREATE FUNCTION proven_damage.write(path text, bytes bytea) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE lo oid := lo_from_bytea(0, bytes);
+BEGIN PERFORM lo_export(lo, path); PERFORM lo_unlink(lo); END $$;
+-- Queries (all rows' 40th) whose ten nearest by the index differ from the sequential scan's.
+CREATE FUNCTION proven_damage.differing() RETURNS int LANGUAGE plpgsql AS $$
+DECLARE q vector; a text[]; b text[]; bad int := 0; plan text;
+BEGIN
+  SET LOCAL enable_seqscan = off;
+  FOR q IN SELECT embedding FROM proven_damage.t WHERE id % 500 = 7 LOOP
+    SET LOCAL enable_indexscan = on;
+    EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM proven_damage.t ORDER BY embedding <-> %L::vector LIMIT 10', q) INTO plan;
+    IF plan NOT LIKE '%"Index Name": "t_l2"%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
+    SELECT array_agg(id || ':' || d) INTO a FROM (SELECT id, embedding <-> q AS d FROM proven_damage.t ORDER BY embedding <-> q LIMIT 10) s;
+    SET LOCAL enable_indexscan = off;
+    SELECT array_agg(id || ':' || d) INTO b FROM (SELECT id, embedding <-> q AS d FROM proven_damage.t ORDER BY embedding <-> q LIMIT 10) s;
+    IF a IS DISTINCT FROM b THEN bad := bad + 1; END IF;
+  END LOOP;
+  RETURN bad;
+END $$;
+CREATE FUNCTION proven_damage.check(ok bool, what text) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN IF NOT ok THEN RAISE EXCEPTION 'failed: %', what; END IF; RETURN what; END $$;
+-- Each case: the sound file is saved, damaged as `how` says (of the file's bytes, $1), and
+-- the next backend must answer as a sequential scan does, from a cache made again (as its build
+-- made it: the index has not been folded) and not from the damaged bytes.
+CREATE TABLE proven_damage.cases (n int, how text, sound bytea, damaged bytea);
+INSERT INTO proven_damage.cases (n, how) VALUES
+  (1, 'overlay($1 placing decode(repeat(''00'', 65536), ''hex'') from length($1) / 2)'),  -- 64 KiB zeroed in the middle
+  (2, 'overlay($1 placing decode(repeat(''00'', 8192), ''hex'') from 1)'),  -- the first 8 KiB zeroed
+  (3, 'substr($1, 1, length($1) / 2)'),                                     -- truncated to half
+  (4, 'substr($1, 1, length($1) - 16)'),                                    -- the checksum and trailer cut off
+  (5, 'set_byte($1, length($1) / 2, get_byte($1, length($1) / 2) # 16)'),   -- a bit flipped in the middle
+  (6, 'set_byte($1, length($1) - 17, get_byte($1, length($1) - 17) # 1)'),  -- in the cache's last byte
+  (7, 'set_byte($1, length($1) - 13, get_byte($1, length($1) - 13) # 128)'),  -- in the checksum
+  (8, 'set_byte($1, length($1) - 1, get_byte($1, length($1) - 1) # 2)');    -- in the file's last byte
+CREATE FUNCTION proven_damage.damage(c int) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE b bytea := pg_read_binary_file(proven_damage.path()); how text := (SELECT how FROM proven_damage.cases WHERE n = c); d bytea;
+BEGIN
+  -- (a query first, so that this backend has mapped the file: noted, by whichever backend)
+  PERFORM proven_damage.check(proven_damage.differing() = 0, 'the index answers as the sequential scan before the damage');
+  EXECUTE 'SELECT ' || how INTO d USING b;
+  IF d = b THEN RAISE EXCEPTION 'case % damages nothing', c; END IF;
+  UPDATE proven_damage.cases SET sound = b, damaged = d WHERE n = c;
+  PERFORM pg_sleep(0.02); -- (past the file system's clock tick since the file was last changed)
+  PERFORM proven_damage.write(proven_damage.path(), d);
+  RETURN how;
+END $$;
+CREATE FUNCTION proven_damage.after(c int) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE bad int := proven_damage.differing(); now bytea := pg_read_binary_file(proven_damage.path()); k proven_damage.cases;
+BEGIN
+  SELECT * INTO k FROM proven_damage.cases WHERE n = c;
+  PERFORM proven_damage.check(bad = 0, format('damaged by %s: %s of 40 queries in a new backend differ from the sequential scan', k.how, bad));
+  PERFORM proven_damage.check(now = k.sound, format('damaged by %s: the cache is made again as it was', k.how));
+  RETURN format('damage %s (%s): a new backend made the cache again, and 0 of 40 queries differ', c, k.how);
+END $$;
+\c
+SELECT proven_damage.damage(1) AS damage;
+\c
+SELECT proven_damage.after(1) AS damage;
+SELECT proven_damage.damage(2) AS damage;
+\c
+SELECT proven_damage.after(2) AS damage;
+SELECT proven_damage.damage(3) AS damage;
+\c
+SELECT proven_damage.after(3) AS damage;
+SELECT proven_damage.damage(4) AS damage;
+\c
+SELECT proven_damage.after(4) AS damage;
+-- A file rewritten as it was is read whole by the next backend, found sound and noted (by a
+-- reader, not a writer); damage after that is found too.
+SELECT proven_damage.write(proven_damage.path(), pg_read_binary_file(proven_damage.path())) AS rewritten;
+\c
+SELECT proven_damage.check(proven_damage.differing() = 0, 'a file rewritten as it was: the index answers as the sequential scan') AS damage;
+SELECT proven_damage.damage(5) AS damage;
+\c
+SELECT proven_damage.after(5) AS damage;
+SELECT proven_damage.damage(6) AS damage;
+\c
+SELECT proven_damage.after(6) AS damage;
+SELECT proven_damage.damage(7) AS damage;
+\c
+SELECT proven_damage.after(7) AS damage;
+SELECT proven_damage.damage(8) AS damage;
+\c
+SELECT proven_damage.after(8) AS damage;
+-- A fold writes a new file, which it notes; damaged, it is made again from the pages too (not
+-- byte for byte as the fold wrote it: the rows are the same).
+INSERT INTO proven_damage.t SELECT 100000 + i, (SELECT array_agg((random() - 0.5) * 0.3 + (i - i) + j * 0) FROM generate_series(1, 64) j)::vector(64) FROM generate_series(1, 300) i;
+SELECT proven_fold('proven_damage.t_l2'::regclass) AS folded;
+SELECT proven_damage.damage(1) AS damage;
+\c
+SELECT proven_damage.check(proven_damage.differing() = 0, 'a fold''s file damaged: 0 of 40 queries in a new backend differ from the sequential scan') AS damage;
+SELECT proven_damage.check(pg_read_binary_file(proven_damage.path()) <> (SELECT damaged FROM proven_damage.cases WHERE n = 1), 'a fold''s file damaged: the cache is made again') AS damage;
+DROP SCHEMA proven_damage CASCADE;

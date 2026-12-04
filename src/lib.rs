@@ -14,6 +14,7 @@ use pgrx::prelude::*;
 
 mod am;
 mod store;
+mod verified;
 mod vquery;
 
 ::pgrx::pg_module_magic!(name, version);
@@ -35,6 +36,8 @@ pub(crate) static TAIL: GucSetting<f64> = GucSetting::<f64>::new(MEASURED.share)
 pub(crate) static HEDGE: GucSetting<f64> = GucSetting::<f64>::new(MEASURED.hedge);
 /// Rows the first search of a scan aims for; 0 takes the query's LIMIT as the planner saw it.
 pub(crate) static K: GucSetting<i32> = GucSetting::<i32>::new(0);
+/// A directory for the indexes' cache files other than `$PGDATA/pg_proven` (see `store::roots`).
+pub(crate) static CACHE_DIR: GucSetting<Option<std::ffi::CString>> = GucSetting::<Option<std::ffi::CString>>::new(None);
 /// For tests: the point at which a proven operation fails on purpose (see `fault`).
 static FAULT: GucSetting<Option<std::ffi::CString>> = GucSetting::<Option<std::ffi::CString>>::new(None);
 
@@ -103,6 +106,14 @@ pub extern "C-unwind" fn _PG_init() {
         GucFlags::default(),
     );
     GucRegistry::define_string_guc(
+        c"proven.cache_dir",
+        c"A directory for proven's cache files, in place of $PGDATA/pg_proven: a RAM-backed file system keeps an index's bytes on disk once.",
+        c"Searches read a cache file that every backend maps, made from the index's pages (which are what is logged, replicated and backed up). By default it is under $PGDATA/pg_proven, so the index takes its size twice on disk. Set to a directory on a RAM-backed file system (/dev/shm, say), the caches go there instead (under a subdirectory for this cluster), and are made again from the pages by the first search that needs one after a reboot. They then take memory that cannot be evicted, the whole index, rather than page cache. A cache that does not fit there goes to $PGDATA/pg_proven. Set it in postgresql.conf before the server starts: files under a directory it no longer names are not removed.",
+        &CACHE_DIR,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
         c"proven.inject_fault",
         c"For tests: makes a proven operation fail at the named point.",
         c"fold_before_metapage: a fold that removes rows raises an ERROR after writing vacuum's verdict to the index's pages and before moving the metapage on, which leaves the pages as a crash there would.",
@@ -129,6 +140,15 @@ pub extern "C-unwind" fn _PG_init() {
             0,
             0,
             1024,
+            pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE,
+        );
+        pg_sys::add_int_reloption(
+            RELOPT_KIND as pg_sys::bits32,
+            c"coded_dims".as_ptr(),
+            c"Leading coordinates (of the index's PCA basis) each row keeps int8 codes for; 0 for as many as leave 0.6% of the variance past them. Fewer make a smaller index whose exact search hands the executor more rows to check. Taken at CREATE INDEX, REINDEX, and when an index built empty gets its segment".as_ptr(),
+            0,
+            0,
+            100_000,
             pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE,
         );
         pg_sys::add_int_reloption(

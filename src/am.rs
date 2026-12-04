@@ -878,10 +878,14 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     // The segment is built straight into its cache file, then the filter columns after it, in
     // the segment's row order: the build's memory is its working data, not the index it makes.
     let generation = store::new_generation();
-    let (path, tmp) = store::cache_paths(index, generation);
+    // (a place in each root, the first that takes the file used: see `store::roots`)
+    let places = store::cache_paths(index, generation);
+    let (mut chosen, mut passed_on) = (0, None);
     let mut o = BuildOptions::default();
     // SAFETY: an open index. (The kernel takes at most one list per row.)
     o.lists = unsafe { options(index).lists }.max(0) as usize;
+    // SAFETY: as above.
+    o.levels = levels_for(rows.dim(), unsafe { options(index).coded_dims }.max(0) as usize);
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     (o.metric, o.cancel) = (metric, Some(stop.clone()));
     let words = n.div_ceil(64);
@@ -907,7 +911,20 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
                     return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "the build was cancelled"));
                 }
                 segment_bytes = len.next_multiple_of(8);
-                store::create_mapped(&tmp, segment_bytes + filter_columns * 8 * (n + words))
+                let mut failed = None;
+                for (i, (_, tmp)) in places.iter().enumerate() {
+                    match store::create_mapped(tmp, segment_bytes + filter_columns * 8 * (n + words)) {
+                        Ok(map) => {
+                            chosen = i;
+                            return Ok(map);
+                        }
+                        Err(e) => {
+                            passed_on = Some(format!("{}: {e}", tmp.display()));
+                            failed = Some(std::io::Error::new(e.kind(), format!("could not write cache file {}: {e}", tmp.display())));
+                        }
+                    }
+                }
+                Err(failed.expect("at least one root"))
             })
             .map_err(|e| NotMade::Failed(e.to_string()))
         })
@@ -917,11 +934,15 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
         // Stopped for an interrupt that is still pending: the build's file goes first (a FATAL
         // exits without unwinding), then Postgres raises the interrupt's own error.
         drop(built);
-        drop(tmp);
+        drop(places);
         pgrx::check_for_interrupts();
         ereport!(ERROR, PgSqlErrorCode::ERRCODE_QUERY_CANCELED, "proven: the build of the index's segment was cancelled");
     }
     let mut map = built?;
+    let (path, tmp) = places.into_iter().nth(chosen).expect("the place the build took");
+    if chosen > 0 {
+        warning!("proven: the index's cache went to {} (could not write {})", path.display(), passed_on.unwrap_or_default());
+    }
     if progress {
         report_phase(4);
     }
@@ -1259,6 +1280,9 @@ struct Options {
     norm_headroom: f64,
     /// Lists the segment is made of; 0 for the kernel's choice (one per 64 rows).
     lists: i32,
+    /// Leading rotated coordinates a row keeps int8 codes for; 0 for the kernel's choice (as many
+    /// as leave at most 0.6% of the rows' variance past them).
+    coded_dims: i32,
 }
 
 /// The index's options, or the defaults.
@@ -1266,8 +1290,35 @@ unsafe fn options(index: pg_sys::Relation) -> Options {
     // SAFETY: an open index; rd_options is NULL or what amoptions made.
     unsafe {
         let o = (*index).rd_options.cast::<Options>();
-        if o.is_null() { Options { vl_len_: 0, build_threads: 0, norm_headroom: NORM_HEADROOM, lists: 0 } } else { o.read() }
+        if o.is_null() { Options { vl_len_: 0, build_threads: 0, norm_headroom: NORM_HEADROOM, lists: 0, coded_dims: 0 } } else { o.read() }
     }
+}
+
+/// The first-level widths the kernel has a scan for, in 16-coordinate pieces (the kernel's
+/// `FIRST_PIECES`).
+const FIRST_PIECES: [usize; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 24];
+
+/// The levels a segment of rows of `dim` floats codes in, for `coded_dims` (0: empty, the kernel's
+/// own choice by variance). The kernel's default split cut at `coded_dims`, rounded down to 16
+/// (at least 16, at most the dimension rounded up to 16): a first level of about a sixth of the
+/// coordinates (128 of 768), a second as wide, then doubling, eight at most. The coordinates past
+/// them are kept as one norm a row, and their part of a distance bounded by it: exact all the same
+/// (the executor rechecks), with wider bounds, so more rows go to the heap.
+fn levels_for(dim: usize, coded_dims: usize) -> Vec<usize> {
+    if coded_dims == 0 {
+        return Vec::new();
+    }
+    let full = dim.div_ceil(16) * 16;
+    let coded = (coded_dims / 16 * 16).clamp(16, full);
+    let first = FIRST_PIECES.iter().map(|p| p * 16).filter(|&w| w <= (full / 6).max(16).min(coded)).max().unwrap_or(16);
+    let mut levels = vec![first];
+    let mut covered = first;
+    while covered < coded {
+        let w = if levels.len() == 7 { coded - covered } else { (coded - covered).min(covered) };
+        levels.push(w);
+        covered += w;
+    }
+    levels
 }
 
 /// Threads a build of this index may use: its `build_threads`, or as many as a parallel CREATE INDEX
@@ -1304,6 +1355,7 @@ unsafe extern "C-unwind" fn amoptions(reloptions: pg_sys::Datum, validate: bool)
         option(c"norm_headroom", pg_sys::relopt_type::RELOPT_TYPE_REAL, std::mem::offset_of!(Options, norm_headroom)),
         option(c"build_threads", pg_sys::relopt_type::RELOPT_TYPE_INT, std::mem::offset_of!(Options, build_threads)),
         option(c"lists", pg_sys::relopt_type::RELOPT_TYPE_INT, std::mem::offset_of!(Options, lists)),
+        option(c"coded_dims", pg_sys::relopt_type::RELOPT_TYPE_INT, std::mem::offset_of!(Options, coded_dims)),
     ];
     // SAFETY: Postgres's arguments passed on, with our options' layout.
     unsafe { pg_sys::build_reloptions(reloptions, validate, crate::relopt_kind(), size_of::<Options>(), table.as_ptr(), table.len() as i32).cast() }
