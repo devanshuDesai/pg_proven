@@ -11,14 +11,14 @@
 //!   the row as the segment encodes it, or the vector itself in an index built empty), each marked
 //!   by vacuum when its row is gone.
 //!
-//! Searches read none of that directly. They read a cache file under `$PGDATA/pg_proven/`, which
-//! every backend maps: the built segment with the delta's first `folded` bytes folded in (each
-//! list's rows followed by the rows added to it) and every row vacuum removed left out. A cache is
-//! derived data, named by the build and the number of folds since: a node without it (a standby, a
-//! restored backup) makes it again from the pages, as does one whose file has not the length the
-//! metapage gives the cache or fails the checksum the file ends with. The rest of the delta, the
-//! rows not folded yet, each backend reads from the pages and lays out in batches beside the
-//! segment.
+//! Searches read none of that directly. They read a cache file under `$PGDATA/pg_proven/` (or
+//! `proven.cache_dir`: see `roots`), which every backend maps: the built segment with the delta's
+//! first `folded` bytes folded in (each list's rows followed by the rows added to it) and every row
+//! vacuum removed left out. A cache is derived data, named by the build and the number of folds
+//! since: a node without it (a standby, a restored backup) makes it again from the pages, as does
+//! one whose file has not the length the metapage gives the cache or fails the checksum the file
+//! ends with. The rest of the delta, the rows not folded yet, each backend reads from the pages and
+//! lays out in batches beside the segment.
 //!
 //! A fold writes the cache anew and moves `folded` to the end of the delta. Vacuum folds whenever it
 //! removes rows, so no cache holds a row vacuum has removed; vacuum's cleanup folds what is left, as
@@ -46,6 +46,7 @@ const MAGIC: u64 = u64::from_le_bytes(*b"PGPROVN4");
 const TRAILER: u64 = u64::from_le_bytes(*b"PGPVSUM1");
 /// Bytes of a cache file after the cache: its checksum, then `TRAILER`.
 const TRAILER_LEN: usize = 16;
+/// The directory under `$PGDATA` that holds cache files, unless `proven.cache_dir` names another.
 const ROOT: &str = "pg_proven";
 /// A delta record's ctid once vacuum has removed the row.
 pub(crate) const GONE: u64 = u64::MAX;
@@ -447,13 +448,64 @@ pub(crate) unsafe fn live(index: pg_sys::Relation, meta: &Meta, mapped: Option<&
     live
 }
 
-/// The index's cache after `fold` folds, in its database's directory:
+/// The directories cache files may be in, where new ones go first: this cluster's directory under
+/// `proven.cache_dir` if it is set (a RAM-backed file system, say, so that the index's bytes are on
+/// disk once, in its pages), then `$PGDATA/pg_proven`. A cache is written to the first that takes
+/// it, and looked for, and removed, in all of them. (Every file is named by the index, its build and
+/// its fold, and checked for length and checksum when mapped, so a file in either is as good.)
+pub(crate) fn roots() -> Vec<PathBuf> {
+    let mut roots = Vec::with_capacity(2);
+    if let Some(dir) = crate::CACHE_DIR.get().and_then(|d| d.to_str().ok().map(str::to_owned)).filter(|d| !d.is_empty()) {
+        roots.push(Path::new(&dir).join(cluster_name()));
+    }
+    roots.push(PathBuf::from(ROOT));
+    roots
+}
+
+/// This cluster's directory under `proven.cache_dir`: its system identifier and a hash of its data
+/// directory's path, so that two clusters on one machine (a primary and its standby, which share the
+/// identifier) never share a file, whatever their indexes are called.
+fn cluster_name() -> String {
+    // SAFETY: set by the postmaster before any backend starts, and absolute.
+    let (system, data) = unsafe { (pg_sys::GetSystemIdentifier(), std::ffi::CStr::from_ptr(pg_sys::DataDir).to_bytes().to_vec()) };
+    // (FNV-1a)
+    let hash = data.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+    format!("{system:016x}-{hash:016x}")
+}
+
+/// The directories of database `db` in every root.
+fn db_dirs(db: u32) -> Vec<PathBuf> {
+    roots().into_iter().map(|r| r.join(db.to_string())).collect()
+}
+
+/// The index's cache after `fold` folds, in its database's directory of `root`:
 /// `<index oid>-<tablespace>-<file number>-<build>-<fold>.seg`, the tablespace as pg_class has it
 /// (0: the database's own), so the sweep can tell from the catalog whether the index still has
 /// that file.
-fn cache_path(index: pg_sys::Relation, generation: u64, fold: u64) -> PathBuf {
+fn cache_path(root: &Path, index: pg_sys::Relation, generation: u64, fold: u64) -> PathBuf {
     let ((oid, spc, number), db) = (ident(index), rel(index).0);
-    Path::new(ROOT).join(db.to_string()).join(format!("{oid}-{spc}-{number}-{generation:016x}-{fold}.seg"))
+    root.join(db.to_string()).join(format!("{oid}-{spc}-{number}-{generation:016x}-{fold}.seg"))
+}
+
+/// The database a cache file's path is in (its directory's name).
+fn db_of(path: &Path) -> Option<u32> {
+    path.parent()?.file_name()?.to_str()?.parse().ok()
+}
+
+/// Reserves a file's blocks, so that writing it through a map cannot fault for want of space (a
+/// SIGBUS, where a full disk or RAM file system would otherwise be met).
+fn reserve(file: &File, len: usize) -> io::Result<()> {
+    unsafe extern "C" {
+        fn posix_fallocate(fd: i32, offset: i64, len: i64) -> i32;
+    }
+    if len == 0 {
+        return Ok(());
+    }
+    // SAFETY: our own open file.
+    match unsafe { posix_fallocate(std::os::fd::AsRawFd::as_raw_fd(file), 0, len as i64) } {
+        0 => Ok(()),
+        e => Err(io::Error::from_raw_os_error(e)),
+    }
 }
 
 /// A 64-bit checksum of a cache's bytes: four lanes of xor, multiply and rotate over 8-byte words
@@ -563,6 +615,7 @@ fn write_mapped(to: &Path, len: usize, fill: impl FnOnce(&mut [u8])) -> io::Resu
     fs::create_dir_all(to.parent().expect("a file in a directory"))?;
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(to)?;
     file.set_len((len + TRAILER_LEN) as u64)?;
+    reserve(&file, len + TRAILER_LEN)?;
     // SAFETY: our own new file, mapped by nothing else.
     let mut map = unsafe { MmapMut::map_mut(&file)? };
     fill(&mut map[..len]);
@@ -581,19 +634,29 @@ pub(crate) fn new_generation() -> u64 {
     u64::from_le_bytes(generation)
 }
 
-/// Where a new build's cache goes, and the temporary file it is written to first (removed when
-/// dropped, should the build fail).
-pub(crate) fn cache_paths(index: pg_sys::Relation, generation: u64) -> (PathBuf, TempFile) {
-    let path = cache_path(index, generation, 0);
-    let tmp = TempFile::new(&path, "");
-    (path, tmp)
+/// Where a new build's cache may go, a place in each root (`roots`), with the temporary file it is
+/// written to first (removed when dropped, should the build fail).
+pub(crate) fn cache_paths(index: pg_sys::Relation, generation: u64) -> Vec<(PathBuf, TempFile)> {
+    roots()
+        .iter()
+        .map(|root| {
+            let path = cache_path(root, index, generation, 0);
+            let tmp = TempFile::new(&path, "");
+            (path, tmp)
+        })
+        .collect()
 }
 
-/// A new file of `len` zeroed bytes at `tmp`, mapped for writing.
+/// A new file of `len` zeroed bytes at `tmp`, its blocks reserved, mapped for writing.
 pub(crate) fn create_mapped(tmp: &Path, len: usize) -> io::Result<MmapMut> {
     fs::create_dir_all(tmp.parent().expect("a file in a directory"))?;
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(tmp)?;
     file.set_len(len as u64)?;
+    let reserved = reserve(&file, len);
+    if reserved.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    reserved?;
     // SAFETY: our own new file, mapped by nothing else.
     unsafe { MmapMut::map_mut(&file) }
 }
@@ -605,7 +668,9 @@ pub(crate) fn create_mapped(tmp: &Path, len: usize) -> io::Result<MmapMut> {
 pub(crate) fn finish_cache(map: MmapMut, tmp: &Path, path: &Path) -> io::Result<()> {
     let result = name_cache(map, tmp, path);
     let own = path.file_name().and_then(|n| n.to_str()).and_then(|n| ident_of(n.trim_end_matches(".seg")));
-    sweep(path.parent().expect("a file in a directory"), own.map(|id| id.0));
+    if let Some(db) = db_of(path) {
+        sweep(db, own.map(|id| id.0));
+    }
     result
 }
 
@@ -670,15 +735,16 @@ fn stale_temp(entry: &fs::DirEntry, pid: i32) -> bool {
     exited || before
 }
 
-/// Removes what no backend will read again (best effort): in this database's directory `dir`, the
-/// caches of indexes that are gone or no longer have that file (dropped, REINDEXed, moved to
-/// another tablespace), except index `own`'s, and the temporary files of backends that are gone;
-/// and the directories of databases that are gone. Not in a parallel worker (`parallel_worker`).
-fn sweep(dir: &Path, own: Option<u32>) {
+/// Removes what no backend will read again (best effort): in database `db`'s directories (one in
+/// each root), the caches of indexes that are gone or no longer have that file (dropped,
+/// REINDEXed, moved to another tablespace), except index `own`'s, and the temporary files of
+/// backends that are gone; and the directories of databases that are gone. Not in a parallel
+/// worker (`parallel_worker`).
+fn sweep(db: u32, own: Option<u32>) {
     if parallel_worker() {
         return;
     }
-    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+    for entry in db_dirs(db).iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten()) {
         let name = entry.file_name().to_string_lossy().into_owned();
         let remove = match (name.rsplit_once("tmp."), name.strip_suffix(".seg").map(ident_of)) {
             (Some((_, pid)), _) => pid.parse().map_or(true, |pid| stale_temp(&entry, pid)),
@@ -690,7 +756,7 @@ fn sweep(dir: &Path, own: Option<u32>) {
             let _ = fs::remove_file(entry.path());
         }
     }
-    for entry in fs::read_dir(ROOT).into_iter().flatten().flatten() {
+    for entry in roots().iter().flat_map(|root| fs::read_dir(root).into_iter().flatten().flatten()) {
         let Some(db) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
         // SAFETY: a catalog lookup by oid.
         let exists = unsafe { pg_sys::SearchSysCacheExists(pg_sys::SysCacheIdentifier::DATABASEOID as i32, pg_sys::Oid::from(db).into(), 0.into(), 0.into(), 0.into()) };
@@ -710,10 +776,15 @@ fn remove_others(path: &Path) {
     }
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
     let build = name.rsplit_once('-').map_or(String::new(), |(b, _)| b.to_owned() + "-");
-    for entry in fs::read_dir(path.parent().unwrap()).into_iter().flatten().flatten() {
-        let other = entry.file_name().to_string_lossy().into_owned();
-        if other.starts_with(&build) && other.ends_with(".seg") && other != name {
-            let _ = fs::remove_file(entry.path());
+    let Some(db) = db_of(path) else { return };
+    for dir in db_dirs(db) {
+        // (in the other roots, that fold's own file too: one copy is enough)
+        let same = dir == path.parent().unwrap();
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let other = entry.file_name().to_string_lossy().into_owned();
+            if other.starts_with(&build) && other.ends_with(".seg") && (other != name || !same) {
+                let _ = fs::remove_file(entry.path());
+            }
         }
     }
 }
@@ -767,7 +838,7 @@ pub(crate) unsafe fn mapped(index: pg_sys::Relation, meta: &mut Meta) -> Option<
     if let Some(m) = MAPPED.with(|m| m.borrow().get(&rel).filter(|(k, ..)| *k == (meta.generation, meta.fold)).map(|(.., m)| m.clone())) {
         return Some(m);
     }
-    let mapped = match open_verified(&cache_path(index, meta.generation, meta.fold), meta) {
+    let mapped = match roots().iter().find_map(|root| open_verified(&cache_path(root, index, meta.generation, meta.fold), meta)) {
         Some(m) => m,
         // One backend at a time, under the fold lock: on a primary no fold runs meanwhile, and
         // no rebuilder removes or replaces a file another is making. (A heavyweight lock, released
@@ -800,21 +871,35 @@ unsafe fn rebuild(index: pg_sys::Relation, meta: &mut Meta) -> Rc<Mapped> {
         if now.generation == meta.generation && now.fold != meta.fold {
             *meta = now;
         }
-        let path = cache_path(index, meta.generation, meta.fold);
-        if let Some(m) = open_verified(&path, meta) {
+        let paths: Vec<PathBuf> = roots().iter().map(|root| cache_path(root, index, meta.generation, meta.fold)).collect();
+        if let Some(m) = paths.iter().find_map(|path| open_verified(path, meta)) {
             return m; // made by another backend while this one waited
         }
         // (a file of that name that failed the check is damaged: no backend should map it; a
         // parallel worker leaves it to be replaced by the rename below)
         if !parallel_worker() {
-            let _ = fs::remove_file(&path);
+            paths.iter().for_each(|path| drop(fs::remove_file(path)));
         }
-        // SAFETY: as above.
-        let (tmp, len) = unsafe { make_cache(index, meta, &path) }.unwrap_or_else(|e| error!("proven: could not build cache file {}: {e}", path.display()));
+        // In the first root that takes it (a RAM file system that is full, say, passes it on).
+        let mut failed = None;
+        let mut made = None;
+        for path in &paths {
+            // SAFETY: as above.
+            match unsafe { make_cache(index, meta, path) } {
+                Ok(m) => {
+                    made = Some((path.clone(), m));
+                    break;
+                }
+                Err(e) => failed = Some(format!("could not build cache file {}: {e}", path.display())),
+            }
+        }
+        let Some((path, (tmp, len))) = made else { error!("proven: {}", failed.unwrap_or_default()) };
         if len == meta.cache_bytes {
             tmp.publish(&path).unwrap_or_else(|e| error!("proven: could not write cache file {}: {e}", path.display()));
             remove_others(&path);
-            sweep(path.parent().expect("a file in a directory"), None);
+            if let Some(db) = db_of(&path) {
+                sweep(db, None);
+            }
             let file = File::open(&path).unwrap_or_else(|e| error!("proven: could not open cache file {}: {e}", path.display()));
             return map_cache(&path, meta, &file, false, false).expect("a cache file just written");
         }
@@ -980,6 +1065,7 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
         // (we hold the fold lock, so the metapage stays at this fold)
         let mapped = mapped(index, &mut { meta });
         let (mut next, mut left) = (meta, alive);
+        let mut written: Option<PathBuf> = None;
         if let Some(from) = &mapped {
             left = from.seg.rows() + meta.unfolded();
             // The cache's rows less those vacuum removed, then the unfolded records less those.
@@ -991,11 +1077,23 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
             // for itself alone (see `rebuild`), which other backends would otherwise go on making.
             let stale = keep.as_ref().is_some_and(|k| k.iter().map(|w| w.count_ones() as usize).sum::<usize>() != from.seg.rows());
             if removed > 0 || !unfolded.is_empty() || stale || from.private {
-                let path = cache_path(index, meta.generation, meta.fold + 1);
-                let tmp = TempFile::new(&path, "");
-                let written = write_fold(&meta, from, keep.as_deref(), &unfolded, &mut dead, &tmp).and_then(|w| tmp.publish(&path).map(|()| w));
-                let (bytes, rows) = written.unwrap_or_else(|e| error!("proven: could not write cache file {}: {e}", path.display()));
-                (next.cache_bytes, next.folded, next.fold, left) = (bytes, end as u64, meta.fold + 1, rows);
+                // (in the first root that takes it)
+                let mut failed = None;
+                for root in roots() {
+                    let path = cache_path(&root, index, meta.generation, meta.fold + 1);
+                    let tmp = TempFile::new(&path, "");
+                    match write_fold(&meta, from, keep.as_deref(), &unfolded, &mut dead, &tmp).and_then(|w| tmp.publish(&path).map(|()| w)) {
+                        Ok((bytes, rows)) => {
+                            (next.cache_bytes, next.folded, next.fold, left) = (bytes, end as u64, meta.fold + 1, rows);
+                            written = Some(path);
+                            break;
+                        }
+                        Err(e) => failed = Some(format!("could not write cache file {}: {e}", path.display())),
+                    }
+                }
+                if written.is_none() {
+                    error!("proven: {}", failed.unwrap_or_default());
+                }
             }
         } else if removed > 0 {
             next.fold = meta.fold + 1; // an index of vectors: its backends read the delta again
@@ -1025,10 +1123,11 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
             pg_sys::GenericXLogFinish(state);
         }
         drop(meta_buf);
-        if next.fold != meta.fold && mapped.is_some() {
-            let path = cache_path(index, meta.generation, next.fold);
+        if let Some(path) = written.filter(|_| next.fold != meta.fold) {
             remove_others(&path);
-            sweep(path.parent().expect("a file in a directory"), None);
+            if let Some(db) = db_of(&path) {
+                sweep(db, None);
+            }
         }
         (removed as f64, left as f64)
     }
@@ -1327,9 +1426,8 @@ fn at_commit() {
     if db == 0 {
         return;
     }
-    let dir = Path::new(ROOT).join(db.to_string());
     if sweep_all {
-        sweep(&dir, None);
+        sweep(db, None);
     }
     // The generation each index this transaction built has as it commits, if it still has that file.
     let mut current: Vec<(Ident, u64)> = Vec::new();
@@ -1346,13 +1444,13 @@ fn at_commit() {
         held.extend(LIVE.with(|m| m.borrow().values().map(|(_, id, _)| *id).collect::<Vec<_>>()));
         let gone: Vec<Ident> = held.into_iter().filter(|id| oids.contains(&id.0) && !alive(*id)).collect();
         forget(|key, id| gone.contains(id) || current.iter().any(|&(c, generation)| c == *id && key.0 != generation));
-        remove_dead(&dir, &oids, &current);
+        db_dirs(db).iter().for_each(|dir| remove_dead(dir, &oids, &current));
     }
     for db in databases {
         // SAFETY: a catalog lookup by oid.
         let exists = unsafe { pg_sys::SearchSysCacheExists(pg_sys::SysCacheIdentifier::DATABASEOID as i32, pg_sys::Oid::from(db).into(), 0.into(), 0.into(), 0.into()) };
         if !exists {
-            let _ = fs::remove_dir_all(Path::new(ROOT).join(db.to_string()));
+            db_dirs(db).iter().for_each(|dir| drop(fs::remove_dir_all(dir)));
         }
     }
     // An index being dropped concurrently is still there until the last of the DROP's transactions.
@@ -1381,7 +1479,7 @@ fn after_commit() {
         return;
     }
     forget(|key, id| drops.contains(&id.0) || generations.iter().any(|&(c, generation)| c == *id && key.0 != generation));
-    for entry in fs::read_dir(Path::new(ROOT).join(db.to_string())).into_iter().flatten().flatten() {
+    for entry in db_dirs(db).iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten()) {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(stem) = name.strip_suffix(".seg") else { continue };
         let Some(id) = ident_of(stem) else { continue };

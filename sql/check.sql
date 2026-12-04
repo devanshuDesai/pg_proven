@@ -850,6 +850,100 @@ RESET proven.probes;
 RESET enable_seqscan;
 DROP TABLE proven_far;
 
+-- WITH (coded_dims = n) keeps int8 codes for only the n leading coordinates of the index's basis
+-- (rounded down to 16; the rest are one norm a row, which bounds their part of a distance): a
+-- smaller index, still exact, whose search hands the executor more rows to check. Through inserts,
+-- a fold, updates, deletes, vacuum and REINDEX (which keeps the option) each operator returns what
+-- a sequential scan does; more than the dimension codes all of it; a negative count is refused.
+DROP TABLE IF EXISTS proven_coded;
+CREATE TABLE proven_coded AS SELECT i AS id, pg_temp.vec(i) AS embedding FROM generate_series(1, 6000) i;
+CREATE INDEX proven_coded_full ON proven_coded USING proven (embedding vector_l2_ops);
+SELECT pg_relation_size('proven_coded_full') AS full_size \gset
+DROP INDEX proven_coded_full;
+CREATE INDEX proven_coded_l2 ON proven_coded USING proven (embedding vector_l2_ops, (id % 100), id) WITH (coded_dims = 16);
+CREATE INDEX proven_coded_cos ON proven_coded USING proven (embedding vector_cosine_ops, (id % 100), id) WITH (coded_dims = 40);
+CREATE INDEX proven_coded_ip ON proven_coded USING proven (embedding vector_ip_ops, (id % 100), id) WITH (coded_dims = 16);
+ANALYZE proven_coded;
+SELECT pg_temp.check(pg_relation_size('proven_coded_l2') < 0.6 * :full_size AND pg_relation_size('proven_coded_cos') < 0.8 * :full_size,
+  format('WITH (coded_dims = 16): %s bytes, 40: %s bytes, against %s by default', pg_relation_size('proven_coded_l2'), pg_relation_size('proven_coded_cos'), :full_size)) AS coded_dims;
+SELECT pg_temp.differing('coded_dims, after build', op, 'proven_coded') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+INSERT INTO proven_coded SELECT 100000 + i, pg_temp.vec(i + 7) FROM generate_series(1, 700) i;
+SELECT pg_temp.differing('coded_dims, after 700 inserts', op, 'proven_coded') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+SELECT proven_fold('proven_coded_l2'::regclass) AS folded_l2, proven_fold('proven_coded_cos'::regclass) AS folded_cos, proven_fold('proven_coded_ip'::regclass) AS folded_ip;
+UPDATE proven_coded SET embedding = pg_temp.vec(id + 3) WHERE id % 40 = 1;
+DELETE FROM proven_coded WHERE id % 11 = 5;
+VACUUM proven_coded;
+SELECT pg_temp.differing('coded_dims, after a fold, updates, deletes and vacuum', op, 'proven_coded') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+SET proven.probes = 4;
+SELECT pg_temp.check((SELECT count(*) FROM (SELECT id FROM proven_coded ORDER BY embedding <-> (SELECT embedding FROM proven_coded WHERE id = 100) LIMIT 10) s) = 10,
+  'coded_dims, a search of 4 lists: 10 rows') AS coded_dims;
+RESET proven.probes;
+REINDEX TABLE proven_coded;
+SELECT pg_temp.check(pg_relation_size('proven_coded_l2') < 0.6 * :full_size AND (SELECT reloptions FROM pg_class WHERE relname = 'proven_coded_l2') = '{coded_dims=16}',
+  'REINDEX keeps coded_dims') AS coded_dims;
+SELECT pg_temp.differing('coded_dims, after reindex', op, 'proven_coded') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+ALTER INDEX proven_coded_l2 SET (coded_dims = 1000);
+REINDEX INDEX proven_coded_l2;
+SELECT pg_temp.check(pg_relation_size('proven_coded_l2') >= 0.95 * :full_size, 'coded_dims past the dimension codes all of it') AS coded_dims;
+SELECT pg_temp.differing('coded_dims past the dimension', op, 'proven_coded') FROM unnest(ARRAY['<->']) op;
+DO $$ BEGIN
+  CREATE INDEX ON proven_coded USING proven (embedding vector_l2_ops) WITH (coded_dims = -16);
+  RAISE EXCEPTION 'a negative coded_dims was taken';
+EXCEPTION WHEN invalid_parameter_value THEN NULL;
+END $$;
+DROP TABLE proven_coded;
+
+-- proven.cache_dir puts the caches in another directory than pg_proven (one on a RAM-backed file
+-- system keeps the index on disk once, in its pages), under a directory for this cluster: a build,
+-- a fold and a search that makes a missing cache write there; a cache already in pg_proven is
+-- still found, and a fold moves it; DROP INDEX removes the files there; and a directory that cannot
+-- be made leaves the caches in pg_proven. (A relative path is taken from the data directory.)
+DROP TABLE IF EXISTS proven_ram;
+CREATE TABLE proven_ram AS SELECT i AS id, pg_temp.vec(i) AS embedding FROM generate_series(1, 4000) i;
+CREATE INDEX proven_ram_old ON proven_ram USING proven (embedding vector_l2_ops);
+ANALYZE proven_ram;
+-- The cache files of index `ix` in pg_proven, and in the cache_dir of this check.
+CREATE FUNCTION pg_temp.disk_files(ix oid) RETURNS text[] LANGUAGE sql AS $$
+  SELECT coalesce(array_agg(f ORDER BY f), '{}') FROM pg_ls_dir('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()), true, false) f WHERE f LIKE ix || '-%' $$;
+CREATE FUNCTION pg_temp.ram_files(ix oid) RETURNS text[] LANGUAGE sql AS $$
+  SELECT coalesce(array_agg(f ORDER BY f), '{}') FROM pg_ls_dir('pg_proven_check_ram', true, false) c,
+    pg_ls_dir('pg_proven_check_ram/' || c || '/' || (SELECT oid FROM pg_database WHERE datname = current_database()), true, false) f WHERE f LIKE ix || '-%' $$;
+ALTER SYSTEM SET proven.cache_dir = 'pg_proven_check_ram';
+SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
+SELECT pg_temp.check(current_setting('proven.cache_dir') = 'pg_proven_check_ram', 'proven.cache_dir is set') AS cache_dir;
+SELECT pg_temp.differing('cache_dir, a cache made before it was set', '<->', 'proven_ram', 'vector', ARRAY['']);
+SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_ram_old'::regclass)) = 1 AND cardinality(pg_temp.ram_files('proven_ram_old'::regclass)) = 0,
+  'a cache in pg_proven is found there') AS cache_dir;
+CREATE INDEX proven_ram_new ON proven_ram USING proven (embedding vector_cosine_ops);
+SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_ram_new'::regclass)) = 0 AND cardinality(pg_temp.ram_files('proven_ram_new'::regclass)) = 1,
+  'a build writes its cache to cache_dir') AS cache_dir;
+SELECT pg_temp.check((SELECT count(*) FROM pg_ls_dir('pg_proven_check_ram') c) = 1, 'under one directory for the cluster') AS cache_dir;
+SELECT pg_temp.differing('cache_dir, built there', '<=>', 'proven_ram', 'vector', ARRAY['']);
+INSERT INTO proven_ram SELECT 10000 + i, pg_temp.vec(i + 11) FROM generate_series(1, 500) i;
+SELECT proven_fold('proven_ram_old'::regclass) AS folded_old, proven_fold('proven_ram_new'::regclass) AS folded_new;
+SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_ram_old'::regclass)) = 0 AND cardinality(pg_temp.ram_files('proven_ram_old'::regclass)) = 1
+  AND cardinality(pg_temp.ram_files('proven_ram_new'::regclass)) = 1, 'a fold writes the new cache to cache_dir and removes the old one, wherever it was') AS cache_dir;
+SELECT pg_temp.differing('cache_dir, after a fold', op, 'proven_ram', 'vector', ARRAY['']) FROM unnest(ARRAY['<->', '<=>']) op;
+SELECT 'proven_ram_new'::regclass::oid AS ram_new \gset
+DROP INDEX proven_ram_new;
+SELECT pg_temp.check(cardinality(pg_temp.ram_files(:ram_new)) = 0, 'DROP INDEX removes its cache from cache_dir') AS cache_dir;
+-- A directory that cannot be made: builds and folds write to pg_proven instead.
+ALTER SYSTEM SET proven.cache_dir = '/proc/pg_proven_check_cannot_be_made';
+SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
+CREATE INDEX proven_ram_fallback ON proven_ram USING proven (embedding vector_cosine_ops);
+SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_ram_fallback'::regclass)) = 1, 'a cache_dir that cannot be made: the build''s cache goes to pg_proven') AS cache_dir;
+INSERT INTO proven_ram SELECT 20000 + i, pg_temp.vec(i + 13) FROM generate_series(1, 300) i;
+SELECT proven_fold('proven_ram_fallback'::regclass) AS folded, proven_fold('proven_ram_old'::regclass) AS folded_old;
+SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_ram_fallback'::regclass)) = 1 AND cardinality(pg_temp.disk_files('proven_ram_old'::regclass)) = 1,
+  '... and so do folds') AS cache_dir;
+SELECT pg_temp.differing('cache_dir that cannot be made', op, 'proven_ram', 'vector', ARRAY['']) FROM unnest(ARRAY['<->', '<=>']) op;
+ALTER SYSTEM RESET proven.cache_dir;
+SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
+SELECT pg_temp.check(current_setting('proven.cache_dir') = '', 'proven.cache_dir is reset') AS cache_dir;
+SELECT 'proven_ram_old'::regclass::oid AS ram_old, 'proven_ram_fallback'::regclass::oid AS ram_fallback \gset
+DROP TABLE proven_ram;
+SELECT pg_temp.check(cardinality(pg_temp.disk_files(:ram_old)) + cardinality(pg_temp.disk_files(:ram_fallback)) = 0, 'DROP TABLE removes the caches') AS cache_dir;
+
 -- An index's cache file (as large as the index) goes when the transaction that drops it, or gives
 -- it a new file, commits, and not before: a rollback, of the transaction or of a savepoint, keeps
 -- it. A build's file goes when the build is rolled back. Every backend that has the file mapped lets

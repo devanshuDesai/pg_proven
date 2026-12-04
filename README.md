@@ -64,8 +64,17 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   from there to the index's pages through Postgres's bulk writer, so it is logged, replicated and
   backed up like any index. Searches do not read those pages: they read the cache, which every
   backend maps. A cache is derived data, made again from the pages by a node that has none (a
-  standby, a restored backup) or whose file fails the checksum it ends with. So the
-  index takes its size twice on disk, and once in memory.
+  standby, a restored backup) or whose file fails the checksum it ends with. So by default the
+  index takes its size twice on disk, and once in memory. `proven.cache_dir` (set in
+  `postgresql.conf`) puts the cache files in another directory, under one of this cluster's own:
+  on a RAM-backed file system (`proven.cache_dir = '/dev/shm/pg_proven'`) the index is on disk
+  once, in its pages, and its cache is made again from them by the first search after a reboot
+  (0.8 s for 1M rows of Cohere's 768 dimensions, 608 MB, against 1.3 s to disk; some 10 s at 10M).
+  The cache then holds memory that cannot be evicted (and that a container's memory limit
+  counts), all of it, where a file on disk holds page cache only for what searches read (an exact
+  search reads a quarter of it). A cache that does not
+  fit there goes to `$PGDATA/pg_proven`, and a cache in either place is used. Files under a
+  directory it no longer names are not removed.
 - **Giving the disk back.** An index's cache file is removed as the transaction commits (or
   prepares) that drops the index (`DROP INDEX`, `TABLE`, `SCHEMA`, `EXTENSION`, `OWNED`, a
   temporary table's `ON COMMIT DROP`, and `REINDEX CONCURRENTLY`'s old index), gives it a new file
@@ -153,6 +162,16 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
 - **Deletes.** Vacuum marks dead rows (a bit per built row, a tombstone per delta record) and folds,
   so no cache holds a row whose ctid may since belong to another: it writes a new cache whenever
   any row of the current one is dead, including rows a fold cut short by a crash had marked.
+- **Smaller codes.** A row keeps int8 codes for the leading coordinates of the index's PCA basis
+  that hold all but 0.6% of the rows' variance (512 of Cohere's 768: 608 bytes a row in all, of
+  which 512 are codes), and one norm for the rest. `WITH (coded_dims = n)` keeps codes for only the
+  first n (rounded down to 16): the rest's part of a distance is bounded by its norm instead, so
+  the bounds are wider and the executor checks more rows, but a search stays exact. On Cohere 1M
+  (halfvec), 384 made the index 21% smaller (481 MB against 610) and had the executor check 23 rows
+  an exact query against 17 (35 against 29 for a search of some lists), at the same recall and
+  speed; 256 made it 45% smaller (336 MB) and had it check 105 to 160 rows, which costs little
+  while the table is in memory and a read each when it is not. 128 is for small budgets only: on
+  100k rows the executor checked 9,600 rows an exact query. More than the dimension codes all of it.
 - **Build.** The segment is built by `max_parallel_maintenance_workers + 1` threads (as many as
   a parallel `CREATE INDEX` of Postgres's would use), or `WITH (build_threads = n)`. `WITH (lists = n)`
   sets the segment's list count (default: one list per 64 rows); fewer, larger lists rank fewer
