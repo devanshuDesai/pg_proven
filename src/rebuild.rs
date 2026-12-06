@@ -858,6 +858,10 @@ unsafe fn read_chunk(oid: pg_sys::Oid, ids: &[u64], hashes: &[u64], group: &[u32
     // state freed here (and with the transaction should anything fail).
     unsafe {
         let Some((heap, index)) = open(oid) else { return (places, floats) };
+        // The index's expressions (and the functions they call) run as the table's owner, as in
+        // CREATE INDEX, REINDEX and VACUUM, never as this worker's bootstrap superuser: a user's
+        // function would otherwise run with a superuser's rights.
+        let owner = OwnerContext::enter(heap);
         let blocks = pg_sys::RelationGetNumberOfBlocksInFork(heap, pg_sys::ForkNumber::MAIN_FORKNUM);
         slow_chunk();
         let snapshot = pg_sys::GetActiveSnapshot();
@@ -961,7 +965,42 @@ unsafe fn read_chunk(oid: pg_sys::Oid, ids: &[u64], hashes: &[u64], group: &[u32
         pg_sys::ExecDropSingleTupleTableSlot(slot);
         pg_sys::FreeExecutorState(estate);
         pg_sys::FreeAccessStrategy(strategy);
+        owner.leave();
         close(heap, index);
     }
     (places, floats)
+}
+
+/// The user and security context a rebuild evaluates an index's expressions in: the table's owner,
+/// with security-restricted operations locked down and the setting changes it makes (a safe
+/// search_path first) local, as `index_build` does in Postgres. An ERROR undoes it with the
+/// transaction (or subtransaction) it is raised in.
+struct OwnerContext {
+    user: pg_sys::Oid,
+    security: i32,
+    nest: i32,
+}
+
+impl OwnerContext {
+    /// Becomes the owner of `heap` (an open table) until `leave`.
+    unsafe fn enter(heap: pg_sys::Relation) -> OwnerContext {
+        let mut ctx = OwnerContext { user: pg_sys::InvalidOid, security: 0, nest: 0 };
+        // SAFETY: an open relation; the calls index_build makes, in a transaction.
+        unsafe {
+            pg_sys::GetUserIdAndSecContext(&mut ctx.user, &mut ctx.security);
+            pg_sys::SetUserIdAndSecContext((*(*heap).rd_rel).relowner, ctx.security | pg_sys::SECURITY_RESTRICTED_OPERATION as i32);
+            ctx.nest = pg_sys::NewGUCNestLevel();
+            pg_sys::RestrictSearchPath();
+        }
+        ctx
+    }
+
+    /// Back to the worker's own user and settings.
+    unsafe fn leave(self) {
+        // SAFETY: undoes `enter`, in the same transaction.
+        unsafe {
+            pg_sys::AtEOXact_GUC(false, self.nest);
+            pg_sys::SetUserIdAndSecContext(self.user, self.security);
+        }
+    }
 }

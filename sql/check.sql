@@ -1289,6 +1289,60 @@ END $$;
 RESET ROLE;
 DROP ROLE proven_nobody;
 DROP TABLE proven_acl;
+-- A rebuild from the table evaluates the index's expressions in a background worker that connects
+-- as the bootstrap superuser; they must run as the table's owner, restricted (as CREATE INDEX,
+-- REINDEX and VACUUM run them), never as the worker. Here a role that owns a table, may create
+-- functions and loses its index's cache by itself (a failed commit of DROP INDEX) would otherwise
+-- have its expression's function run as a superuser: it makes itself one.
+CREATE ROLE proven_mallory;
+GRANT CREATE ON SCHEMA public TO proven_mallory;
+CREATE TABLE proven_owned AS SELECT i AS id, pg_temp.vec(i) AS embedding FROM generate_series(1, 12000) i;
+ALTER TABLE proven_owned OWNER TO proven_mallory;
+SET ROLE proven_mallory;
+CREATE FUNCTION public.proven_escalate() RETURNS void LANGUAGE plpgsql VOLATILE AS
+  $$ BEGIN EXECUTE 'ALTER ROLE proven_mallory SUPERUSER'; END $$;
+CREATE FUNCTION public.proven_as_owner(v vector) RETURNS vector LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+  IF (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN PERFORM public.proven_escalate(); END IF;
+  RETURN v;
+END $$;
+CREATE INDEX proven_owned_ix ON proven_owned USING proven ((public.proven_as_owner(embedding)) vector_l2_ops);
+SELECT 'proven_owned_ix'::regclass::oid AS owned \gset
+BEGIN;
+DROP INDEX proven_owned_ix;
+CREATE TEMP TABLE proven_owned_pk (id int PRIMARY KEY) ON COMMIT DELETE ROWS;
+CREATE TEMP TABLE proven_owned_fk (id int REFERENCES proven_owned_pk);
+\set ON_ERROR_STOP 0
+\echo 'an ERROR "unsupported ON COMMIT and foreign key combination" is expected next:'
+COMMIT;
+\set ON_ERROR_STOP 1
+RESET ROLE;
+SELECT pg_temp.check(to_regclass('proven_owned_ix') IS NOT NULL AND cardinality(pg_temp.files(:owned)) = 0, 'the owner''s failed commit leaves its index without a cache') AS owner;
+SET ROLE proven_mallory;
+SELECT proven_rebuild(:owned) IS NOT NULL AS rebuilt;
+RESET ROLE;
+SELECT pg_temp.check(NOT rolsuper, 'a rebuild from the table runs an index expression''s function as the table''s owner, not as a superuser') AS owner FROM pg_roles WHERE rolname = 'proven_mallory';
+-- (as the owner: the expression's function is the owner's to run)
+SET ROLE proven_mallory;
+DO $$ DECLARE q vector; a text; b text; plan text; bad int := 0; BEGIN
+  FOR q IN SELECT embedding FROM proven_owned WHERE id % 1000 = 7 LOOP
+    PERFORM set_config('enable_seqscan', 'off', true);
+    EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM proven_owned ORDER BY public.proven_as_owner(embedding) <-> %L::vector LIMIT 10', q) INTO plan;
+    IF plan NOT LIKE '%proven_owned_ix%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
+    SELECT string_agg(id::text, ',') INTO a FROM (SELECT id FROM proven_owned ORDER BY public.proven_as_owner(embedding) <-> q LIMIT 10) s;
+    PERFORM set_config('enable_seqscan', 'on', true);
+    PERFORM set_config('enable_indexscan', 'off', true);
+    SELECT string_agg(id::text, ',') INTO b FROM (SELECT id FROM proven_owned ORDER BY public.proven_as_owner(embedding) <-> q LIMIT 10) s;
+    PERFORM set_config('enable_indexscan', 'on', true);
+    IF a IS DISTINCT FROM b THEN bad := bad + 1; END IF;
+  END LOOP;
+  IF bad > 0 THEN RAISE EXCEPTION 'failed: % queries on an expression index rebuilt from the table differ from the sequential scan', bad; END IF;
+END $$;
+RESET ROLE;
+DROP TABLE proven_owned;
+DROP FUNCTION public.proven_as_owner(vector), public.proven_escalate();
+REVOKE CREATE ON SCHEMA public FROM proven_mallory;
+DROP ROLE proven_mallory;
 -- A damaged cache file: sql/check_damage.sql, for each format.
 \set codes false
 \ir check_damage.sql
