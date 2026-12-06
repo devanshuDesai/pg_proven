@@ -715,3 +715,15 @@ Phases 1 to 7 of the work plan; the tests are `tests/model.rs` in `proven` (K), 
 - **Phase 3. Failed rebuilds back off** before the next attempt: 2 s doubling to 5 minutes, reset
   by a success. A rebuild that has been starting for 60 s (its worker never ran) counts as failed.
 
+- **Phase 4. F1's bound is against the cache's size, not the pages'.** A fold-forward reads the
+  built ctids (8 of the 16 bytes a built row has in the pages), the dead bits and the delta it adds.
+  On 100,000 rows with three folds of 1,000 rows, that is 2.6 MB: 4.3% of the 61 MB cache, but 51%
+  of format 5's 5 MB of pages. Today's layout reads 100% of either. The bound is read as "of the
+  index's data" (in format 4, pages and cache are the same size).
+- **Phase 4. The WAL is flushed before older files are removed after a fold-forward and after a
+  rebuild publishes, not only after a fold.** Vacuum on a node without a cache moves the metapage
+  with no file; a cache published for that fold, with the older files removed before vacuum's WAL
+  is on disk, could otherwise leave a crash's recovery naming a removed file.
+- **Phase 4. F2 keeps the former primary's file in `proven.cache_dir`.** pg_rewind makes the
+  target's `pg_proven` a copy of the source's, which removes the target's own file there. The file
+  of the lost timeline survives only outside the data directory, which is where the test puts it.

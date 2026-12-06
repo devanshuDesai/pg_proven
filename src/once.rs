@@ -107,6 +107,27 @@ pub(crate) unsafe fn built_rows(index: pg_sys::Relation, meta: &Meta) -> (Vec<u6
     (ids.to_vec(), hashes.to_vec())
 }
 
+/// The built rows' ctids alone (the first half of what `built_rows` reads).
+pub(crate) unsafe fn built_ids(index: pg_sys::Relation, meta: &Meta) -> Vec<u64> {
+    let (at, n) = (meta.model_bytes as usize, meta.rows as usize);
+    let mut bytes = Vec::new();
+    // SAFETY: the built bytes, as the metapage counts them.
+    unsafe { read_run(index, meta.seg_start(), at, at + 8 * n, &mut bytes) };
+    bytes.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect()
+}
+
+/// Before the build's other cache files go: on a primary, the WAL that moved the metapage to the
+/// fold a new file is the cache of is on disk (a fold without a file, by vacuum with no cache, may
+/// not be yet). Else a crash could take the metapage back to a fold whose file was just removed.
+fn durable() {
+    // SAFETY: plain calls; a standby replays only WAL already on its disk.
+    unsafe {
+        if !pg_sys::RecoveryInProgress() {
+            pg_sys::XLogFlush(pg_sys::GetXLogInsertRecPtr());
+        }
+    }
+}
+
 /// The filter columns as the pages keep them (as a cache of the built segment has them after it).
 pub(crate) unsafe fn built_columns(index: pg_sys::Relation, meta: &Meta) -> Vec<u8> {
     let at = meta.model_bytes as usize + 16 * meta.rows as usize;
@@ -232,6 +253,7 @@ unsafe fn forward(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>
                 if crate::fault("fold_forward_before_cleanup") {
                     return Some(m);
                 }
+                durable();
                 remove_others(&path);
                 return Some(m);
             }
@@ -249,7 +271,7 @@ unsafe fn forward(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>
 /// in the first root that takes it; returns its path and the cache, mapped.
 unsafe fn fold_forward(index: pg_sys::Relation, meta: &Meta, from: &Mapped, id: &CacheId) -> io::Result<(PathBuf, Rc<Mapped>)> {
     // SAFETY: the pages as the metapage counts them, read under their share locks.
-    let (ids, dead, records) = unsafe { (built_rows(index, meta).0, dead_bits(index, meta), delta(index, meta, meta.folded)) };
+    let (ids, dead, records) = unsafe { (built_ids(index, meta), dead_bits(index, meta), delta(index, meta, meta.folded)) };
     let size = meta.record_len();
     let mut alive: Vec<u64> = ids.iter().enumerate().filter(|&(p, _)| dead[p / 8] >> (p % 8) & 1 == 0).map(|(_, &id)| id).collect();
     alive.extend(records[..id.folded as usize].chunks_exact(size).map(|r| word(r, 0)).filter(|&c| c != GONE));
@@ -278,6 +300,7 @@ unsafe fn fold_forward(index: pg_sys::Relation, meta: &Meta, from: &Mapped, id: 
 pub(crate) fn publish_rebuilt(index: pg_sys::Relation, meta: &Meta, tmp: TempFile, root: &Path) -> io::Result<PathBuf> {
     let path = meta_path(root, index, meta);
     tmp.publish(&path)?;
+    durable();
     remove_others(&path);
     Ok(path)
 }

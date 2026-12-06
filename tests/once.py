@@ -103,7 +103,10 @@ class Node:
             f.write(text + "\n")
 
     def start(self):
-        self.pg("pg_ctl", "-D", self.dir, "-l", self.dir / "server.log", "-w", "-t", "120", "start")
+        try:
+            self.pg("pg_ctl", "-D", self.dir, "-l", self.dir / "server.log", "-w", "-t", "120", "start")
+        except RuntimeError as e:
+            raise RuntimeError(f"{self.dir.name} did not start: " + " | ".join(self.log().splitlines()[-6:])) from e
         return self
 
     def stop(self, mode="fast"):
@@ -138,9 +141,17 @@ class Node:
         oid = self.one("SELECT oid FROM pg_database WHERE datname = %s", db)
         return self.dir / "pg_proven" / str(oid)
 
+    def cache_files_offline(self, index, db="postgres"):
+        """The index's cache files, while the node is down (by the oids noted when it last listed them)."""
+        oid, d = self._last[(index, db)]
+        return sorted(p for p in d.glob(f"{oid}-*")) if d.exists() else []
+
     def cache_files(self, index, db="postgres"):
         oid = self.one("SELECT %s::regclass::oid", index, db=db)
         d = self.cache_dir(db)
+        if not hasattr(self, "_last"):
+            self._last = {}
+        self._last[(index, db)] = (oid, d)
         return sorted(p for p in d.glob(f"{oid}-*")) if d.exists() else []
 
 
@@ -771,6 +782,265 @@ def t_r9_recovery_conflicts():
     print("      " + made(s, log0), flush=True)
     s.destroy()
     p.destroy()
+
+
+# ---------------------------------------------------------------------------------------------
+# Phase 4: fold-forward and file identity
+
+
+def statio(node, table="items", index="items_ix"):
+    """(heap blocks read, heap blocks hit, index blocks read or hit) of the table and index, as the
+    statistics have them now (call after the backends that did the work have exited)."""
+    with node.connect() as c:
+        c.execute("SELECT pg_stat_clear_snapshot()")
+        h = c.execute("SELECT coalesce(heap_blks_read, 0), coalesce(heap_blks_hit, 0) FROM pg_statio_user_tables WHERE relname = %s", (table,)).fetchone()
+        i = c.execute("SELECT coalesce(idx_blks_read, 0) + coalesce(idx_blks_hit, 0) FROM pg_statio_user_indexes WHERE indexrelname = %s", (index,)).fetchone()
+    return h[0], h[1], i[0]
+
+
+def more_rows(node, n, start_id, offset):
+    """n new rows (Cohere rows from `offset` on), ids from start_id."""
+    load(node, n=n, start_id=start_id, create=False, vectors=cohere(offset + n)[offset:])
+
+
+def up(node, timeout=120):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            node.one("SELECT 1")
+            return True
+        except psycopg.Error:
+            time.sleep(0.3)
+    return False
+
+
+def t_f1_standby_folds_forward():
+    """F1: a standby with the cache of fold 0, after three inserts and folds on the primary, folds its cache forward:
+    its first scan reads no heap block, and the index blocks it reads are under 10% of the index (its cache's size;
+    see the note). Today's layout (codes_in_pages) makes the cache again from every page: it fails."""
+    for codes in (True, False):
+        p = Node("pri", 28976).init().start()
+        extensions(p)
+        load(p, n=100_000)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+        p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops) WITH (codes_in_pages = {str(codes).lower()})")
+        s = Node("sby", 28977).standby_of(p, cache=True).start()
+        s.caught_up(p)
+        bad0 = exact(s, plan="index", nq=5)[0]  # (the standby has the cache: a scan maps it)
+        for k in range(3):
+            more_rows(p, 1000, 100_000 + 1000 * k, 100_000 + 1000 * k)
+            p.sql("SELECT proven_fold('items_ix'::regclass)")
+        s.caught_up(p)
+        fold = info(p, "items_ix")["fold"]
+        before = statio(s)
+        log0 = len(s.log())
+        t0 = time.time()
+        s.one("SELECT proven_rebuild('items_ix'::regclass)")  # (what the first scan does first)
+        took = time.time() - t0
+        time.sleep(0.5)
+        after = statio(s)
+        pages = s.one("SELECT pg_relation_size('items_ix')")
+        cache = sum(f.stat().st_size for f in s.cache_files("items_ix"))
+        read = (after[2] - before[2]) * 8192
+        heap = (after[0] - before[0], after[1] - before[1])
+        log = s.log()[log0:]
+        forward = "forward from fold 0 to fold 3" in log and "again from the table" not in log
+        bad, plans = exact(s, plan="index", nq=40)
+        detail = f"fold {fold}; index blocks read {read >> 10} kB = {100 * read / cache:.1f}% of the cache ({cache >> 20} MB), {100 * read / pages:.0f}% of the pages ({pages >> 20} MB); heap blocks read, hit {heap}; {took:.2f} s; {bad0} + {bad} differ"
+        if codes:
+            check("F1 fails on today's layout (codes_in_pages): the standby reads the index's pages whole", read >= 0.1 * cache, detail)
+        else:
+            check("F1: the standby folds forward: no heap block, index blocks under 10% of the index, exact", forward and heap == (0, 0) and read < 0.1 * cache and bad0 == 0 and bad == 0 and plans == {"index"}, detail)
+        s.destroy()
+        p.destroy()
+
+
+def t_f2_other_timeline():
+    """F2: a former primary whose last fold was not replicated is rewound (pg_rewind) to the new primary's
+    timeline, where the index was folded to the same fold number with another nonce. Its own file of that fold
+    (in proven.cache_dir, which pg_rewind does not touch) is never used: the cache is made again from the table,
+    and the answers are exact."""
+    cdir = ROOT / "once-cdir"
+    shutil.rmtree(cdir, ignore_errors=True)
+    cdir.mkdir()
+    if AS:
+        shutil.chown(cdir, "vecbench")
+    # (no socket in the data directories: pg_rewind would try to copy it)
+    conf = f"proven.cache_dir = '{cdir}'\nwal_log_hints = on\nwal_keep_size = '256MB'\nunix_socket_directories = ''"
+    try:
+        p = Node("pri", 28976).init(conf=conf).start()
+        extensions(p)
+        load(p, n=20_000)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        s = Node("sby", 28977).standby_of(p, conf="unix_socket_directories = ''").start()
+        s.caught_up(p)
+        s.one("SELECT proven_rebuild('items_ix'::regclass)")
+        s.one("SELECT pg_promote()")
+        t0 = time.time()
+        while s.one("SELECT pg_is_in_recovery()") and time.time() - t0 < 60:
+            time.sleep(0.2)
+        # The old primary goes on alone: a fold the new one never sees.
+        more_rows(p, 500, 600_000, 30_000)
+        p.sql("SELECT proven_fold('items_ix'::regclass)")
+        old = info(p, "items_ix")
+        # The new primary folds to the same fold number.
+        more_rows(s, 500, 700_000, 40_000)
+        s.sql("SELECT proven_fold('items_ix'::regclass)")
+        new = info(s, "items_ix")
+        s.sql("CHECKPOINT")  # (pg_rewind reads the new timeline from the control file)
+        p.stop()
+        r = p.pg("pg_rewind", "-D", p.dir, "--source-server", f"host=localhost port={s.port} user=bench dbname=postgres", "-R", check=False)
+        if r.returncode:
+            print(r.stdout[-500:], r.stderr[-500:], flush=True)
+        p.conf(f"port = {p.port}\nunix_socket_directories = ''")
+        p.start()
+        try:
+            p.caught_up(s, timeout=60)
+        except RuntimeError:
+            print("\n".join(p.log().splitlines()[-25:]), flush=True)
+            raise
+        mine = [f for f in cdir.rglob("*.seg") if f.name == old["cache_file"]]
+        now = info(p, "items_ix")
+        log0 = len(p.log())
+        p.one("SELECT proven_rebuild('items_ix'::regclass)")
+        log = p.log()[log0:]
+        bad, _ = exact(p, plan="index", nq=40)
+        lost = p.one("SELECT count(*) FROM items WHERE id >= 600000 AND id < 700000")
+        check("F2: a file of the same fold from another timeline is not used; the cache is made from the table, exact",
+              r.returncode == 0 and old["fold"] == new["fold"] == now["fold"] and old["nonce"] != new["nonce"] and now["nonce"] == new["nonce"] and mine and "forward" not in log and "again from the table" in log and bad == 0 and lost == 0,
+              f"rewind {r.returncode}; old timeline fold {old['fold']}.{old['nonce']}, new {new['fold']}.{new['nonce']}, rewound {now['fold']}.{now['nonce']}; its own file there {bool(mine)}; {bad} differ")
+        s.destroy()
+        p.destroy()
+    finally:
+        for n in list(Node.made):
+            n.stop("immediate")
+        shutil.rmtree(cdir, ignore_errors=True)
+
+
+def t_f3_crash_before_flush():
+    """F3: a fold whose new file is published PANICs before its WAL is flushed. After recovery the old file is
+    still there, no table rebuild runs, and the answers are exact."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=20_000)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    [f0] = n.cache_files("items_ix")
+    more_rows(n, 500, 100_000, 30_000)
+    log0 = len(n.log())
+    try:
+        with n.connect() as c:
+            c.execute("SET proven.inject_fault = 'fold_before_flush'")
+            c.execute("SELECT proven_fold('items_ix'::regclass)")
+        crashed = False
+    except psycopg.Error:
+        crashed = True
+    back = up(n)
+    files = [f.name for f in n.cache_files("items_ix")]
+    bad, plans = exact(n, plan="index", nq=40)
+    log = n.log()[log0:]
+    check("F3: a crash between publishing a fold and flushing its WAL keeps the old file; no table rebuild; exact",
+          crashed and back and "PANIC" in log and f0.name in files and "again from the table" not in log and bad == 0 and plans == {"index"},
+          f"files {files}; {bad} differ")
+    n.destroy()
+
+
+def t_f4_vacuum_without_cache():
+    """F4: VACUUM with lock_timeout 200ms, while a rebuild from the table is under way, completes; the rebuild then
+    publishes the cache of vacuum's fold. Today's layout (codes_in_pages): VACUUM waits for the query that copies the
+    cache from the pages, and times out."""
+    n = big()
+    for codes in (True, False):
+        n.sql("DROP INDEX IF EXISTS items_ix")
+        n.sql("DELETE FROM items WHERE id >= 500000")
+        n.sql("INSERT INTO items SELECT 500000 + id, embedding, cat FROM items WHERE id < 2000")
+        n.sql("VACUUM items")  # (the visibility map set: the VACUUM below reaches the index at once)
+        n.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops) WITH (codes_in_pages = {str(codes).lower()})")
+        n.sql("DELETE FROM items WHERE id >= 500000")
+        lose_cache(n, "items_ix")
+        log0 = len(n.log())
+        if codes:
+            def query():
+                with n.connect() as c:
+                    c.execute("SET enable_seqscan = off")
+                    c.execute("SELECT id FROM items ORDER BY embedding <=> (SELECT embedding FROM items WHERE id = 1) LIMIT 1").fetchall()
+            t = threading.Thread(target=query)
+            t.start()
+            time.sleep(0.1)
+        else:
+            n.flag("proven_pause_after_read")
+            n.sql("SELECT proven_rebuild('items_ix'::regclass, false)")
+            n.wait_log("pauses at after_read", after=log0)
+        err = ""
+        t0 = time.time()
+        try:
+            with n.connect() as c:
+                c.execute("SET lock_timeout = '200ms'")
+                c.execute("VACUUM (INDEX_CLEANUP ON) items")
+        except psycopg.Error as e:
+            err = str(e).strip()[:80]
+        took = time.time() - t0
+        if codes:
+            t.join()
+            check("F4 fails on today's layout (codes_in_pages): VACUUM waits for the copy from the pages", err != "", f"{err or 'completed'} in {took:.1f} s")
+            continue
+        fold_after_vacuum = info(n, "items_ix")["fold"]
+        n.flag("proven_pause_after_read", False)
+        n.one("SELECT proven_rebuild('items_ix'::regclass)")
+        i = info(n, "items_ix")
+        published = re.findall(r"published \S+ \(fold (\d+)\)", n.log()[log0:])
+        bad, _ = exact(n, plan="index", nq=40)
+        check("F4: VACUUM during a rebuild completes; the rebuild publishes the cache of vacuum's fold; exact",
+              err == "" and fold_after_vacuum >= 1 and published == [str(i["fold"])] and (n.cache_dir() / i["cache_file"]).exists() and bad == 0,
+              f"vacuum in {took:.2f} s, fold {fold_after_vacuum}; published at fold {published}; {bad} differ")
+    n.sql("DROP INDEX items_ix")
+
+
+def t_f5_ctid_reuse():
+    """F5: a node holding only fold f's file folds forward across a ctid's reuse (row X deleted and vacuumed at f+1,
+    a new row inserted at X's ctid and folded at f+2): X's ctid comes once, with the new vector. X a built row, and
+    X a row folded from the delta."""
+    for built in (True, False):
+        n = Node("r", 28975).init().start()
+        extensions(n)
+        load(n, n=20_000)
+        n.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+        n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        if not built:
+            more_rows(n, 300, 100_000, 30_000)
+            n.sql("SELECT proven_fold('items_ix'::regclass)")
+        base = info(n, "items_ix")
+        [f] = n.cache_files("items_ix")
+        saved = f.read_bytes()
+        x = n.one("SELECT id FROM items ORDER BY ctid DESC LIMIT 1")
+        x_ctid, x_vec = ctid(n, x), n.one("SELECT embedding::text FROM items WHERE id = %s", x)
+        n.sql("DELETE FROM items WHERE id = %s", x)
+        n.sql("VACUUM (INDEX_CLEANUP ON) items")
+        new_vec = n.one("SELECT embedding::text FROM items WHERE id = 7")
+        n.sql("INSERT INTO items VALUES (900001, %s::halfvec, 1)", new_vec)
+        y_ctid = ctid(n, 900001)
+        n.sql("SELECT proven_fold('items_ix'::regclass)")
+        top = info(n, "items_ix")
+        n.stop()
+        for g in n.cache_files_offline("items_ix"):
+            g.unlink()
+        f.write_bytes(saved)
+        if AS:
+            shutil.chown(f, "vecbench")
+        n.start()
+        log0 = len(n.log())
+        n.one("SELECT proven_rebuild('items_ix'::regclass)")
+        log = n.log()[log0:]
+        with n.connect() as c:
+            c.execute("SET enable_seqscan = off")
+            near_new = [r[0] for r in c.execute("SELECT id FROM items ORDER BY embedding <=> %s::halfvec LIMIT 3", (new_vec,)).fetchall()]
+            near_old = [r[0] for r in c.execute("SELECT id FROM items ORDER BY embedding <=> %s::halfvec LIMIT 3", (x_vec,)).fetchall()]
+        bad, _ = exact(n, plan="index", nq=40)
+        what = "a built row" if built else "a row folded from the delta"
+        check(f"F5: fold-forward across a ctid's reuse ({what}): the new row once, the old one gone, exact",
+              x_ctid == y_ctid and f"forward from fold {base['fold']} to fold {top['fold']}" in log and "again from the table" not in log and near_new.count(900001) == 1 and x not in near_old and x not in near_new and bad == 0,
+              f"ctid {x_ctid} -> {y_ctid}; folds {base['fold']} -> {top['fold']}; nearest the new vector {near_new}, the old {near_old}; {bad} differ")
+        n.destroy()
 
 
 def wait_rebuilt(node, index, timeout=300, db="postgres"):

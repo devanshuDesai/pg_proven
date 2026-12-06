@@ -69,8 +69,13 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   since the build. That is 16 bytes a built row against some 600 in the cache: on 300,000 Cohere
   rows (halfvec), 7 MB of pages and of build WAL for a 175 MB cache. The codes are stored once, in
   the cache file. Inserts encode with the model in the pages, and never wait for a cache. A node
-  with no cache of the index's build (a standby after a REINDEX, a restored backup, a file that
-  fails its checksum) makes one from the table (see Rebuilds).
+  with no cache of the index's current fold folds an older cache of the same build forward, if it
+  has one (a standby, or a restored backup, after folds on the primary): it keeps the older
+  cache's rows whose ctids the pages still count alive, adds the rows inserted since, and writes
+  the result, reading the pages' ctids, dead-row bits and delta but not the table (on a standby of
+  100,000 rows, three folds later: 2.6 MB of index blocks for a 61 MB cache, 0.2 s). A node with
+  no cache of the build at all (a standby after a REINDEX, a file that fails its checksum) makes
+  one from the table (see Rebuilds).
 - **`WITH (codes_in_pages = true)`** keeps the codes in the pages too (format 4, as 0.2.0 wrote
   every index): twice the disk, a build or REINDEX writes as much WAL as the cache's size (176 MB
   on the 300,000 rows above), and a base backup holds the index twice; but a node with no cache
@@ -123,7 +128,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   them. Each fold names its
   file by a number it draws and logs with the metapage, so a file that a fold left and that the
   pages do not name (the fold's WAL record lost in a crash, its timeline left by `pg_rewind` or a
-  restore) is never taken for the cache of a fold done again. `proven.cache_dir` (set in
+  restore) is never taken for the cache of a fold done again, nor folded forward from: a file is
+  the cache of the (build, fold, number) its trailer names, and only a fold in the metapage's
+  history (its last 128) is folded forward from. The WAL that moves the metapage on is flushed
+  before older files are removed, so a crash never leaves the metapage naming a removed file.
+  `proven.cache_dir` (set in
   `postgresql.conf`) puts the cache files in another directory, under one of this cluster's own:
   on a RAM-backed file system (`proven.cache_dir = '/dev/shm/pg_proven'`) the index takes no disk
   beyond its pages, and its cache is made again after a reboot: from the table (format 5, see
