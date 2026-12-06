@@ -32,7 +32,7 @@ use crate::verified::{self, Seen};
 use memmap2::{Mmap, MmapMut};
 use pgrx::prelude::*;
 use proven::{Added, Extra, Metric, Segment, Source};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, BufWriter, Write};
@@ -244,6 +244,10 @@ pub(crate) struct Mapped {
     pub(crate) kept: RefCell<Vec<(QualsKey, Rc<[u64]>)>>,
     /// What the cache is, as its file's trailer says (format 5; `None` for format 4).
     pub(crate) id: Option<CacheId>,
+    /// Guards from `read_through` alive: while there is one, the whole map is read ahead in order.
+    through: Cell<u32>,
+    /// Under `proven.prefetch = auto`: searches of this map left that ask for their rows ahead (`am::waited`).
+    pub(crate) advising: Cell<u32>,
     _map: Mmap,
 }
 
@@ -1025,6 +1029,7 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
     // map lives, and `Mapped` drops them before it.
     let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), len) };
     let seg = Segment::from_bytes(bytes).unwrap_or_else(|e| error!("proven: {e} ({})", path.display()));
+    read_at_random(&seg);
     let (columns, n) = (meta.filter_columns(), seg.rows());
     let (words, seg_bytes) = (n.div_ceil(64), bytes.len() - columns * 8 * (n + n.div_ceil(64)));
     if bytes.len() < columns * 8 * (n + words) || seg_bytes % 8 != 0 {
@@ -1037,7 +1042,80 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
             (std::slice::from_raw_parts(base.add(c * 8 * n).cast::<i64>(), n), std::slice::from_raw_parts(base.add(columns * 8 * n + c * 8 * words).cast::<u64>(), words))
         })
         .collect();
-    Some(Rc::new(Mapped { seg, columns, bytes, private, kept: RefCell::new(Vec::new()), id, _map: map }))
+    Some(Rc::new(Mapped { seg, columns, bytes, private, kept: RefCell::new(Vec::new()), id, through: Cell::new(0), advising: Cell::new(0), _map: map }))
+}
+
+/// Tells the system that the sections a search reads a row at a time (each level past the first, and
+/// the ids: `Segment::read_by_row`) are read at random. When such a page is not in memory, the fault
+/// then reads that page alone, not a read-ahead window of neighbouring rows the search does not
+/// need; a window costs disk time on every query and pushes the probed lists' first levels and
+/// sketches, which are read list by list, out of memory. (Since Linux 6.3 the system also ignores
+/// use through such a map when it chooses pages to free, so those pages leave memory before the
+/// first levels and sketches do.) Sections that meet (the levels past the first lie side by side,
+/// rows' and copies') are advised as one range, so that the map is split into few regions: about
+/// 9 rather than 29 at four levels, against `vm.max_map_count` (65,530 by default) for a backend
+/// that maps many indexes. Each range is narrowed to the pages wholly inside it, so a page shared
+/// with a section read list by list keeps its read-ahead.
+fn read_at_random(seg: &Segment) {
+    let page = page_size();
+    let mut ranges: Vec<(usize, usize)> = seg.read_by_row().iter().filter(|r| !r.is_empty()).map(|r| (r.as_ptr() as usize, r.as_ptr() as usize + r.len())).collect();
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            // (sections are 64-byte aligned: one that starts within a page of the last one's end meets it)
+            Some(last) if start <= last.1.next_multiple_of(64) => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    for (start, end) in merged {
+        let (from, to) = (start.next_multiple_of(page), end / page * page);
+        if to > from {
+            // SAFETY: advice only, on pages inside the map; it changes no contents.
+            unsafe { libc::madvise(from as *mut libc::c_void, to - from, libc::MADV_RANDOM) };
+        }
+    }
+}
+
+impl Mapped {
+    /// Until the guard it returns is dropped, the whole map is read ahead as a file read from start
+    /// to end (`MADV_SEQUENTIAL`): a fold reads every section through, and with the deeper levels
+    /// read at random a fold of a cache whose pages had left memory faulted a page at a time (at
+    /// Cohere 10M, 72.6 s and 1.46 million faults). The guard marks those sections random again.
+    /// Guards nest: the outermost one sets and restores the advice. Hold one wherever a backend reads
+    /// a section of the map from end to end: a fold, the ids of every row, a prewarm.
+    pub(crate) fn read_through(&self) -> impl Drop + '_ {
+        struct Through<'a>(&'a Mapped);
+        impl Drop for Through<'_> {
+            fn drop(&mut self) {
+                let left = self.0.through.get() - 1;
+                self.0.through.set(left);
+                if left == 0 {
+                    advise_all(self.0.bytes, libc::MADV_NORMAL);
+                    read_at_random(&self.0.seg);
+                }
+            }
+        }
+        if self.through.get() == 0 {
+            advise_all(self.bytes, libc::MADV_SEQUENTIAL);
+        }
+        self.through.set(self.through.get() + 1);
+        Through(self)
+    }
+}
+
+/// Advice on all of a map's pages (`bytes` starts the map, so on a page).
+fn advise_all(bytes: &[u8], advice: libc::c_int) {
+    if !bytes.is_empty() {
+        // SAFETY: advice only, on the map's own pages; it changes no contents.
+        unsafe { libc::madvise(bytes.as_ptr() as *mut libc::c_void, bytes.len(), advice) };
+    }
+}
+
+pub(crate) fn page_size() -> usize {
+    static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    // SAFETY: sysconf has no preconditions.
+    *PAGE.get_or_init(|| usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096))
 }
 
 /// The cache file `meta` names, mapped, if its cache has the length the metapage gives it and the
@@ -1200,6 +1278,7 @@ unsafe fn make_cache(index: pg_sys::Relation, meta: &Meta, path: &Path) -> io::R
 /// filter columns. Returns its length and rows.
 fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], mut gone: impl FnMut(u64) -> bool, to: &Path, id: Option<CacheId>) -> io::Result<(u64, usize)> {
     let size = meta.record_len();
+    let _through = from.read_through();
     let extra = extra_of(meta, &from.seg, records);
     let mut bits = vec![0u64; extra.rows().div_ceil(64)];
     for p in 0..extra.rows() {
@@ -1306,6 +1385,7 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
         let mut written: Option<PathBuf> = None;
         if let Some(from) = &mapped {
             left = from.seg.rows() + meta.unfolded();
+            let _through = from.read_through(); // (the ids below, then the whole cache if it is written anew)
             // The cache's rows less those vacuum removed, then the unfolded records less those.
             let keep: Option<Vec<u64>> = verdict.then(|| from.seg.ids().chunks(64).map(|c| c.iter().enumerate().fold(0u64, |w, (i, &id)| w | ((!dead(id)) as u64) << i)).collect());
             // Rows of the cache that are dead by the verdict but were not newly so: an earlier fold

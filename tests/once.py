@@ -1543,6 +1543,120 @@ def t_q6_table_pass_every_distance():
 
 
 
+def mappings(pid, path):
+    """The backend's maps of a file: (offset in the file, length, VmFlags), from /proc/PID/smaps."""
+    out, cur = [], None
+    for line in Path(f"/proc/{pid}/smaps").read_text().splitlines():
+        head = line.split()
+        if "-" in head[0] and len(head) >= 5 and ":" not in head[0]:
+            lo, hi = (int(x, 16) for x in head[0].split("-"))
+            cur = (int(head[2], 16), hi - lo) if len(head) >= 6 and head[5] == str(path) else None
+        elif cur and line.startswith("VmFlags:"):
+            out.append((*cur, set(head[1:])))
+    return out
+
+
+def t_q7_rows_read_at_random():
+    """Q7: the sections a search reads a row at a time (the levels past the first, and the ids) are mapped for
+    random reads (MADV_RANDOM: a missing page costs that page, not a read-ahead window), and the rest of the file
+    is not. A search that asks for its rows ahead (proven.prefetch = on, MADV_WILLNEED) returns the rows and
+    distances of one that does not, at a few lists and at all of them. Sections that meet are advised as one
+    range, so a map is split into at most 9 regions. A fold or a prewarm reads its cache through with the whole
+    map read ahead in order (MADV_SEQUENTIAL), then marks those sections random again."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=20_000)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    qs = [HalfVector(np.asarray(q, dtype=np.float32)) for q in queries(20)]
+    bad = []
+    with n.connect() as c:
+        pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+        for probes in (4, 0):
+            c.execute(f"SET proven.probes = {probes}")
+            got = {}
+            for mode in ("off", "on"):
+                c.execute(f"SET proven.prefetch = {mode}")
+                got[mode] = [c.execute("SELECT id, embedding <=> %s FROM items ORDER BY embedding <=> %s LIMIT 10", (q, q)).fetchall() for q in qs]
+            bad += [f"{probes} lists, query {i}" for i, (a, b) in enumerate(zip(got["off"], got["on"])) if a != b]
+        try:
+            c.execute("SET proven.prefetch = sometimes")
+            refused = False
+        except psycopg.Error:
+            refused = True
+        files = n.cache_files("items_ix")
+        maps = [m for f in files for m in mappings(pid, f)]
+        size_mb = sum(f.stat().st_size for f in files) / 2**20
+        # A fold in this backend reads its cache through, read ahead in order, then marks it again:
+        # every cache file the backend still maps has its random sections, and the new one too.
+        n.sql("INSERT INTO items SELECT 900000 + id, embedding, cat FROM items WHERE id < 50")
+        c.execute("SELECT proven_fold('items_ix'::regclass)")
+        c.execute("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10", (qs[0],)).fetchall()
+        c.execute("SELECT proven_prewarm('items_ix'::regclass)")
+        after = {f.name: mappings(pid, f) for f in sorted(n.cache_dir().glob("*.seg"))}
+        after = {name: ms for name, ms in after.items() if ms}
+        folded = len(after) >= 1 and all(any("rr" in m[2] for m in ms) and all("rr" not in m[2] for m in ms if m[0] == 0) for ms in after.values())
+    random = [m for m in maps if "rr" in m[2]]
+    head = [m for m in maps if m[0] == 0]
+    random_mb = sum(m[1] for m in random) / 2**20
+    check("Q7: the levels past the first and the ids are mapped for random reads, the file's head is not; asking for rows ahead changes no answer",
+          not bad and refused and random and head and all("rr" not in m[2] for m in head) and random_mb < size_mb and folded and len(maps) <= 9,
+          f"{len(maps)} maps of the cache, {len(random)} random ({random_mb:.1f} of {size_mb:.1f} MB), head random: "
+          f"{[('rr' in m[2]) for m in head]}; {len(bad)} of 40 differ {bad[:2]}; bad value refused: {refused}; "
+          f"after a fold and a prewarm, files mapped {len(after)}, each with random sections and a head that is not: {folded}")
+    n.destroy()
+
+
+def resident(paths):
+    """The share of the files' pages in the page cache (mincore on a map of each)."""
+    import ctypes, mmap
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    have = total = 0
+    for path in paths:
+        size = path.stat().st_size
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            addr = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
+            pages = (size + mmap.PAGESIZE - 1) // mmap.PAGESIZE
+            vec = ctypes.create_string_buffer(pages)
+            if libc.mincore(ctypes.c_void_p(addr), size, vec) != 0:
+                raise OSError(ctypes.get_errno(), "mincore")
+            libc.munmap(ctypes.c_void_p(addr), size)
+            have += sum(b & 1 for b in vec.raw)
+            total += pages
+        finally:
+            os.close(fd)
+    return have / max(total, 1)
+
+
+def t_q8_prewarm_reads_the_cache():
+    """Q8: proven_prewarm reads the cache file into memory. The cache is noted by the server (so a backend maps
+    it without reading it), then dropped from the page cache; proven_prewarm must bring it back. (It read
+    nothing before: its loop summed each byte times zero, which the compiler kept without the reads.)"""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=20_000)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    q = HalfVector(np.asarray(queries(1)[0], dtype=np.float32))
+    n.sql("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10", q)
+    files = n.cache_files("items_ix")
+    for f in files:
+        fd = os.open(f, os.O_RDONLY)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        os.close(fd)
+    before = resident(files)
+    got = n.one("SELECT proven_prewarm('items_ix'::regclass)")
+    after = resident(files)
+    size = sum(f.stat().st_size for f in files)
+    check("Q8: proven_prewarm reads a cache that left memory back into it",
+          before < 0.2 and after > 0.95 and got and got > 0.9 * size,
+          f"in memory before {before:.0%}, after {after:.0%}; returned {got} of {size} bytes")
+    n.destroy()
+
+
 # ---------------------------------------------------------------------------------------------
 # Phase 6: backups and upgrade
 

@@ -480,9 +480,12 @@ A node tries these in order:
   is a historic one, of logical decoding) still raises the ERROR
   "the index's cache is being made again from the table (N% done)". The wait honours
   cancellation and `statement_timeout`.
-- **Saved plans follow the cache** (Q5). A pass over the table runs in one process; the planner's
-  sequential scan runs in parallel (9.0 s against 22 to 24 s at 10M). So the first scan that finds
-  the cache gone, as it clears the node's note, sends a relcache invalidation of the table to the
+- **Saved plans follow the cache** (Q5). A pass over the table reads all of it in one process, at
+  about the speed of the planner's sequential scan in one process (at 10M, with the table not in
+  memory: 11.9 to 13.9 s against 11.1 to 12.4 s, taken in turn; with 3 workers the scan took 10.9
+  to 11.6 s, as the disk bounds both). The planner's plan can still be better: in parallel where
+  the table is in memory, or with a filter an index on another column serves. So the first scan
+  that finds the cache gone, as it clears the node's note, sends a relcache invalidation of the table to the
   node's backends, as ANALYZE does: each plans the table's statements again at its next
   transaction or lock, and they take the sequential scan. When the node notes a cache of a build
   it had none of while a rebuild was asked for (the worker publishes it, or a backend folds an

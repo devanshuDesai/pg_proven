@@ -2095,6 +2095,52 @@ unsafe fn table_row_in(rows: &mut TableRows, tid: pg_sys::ItemPointer, values: *
     }
 }
 
+/// Asks the system to read `bytes` (part of a mapped cache file) ahead: `madvise(MADV_WILLNEED)`
+/// on the pages they span. A hint: its failure changes nothing.
+fn advise(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let start = bytes.as_ptr() as usize / store::page_size() * store::page_size();
+    let end = bytes.as_ptr() as usize + bytes.len();
+    // SAFETY: the pages hold mapped bytes the caller borrows; the advice does not change them.
+    unsafe { libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_WILLNEED) };
+}
+
+/// The major page faults of this process so far (`getrusage`): page faults that read from storage.
+fn major_faults() -> i64 {
+    // SAFETY: a struct getrusage fills.
+    unsafe {
+        let mut r: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut r);
+        r.ru_majflt
+    }
+}
+
+/// Does this search of `m` ask for its rows ahead (`proven.prefetch`)?
+fn advising(m: &store::Mapped) -> bool {
+    match crate::PREFETCH.get() {
+        crate::Prefetch::On => true,
+        crate::Prefetch::Off => false,
+        crate::Prefetch::Auto => m.advising.get() > 0,
+    }
+}
+
+/// After a search of some lists of `m`: one that waited on the disk often (more than `WAITED` major
+/// page faults) makes the next 128 searches of that cache ask for their rows ahead; one that did not
+/// counts them down. (Per cache, so that a cache out of memory does not make searches of another,
+/// in memory, pay for advice.)
+fn waited(m: &store::Mapped, faults: i64) {
+    m.advising.set(if faults > WAITED { 128 } else { m.advising.get().saturating_sub(1) });
+}
+
+/// The major page faults past which a search waited on the disk enough to pay for asking ahead. A
+/// fault waits about 40 us on a fast disk (Cohere 10M on a cloud disk: 0.041 ms); the advice costs
+/// about 2 us a row in doubt, some 6 ms on a search of 512 of 12,646 lists, so it pays from about
+/// 150 faults a search. Once it is on, a search that still pays for it (4 GB of memory for a 7.1 GB
+/// cache: 370 faults) keeps it on, and one that would not (6 GB: 43) lets it lapse.
+const WAITED: i64 = 128;
+
 struct ScanState {
     active: bool,
     probes: usize, // lists to search; 0 for all
@@ -2211,7 +2257,11 @@ impl ScanState {
             // No ==> query: the planner wants the rows the filter columns' quals keep, and nothing
             // else is known to cost more through this index. Correct all the same.
             let kept = |r: usize| self.include.as_ref().is_none_or(|b| b[r / 64] >> (r % 64) & 1 == 1);
-            let mut rows: Vec<u64> = self.mapped.as_ref().map_or(Vec::new(), |m| m.seg.ids().iter().enumerate().filter(|&(r, _)| kept(r)).map(|(_, &id)| id).collect());
+            // (every row's id, read through: `read_through`)
+            let mut rows: Vec<u64> = self.mapped.as_ref().map_or(Vec::new(), |m| {
+                let _through = m.read_through();
+                m.seg.ids().iter().enumerate().filter(|&(r, _)| kept(r)).map(|(_, &id)| id).collect()
+            });
             if let Some(live) = &self.live {
                 rows.extend(live.delta.chunks_exact(self.size).filter(|r| self.keeps(r)).map(|r| store::word(r, 0)));
             }
@@ -2312,7 +2362,16 @@ impl ScanState {
                 self.guessed |= tail.share < 1.0;
                 // (rows added since the last fold, encoded: read beside the segment's own, list by list)
                 let also = also(&self.live, &self.added);
-                m.seg.search_also(&self.query, k, probes, self.tol, self.include.as_deref(), tail, &also, &mut self.scratch)
+                let some = probes > 0 && probes < m.seg.lists();
+                let ask = some && advising(m);
+                self.scratch.advise = ask.then_some(advise as fn(&[u8]));
+                let faults = major_faults();
+                let hits = m.seg.search_also(&self.query, k, probes, self.tol, self.include.as_deref(), tail, &also, &mut self.scratch);
+                self.scratch.advise = None; // (the scan's other searches, of every list, never ask)
+                if some {
+                    waited(m, major_faults() - faults);
+                }
+                hits
             }
             None => Vec::new(),
         };
@@ -2695,7 +2754,15 @@ fn proven_prewarm(index: pg_sys::Oid) -> i64 {
     with_index(index, |rel| {
         // SAFETY: one of our indexes, open.
         let Some(mapped) = (unsafe { store::mapped(rel, &mut store::read_meta(rel)) }) else { return 0 };
-        mapped.bytes.chunks(1 << 20).map(|c| { pgrx::check_for_interrupts(); c.iter().step_by(4096).map(|&b| b as i64 & 0).sum::<i64>() + c.len() as i64 }).sum()
+        let _through = mapped.read_through();
+        // (a read the compiler keeps: one of `b & 0`, a sum that does not depend on the bytes, read
+        // nothing, so this function warmed nothing before)
+        mapped.bytes.chunks(1 << 20).map(|c| {
+            pgrx::check_for_interrupts();
+            // SAFETY: each address is a byte of the map.
+            (0..c.len()).step_by(4096).for_each(|o| unsafe { std::ptr::read_volatile(c.as_ptr().add(o)); });
+            c.len() as i64
+        }).sum()
     })
 }
 

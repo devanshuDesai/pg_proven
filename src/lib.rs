@@ -42,6 +42,18 @@ pub(crate) static K: GucSetting<i32> = GucSetting::<i32>::new(0);
 pub(crate) static CACHE_DIR: GucSetting<Option<std::ffi::CString>> = GucSetting::<Option<std::ffi::CString>>::new(None);
 /// Are cache files under `$PGDATA` put where base backups and pg_rewind copy them (see `store::roots`)?
 pub(crate) static CACHE_IN_BACKUPS: GucSetting<bool> = GucSetting::<bool>::new(true);
+/// Whether a search asks the system for the bytes of the lists it reads before reading them
+/// (`am::advise`): `auto` once a search in this backend waited on the disk, `on` always, `off` never.
+#[derive(PostgresGucEnum, Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Prefetch {
+    #[name = c"auto"]
+    Auto,
+    #[name = c"on"]
+    On,
+    #[name = c"off"]
+    Off,
+}
+pub(crate) static PREFETCH: GucSetting<Prefetch> = GucSetting::<Prefetch>::new(Prefetch::Auto);
 /// For tests: the point at which a proven operation fails on purpose (see `fault`).
 static FAULT: GucSetting<Option<std::ffi::CString>> = GucSetting::<Option<std::ffi::CString>>::new(None);
 
@@ -115,6 +127,14 @@ pub extern "C-unwind" fn _PG_init() {
         c"Searches read a cache file that every backend maps, made from what the index's pages hold (which are what is logged, replicated and backed up). By default it is under $PGDATA/pg_proven, where in format 4 (codes_in_pages) the index takes its size twice on disk. Set to a directory on a RAM-backed file system (/dev/shm, say), the caches go there instead (under a subdirectory for this cluster), and are made again after a reboot (from the table in format 5, from the pages by the first search in format 4). They then take memory that cannot be evicted, the whole index, rather than page cache. A cache that does not fit there goes to $PGDATA/pg_proven. Set it in postgresql.conf before the server starts: files under a directory it no longer names are not removed.",
         &CACHE_DIR,
         GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_enum_guc(
+        c"proven.prefetch",
+        c"Whether a search asks the system for the rows it is about to read past their first level, before it reads them: auto (once a search here waited on the disk often), on, or off.",
+        c"A search reads the first level of the lists it probes in runs, which the system reads ahead by itself; the rows in doubt then go on to deeper levels one at a time, scattered through the file. When the cache file is not all in memory, each page of those it lacks is a page fault that waits for the disk, one after another. With this, the search hands the system each list's rows in doubt at once (madvise MADV_WILLNEED), so that the disk reads them together: at Cohere's 10M rows with 4 GB of memory left for a 7.1 GB cache file, 58 ms a query against 103. The advice costs a system call a row, so a search that needs none pays for it (8.97 ms against 2.87 there): auto (the default) asks in a backend once one of its searches had more than 128 major page faults, and stops after 128 searches in a row with fewer.",
+        &PREFETCH,
+        GucContext::Userset,
         GucFlags::default(),
     );
     GucRegistry::define_bool_guc(

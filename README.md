@@ -143,6 +143,30 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   query's first scan would: at server start it reads and notes the file, so a new connection's
   first query does not read it whole (at Cohere 10M, 1.75 s for the first query after a restart
   otherwise), and on a standby it folds an older cache forward to the current fold.
+- **When the cache is not all in memory.** The cache file is mapped, so the system keeps in memory
+  the pages that searches read, and reads the others from disk when a search needs them. A search
+  reads the first level and the sketches of the lists it probes in runs, and the system reads
+  those ahead. It reads the deeper levels and the ids a row at a time. The backend maps those
+  sections for random reads (`MADV_RANDOM`), so a page that is not in memory costs one page read,
+  not a read-ahead window of rows the search does not need. With `proven.prefetch` (default
+  `auto`), a search also asks the system for each list's rows in doubt at once
+  (`MADV_WILLNEED`), so that the disk reads them together. The advice costs a system call a row, so
+  `auto` asks only in a backend whose searches had more than 128 major page faults, and stops
+  after 128 searches with fewer. At Cohere 10M (a 7.1 GB cache, a 15.6 GB table) on a machine with
+  6 GB of memory left for the page cache, a search of 512 lists takes 10 to 27 ms (3.4 ms with all
+  memory). With 4 GB it takes 58 to 62 ms, and with 3 GB 96 to 98 ms. For comparison, PRISM's
+  2.4 GB index takes 12 to 17 ms at 0.995 recall at 6, 4 and 3 GB. So give proven's cache file
+  about its size in memory. A fold, `proven_prewarm` and a scan with only filter quals read a
+  whole section or the whole cache, so while they do, the backend has the whole map read ahead in
+  order (`MADV_SEQUENTIAL`), then marks the deeper sections random again: at 10M, a fold of a cache
+  whose pages had left memory took 28 to 30 s, against 72.6 s with those sections read at random.
+  Two side effects: since Linux 6.3 the system ignores use through a map marked random when it
+  chooses pages to free, so the deeper levels leave memory before the first level and sketches
+  do; and each map is split into about 9 regions (`vm.max_map_count`, 65,530 by default, bounds
+  the regions of a process: some 7,000 large caches mapped by one backend). `proven.prefetch`
+  counts major faults per cache, so a cache out of memory does not turn advice on for others.
+  `proven_prewarm(index)` reads every page of the cache file once. (Before this release it read
+  none: the compiler dropped reads whose result it never used.)
 - **Backups.** A base backup (`pg_basebackup`) copies `$PGDATA/pg_proven` with the rest, so a
   node restored from it has each index's cache of the backup's time and folds it forward over the
   WAL replayed since, without reading the table (a restore to the end of the archive two folds
