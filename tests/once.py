@@ -868,6 +868,7 @@ def t_f2_other_timeline():
         shutil.chown(cdir, "vecbench")
     # (no socket in the data directories: pg_rewind would try to copy it)
     conf = f"proven.cache_dir = '{cdir}'\nwal_log_hints = on\nwal_keep_size = '256MB'\nunix_socket_directories = ''"
+    before = set(Node.made)
     try:
         p = Node("pri", 28976).init(conf=conf).start()
         extensions(p)
@@ -914,7 +915,8 @@ def t_f2_other_timeline():
         s.destroy()
         p.destroy()
     finally:
-        for n in list(Node.made):
+        # (this test's nodes only, before their cache_dir goes: a node shared by other tests stays up)
+        for n in Node.made - before:
             n.stop("immediate")
         shutil.rmtree(cdir, ignore_errors=True)
 
