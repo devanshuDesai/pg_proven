@@ -352,6 +352,33 @@ DELETE FROM proven_photos WHERE id % 7 = 2;
 SELECT pg_temp.photos_differing('sets after inserts and deletes');
 VACUUM proven_photos;
 SELECT pg_temp.photos_differing('sets after vacuum');
+-- Sets made again from the table (a failed commit of DROP INDEX loses the caches): built rows whose
+-- set repeats a vector, holds a zero vector (which cosine leaves out), or was updated in place (HOT).
+ALTER TABLE proven_photos SET (fillfactor = 50);
+INSERT INTO proven_photos SELECT 20000 + i, ARRAY[pg_temp.face(i % 40, i), pg_temp.face(i % 40, i), pg_temp.face((i + 3) % 40, i + 1)] FROM generate_series(1, 50) i;
+INSERT INTO proven_photos SELECT 21000 + i, ARRAY[array_fill(0, ARRAY[24])::vector(24), pg_temp.face((i * 3) % 40, i + 5)] FROM generate_series(1, 50) i;
+REINDEX INDEX proven_photos_cosine;
+REINDEX INDEX proven_photos_l2;
+UPDATE proven_photos SET id = id WHERE id > 20000;
+SELECT pg_temp.photos_differing('sets with repeats, zero vectors and HOT updates');
+SELECT 'proven_photos_cosine'::regclass::oid AS set_cos, 'proven_photos_l2'::regclass::oid AS set_l2 \gset
+BEGIN;
+DROP INDEX proven_photos_cosine, proven_photos_l2;
+CREATE TEMP TABLE proven_set_pk (id int PRIMARY KEY) ON COMMIT DELETE ROWS;
+CREATE TEMP TABLE proven_set_fk (id int REFERENCES proven_set_pk);
+\set ON_ERROR_STOP 0
+\echo 'an ERROR "unsupported ON COMMIT and foreign key combination" is expected next:'
+COMMIT;
+\set ON_ERROR_STOP 1
+SELECT proven_rebuild(:set_cos) IS NOT NULL AND proven_rebuild(:set_l2) IS NOT NULL AS rebuilt;
+SELECT pg_temp.photos_differing('sets made again from the table');
+SET enable_seqscan = off;
+SELECT (SELECT array_agg(id || ':' || d ORDER BY d, id) FROM (SELECT id, faces <=> q AS d FROM proven_photos ORDER BY faces <=> q LIMIT 25) s)
+     = (SELECT array_agg(id || ':' || d ORDER BY d, id) FROM (SELECT id, proven_set_cosine_distance(faces, q) AS d FROM proven_photos ORDER BY 2 LIMIT 25) s)
+   AND (SELECT array_agg(id || ':' || d ORDER BY d, id) FROM (SELECT id, faces <-> q AS d FROM proven_photos ORDER BY faces <-> q LIMIT 25) s)
+     = (SELECT array_agg(id || ':' || d ORDER BY d, id) FROM (SELECT id, proven_set_l2_distance(faces, q) AS d FROM proven_photos ORDER BY 2 LIMIT 25) s) AS rebuilt_sets_nearest_by_member
+FROM (SELECT pg_temp.face(p, 999 + p) AS q FROM generate_series(0, 39, 3) p) x;
+RESET enable_seqscan;
 -- ==> ANY(an array of queries), and two ==> keys at once, as a bitmap scan and as a plain index
 -- scan, against the heap's answer.
 CREATE FUNCTION pg_temp.any_differing() RETURNS text LANGUAGE plpgsql AS $$
