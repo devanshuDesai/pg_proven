@@ -1700,6 +1700,8 @@ def t_s2_preload_reads_and_folds():
     while not target.exists() and time.time() - t0 < 40:
         time.sleep(0.1)
     waited = time.time() - t0
+    # (the file is renamed into place before the line is logged)
+    s.wait_log(f"forward from fold 0 to fold {fold}", timeout=10, after=log0)
     log = s.log()[log0:]
     forward = f"forward from fold 0 to fold {fold}" in log and "again from the table" not in log
     bad, plans = exact(s, plan="index", nq=40)
