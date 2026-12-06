@@ -70,8 +70,7 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   rows (halfvec), 7 MB of pages and of build WAL for a 175 MB cache. The codes are stored once, in
   the cache file. Inserts encode with the model in the pages, and never wait for a cache. A node
   with no cache of the index's build (a standby after a REINDEX, a restored backup, a file that
-  fails its checksum) cannot search the index until it has one again: CAUTION, in this version an
-  index scan there raises an ERROR (making it again from the table comes next).
+  fails its checksum) makes one from the table (see Rebuilds).
 - **`WITH (codes_in_pages = true)`** keeps the codes in the pages too (format 4, as 0.2.0 wrote
   every index): twice the disk, a build or REINDEX writes as much WAL as the cache's size (176 MB
   on the 300,000 rows above), and a base backup holds the index twice; but a node with no cache
@@ -79,6 +78,36 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   standby is ready as soon as a REINDEX replays. Format 5 suits most: its cost is the time a node
   without a cache takes to make one, during which queries use a sequential scan. The option is
   taken at CREATE INDEX and REINDEX; both formats answer exactly.
+- **Rebuilds.** A node with no cache of a format 5 index's build makes one from the table, in a
+  background worker: one per index, started by the first index scan that needs it or by
+  `SELECT proven_rebuild('idx'::regclass)` (which waits for it, unless its second argument is
+  false). The worker reads the built rows by ctid in chunks of up to 64k rows, each in a
+  transaction of its own (read again should a standby's recovery conflict cancel it), takes from
+  each row's HOT chain the version whose vector has the hash the pages keep for the row, and
+  encodes the rows with the model in the pages, by the build's own encoding, on
+  `proven.rebuild_threads` threads (default `max_parallel_maintenance_workers + 1`) while it reads
+  the next chunk. So the cache holds the vectors the index was built from, and exact answers stay
+  exact. Rows that are gone (dead, pruned, or past the end of a table that vacuum truncated) are
+  left out. Then, under the index's fold lock, it reads the dead-row bits again (a row that vacuum
+  marked meanwhile, whose ctid may since hold another row, is left out too) and the rows inserted
+  since the build, and publishes the cache; with every built row and no fold since the build, it
+  is the build's file byte for byte. A row none of whose versions has the vector its hash names
+  (the table and the index disagree) is logged as a WARNING, and its visible version is indexed.
+  On 100,000 Cohere rows (halfvec(768)) a rebuild took 2.7 s, on 50,000 `vector(1536)` rows kept
+  in TOAST 3.5 s. It needs a free `max_worker_processes` slot, and runs as the bootstrap
+  superuser in the index's database. A rebuild that fails (an error, a cancel, a full disk) leaves
+  no file, and the next scan that needs it starts another once a pause has passed that doubles
+  with each failure in a row, from 2 s to 5 minutes. `SELECT * FROM proven_rebuilds` shows each:
+  index, state, phase, rows done of the total, failures in a row, start. Meanwhile an index scan
+  waits up to `proven.rebuild_wait` (default 0) for the cache, then raises an ERROR that gives the
+  progress (SQLSTATE 55000), with a HINT: `SET enable_indexscan = off` to use a sequential scan,
+  or a longer `proven.rebuild_wait`. CAUTION: in this version the planner does not know that a
+  node has no cache, so it plans index scans there as anywhere else (planning a sequential scan
+  then comes next). Inserts, updates and deletes never wait for a rebuild or fail for want of a
+  cache; vacuum writes its verdict to the pages without a cache, and waits for the fold lock only
+  while a rebuild publishes. A rebuild needs disk for the cache once, or twice when rows were
+  left out or the index was folded since the build (the rows read, then the cache made from them
+  and the rows inserted since): in `proven.cache_dir` first, else in `$PGDATA/pg_proven`.
 - **Checksums.** A cache file ends with a checksum (and, in format 5, the build, fold and fold
   number it is the cache of), which is read
   once a file in each run of the server: the backend that writes a file (and sums it as it does), or
@@ -94,12 +123,13 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   them. Each fold names its
   file by a number it draws and logs with the metapage, so a file that a fold left and that the
   pages do not name (the fold's WAL record lost in a crash, its timeline left by `pg_rewind` or a
-  restore) is never taken for the cache of a fold done again. So by default the
-  index takes its size twice on disk, and once in memory. `proven.cache_dir` (set in
+  restore) is never taken for the cache of a fold done again. `proven.cache_dir` (set in
   `postgresql.conf`) puts the cache files in another directory, under one of this cluster's own:
-  on a RAM-backed file system (`proven.cache_dir = '/dev/shm/pg_proven'`) the index is on disk
-  once, in its pages, and its cache is made again from them by the first search after a reboot
-  (0.8 s for 1M rows of Cohere's 768 dimensions, 608 MB, against 1.3 s to disk; some 10 s at 10M).
+  on a RAM-backed file system (`proven.cache_dir = '/dev/shm/pg_proven'`) the index takes no disk
+  beyond its pages, and its cache is made again after a reboot: from the table (format 5, see
+  Rebuilds), or from the pages by the first search (format 4, whose pages then hold it once on
+  disk: 0.8 s for 1M rows of Cohere's 768 dimensions, 608 MB, against 1.3 s to disk; some 10 s at
+  10M).
   The cache then holds memory that cannot be evicted (and that a container's memory limit
   counts), all of it, where a file on disk holds page cache only for what searches read (an exact
   search reads a quarter of it). A cache that does not
@@ -117,7 +147,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   database; a rollback, of the transaction or of a savepoint, keeps it. A build's file goes when
   the build is rolled back. Parallel workers remove no files. Should a commit fail
   after the file went (a check later in the commit, such as an `ON COMMIT` action, a serialization
-  failure, or a `ROLLBACK PREPARED`), the index's first search makes it again from the pages. A
+  failure, or a `ROLLBACK PREPARED`), the index's cache is made again: from the table (format 5),
+  or from the pages by its first search (format 4). A
   backend that has a dropped index's cache mapped, which keeps its disk in use, lets go of it at the
   end of its next transaction: an idle session holds it until then. What this misses is removed by
   the next build, fold or rebuild in the database: files left by a crash; a standby's files (replay

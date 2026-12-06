@@ -1027,9 +1027,9 @@ SELECT pg_temp.check(pg_temp.files(:a) = :'a_files', 'before the commit, the fil
 COMMIT;
 SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 0, 'a DROP in a released savepoint removes it at the commit') AS drop;
 -- A commit that fails after the file went (an ON COMMIT check that comes later in the commit):
--- the index is still there, and its first search makes the file again from the index's pages.
--- (Format 4, whose pages hold the codes, until format 5's cache is made again from the table.)
-SELECT pg_temp.make_a(true) AS a \gset
+-- the index is still there, and its cache is made again from the table (format 5; format 4's
+-- first search would make it from the index's pages).
+SELECT pg_temp.make_a() AS a \gset
 BEGIN;
 DROP INDEX proven_drop_a;
 CREATE TEMP TABLE proven_pk (id int PRIMARY KEY) ON COMMIT DELETE ROWS;
@@ -1039,8 +1039,9 @@ CREATE TEMP TABLE proven_fk (id int REFERENCES proven_pk);
 COMMIT;
 \set ON_ERROR_STOP 1
 SELECT pg_temp.check(to_regclass('proven_drop_a') IS NOT NULL AND cardinality(pg_temp.files(:a)) = 0, 'a failed commit leaves the index without its file') AS drop;
+SELECT proven_rebuild(:a) IS NOT NULL AS rebuilt;
 SELECT pg_temp.differing('after a failed commit of DROP INDEX', '<->', 'proven_drop', 'vector', ARRAY['']);
-SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 1, 'which its first search makes again') AS drop;
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 1, 'which a rebuild from the table makes again') AS drop;
 -- REINDEX: the old file goes at the commit; rolled back, the new one goes and the old one stays.
 SELECT pg_temp.files(:a) AS a_files \gset
 REINDEX INDEX proven_drop_a;
@@ -1230,13 +1231,13 @@ INSERT INTO proven_drop SELECT i, (SELECT array_agg(cos(i * 0.21 + j * 0.7) + (i
 ANALYZE proven_drop;
 SELECT current_setting('max_prepared_transactions')::int > 0 AS have_2pc \gset
 \if :have_2pc
--- (format 4: see "a failed commit" above)
-SELECT pg_temp.make_a(true) AS a \gset
+SELECT pg_temp.make_a() AS a \gset
 BEGIN; DROP INDEX proven_drop_a; PREPARE TRANSACTION 'proven_drop_rollback';
 SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 0, 'PREPARE TRANSACTION of a DROP INDEX removes the file') AS drop;
 SELECT dblink_exec(:'conn' || ' dbname=' || current_database(), 'ROLLBACK PREPARED ''proven_drop_rollback''') AS other_session;
+SELECT proven_rebuild(:a) IS NOT NULL AS rebuilt;
 SELECT pg_temp.differing('after ROLLBACK PREPARED of DROP INDEX', '<->', 'proven_drop', 'vector', ARRAY['']);
-SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 1, 'rolled back, its first search makes it again') AS drop;
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 1, 'rolled back, a rebuild from the table makes it again') AS drop;
 BEGIN; DROP INDEX proven_drop_a; PREPARE TRANSACTION 'proven_drop_commit';
 SELECT dblink_exec(:'conn' || ' dbname=' || current_database(), 'COMMIT PREPARED ''proven_drop_commit''') AS other_session;
 SELECT pg_temp.check(to_regclass('proven_drop_a') IS NULL AND cardinality(pg_temp.files(:a)) = 0, 'COMMIT PREPARED from another session: the index and its file are gone') AS drop;
@@ -1275,122 +1276,21 @@ SELECT pg_temp.check((SELECT count(*) FROM pg_ls_dir('pg_proven') d WHERE d = :'
 \else
 \echo 'skipped (no dblink): DROP INDEX in a prepared transaction or a new session, and DROP DATABASE'
 \endif
-
--- A damaged cache file. A backend checks the checksum a cache file ends with once a file in each
--- run of the server (the backend that writes the file, or the first that maps it, reads it whole
--- and notes it by its inode, length, times and checksum in shared memory); another backend that
--- finds the file as noted maps it without reading it. Damage done through the file system (here a
--- rewrite in place of the file by lo_export: same inode, new times) must not be taken for the
--- noted file: the next query, in a new backend, makes the cache again from the index's pages and
--- answers as a sequential scan does. Zeroed blocks, truncations, and a bit flipped in the middle
--- of the cache, in its last byte, in the checksum and in the file's last byte; the index's cache
--- written by its build, by a backend that made it again, by one that read it whole, and by a fold.
--- (The helpers live in a schema of their own: each case reconnects, which drops pg_temp.)
-DROP SCHEMA IF EXISTS proven_damage CASCADE;
-CREATE SCHEMA proven_damage;
-CREATE TABLE proven_damage.t AS SELECT i AS id, pg_temp.vec(i) AS embedding FROM generate_series(1, 20000) i;
--- (Format 4, whose pages hold the codes, until format 5's cache is made again from the table.)
-CREATE INDEX t_l2 ON proven_damage.t USING proven (embedding vector_l2_ops) WITH (codes_in_pages = true);
-ANALYZE proven_damage.t;
--- The index's cache file, by its full path.
-CREATE FUNCTION proven_damage.path() RETURNS text LANGUAGE plpgsql AS $$
-DECLARE dir text := 'pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()); f text[];
-BEGIN
-  f := ARRAY(SELECT x FROM pg_ls_dir(dir) x WHERE x LIKE 'proven_damage.t_l2'::regclass::oid || '-%.seg');
-  IF cardinality(f) <> 1 THEN RAISE EXCEPTION 'the index has % cache files: %', cardinality(f), f; END IF;
-  RETURN current_setting('data_directory') || '/' || dir || '/' || f[1];
+-- proven_rebuild asks for SELECT on the index's table, as a query that uses the index would.
+CREATE TABLE proven_acl AS SELECT i AS id, pg_temp.vec(i) AS embedding FROM generate_series(1, 100) i;
+CREATE INDEX proven_acl_ix ON proven_acl USING proven (embedding vector_l2_ops);
+CREATE ROLE proven_nobody;
+SET ROLE proven_nobody;
+DO $$ BEGIN
+  PERFORM proven_rebuild('proven_acl_ix'::regclass);
+  RAISE EXCEPTION 'failed: proven_rebuild ran without SELECT on the table';
+EXCEPTION WHEN insufficient_privilege THEN RAISE NOTICE 'proven_rebuild without SELECT on the table: refused';
 END $$;
--- Writes `bytes` over the file at `path`, in place (open with O_TRUNC: the same inode).
-CREATE FUNCTION proven_damage.write(path text, bytes bytea) RETURNS void LANGUAGE plpgsql AS $$
-DECLARE lo oid := lo_from_bytea(0, bytes);
-BEGIN PERFORM lo_export(lo, path); PERFORM lo_unlink(lo); END $$;
--- Queries (all rows' 40th) whose ten nearest by the index differ from the sequential scan's.
-CREATE FUNCTION proven_damage.differing() RETURNS int LANGUAGE plpgsql AS $$
-DECLARE q vector; a text[]; b text[]; bad int := 0; plan text;
-BEGIN
-  SET LOCAL enable_seqscan = off;
-  FOR q IN SELECT embedding FROM proven_damage.t WHERE id % 500 = 7 LOOP
-    SET LOCAL enable_indexscan = on;
-    EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM proven_damage.t ORDER BY embedding <-> %L::vector LIMIT 10', q) INTO plan;
-    IF plan NOT LIKE '%"Index Name": "t_l2"%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
-    SELECT array_agg(id || ':' || d) INTO a FROM (SELECT id, embedding <-> q AS d FROM proven_damage.t ORDER BY embedding <-> q LIMIT 10) s;
-    SET LOCAL enable_indexscan = off;
-    SELECT array_agg(id || ':' || d) INTO b FROM (SELECT id, embedding <-> q AS d FROM proven_damage.t ORDER BY embedding <-> q LIMIT 10) s;
-    IF a IS DISTINCT FROM b THEN bad := bad + 1; END IF;
-  END LOOP;
-  RETURN bad;
-END $$;
-CREATE FUNCTION proven_damage.check(ok bool, what text) RETURNS text LANGUAGE plpgsql AS $$
-BEGIN IF NOT ok THEN RAISE EXCEPTION 'failed: %', what; END IF; RETURN what; END $$;
--- Each case: the sound file is saved, damaged as `how` says (of the file's bytes, $1), and
--- the next backend must answer as a sequential scan does, from a cache made again (as its build
--- made it: the index has not been folded) and not from the damaged bytes.
-CREATE TABLE proven_damage.cases (n int, how text, sound bytea, damaged bytea);
-INSERT INTO proven_damage.cases (n, how) VALUES
-  (1, 'overlay($1 placing decode(repeat(''00'', 65536), ''hex'') from length($1) / 2)'),  -- 64 KiB zeroed in the middle
-  (2, 'overlay($1 placing decode(repeat(''00'', 8192), ''hex'') from 1)'),  -- the first 8 KiB zeroed
-  (3, 'substr($1, 1, length($1) / 2)'),                                     -- truncated to half
-  (4, 'substr($1, 1, length($1) - 16)'),                                    -- the checksum and trailer cut off
-  (5, 'set_byte($1, length($1) / 2, get_byte($1, length($1) / 2) # 16)'),   -- a bit flipped in the middle
-  (6, 'set_byte($1, length($1) - 17, get_byte($1, length($1) - 17) # 1)'),  -- in the cache's last byte
-  (7, 'set_byte($1, length($1) - 13, get_byte($1, length($1) - 13) # 128)'),  -- in the checksum
-  (8, 'set_byte($1, length($1) - 1, get_byte($1, length($1) - 1) # 2)');    -- in the file's last byte
-CREATE FUNCTION proven_damage.damage(c int) RETURNS text LANGUAGE plpgsql AS $$
-DECLARE b bytea := pg_read_binary_file(proven_damage.path()); how text := (SELECT how FROM proven_damage.cases WHERE n = c); d bytea;
-BEGIN
-  -- (a query first, so that this backend has mapped the file: noted, by whichever backend)
-  PERFORM proven_damage.check(proven_damage.differing() = 0, 'the index answers as the sequential scan before the damage');
-  EXECUTE 'SELECT ' || how INTO d USING b;
-  IF d = b THEN RAISE EXCEPTION 'case % damages nothing', c; END IF;
-  UPDATE proven_damage.cases SET sound = b, damaged = d WHERE n = c;
-  PERFORM pg_sleep(0.02); -- (past the file system's clock tick since the file was last changed)
-  PERFORM proven_damage.write(proven_damage.path(), d);
-  RETURN how;
-END $$;
-CREATE FUNCTION proven_damage.after(c int) RETURNS text LANGUAGE plpgsql AS $$
-DECLARE bad int := proven_damage.differing(); now bytea := pg_read_binary_file(proven_damage.path()); k proven_damage.cases;
-BEGIN
-  SELECT * INTO k FROM proven_damage.cases WHERE n = c;
-  PERFORM proven_damage.check(bad = 0, format('damaged by %s: %s of 40 queries in a new backend differ from the sequential scan', k.how, bad));
-  PERFORM proven_damage.check(now = k.sound, format('damaged by %s: the cache is made again as it was', k.how));
-  RETURN format('damage %s (%s): a new backend made the cache again, and 0 of 40 queries differ', c, k.how);
-END $$;
-\c
-SELECT proven_damage.damage(1) AS damage;
-\c
-SELECT proven_damage.after(1) AS damage;
-SELECT proven_damage.damage(2) AS damage;
-\c
-SELECT proven_damage.after(2) AS damage;
-SELECT proven_damage.damage(3) AS damage;
-\c
-SELECT proven_damage.after(3) AS damage;
-SELECT proven_damage.damage(4) AS damage;
-\c
-SELECT proven_damage.after(4) AS damage;
--- A file rewritten as it was is read whole by the next backend, found sound and noted (by a
--- reader, not a writer); damage after that is found too.
-SELECT proven_damage.write(proven_damage.path(), pg_read_binary_file(proven_damage.path())) AS rewritten;
-\c
-SELECT proven_damage.check(proven_damage.differing() = 0, 'a file rewritten as it was: the index answers as the sequential scan') AS damage;
-SELECT proven_damage.damage(5) AS damage;
-\c
-SELECT proven_damage.after(5) AS damage;
-SELECT proven_damage.damage(6) AS damage;
-\c
-SELECT proven_damage.after(6) AS damage;
-SELECT proven_damage.damage(7) AS damage;
-\c
-SELECT proven_damage.after(7) AS damage;
-SELECT proven_damage.damage(8) AS damage;
-\c
-SELECT proven_damage.after(8) AS damage;
--- A fold writes a new file, which it notes; damaged, it is made again from the pages too (not
--- byte for byte as the fold wrote it: the rows are the same).
-INSERT INTO proven_damage.t SELECT 100000 + i, (SELECT array_agg((random() - 0.5) * 0.3 + (i - i) + j * 0) FROM generate_series(1, 64) j)::vector(64) FROM generate_series(1, 300) i;
-SELECT proven_fold('proven_damage.t_l2'::regclass) AS folded;
-SELECT proven_damage.damage(1) AS damage;
-\c
-SELECT proven_damage.check(proven_damage.differing() = 0, 'a fold''s file damaged: 0 of 40 queries in a new backend differ from the sequential scan') AS damage;
-SELECT proven_damage.check(pg_read_binary_file(proven_damage.path()) <> (SELECT damaged FROM proven_damage.cases WHERE n = 1), 'a fold''s file damaged: the cache is made again') AS damage;
-DROP SCHEMA proven_damage CASCADE;
+RESET ROLE;
+DROP ROLE proven_nobody;
+DROP TABLE proven_acl;
+-- A damaged cache file: sql/check_damage.sql, for each format.
+\set codes false
+\ir check_damage.sql
+\set codes true
+\ir check_damage.sql

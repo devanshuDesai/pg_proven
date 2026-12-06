@@ -13,7 +13,6 @@ use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
 use pgrx::prelude::*;
 
 mod am;
-mod onceproto;
 mod rebuild;
 mod store;
 mod verified;
@@ -114,6 +113,26 @@ pub extern "C-unwind" fn _PG_init() {
         &CACHE_DIR,
         GucContext::Sighup,
         GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"proven.rebuild_threads",
+        c"Threads that encode a format 5 index's rows when its cache is made again from the table; 0 takes max_parallel_maintenance_workers + 1.",
+        c"A node with no cache of an index's current build (and no older one to fold forward from) has a background worker read the table and encode its rows again; this many threads encode while the worker reads on.",
+        &rebuild::REBUILD_THREADS,
+        0,
+        1024,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"proven.rebuild_wait",
+        c"How long an index scan of a format 5 index whose cache this node is making again from the table waits for it, before an ERROR.",
+        c"A query planned while the node has no cache of the index uses a sequential scan; one planned before (a prepared statement, a generic plan) starts an index scan, which waits this long for the rebuild (cancellation and statement_timeout end the wait), then raises an ERROR that says how far it is. 0 raises it at once.",
+        &rebuild::REBUILD_WAIT,
+        0,
+        i32::MAX,
+        GucContext::Userset,
+        GucFlags::UNIT_MS,
     );
     GucRegistry::define_string_guc(
         c"proven.inject_fault",

@@ -675,7 +675,8 @@ quoted.
   `src/reencode.rs` and the `reenc` lab binary to `proven` 67029a5. Results are in `reenc1.log` and
   `reenc2.log`.
 - **Table fetch, TOAST, cold reads.** `src/onceproto.rs` (`proven_reencode_bench`), driven by
-  `docs/storage-once/once.py`.
+  `docs/storage-once/once.py`. (The prototype was removed once the worker replaced it; it is in
+  commit ccd40aa.)
 - **Buffer pin cost.** `proven_pin_bench`.
 - **Today's rebuild from pages.** `rebuild_pages.py`.
 - **WAL of build, inserts and fold.** `walbench.py`.
@@ -684,3 +685,33 @@ quoted.
   - re-encoding on another CPU model;
   - the paged kernel of option A;
   - B's build time.
+
+## As built: where the implementation departs from this note
+
+Phases 1 to 7 of the work plan; the tests are `tests/model.rs` in `proven` (K), `tests/once.py`
+(P, R, F, Q, B, S) and `sql/check.sql` (both formats, single node).
+
+- **Phase 2. P1 and P2 at 300,000 rows, not 500,000.** The work had 2.5 GB of disk; 500k rows with
+  a v4 index beside it for the comparison would take 2.2 GB. At 300k the model is a larger share
+  of the pages, so the bounds are harder to meet, not easier.
+- **Phase 3. Publishing.** When every built row was found and the metapage is still at the
+  build's fold, the rebuilt rows are the build's file byte for byte (R1), and the file is published
+  as it is. Otherwise the rows read are sealed as an intermediate file, and the cache is written
+  from it, with the dead bits read again and the records up to the metapage's `folded`, under the
+  fold lock. That needs the cache's disk twice, briefly; the final file goes to the root the rows
+  were written to, or else to another (R8 fills a tmpfs `cache_dir` this way).
+- **Phase 3. Versions the snapshot does not see are read in a subtransaction.** A dead version's
+  TOAST can be vacuumed (the TOAST table is vacuumed on its own) while its heap tuple stays,
+  because a page with room is not pruned. Reading its vector then raises "missing chunk number 0
+  for toast value", and the worker would fail at every attempt until the table is vacuumed. The
+  worker passes over a version it cannot read; such a version is dead, so its vector is not the
+  indexed one. Test R7b (not in the list above) fails without this.
+- **Phase 3. R6 deletes the last 8% of the table, not 5%.** Vacuum truncates only when at least
+  1/16 of the pages (or 1,000) are free at the end; 5% of a 4,000-page table is not enough.
+  R5, R6 and R9 vacuum with `INDEX_CLEANUP ON`, since vacuum skips index cleanup when under 2% of
+  the pages have dead tuples, and then neither frees the line pointer (R5) nor truncates (R9).
+- **Phase 3. The worker connects as the bootstrap superuser.** It reads only the index's own table
+  and writes only the cache directory.
+- **Phase 3. Failed rebuilds back off** before the next attempt: 2 s doubling to 5 minutes, reset
+  by a success. A rebuild that has been starting for 60 s (its worker never ran) counts as failed.
+

@@ -382,6 +382,41 @@ fn check_norm(v: &[f32]) {
     }
 }
 
+/// How a rebuild from the table (`crate::rebuild`) reads the vectors an index holds for an indexed
+/// value, as the build read them.
+pub(crate) struct RowReader {
+    kind: Kind,
+    is_set: bool,
+    /// Under inner product, M^2 (the rows are lifted: `lift`).
+    pub(crate) m2: Option<f64>,
+}
+
+impl RowReader {
+    /// The index's reader; `norm_bound` is its metapage's M.
+    pub(crate) unsafe fn of(index: pg_sys::Relation, norm_bound: f64) -> RowReader {
+        // SAFETY: an open index of ours.
+        unsafe { RowReader { kind: kind(index), is_set: is_set(index), m2: (order_of(index) == Order::Ip).then_some(norm_bound * norm_bound) } }
+    }
+
+    /// Each vector the index holds for `datum` (the value itself, or each member of a set), in
+    /// the order the build met them (skipping what it skipped would be the caller's: it matches
+    /// vectors by hash).
+    pub(crate) unsafe fn each(&self, datum: pg_sys::Datum, f: impl FnMut(&[f32])) {
+        // SAFETY: a non-null value of the index's first column.
+        unsafe { crate::vquery::each_vector(datum, self.is_set, self.kind, f) }
+    }
+
+    /// The coordinate the build appended to `x` under inner product (`None` past M).
+    pub(crate) fn lifted(&self, x: &[f32]) -> Option<f32> {
+        lifted(x, self.m2?)
+    }
+
+    /// The floats a row has for the kernel: its dimensions, and one more under inner product.
+    pub(crate) fn kernel_dims(&self, d: usize) -> usize {
+        d + self.m2.is_some() as usize
+    }
+}
+
 /// Does the index's first column hold sets of vectors (`vector[]`) rather than one vector a row?
 unsafe fn is_set(index: pg_sys::Relation) -> bool {
     // SAFETY: an open index.
@@ -412,7 +447,7 @@ pub(crate) unsafe fn kind_of(ty: pg_sys::Oid) -> Kind {
 }
 
 /// The kind of vector the index's first column holds (or holds sets of).
-pub(crate) unsafe fn kind(index: pg_sys::Relation) -> Kind {
+unsafe fn kind(index: pg_sys::Relation) -> Kind {
     // SAFETY: an open index.
     unsafe {
         let ty = *(*index).rd_opcintype;

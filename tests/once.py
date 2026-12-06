@@ -53,6 +53,51 @@ class Node:
                   + ("shared_preload_libraries = 'pg_proven'\n" if preload else "") + conf)
         return self
 
+    def standby_of(self, primary, conf="", cache=False):
+        """This node as a streaming standby of `primary` (a base backup of it; without the primary's cache files
+        unless `cache`)."""
+        self.destroy()
+        Node.made.add(self)
+        self.dir.mkdir(mode=0o700)
+        if AS:
+            shutil.chown(self.dir, "vecbench")
+        self.pg("pg_basebackup", "-h", "localhost", "-p", primary.port, "-U", "bench", "-D", self.dir, "-R", "-X", "stream", "-c", "fast")
+        for f in [*self.dir.glob("proven_pause_*"), *self.dir.glob("proven_slow_*"), self.dir / "server.log"]:
+            if f.exists():
+                f.unlink()
+        if not cache:
+            shutil.rmtree(self.dir / "pg_proven", ignore_errors=True)
+        self.conf(f"port = {self.port}\nunix_socket_directories = '{self.dir}'\n" + conf)
+        return self
+
+    def caught_up(self, primary, timeout=120):
+        """Waits until this standby has replayed what `primary` has written."""
+        lsn = primary.one("SELECT pg_current_wal_insert_lsn()")
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if self.one("SELECT pg_last_wal_replay_lsn() >= %s::pg_lsn", lsn):
+                return
+            time.sleep(0.1)
+        raise RuntimeError("the standby did not catch up")
+
+    def flag(self, name, on=True):
+        """Creates or removes the file `name` in the data directory (a test hook's switch)."""
+        f = self.dir / name
+        if on:
+            f.write_text("")
+            if AS:
+                shutil.chown(f, "vecbench")
+        elif f.exists():
+            f.unlink()
+
+    def wait_log(self, text, timeout=120, after=0):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if text in self.log()[after:]:
+                return True
+            time.sleep(0.1)
+        return False
+
     def conf(self, text):
         with open(self.dir / "postgresql.conf", "a") as f:
             f.write(text + "\n")
@@ -374,6 +419,358 @@ def t_p6_adopt():
     bad2 = exact(n, plan="index")[0] + exact(n, plan="index", where="WHERE cat = 4")[0]
     check("P6: after losing its cache, made again from the table, it answers exactly", bad2 == 0 and len(n.cache_files("items_ix")) == 1, f"{bad2} differ, files {n.cache_files('items_ix')}")
     n.destroy()
+
+
+# ---------------------------------------------------------------------------------------------
+# Phase 3: rebuild from the table
+
+
+def file_sum(path):
+    import hashlib
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def lose_cache(node, index, db="postgres", restart=True):
+    """Deletes the index's cache files (and restarts the node, so no backend has them mapped)."""
+    for f in node.cache_files(index, db):
+        f.unlink()
+    if restart:
+        node.stop()
+        node.start()
+
+
+def rebuilds_logged(node, index_oid=None):
+    """Rebuilds from the table the server log reports (of index `index_oid`, or any)."""
+    pat = r"making the cache of index (\d+) again from the table"
+    return [m for m in re.findall(pat, node.log()) if index_oid is None or int(m) == index_oid]
+
+
+def t_r1_rebuild_identical():
+    """R1: with its cache deleted, the index's cache is made again from the table: the same bytes (the same checksum)
+    as the build wrote, and 200 exact queries equal a sequential scan."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=100_000)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat)")
+    [before] = n.cache_files("items_ix")
+    sum0 = file_sum(before)
+    lose_cache(n, "items_ix")
+    t0 = time.time()
+    name = n.one("SELECT proven_rebuild('items_ix'::regclass)")
+    took = time.time() - t0
+    [after] = n.cache_files("items_ix")
+    same = after.name == before.name and file_sum(after) == sum0
+    bad, plans = exact(n, plan="index", nq=200)
+    badf, _ = exact(n, plan="index", nq=40, where="WHERE cat = 3")
+    check("R1: the rebuilt cache has the build's bytes", same, f"{after.name}, rebuilt in {took:.1f} s")
+    check("R1: 200 exact queries (and 40 filtered) equal a sequential scan after the rebuild", bad == 0 and badf == 0 and plans == {"index"}, f"{bad} + {badf} differ, plans {plans}")
+    tmp = [p for p in n.cache_dir().iterdir() if "tmp" in p.name]
+    check("R1: no temporary file is left", not tmp, str(tmp))
+    n.destroy()
+
+
+def warnings(node, after=0):
+    return [l for l in node.log()[after:].splitlines() if "WARNING" in l and "proven" in l]
+
+
+def made(node, after=0, timeout=60):
+    """The worker's last line about a finished rebuild (it logs it just after publishing: waited for)."""
+    node.wait_log("made the cache of index", timeout=timeout, after=after)
+    lines = [l for l in node.log()[after:].splitlines() if "made the cache of index" in l]
+    return lines[-1] if lines else ""
+
+
+def hot_table(node, n=20_000):
+    """items (id, embedding halfvec(768), cat) with fillfactor 50: room on each page for HOT updates."""
+    with node.connect() as c:
+        c.execute("DROP TABLE IF EXISTS items")
+        c.execute("CREATE TABLE items (id int, embedding halfvec(768), cat int) WITH (fillfactor = 50)")
+    load(node, n=n, create=False)
+
+
+def t_r2_broken_hot_chain():
+    """R2: vectors updated in place (HOT) before the index exists, while a REPEATABLE READ snapshot holds the old
+    versions (through the rebuild): the index is built over the new versions, its chains begin with old ones. Made
+    again from the table, the cache is exact, with no WARNING."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    hot_table(n)
+    hold = n.connect(autocommit=False)
+    hold.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+    hold.execute("SELECT count(*) FROM items").fetchone()
+    n.sql("UPDATE items SET embedding = (SELECT embedding FROM items b WHERE b.id = (items.id + 777) % 20000) WHERE id % 10 = 0")
+    hot = n.one("SELECT n_tup_hot_upd FROM pg_stat_user_tables WHERE relname = 'items'")
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    [f] = n.cache_files("items_ix")
+    sum0 = file_sum(f)
+    log0 = len(n.log())
+    lose_cache(n, "items_ix", restart=False)  # (no restart: the snapshot stays open, the old versions unpruned)
+    n.one("SELECT proven_rebuild('items_ix'::regclass)")
+    hold.execute("COMMIT")
+    hold.close()
+    bad, plans = exact(n, plan="index", nq=60)
+    warned = warnings(n, log0)
+    [g] = n.cache_files("items_ix")
+    check("R2: a broken HOT chain: exact after the rebuild, no WARNING, the build's bytes", bad == 0 and not warned and file_sum(g) == sum0 and plans == {"index"}, f"{hot} HOT updates; {bad} differ; warnings {warned[:1]}")
+    n.destroy()
+
+
+def t_r3_aborted_hot_update():
+    """R3: an aborted HOT update of vectors before the index exists; made again from the table, exact."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    hot_table(n)
+    with n.connect(autocommit=False) as c:
+        c.execute("UPDATE items SET embedding = (SELECT embedding FROM items b WHERE b.id = (items.id + 991) % 20000) WHERE id % 7 = 0")
+        c.execute("ROLLBACK")
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    [f] = n.cache_files("items_ix")
+    sum0 = file_sum(f)
+    log0 = len(n.log())
+    lose_cache(n, "items_ix")
+    n.one("SELECT proven_rebuild('items_ix'::regclass)")
+    bad, plans = exact(n, plan="index", nq=60)
+    [g] = n.cache_files("items_ix")
+    check("R3: an aborted HOT update: exact after the rebuild, the build's bytes, no WARNING", bad == 0 and file_sum(g) == sum0 and not warnings(n, log0), f"{bad} differ")
+    n.destroy()
+
+
+def t_r4_pruned_once():
+    """R4: 10% of the rows deleted and pruned (not vacuumed): the rebuild leaves them out and is exact; four backends
+    that need the cache at once cause one rebuild, not four."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=100_000)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    n.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    n.sql("DELETE FROM items WHERE id % 10 = 3")
+    n.sql("SELECT count(*) FROM items")  # (prunes the pages it reads)
+    lose_cache(n, "items_ix")
+    oid = n.one("SELECT 'items_ix'::regclass::oid")
+    log0 = len(n.log())
+    errors = []
+
+    def query(k):
+        try:
+            with n.connect() as c:
+                c.execute("SET proven.rebuild_wait = '120s'")
+                c.execute("SET enable_seqscan = off")
+                q = HalfVector(queries(4)[k])
+                c.execute("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10", (q,)).fetchall()
+        except Exception as e:
+            errors.append(str(e))
+    ts = [threading.Thread(target=query, args=(k,)) for k in range(4)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    rebuilds = [l for l in n.log()[log0:].splitlines() if f"making the cache of index {oid} again" in l]
+    pruned = re.findall(r"(\d+) as pruned", made(n, log0))
+    bad, _ = exact(n, plan="index", nq=60)
+    check("R4: four backends, one rebuild", len(rebuilds) == 1 and not errors, f"{len(rebuilds)} rebuilds; errors {errors[:1]}")
+    check("R4: pruned rows left out, exact", bad == 0 and pruned and int(pruned[0]) > 0, f"{bad} differ; pruned {pruned}")
+    n.destroy()
+
+
+def primary_and_standby(n_rows=20_000, standby_conf="", typ="halfvec"):
+    p = Node("pri", 28976).init().start()
+    extensions(p)
+    load(p, n=n_rows, typ=typ)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding {typ}_cosine_ops)")
+    p.sql("CREATE INDEX items_id ON items (id)")
+    s = Node("sby", 28977).standby_of(p, standby_conf).start()
+    s.caught_up(p)
+    return p, s
+
+
+def ctid(node, id):
+    return node.one("SELECT ctid::text FROM items WHERE id = %s", id)
+
+
+def t_r5_ctid_reuse():
+    """R5: a standby's rebuild pauses after its first read of the dead bits; the primary deletes a row, vacuums, and
+    inserts another vector and then the row's own vector again, both at the freed ctid. The standby answers with no
+    row twice and no stale row."""
+    p, s = primary_and_standby()
+    s.flag("proven_pause_after_read")
+    log0 = len(s.log())
+    s.sql("SELECT proven_rebuild('items_ix'::regclass, false)")
+    paused = s.wait_log("pauses at after_read", after=log0)
+    last = p.one("SELECT id FROM items ORDER BY ctid DESC LIMIT 1")
+    x_ctid, x_vec = ctid(p, last), p.one("SELECT embedding::text FROM items WHERE id = %s", last)
+    other = p.one("SELECT embedding::text FROM items WHERE id = 5")
+    p.sql("DELETE FROM items WHERE id = %s", last)
+    p.sql("VACUUM (INDEX_CLEANUP ON) items")
+    p.sql("INSERT INTO items VALUES (900001, %s::halfvec, 1)", other)
+    c1 = ctid(p, 900001)
+    p.sql("DELETE FROM items WHERE id = 900001")
+    p.sql("VACUUM (INDEX_CLEANUP ON) items")
+    p.sql("INSERT INTO items VALUES (900002, %s::halfvec, 2)", x_vec)
+    c2 = ctid(p, 900002)
+    s.caught_up(p)
+    s.flag("proven_pause_after_read", False)
+    s.one("SELECT proven_rebuild('items_ix'::regclass)")
+    bad, _ = exact(s, plan="index", nq=40)
+    with s.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        top = c.execute("SELECT id FROM items ORDER BY embedding <=> %s::halfvec LIMIT 3", (x_vec,)).fetchall()
+    ids = [r[0] for r in top]
+    check("R5: ctid reused during a standby's rebuild: exact, the row once, no stale row", paused and c1 == x_ctid == c2 and bad == 0 and ids.count(900002) == 1 and last not in ids and 900001 not in ids,
+          f"paused {paused}; ctid {x_ctid} -> {c1}, {c2}; {bad} differ; nearest {ids}")
+    s.destroy()
+    p.destroy()
+
+
+def t_r6_truncated_tail():
+    """R6: the last 8% of the table by ctid (5% is under vacuum's threshold for truncating 4,000 pages) deleted and
+    vacuumed (truncated) while a standby's rebuild has read the
+    dead bits: the rebuild skips the blocks past the end and succeeds, exact."""
+    p, s = primary_and_standby()
+    s.flag("proven_pause_after_read")
+    log0 = len(s.log())
+    s.sql("SELECT proven_rebuild('items_ix'::regclass, false)")
+    paused = s.wait_log("pauses at after_read", after=log0)
+    blocks0 = p.one("SELECT pg_relation_size('items') / 8192")
+    # (the last 8%: vacuum truncates only when at least 1/16 of the pages, or 1,000, are free at the end)
+    tail = p.one("SELECT t.ctid::text FROM items t ORDER BY t.ctid DESC OFFSET %s LIMIT 1", p.one("SELECT count(*) FROM items") * 8 // 100)
+    p.sql("DELETE FROM items WHERE ctid >= %s::tid", tail)
+    p.sql("VACUUM (INDEX_CLEANUP ON) items")
+    blocks1 = p.one("SELECT pg_relation_size('items') / 8192")
+    s.caught_up(p)
+    s.flag("proven_pause_after_read", False)
+    s.one("SELECT proven_rebuild('items_ix'::regclass)")
+    skipped = re.findall(r"(\d+) left out as past the table's end", made(s, log0))
+    bad, _ = exact(s, plan="index", nq=40)
+    check("R6: a truncated tail during a standby's rebuild: it succeeds, exact", paused and blocks1 < blocks0 and bad == 0 and skipped and int(skipped[0]) > 0, f"blocks {blocks0} -> {blocks1}; skipped {skipped}; {bad} differ")
+    s.destroy()
+    p.destroy()
+
+
+def t_r7_toast():
+    """R7: vector(1536) (TOASTed), 50,000 rows: made again from the table, exact; the time is reported."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    rows = int(os.environ.get("ONCE_R7_ROWS", "50000"))
+    load(n, n=rows, typ="vector", d=1536)
+    toast = n.one("SELECT pg_relation_size(reltoastrelid) FROM pg_class WHERE relname = 'items'")
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding vector_cosine_ops)")
+    [f] = n.cache_files("items_ix")
+    sum0 = file_sum(f)
+    lose_cache(n, "items_ix")
+    t0 = time.time()
+    n.one("SELECT proven_rebuild('items_ix'::regclass)")
+    took = time.time() - t0
+    [g] = n.cache_files("items_ix")
+    bad, _ = exact(n, plan="index", typ="vector", d=1536, nq=40)
+    check("R7: TOASTed vector(1536): exact after the rebuild, the build's bytes", bad == 0 and file_sum(g) == sum0 and toast > 0, f"{rows} rows, TOAST {toast >> 20} MB, rebuilt in {took:.1f} s; {bad} differ")
+    n.destroy()
+
+
+def t_r7b_toast_gone():
+    """R7b (beyond the design's list): a row's dead version (updated before the index existed) whose TOAST was
+    vacuumed while its heap tuple stayed (pages with room are not pruned): the rebuild passes over the version it
+    cannot read, and takes the live one. (The pages are kept roomy: a 1.9 kB plain column, two rows a page by
+    fillfactor 60 at the load, fillfactor 100 at the update.)"""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    with n.connect() as c:
+        c.execute("CREATE TABLE items (id int, embedding vector(1536), cat int, pad text DEFAULT repeat('x', 1900)) WITH (fillfactor = 60)")
+        c.execute("ALTER TABLE items ALTER COLUMN pad SET STORAGE PLAIN")
+    load(n, n=20_000, typ="vector", d=1536, create=False)
+    n.sql("ALTER TABLE items SET (fillfactor = 100, autovacuum_enabled = false)")
+    n.sql("UPDATE items SET embedding = (SELECT embedding FROM items b WHERE b.id = (items.id + 333) % 20000) WHERE id % 10 = 0")
+    hot = n.one("SELECT n_tup_hot_upd FROM pg_stat_user_tables WHERE relname = 'items'")
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding vector_cosine_ops)")
+    toast0 = n.one("SELECT pg_relation_size(reltoastrelid) FROM pg_class WHERE relname = 'items'")
+    n.sql("VACUUM (PROCESS_MAIN false) items")
+    dead = n.one("SELECT n_dead_tup FROM pg_stat_user_tables WHERE relname = 'items'")
+    [f] = n.cache_files("items_ix")
+    sum0 = file_sum(f)
+    lose_cache(n, "items_ix")
+    log0 = len(n.log())
+    try:
+        with n.connect() as c:
+            c.execute("SET statement_timeout = '60s'")
+            c.execute("SELECT proven_rebuild('items_ix'::regclass)").fetchall()
+        err = ""
+    except psycopg.Error as e:
+        err = str(e).strip()[:120]
+    files = n.cache_files("items_ix")
+    bad = exact(n, plan="index", typ="vector", d=1536, nq=40)[0] if not err else -1
+    failed = [l for l in n.log()[log0:].splitlines() if "ERROR" in l][:1]
+    check("R7b: a dead version whose TOAST was vacuumed: the rebuild passes over it, exact, the build's bytes", not err and bad == 0 and len(files) == 1 and file_sum(files[0]) == sum0 and not warnings(n, log0),
+          f"{hot} HOT updates, {dead} dead tuples, TOAST {toast0 >> 20} MB; {err}{failed}; {bad} differ")
+    n.destroy()
+
+
+def t_r8_cancel_and_full():
+    """R8: a rebuild cancelled (pg_cancel_backend on its worker) leaves no temporary file, and the next attempt
+    succeeds; a rebuild whose cache_dir (a small tmpfs) fills up leaves none there and writes the cache to pg_proven."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=20_000)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    lose_cache(n, "items_ix")
+    n.flag("proven_pause_before_fold")
+    log0 = len(n.log())
+    n.sql("SELECT proven_rebuild('items_ix'::regclass, false)")
+    paused = n.wait_log("pauses at before_fold", after=log0)
+    tmp_during = [f.name for f in n.cache_dir().iterdir() if "tmp" in f.name]
+    pid = n.one("SELECT pid FROM proven_rebuilds WHERE state = 'running'")
+    n.one("SELECT pg_cancel_backend(%s)", pid)
+    time.sleep(1)
+    n.flag("proven_pause_before_fold", False)
+    tmp_after = [f.name for f in n.cache_dir().iterdir() if "tmp" in f.name]
+    state = n.sql("SELECT state, failures FROM proven_rebuilds")
+    n.one("SELECT proven_rebuild('items_ix'::regclass)")
+    bad, _ = exact(n, plan="index", nq=20)
+    check("R8: a cancelled rebuild leaves no temporary file; the next attempt succeeds", paused and tmp_during and not tmp_after and bad == 0, f"during {tmp_during}, after {tmp_after}; slot {state}; {bad} differ")
+    # A full cache_dir: a tmpfs that holds the cache once, not twice.
+    size = sum(f.stat().st_size for f in n.cache_files("items_ix"))
+    fs = Path("/root/vecbench/once-tmpfs")
+    fs.mkdir(exist_ok=True)
+    subprocess.run(["mount", "-t", "tmpfs", "-o", f"size={int(size * 1.5) >> 10}k,uid=vecbench", "tmpfs", str(fs)], check=True)
+    try:
+        n.conf(f"proven.cache_dir = '{fs}'")
+        n.sql("DELETE FROM items WHERE id % 50 = 0")  # (rows to leave out: a second file)
+        n.sql("VACUUM items")
+        lose_cache(n, "items_ix")
+        log1 = len(n.log())
+        n.one("SELECT proven_rebuild('items_ix'::regclass)")
+        in_fs = [str(f.relative_to(fs)) for f in fs.rglob("*") if f.is_file()]
+        in_pgdata = [f.name for f in n.cache_files("items_ix")]
+        bad, _ = exact(n, plan="index", nq=20)
+        full = "could not write a rebuilt cache" in n.log()[log1:]
+        check("R8: a cache_dir that fills up: no temporary file left there, the cache made in pg_proven, exact", full and not any("tmp" in f for f in in_fs) and in_pgdata and bad == 0, f"tmpfs {in_fs}; pg_proven {in_pgdata}; {bad} differ")
+    finally:
+        n.stop()
+        subprocess.run(["umount", str(fs)])
+        fs.rmdir()
+    n.destroy()
+
+
+def t_r9_recovery_conflicts():
+    """R9: a standby with max_standby_streaming_delay = 1s rebuilds while the primary truncates the table again and
+    again: chunks are cancelled by the conflicts and read again, and the rebuild finishes, exact."""
+    p, s = primary_and_standby(n_rows=40_000, standby_conf="max_standby_streaming_delay = 1s\nproven.rebuild_threads = 1")
+    s.flag("proven_slow_chunks")
+    log0 = len(s.log())
+    s.sql("SELECT proven_rebuild('items_ix'::regclass, false)")
+    for k in range(12):
+        # (3,000 rows: enough empty pages at the end, 1/16 of the table, for vacuum to truncate them)
+        p.sql("INSERT INTO items SELECT 800000 + id, embedding, 0 FROM items WHERE id < 3000")
+        p.sql("DELETE FROM items WHERE id >= 800000")
+        p.sql("VACUUM (INDEX_CLEANUP ON) items")
+        time.sleep(0.7)
+    s.flag("proven_slow_chunks", False)
+    s.caught_up(p)
+    s.one("SELECT proven_rebuild('items_ix'::regclass)")
+    made(s, log0)
+    retried = s.log()[log0:].count("reading it again")
+    bad, _ = exact(s, plan="index", nq=40)
+    check("R9: recovery conflicts during a standby's rebuild: chunks read again, it finishes, exact", retried > 0 and bad == 0, f"{retried} chunks read again; {bad} differ")
+    print("      " + made(s, log0), flush=True)
+    s.destroy()
+    p.destroy()
 
 
 def wait_rebuilt(node, index, timeout=300, db="postgres"):

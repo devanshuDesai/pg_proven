@@ -9,3 +9,18 @@ CREATE FUNCTION proven_index_info("index" oid) RETURNS TABLE (
     format int, generation text, fold bigint, nonce text, built_rows bigint, built_bytes bigint,
     model_bytes bigint, delta_bytes bigint, folded bigint, cache_file text)
     STRICT STABLE PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_index_info_wrapper';
+
+-- Has this node's cache of an index made (folded forward, or made again from the table) if it has
+-- none; with wait, waits for it. Returns the name of the cache file the metapage names.
+CREATE FUNCTION proven_rebuild("index" oid, "wait" bool DEFAULT true) RETURNS text
+    STRICT VOLATILE PARALLEL UNSAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_rebuild_wrapper';
+CREATE FUNCTION proven_rebuilds_info() RETURNS TABLE (
+    database oid, index oid, state text, phase text, pid int, rows_done bigint, rows_total bigint,
+    failures int, started timestamptz)
+    STRICT VOLATILE PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_rebuilds_info_wrapper';
+-- The rebuilds of indexes' caches from the table that this node has under way, or did last (one
+-- row per index; rows of other databases show the index's oid only).
+CREATE VIEW proven_rebuilds AS
+SELECT r.database, CASE WHEN r.database = d.oid THEN r.index::regclass END AS index, r.index AS index_oid, r.state, r.phase, r.pid,
+       r.rows_done, r.rows_total, r.failures, r.started
+FROM proven_rebuilds_info() r, (SELECT oid FROM pg_database WHERE datname = current_database()) d;
