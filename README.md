@@ -183,20 +183,23 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   none: the compiler dropped reads whose result it never used.)
 - **Backups.** A base backup (`pg_basebackup`) copies `$PGDATA/pg_proven` with the rest, so a node
   restored from it has each index's cache of the backup's time and folds it forward over the WAL
-  replayed since, without reading the table (a restore to the end of the archive two folds later:
-  no table read). A backup tool lists a directory, then copies its files; a fold between the two
-  replaces the file the backup listed. So a fold keeps the file it replaced for
-  `proven.replaced_cache_keep` (an hour by default; one such file an index, the one before goes at
-  the next fold), and a backup that copies the directory within that time holds a cache to fold
-  forward. Meanwhile the disk holds the cache twice, as it does while a fold writes; 0 removes the
-  old file at once. Past that time, the next fold or the first backend to map the new cache
-  removes the old file. A cache file being written is named `pgsql_tmp...`, which `pg_basebackup`
-  skips. On 300,000 rows, a backup holds 182 MB of the index in format 5 (a 175 MB cache), and 350
-  MB in format 4 (pages and cache). `proven.cache_in_backups = off` (in `postgresql.conf`;
-  reloaded) puts new cache files in `$PGDATA/pg_proven/pgsql_tmp`, which `pg_basebackup` and
-  `pg_rewind` skip: the index takes 6 MB of that backup, and a node restored from it makes each
-  cache again, from the table (format 5) or the pages (format 4). `pg_upgrade` does not copy
-  caches: after it, format 4 indexes make theirs from the pages, format 5 ones from the table.
+  replayed since, without reading the table (a restore to the end of the archive two folds later: no
+  table read). A REINDEX after the backup starts a new build, whose cache the backup does not hold:
+  a node restored past it makes that cache from the table, as a node that lost its cache does (1.3 s
+  at 100,000 rows; about 3 minutes at 10M), and takes the exact sequential scan meanwhile. A backup
+  tool lists a directory, then copies its files; a fold between the two replaces the file the backup
+  listed. So a fold keeps the file it replaced for `proven.replaced_cache_keep` (an hour by default;
+  one such file an index, the one before goes at the next fold), and a backup that copies the
+  directory within that time holds a cache to fold forward. Meanwhile the disk holds the cache
+  twice, as it does while a fold writes; 0 removes the old file at once. Past that time, the next
+  fold or the first backend to map the new cache removes the old file. A cache file being written is
+  named `pgsql_tmp...`, which `pg_basebackup` skips. On 300,000 rows, a backup holds 182 MB of the
+  index in format 5 (a 175 MB cache), and 350 MB in format 4 (pages and cache).
+  `proven.cache_in_backups = off` (in `postgresql.conf`; reloaded) puts new cache files in
+  `$PGDATA/pg_proven/pgsql_tmp`, which `pg_basebackup` and `pg_rewind` skip: the index takes 6 MB of
+  that backup, and a node restored from it makes each cache again, from the table (format 5) or the
+  pages (format 4). `pg_upgrade` does not copy caches: after it, format 4 indexes make theirs from
+  the pages, format 5 ones from the table.
 - **Checksums.** A cache file ends with a checksum (and, in format 5, the build, fold and fold
   number it is the cache of), which is read
   once a file in each run of the server: the backend that writes a file (and sums it as it does), or
