@@ -18,6 +18,7 @@ SELECT id FROM items WHERE tenant_id = 7 ORDER BY embedding <=> $1 LIMIT 10; -- 
 SET proven.recall = 0.95;   -- about 95% of the true nearest, faster
 SET proven.probes = 128;    -- or name the number of lists to search (there is one for every 64 rows)
 SET proven.hedge = 0.5;     -- with proven.probes: the executor checks a few more rows and fewer neighbours are missed (default 0.4)
+SET proven.tail = 0.35;     -- with proven.probes: drops more rows a list, so search more of them; a shorter tail below 0.98 recall (default 0.5)
 SET proven.k = 100;         -- rows a scan prepares for (default 0: the query's LIMIT, or 10 if the planner saw none)
 
 -- Rows that hold sets of vectors, and queries over named vectors in TIN's words:
@@ -145,38 +146,57 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   otherwise), and on a standby it folds an older cache forward to the current fold.
 - **When the cache is not all in memory.** The cache file is mapped, so the system keeps in memory
   the pages that searches read, and reads the others from disk when a search needs them. A search
-  reads the first level and the sketches of the lists it probes in runs, and the system reads
-  those ahead. It reads the deeper levels and the ids a row at a time. The backend maps those
-  sections for random reads (`MADV_RANDOM`), so a page that is not in memory costs one page read,
-  not a read-ahead window of rows the search does not need. With `proven.prefetch` (default
-  `auto`), a search also asks the system for each list's rows in doubt at once
-  (`MADV_WILLNEED`), so that the disk reads them together. The advice costs a system call a row, so
-  `auto` asks only in a backend whose searches had more than 128 major page faults, and stops
-  after 128 searches with fewer. At Cohere 10M (a 7.1 GB cache, a 15.6 GB table) on a machine with
-  6 GB of memory left for the page cache, a search of 512 lists takes 10 to 27 ms (3.4 ms with all
-  memory). With 4 GB it takes 58 to 62 ms, and with 3 GB 96 to 98 ms. For comparison, PRISM's
-  2.4 GB index takes 12 to 17 ms at 0.995 recall at 6, 4 and 3 GB. So give proven's cache file
-  about its size in memory. A fold, `proven_prewarm` and a scan with only filter quals read a
-  whole section or the whole cache, so while they do, the backend has the whole map read ahead in
-  order (`MADV_SEQUENTIAL`), then marks the deeper sections random again: at 10M, a fold of a cache
+  reads the sketches of the lists it probes in runs, and the system reads those ahead. Past the
+  sketches it reads a few rows a list (about two in a hundred at Cohere 10M with 256-bit
+  sketches): their first level, then the deeper levels and the ids, a row at a time. The backend
+  maps the deeper levels and the ids for random reads (`MADV_RANDOM`), so a page that is not in
+  memory costs one page read, not a read-ahead window of rows the search does not need. With
+  `proven.prefetch` (default `auto`), a search also asks the system for each list's rows ahead
+  (`MADV_WILLNEED`), so that the disk reads them together, and while its searches ask, the backend
+  maps the first level for random reads too. (An exact search reads the first level list by list,
+  so it keeps the system's read-ahead.) The advice costs a system call a row, so `auto` asks only
+  in a backend whose searches had more than 128 major page faults, and stops after 128 searches
+  with fewer. At Cohere 10M (a 7.2 GB cache, a 15.6 GB table; one client, 300 queries, PRISM in
+  the same session; medians, two runs at 4 and 3 GB):
+
+  | memory | proven, 512 / 1,024 / 2,048 lists (0.988 / 0.996 / 0.9997) | PRISM, nprobe 320 / 640 / 1,280 (0.995 / 0.998 / 0.9987) |
+  |---|---|---|
+  | 6 GB | 7.1 / 7.7 / 11.9 ms | 21.2 / 28.1 / 48.8 ms |
+  | 4 GB | 20.5 to 23.0 / 26.0 to 29.9 / 34.2 to 35.6 ms | 17.9 to 20.2 / 25.5 to 39.8 / 47.7 to 68.7 ms |
+  | 3 GB | 34.1 to 34.7 / 40.6 to 41.5 / 45.7 to 47.9 ms | 17.0 to 19.0 / 31.9 to 32.9 / 59.3 to 61.5 ms |
+
+  With `proven.tail = 0.35` a search drops more rows a list and reads about half the bytes: at 4 GB,
+  768 lists (0.989) took 15.1 ms and 1,536 (0.994) 17.0; at 3 GB, 16.9 and 21.2. PRISM at nprobe
+  160 (0.982) took 5.2 and 8.3 ms. Proven's 95th percentile is two to ten times PRISM's at 4 and 3
+  GB (72 to 388 ms against 7 to 91): the queries whose rows pass their sketches most read the most
+  rows from disk. So give proven's cache file about its size in memory where the slowest queries
+  matter. A fold, `proven_prewarm` and a scan with only filter quals read a whole section or the
+  whole cache, so while they do, the backend has the whole map read ahead in order
+  (`MADV_SEQUENTIAL`), then marks the deeper sections random again: at 10M, a fold of a cache
   whose pages had left memory took 28 to 30 s, against 72.6 s with those sections read at random.
   Two side effects: since Linux 6.3 the system ignores use through a map marked random when it
-  chooses pages to free, so the deeper levels leave memory before the first level and sketches
-  do; and each map is split into about 9 regions (`vm.max_map_count`, 65,530 by default, bounds
+  chooses pages to free, so the levels read a row at a time leave memory before the sketches do;
+  and each map is split into about 9 regions (`vm.max_map_count`, 65,530 by default, bounds
   the regions of a process: some 7,000 large caches mapped by one backend). `proven.prefetch`
   counts major faults per cache, so a cache out of memory does not turn advice on for others.
   `proven_prewarm(index)` reads every page of the cache file once. (Before this release it read
   none: the compiler dropped reads whose result it never used.)
-- **Backups.** A base backup (`pg_basebackup`) copies `$PGDATA/pg_proven` with the rest, so a
-  node restored from it has each index's cache of the backup's time and folds it forward over the
-  WAL replayed since, without reading the table (a restore to the end of the archive two folds
-  later: no table read). On 300,000 rows that is 182 MB of the backup for a 175 MB cache in format
-  5, and 350 MB in format 4 (pages and cache). `proven.cache_in_backups = off` (in
-  `postgresql.conf`; reloaded) puts new cache files in `$PGDATA/pg_proven/pgsql_tmp`, which
-  `pg_basebackup` and `pg_rewind` skip: the index takes 6 MB of that backup, and a node restored
-  from it makes each cache again, from the table (format 5) or the pages (format 4). `pg_upgrade`
-  does not copy caches: after it, format 4 indexes make theirs from the pages, format 5 ones from
-  the table.
+- **Backups.** A base backup (`pg_basebackup`) copies `$PGDATA/pg_proven` with the rest, so a node
+  restored from it has each index's cache of the backup's time and folds it forward over the WAL
+  replayed since, without reading the table (a restore to the end of the archive two folds later:
+  no table read). A backup tool lists a directory, then copies its files; a fold between the two
+  replaces the file the backup listed. So a fold keeps the file it replaced for
+  `proven.replaced_cache_keep` (an hour by default; one such file an index, the one before goes at
+  the next fold), and a backup that copies the directory within that time holds a cache to fold
+  forward. Meanwhile the disk holds the cache twice, as it does while a fold writes; 0 removes the
+  old file at once. Past that time, the next fold or the first backend to map the new cache
+  removes the old file. A cache file being written is named `pgsql_tmp...`, which `pg_basebackup`
+  skips. On 300,000 rows, a backup holds 182 MB of the index in format 5 (a 175 MB cache), and 350
+  MB in format 4 (pages and cache). `proven.cache_in_backups = off` (in `postgresql.conf`;
+  reloaded) puts new cache files in `$PGDATA/pg_proven/pgsql_tmp`, which `pg_basebackup` and
+  `pg_rewind` skip: the index takes 6 MB of that backup, and a node restored from it makes each
+  cache again, from the table (format 5) or the pages (format 4). `pg_upgrade` does not copy
+  caches: after it, format 4 indexes make theirs from the pages, format 5 ones from the table.
 - **Checksums.** A cache file ends with a checksum (and, in format 5, the build, fold and fold
   number it is the cache of), which is read
   once a file in each run of the server: the backend that writes a file (and sums it as it does), or
@@ -286,6 +306,10 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   lists stay the build's: on Cohere, an index built on 200k rows and grown to 400k this way was 7
   to 8% slower at equal recall than the same rows indexed afresh, and its exact search faster.
   `REINDEX` is for when that matters, or the data has drifted from what the basis was made on.
+  An index that grows far past its build is slower still: on a logical subscriber whose index was
+  built from the first 10,000 rows of the initial copy (Cohere 100k), searches took 1.7 times as
+  long until a REINDEX. Create the index after the copy, or `REINDEX CONCURRENTLY` once the table
+  is loaded.
   An index built on an empty table, or truncated, has no basis to encode rows with: it keeps their
   vectors and scores them exactly, until it has 10,000. The insert that brings it there (or vacuum,
   or `proven_fold`, if rows were removed meanwhile) builds a segment from them as `CREATE INDEX`
@@ -318,6 +342,19 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   speed; 256 made it 45% smaller (336 MB) and had it check 105 to 160 rows, which costs little
   while the table is in memory and a read each when it is not. 128 is for small budgets only: on
   100k rows the executor checked 9,600 rows an exact query. More than the dimension codes all of it.
+- **Sketch size.** A search of some lists reads each row's sketch first: a sign bit for each of
+  the leading coordinates of the index's basis, from which a bound passes over most rows without
+  their codes. The build keeps as few (in 64s) as leave at most 18% of the variance past them: 192
+  on Cohere's 768 dimensions. `WITH (sketch_dims = n)` sets the number (rounded down to 16). More
+  bits let fewer rows past their sketches, so a search reads fewer of the codes it then reads a row
+  at a time, for a longer sweep. On Cohere 10M (halfvec, 12,649 lists), 256 bits, with rows stored
+  in order within their lists (the kernel's build since 39d94af), against 192 on the build before:
+  median 1.31 to 1.46 ms against 1.75 to 1.82 at 0.913 recall, 1.87 to 1.98 against 2.22 to 2.29
+  at 0.964, the same at 0.996, and 8% more at 0.9997, where the 95th percentile was 20% lower
+  (16.5 to 17.7 ms against 21.6 to 22.0). The cache takes 8 bytes a row more (80 MB at 10M). With
+  the cache not all in memory it reads fewer pages: at 4 GB left for the cache and table, 35 ms a
+  query at 512 lists against 62. For tables of millions of rows, 256 is the better choice; on
+  Cohere 1M it cost 10% to 25% in median at high recall, in memory.
 - **Build.** The segment is built by `max_parallel_maintenance_workers + 1` threads (as many as
   a parallel `CREATE INDEX` of Postgres's would use), or `WITH (build_threads = n)`. `WITH (lists = n)`
   sets the segment's list count (default: one list per 64 rows); fewer, larger lists rank fewer

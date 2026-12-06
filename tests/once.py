@@ -860,7 +860,8 @@ def t_f2_other_timeline():
     """F2: a former primary whose last fold was not replicated is rewound (pg_rewind) to the new primary's
     timeline, where the index was folded to the same fold number with another nonce. Its own file of that fold
     (in proven.cache_dir, which pg_rewind does not touch) is never used: the cache is made again from the table,
-    and the answers are exact."""
+    or folded forward from fold 0, which both timelines share (its file stays for proven.replaced_cache_keep
+    after the fold that replaced it), and the answers are exact."""
     cdir = ROOT / "once-cdir"
     shutil.rmtree(cdir, ignore_errors=True)
     cdir.mkdir()
@@ -909,9 +910,14 @@ def t_f2_other_timeline():
         log = p.log()[log0:]
         bad, _ = exact(p, plan="index", nq=40)
         lost = p.one("SELECT count(*) FROM items WHERE id >= 600000 AND id < 700000")
-        check("F2: a file of the same fold from another timeline is not used; the cache is made from the table, exact",
-              r.returncode == 0 and old["fold"] == new["fold"] == now["fold"] and old["nonce"] != new["nonce"] and now["nonce"] == new["nonce"] and mine and "forward" not in log and "again from the table" in log and bad == 0 and lost == 0,
-              f"rewind {r.returncode}; old timeline fold {old['fold']}.{old['nonce']}, new {new['fold']}.{new['nonce']}, rewound {now['fold']}.{now['nonce']}; its own file there {bool(mine)}; {bad} differ")
+        shared = "forward from fold 0 to fold 1 " in log  # (the fold before the timelines parted)
+        made = ("again from the table" in log) != shared
+        check("F2: a file of the same fold from another timeline is not used; the cache is made from the table or from fold 0, exact",
+              r.returncode == 0 and old["fold"] == new["fold"] == now["fold"] and old["nonce"] != new["nonce"] and now["nonce"] == new["nonce"] and mine and made and bad == 0 and lost == 0,
+              f"rewind {r.returncode}; old timeline fold {old['fold']}.{old['nonce']}, new {new['fold']}.{new['nonce']}, rewound {now['fold']}.{now['nonce']}; its own file there {bool(mine)}; "
+              f"folded forward from fold 0 {shared}, made from the table {'again from the table' in log}; {lost} rows of the old timeline; {bad} differ")
+        if not made:
+            print("\n".join(l for l in log.splitlines() if "proven" in l)[-3000:], flush=True)
         s.destroy()
         p.destroy()
     finally:
@@ -1013,7 +1019,8 @@ def t_f5_ctid_reuse():
             more_rows(n, 300, 100_000, 30_000)
             n.sql("SELECT proven_fold('items_ix'::regclass)")
         base = info(n, "items_ix")
-        [f] = n.cache_files("items_ix")
+        # (the fold's own file: the one it replaced stays for proven.replaced_cache_keep)
+        [f] = [g for g in n.cache_files("items_ix") if g.name == base["cache_file"]]
         saved = f.read_bytes()
         x = n.one("SELECT id FROM items ORDER BY ctid DESC LIMIT 1")
         x_ctid, x_vec = ctid(n, x), n.one("SELECT embedding::text FROM items WHERE id = %s", x)

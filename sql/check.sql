@@ -3,6 +3,11 @@
 --   psql -X -v ON_ERROR_STOP=1 -f engine/pg/sql/check.sql
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pg_proven;
+-- (Here a fold removes the cache file it replaced at once, so that the checks can count files;
+-- check_keep.sql, at the end, checks how long the file stays otherwise.)
+LOAD 'pg_proven';
+ALTER SYSTEM SET proven.replaced_cache_keep = 0;
+SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
 DROP TABLE IF EXISTS proven_check;
 SELECT setseed(0.42);
 CREATE FUNCTION pg_temp.vec(i int) RETURNS vector LANGUAGE sql VOLATILE AS
@@ -653,7 +658,8 @@ BEGIN
     IF clock_timestamp() - started > interval '120 s' THEN RAISE EXCEPTION 'the build never reached its file (phase %)', phase; END IF;
     PERFORM pg_sleep(0.02);
   END LOOP;
-  IF (SELECT count(*) FROM pg_ls_dir(dir) f WHERE f LIKE '%tmp.' || fpid) <> 1 THEN RAISE EXCEPTION 'no cache file under way (phase %)', phase; END IF;
+  -- (named so that base backups skip it)
+  IF (SELECT count(*) FROM pg_ls_dir(dir) f WHERE f LIKE 'pgsql_tmp%tmp.' || fpid) <> 1 THEN RAISE EXCEPTION 'no cache file under way (phase %)', phase; END IF;
   IF NOT pg_terminate_backend(fpid, 30000) THEN RAISE EXCEPTION 'the backend did not end'; END IF;
   IF (SELECT count(*) FROM pg_ls_dir(dir) f WHERE f LIKE '%tmp.%') <> 0 THEN RAISE EXCEPTION 'a backend ended in the phase "%" left its cache file', phase; END IF;
 END $$;
@@ -1420,8 +1426,13 @@ DROP TABLE proven_owned;
 DROP FUNCTION public.proven_as_owner(vector), public.proven_escalate();
 REVOKE CREATE ON SCHEMA public FROM proven_mallory;
 DROP ROLE proven_mallory;
--- A damaged cache file: sql/check_damage.sql, for each format.
+-- How long the cache file a fold replaced stays: sql/check_keep.sql (it reconnects, which drops
+-- pg_temp's helpers: so after every check that uses them).
+\ir check_keep.sql
+-- A damaged cache file: sql/check_damage.sql, for each format (with helpers of its own).
 \set codes false
 \ir check_damage.sql
 \set codes true
 \ir check_damage.sql
+ALTER SYSTEM RESET proven.replaced_cache_keep;
+SELECT pg_reload_conf() AS reloaded;

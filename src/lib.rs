@@ -42,6 +42,8 @@ pub(crate) static K: GucSetting<i32> = GucSetting::<i32>::new(0);
 pub(crate) static CACHE_DIR: GucSetting<Option<std::ffi::CString>> = GucSetting::<Option<std::ffi::CString>>::new(None);
 /// Are cache files under `$PGDATA` put where base backups and pg_rewind copy them (see `store::roots`)?
 pub(crate) static CACHE_IN_BACKUPS: GucSetting<bool> = GucSetting::<bool>::new(true);
+/// Seconds a cache file that a fold (or a cache made again) replaced stays (see `store::remove_others`).
+pub(crate) static REPLACED_CACHE_KEEP: GucSetting<i32> = GucSetting::<i32>::new(3600);
 /// Whether a search asks the system for the bytes of the lists it reads before reading them
 /// (`am::advise`): `auto` once a search in this backend waited on the disk, `on` always, `off` never.
 #[derive(PostgresGucEnum, Clone, Copy, PartialEq, Eq, Debug)]
@@ -94,7 +96,7 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_float_guc(
         c"proven.tail",
         c"In a search of only some lists, the weight given to the part of a row not yet read; 1 is its worst case and proves.",
-        c"A search of every list always proves each row it drops. A search of some lists has already given up rows, so it drops a row once the part not yet read cannot bring it into the result: the sketch and the levels past the first weigh that part at this share of its worst case, the first level at halfway from it to 1 (0.75 at the default 0.5). It goes toward 1 with the cube of the share of the lists searched, so that a search of nearly every list nearly proves. Used by a search whose lists proven.probes named; one whose lists proven.recall chose uses 0.5, the share its table was measured with.",
+        c"A search of every list always proves each row it drops. A search of some lists has already given up rows, so it drops a row once the part not yet read cannot bring it into the result: the sketch and the levels past the first weigh that part at this share of its worst case, the first level at halfway from it to 1 (0.75 at the default 0.5). It goes toward 1 with the cube of the share of the lists searched, so that a search of nearly every list nearly proves. Used by a search whose lists proven.probes named; one whose lists proven.recall chose uses 0.5, the share its table was measured with. Less drops more rows a list, most of them on the queries that are slowest, so the same recall takes more lists for a shorter tail: at Cohere's 10M rows, 0.35 with 1.5 to 2 times the lists gave the same recall up to about 0.98, with a 95th percentile 20% to 35% lower (all in memory) and half the bytes read from disk (with 4 GB of memory for a 7.2 GB cache). It cannot reach the highest recall: 0.994 at most there.",
         &TAIL,
         0.05,
         1.0,
@@ -132,7 +134,7 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_enum_guc(
         c"proven.prefetch",
         c"Whether a search asks the system for the rows it is about to read past their first level, before it reads them: auto (once a search here waited on the disk often), on, or off.",
-        c"A search reads the first level of the lists it probes in runs, which the system reads ahead by itself; the rows in doubt then go on to deeper levels one at a time, scattered through the file. When the cache file is not all in memory, each page of those it lacks is a page fault that waits for the disk, one after another. With this, the search hands the system each list's rows in doubt at once (madvise MADV_WILLNEED), so that the disk reads them together: at Cohere's 10M rows with 4 GB of memory left for a 7.1 GB cache file, 58 ms a query against 103. The advice costs a system call a row, so a search that needs none pays for it (8.97 ms against 2.87 there): auto (the default) asks in a backend once one of its searches had more than 128 major page faults, and stops after 128 searches in a row with fewer.",
+        c"A search reads the sketches of the lists it probes in runs, which the system reads ahead by itself; the rows they let through, a few a list, then go on to the first and deeper levels one at a time, scattered through the file. When the cache file is not all in memory, each page of those it lacks is a page fault that waits for the disk, one after another. With this, the search hands the system each list's rows in doubt at once (madvise MADV_WILLNEED), so that the disk reads them together, and the backend maps the first level for random reads too while it asks, so that a page it lacks costs that page, not a read-ahead window of the list. The advice costs a system call a row, so a search that needs none pays for it (8.97 ms against 2.87 at Cohere's 10M rows): auto (the default) asks in a backend once one of its searches had more than 128 major page faults, and stops after 128 searches in a row with fewer.",
         &PREFETCH,
         GucContext::Userset,
         GucFlags::default(),
@@ -144,6 +146,16 @@ pub extern "C-unwind" fn _PG_init() {
         &CACHE_IN_BACKUPS,
         GucContext::Sighup,
         GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"proven.replaced_cache_keep",
+        c"How long the cache file that a fold replaced stays on disk next to the new one.",
+        c"A backup tool lists a directory, then copies its files: a fold that replaces a cache file between the two would leave the backup without a cache of the index. The file a fold replaced stays this long after it (one file an index; older ones go at the next fold), so a backup that runs meanwhile holds a cache that a node restored from it folds forward. The removal happens at the next fold, or when a backend first maps the cache after this time. 0 removes it at once.",
+        &REPLACED_CACHE_KEEP,
+        0,
+        i32::MAX,
+        GucContext::Sighup,
+        GucFlags::UNIT_S,
     );
     GucRegistry::define_int_guc(
         c"proven.rebuild_threads",
@@ -214,6 +226,15 @@ pub extern "C-unwind" fn _PG_init() {
             RELOPT_KIND as pg_sys::bits32,
             c"coded_dims".as_ptr(),
             c"Leading coordinates (of the index's PCA basis) each row keeps int8 codes for; 0 for as many as leave 0.6% of the variance past them. Fewer make a smaller index whose exact search hands the executor more rows to check. Taken at CREATE INDEX, REINDEX, and when an index built empty gets its segment".as_ptr(),
+            0,
+            0,
+            100_000,
+            pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE,
+        );
+        pg_sys::add_int_reloption(
+            RELOPT_KIND as pg_sys::bits32,
+            c"sketch_dims".as_ptr(),
+            c"Leading coordinates (of the index's PCA basis) each row keeps a sign bit for in its sketch, which a search of some lists reads first to pass over most rows; 0 for as few (in 64s) as leave at most 18% of the variance past them (192 on Cohere's 768 dimensions). More bits let fewer rows past their sketches, so a search reads fewer of the deeper codes it would read one row at a time, at the cost of a longer sweep. Rounded down to 16. Taken at CREATE INDEX, REINDEX, and when an index built empty gets its segment".as_ptr(),
             0,
             0,
             100_000,

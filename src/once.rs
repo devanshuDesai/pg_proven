@@ -161,7 +161,10 @@ fn open_named(path: &Path, meta: &Meta) -> Option<Rc<Mapped>> {
         damaged(path, &stat);
         return None;
     };
-    m.id.filter(|id| id.names(&meta.cache_id(0))).map(|_| m)
+    let m = m.id.filter(|id| id.names(&meta.cache_id(0))).map(|_| m)?;
+    // (the file the fold before replaced, once it has stayed its time: a look at the directory)
+    remove_others(path);
+    Some(m)
 }
 
 /// Removes a cache file that fails its checksum (`stat`, as it was opened: not a file published

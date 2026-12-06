@@ -985,6 +985,8 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     // SAFETY: as above.
     let opts = unsafe { options(index) };
     o.four_bit_tail = opts.four_bit_levels && !opts.codes_in_pages;
+    // WITH (sketch_dims = n): the sketch's bits (0: the kernel's choice)
+    o.sketch = (opts.sketch_dims > 0).then_some(opts.sketch_dims as usize);
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     (o.metric, o.cancel) = (metric, Some(stop.clone()));
     let words = n.div_ceil(64);
@@ -1466,6 +1468,8 @@ struct Options {
     /// Keep the last block of coordinates at 4-bit codes (format 5 only; off by default): a smaller
     /// cache whose searches hand the executor a few more rows to check.
     four_bit_levels: bool,
+    /// Leading rotated coordinates a row's sketch keeps a sign bit for; 0 for the kernel's choice.
+    sketch_dims: i32,
 }
 
 /// The index's options, or the defaults.
@@ -1473,7 +1477,7 @@ unsafe fn options(index: pg_sys::Relation) -> Options {
     // SAFETY: an open index; rd_options is NULL or what amoptions made.
     unsafe {
         let o = (*index).rd_options.cast::<Options>();
-        if o.is_null() { Options { vl_len_: 0, build_threads: 0, norm_headroom: NORM_HEADROOM, lists: 0, coded_dims: 0, codes_in_pages: false, four_bit_levels: false } } else { o.read() }
+        if o.is_null() { Options { vl_len_: 0, build_threads: 0, norm_headroom: NORM_HEADROOM, lists: 0, coded_dims: 0, codes_in_pages: false, four_bit_levels: false, sketch_dims: 0 } } else { o.read() }
     }
 }
 
@@ -1541,6 +1545,7 @@ unsafe extern "C-unwind" fn amoptions(reloptions: pg_sys::Datum, validate: bool)
         option(c"coded_dims", pg_sys::relopt_type::RELOPT_TYPE_INT, std::mem::offset_of!(Options, coded_dims)),
         option(c"codes_in_pages", pg_sys::relopt_type::RELOPT_TYPE_BOOL, std::mem::offset_of!(Options, codes_in_pages)),
         option(c"four_bit_levels", pg_sys::relopt_type::RELOPT_TYPE_BOOL, std::mem::offset_of!(Options, four_bit_levels)),
+        option(c"sketch_dims", pg_sys::relopt_type::RELOPT_TYPE_INT, std::mem::offset_of!(Options, sketch_dims)),
     ];
     // SAFETY: Postgres's arguments passed on, with our options' layout.
     unsafe { pg_sys::build_reloptions(reloptions, validate, crate::relopt_kind(), size_of::<Options>(), table.as_ptr(), table.len() as i32).cast() }
@@ -2095,16 +2100,35 @@ unsafe fn table_row_in(rows: &mut TableRows, tid: pg_sys::ItemPointer, values: *
     }
 }
 
+thread_local! {
+    /// The page ranges `advise` asked for last, and where the next goes: a list's rows in doubt
+    /// often share a page of numbers (16 bytes a row), so one search asks for it over and over.
+    static ASKED: std::cell::Cell<([(usize, usize); 8], usize)> = const { std::cell::Cell::new(([(0, 0); 8], 0)) };
+}
+
 /// Asks the system to read `bytes` (part of a mapped cache file) ahead: `madvise(MADV_WILLNEED)`
-/// on the pages they span. A hint: its failure changes nothing.
+/// on the pages they span, unless one of the last few calls asked for all of them. A hint: its
+/// failure changes nothing.
 fn advise(bytes: &[u8]) {
     if bytes.is_empty() {
         return;
     }
-    let start = bytes.as_ptr() as usize / store::page_size() * store::page_size();
-    let end = bytes.as_ptr() as usize + bytes.len();
-    // SAFETY: the pages hold mapped bytes the caller borrows; the advice does not change them.
-    unsafe { libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_WILLNEED) };
+    let page = store::page_size();
+    let start = bytes.as_ptr() as usize / page * page;
+    let end = (bytes.as_ptr() as usize + bytes.len()).next_multiple_of(page);
+    let asked = ASKED.with(|a| {
+        let (mut last, at) = a.get();
+        let asked = last.iter().any(|&(s, e)| s <= start && end <= e);
+        if !asked {
+            last[at] = (start, end);
+            a.set((last, (at + 1) % last.len()));
+        }
+        asked
+    });
+    if !asked {
+        // SAFETY: the pages hold mapped bytes the caller borrows; the advice does not change them.
+        unsafe { libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_WILLNEED) };
+    }
 }
 
 /// The major page faults of this process so far (`getrusage`): page faults that read from storage.
@@ -2364,6 +2388,7 @@ impl ScanState {
                 let also = also(&self.live, &self.added);
                 let some = probes > 0 && probes < m.seg.lists();
                 let ask = some && advising(m);
+                m.first_level_by_row(ask);
                 self.scratch.advise = ask.then_some(advise as fn(&[u8]));
                 let faults = major_faults();
                 let hits = m.seg.search_also(&self.query, k, probes, self.tol, self.include.as_deref(), tail, &also, &mut self.scratch);

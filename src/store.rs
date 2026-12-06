@@ -248,6 +248,8 @@ pub(crate) struct Mapped {
     through: Cell<u32>,
     /// Under `proven.prefetch = auto`: searches of this map left that ask for their rows ahead (`am::waited`).
     pub(crate) advising: Cell<u32>,
+    /// Whether the rows' first level is marked as read at random (`first_level_by_row`).
+    first_by_row: Cell<bool>,
     _map: Mmap,
 }
 
@@ -690,7 +692,9 @@ fn checksum(bytes: &[u8]) -> u64 {
     x ^ x >> 29
 }
 
-/// A file this backend writes before it has its name: `<name>.<what>tmp.<pid>`. Removed when
+/// A file this backend writes before it has its name: `pgsql_tmp<name>.<what>tmp.<pid>` (base
+/// backups skip a file whose name starts with `pgsql_tmp`: a part-written cache is of no use to a
+/// node restored from one). Removed when
 /// dropped, unless published first, so an ERROR (pgrx unwinds Rust frames on one) or a cancel
 /// leaves nothing behind; and, should the backend exit without unwinding (a FATAL error:
 /// pg_terminate_backend, transaction_timeout, a lost client; or the postmaster's death), as it
@@ -723,7 +727,8 @@ impl TempFile {
         static ON_EXIT: std::sync::Once = std::sync::Once::new();
         // SAFETY: a callback of this backend's, registered once, from its own thread.
         ON_EXIT.call_once(|| unsafe { pg_sys::before_shmem_exit(Some(remove_unnamed), pg_sys::Datum::from(0)) });
-        let path = PathBuf::from(format!("{}.{what}tmp.{}", path.display(), std::process::id()));
+        let name = path.file_name().expect("a file name").to_string_lossy();
+        let path = path.with_file_name(format!("pgsql_tmp{name}.{what}tmp.{}", std::process::id()));
         unnamed().push(path.clone());
         TempFile { path, published: false }
     }
@@ -959,23 +964,47 @@ fn sweep(db: u32, own: Option<u32>) {
 /// Removes the index's other cache files: those of other folds of its build. (A backend still
 /// mapping one keeps its bytes until it moves on to the new one. One that read the metapage just
 /// before the fold and opens the old file just after makes it again from the pages: work wasted,
-/// not a wrong answer.) Best effort; not in a parallel worker (`parallel_worker`).
+/// not a wrong answer.) Only files named before `path` go (one named after it is a later fold's,
+/// which a backend that read the metapage before that fold may meet here). The newest of them,
+/// the file `path` replaced, stays while `path` is newer than `proven.replaced_cache_keep`: a
+/// backup that listed the directory before the fold and copies the file after it finds it, and a
+/// node restored from that backup folds it forward (once the time is past, the next fold or the
+/// first map of `path` in a backend removes it). Best effort; not in a parallel worker
+/// (`parallel_worker`).
 fn remove_others(path: &Path) {
+    use std::os::unix::fs::MetadataExt;
     if parallel_worker() {
         return;
     }
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
     let build = name.rsplit_once('-').map_or(String::new(), |(b, _)| b.to_owned() + "-");
     let Some(db) = db_of(path) else { return };
+    // (when the file was given its name: the rename that does so comes after its last write, and
+    // sets its change time)
+    let named = |m: &Metadata| m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128;
+    let keep = crate::REPLACED_CACHE_KEEP.get().max(0) as i128 * 1_000_000_000;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128);
+    let Ok(mine) = fs::metadata(path).map(|m| named(&m)) else { return };
+    let fresh = keep > 0 && now - mine < keep;
+    let mut replaced = Vec::new();
     for dir in db_dirs(db) {
-        // (in the other roots, that fold's own file too: one copy is enough)
         let same = dir == path.parent().unwrap();
         for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
             let other = entry.file_name().to_string_lossy().into_owned();
-            if other.starts_with(&build) && other.ends_with(".seg") && (other != name || !same) {
+            if !other.starts_with(&build) || !other.ends_with(".seg") || (other == name && same) {
+                continue;
+            }
+            if other == name {
+                // (that fold's own file, in another root: one copy is enough)
                 let _ = fs::remove_file(entry.path());
+            } else if let Some(at) = entry.metadata().ok().map(|m| named(&m)).filter(|&at| at < mine) {
+                replaced.push((at, entry.path()));
             }
         }
+    }
+    replaced.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, other) in replaced.iter().skip(fresh as usize) {
+        let _ = fs::remove_file(other);
     }
 }
 
@@ -1042,7 +1071,7 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
             (std::slice::from_raw_parts(base.add(c * 8 * n).cast::<i64>(), n), std::slice::from_raw_parts(base.add(columns * 8 * n + c * 8 * words).cast::<u64>(), words))
         })
         .collect();
-    Some(Rc::new(Mapped { seg, columns, bytes, private, kept: RefCell::new(Vec::new()), id, through: Cell::new(0), advising: Cell::new(0), _map: map }))
+    Some(Rc::new(Mapped { seg, columns, bytes, private, kept: RefCell::new(Vec::new()), id, through: Cell::new(0), advising: Cell::new(0), first_by_row: Cell::new(false), _map: map }))
 }
 
 /// Tells the system that the sections a search reads a row at a time (each level past the first, and
@@ -1057,8 +1086,14 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
 /// that maps many indexes. Each range is narrowed to the pages wholly inside it, so a page shared
 /// with a section read list by list keeps its read-ahead.
 fn read_at_random(seg: &Segment) {
+    advise_sections(&seg.read_by_row(), libc::MADV_RANDOM);
+}
+
+/// Advice on sections of a map (`madvise`), those that meet as one range, each range narrowed to
+/// the pages wholly inside it.
+fn advise_sections(sections: &[&[u8]], advice: libc::c_int) {
     let page = page_size();
-    let mut ranges: Vec<(usize, usize)> = seg.read_by_row().iter().filter(|r| !r.is_empty()).map(|r| (r.as_ptr() as usize, r.as_ptr() as usize + r.len())).collect();
+    let mut ranges: Vec<(usize, usize)> = sections.iter().filter(|r| !r.is_empty()).map(|r| (r.as_ptr() as usize, r.as_ptr() as usize + r.len())).collect();
     ranges.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for (start, end) in ranges {
@@ -1072,12 +1107,29 @@ fn read_at_random(seg: &Segment) {
         let (from, to) = (start.next_multiple_of(page), end / page * page);
         if to > from {
             // SAFETY: advice only, on pages inside the map; it changes no contents.
-            unsafe { libc::madvise(from as *mut libc::c_void, to - from, libc::MADV_RANDOM) };
+            unsafe { libc::madvise(from as *mut libc::c_void, to - from, advice) };
         }
     }
 }
 
 impl Mapped {
+    /// Marks the rows' first level as read at random (`MADV_RANDOM`), or not, where the rows have
+    /// sketches (`Segment::first_level_past_sketches`). A search of some lists reads it only for the
+    /// rows their sketches let through, a few a list: at Cohere's 10M rows (256-bit sketches, 512
+    /// lists), each such row's page fault read a read-ahead window, most of a list's first level, to
+    /// use 128 bytes of it. A search that asks for its rows ahead (`am::advising`, when the cache is
+    /// short of memory) asks for those rows, and for the lists it reads whole as ranges, so it reads
+    /// it at random; one that does not ask (an exact search, or one in memory) leaves it to the
+    /// system's read-ahead, which reads a list it sweeps in a few faults rather than one a page.
+    /// Changes the advice only when `on` differs from the last call's, and not while a guard from
+    /// `read_through` is alive.
+    pub(crate) fn first_level_by_row(&self, on: bool) {
+        if self.first_by_row.get() != on && self.through.get() == 0 {
+            advise_sections(&self.seg.first_level_past_sketches(), if on { libc::MADV_RANDOM } else { libc::MADV_NORMAL });
+            self.first_by_row.set(on);
+        }
+    }
+
     /// Until the guard it returns is dropped, the whole map is read ahead as a file read from start
     /// to end (`MADV_SEQUENTIAL`): a fold reads every section through, and with the deeper levels
     /// read at random a fold of a cache whose pages had left memory faulted a page at a time (at
@@ -1093,6 +1145,7 @@ impl Mapped {
                 if left == 0 {
                     advise_all(self.0.bytes, libc::MADV_NORMAL);
                     read_at_random(&self.0.seg);
+                    self.0.first_by_row.set(false);
                 }
             }
         }
