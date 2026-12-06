@@ -15,7 +15,8 @@
 //! leaves. `proven_rebuilds` shows the rebuilds under way.
 //!
 //! A backend has its rebuild started by `request`; an index scan that finds no cache waits for it
-//! up to `proven.rebuild_wait` (`wait_for_cache`), then raises an ERROR. Inserts never wait.
+//! up to `proven.rebuild_wait` (`wait_for_cache`), then answers from a pass over the table
+//! (`am::each_table_row`). Inserts never wait.
 //! Which indexes this node has a cache of is kept in the same table (`have`, `noted`), for the
 //! planner.
 
@@ -274,20 +275,24 @@ fn failed(t: &Shared, i: usize, why: &str) {
     log!("proven: the rebuild of index {} from the table failed ({n} in a row): {why}", s.index.load(Relaxed));
 }
 
-/// The index's cache, for an index scan that found none: waits for this node's rebuild of it up
-/// to `proven.rebuild_wait` (honouring cancellation and statement_timeout), then raises an ERROR.
-/// `meta` may move on to a later fold.
-pub(crate) unsafe fn wait_for_cache(index: pg_sys::Relation, meta: &mut Meta) -> Rc<Mapped> {
+/// The index's cache, for an index scan that found none: has this node's rebuild of it started,
+/// and waits for it up to `proven.rebuild_wait` (honouring cancellation and statement_timeout).
+/// `None` if it is not there by then: the scan answers from the table instead, unless `or_error`
+/// (a scan that cannot), which raises an ERROR. `meta` may move on to a later fold.
+pub(crate) unsafe fn wait_for_cache(index: pg_sys::Relation, meta: &mut Meta, or_error: bool) -> Option<Rc<Mapped>> {
     // SAFETY: an open index of ours.
     let got = unsafe { wait(index, meta, Some(REBUILD_WAIT.get().max(0) as i64 * 1000)) };
-    got.unwrap_or_else(|(done, all, why)| {
+    if !or_error {
+        return got.ok();
+    }
+    Some(got.unwrap_or_else(|(done, all, why)| {
         let pct = if all > 0 { 100 * done / all } else { 0 };
         pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, format!("proven: the index's cache is being made again from the table ({pct}% done)"), pgrx::function_name!())
             .set_detail(format!("This node has no cache of the index's current build (a standby after a REINDEX, a restored backup, or a file that failed its checksum), so a background worker reads the table to make it{why}. New plans use a sequential scan meanwhile."))
             .set_hint("Retry once it is done (see the view proven_rebuilds), or SET enable_indexscan = off for the same rows from a sequential scan; proven.rebuild_wait makes index scans wait for it.")
             .report(PgLogLevel::ERROR);
         unreachable!()
-    })
+    }))
 }
 
 /// Waits for the index's cache up to `limit` microseconds (forever for `None`): the cache, or
@@ -1053,7 +1058,7 @@ unsafe fn read_chunk(oid: pg_sys::Oid, ids: &[u64], hashes: &[u64], group: &[u32
 /// with security-restricted operations locked down and the setting changes it makes (a safe
 /// search_path first) local, as `index_build` does in Postgres. An ERROR undoes it with the
 /// transaction (or subtransaction) it is raised in.
-struct OwnerContext {
+pub(crate) struct OwnerContext {
     user: pg_sys::Oid,
     security: i32,
     nest: i32,
@@ -1061,7 +1066,7 @@ struct OwnerContext {
 
 impl OwnerContext {
     /// Becomes the owner of `heap` (an open table) until `leave`.
-    unsafe fn enter(heap: pg_sys::Relation) -> OwnerContext {
+    pub(crate) unsafe fn enter(heap: pg_sys::Relation) -> OwnerContext {
         let mut ctx = OwnerContext { user: pg_sys::InvalidOid, security: 0, nest: 0 };
         // SAFETY: an open relation; the calls index_build makes, in a transaction.
         unsafe {
@@ -1074,7 +1079,7 @@ impl OwnerContext {
     }
 
     /// Back to the worker's own user and settings.
-    unsafe fn leave(self) {
+    pub(crate) unsafe fn leave(self) {
         // SAFETY: undoes `enter`, in the same transaction.
         unsafe {
             pg_sys::AtEOXact_GUC(false, self.nest);

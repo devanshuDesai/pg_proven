@@ -137,8 +137,8 @@ pub extern "C-unwind" fn _PG_init() {
     );
     GucRegistry::define_int_guc(
         c"proven.rebuild_wait",
-        c"How long an index scan of a format 5 index whose cache this node is making again from the table waits for it, before an ERROR.",
-        c"A query planned while the node has no cache of the index uses a sequential scan; one planned before (a prepared statement, a generic plan) starts an index scan, which waits this long for the rebuild (cancellation and statement_timeout end the wait), then raises an ERROR that says how far it is. 0 raises it at once.",
+        c"How long an index scan of a format 5 index whose cache this node is making again from the table waits for it, before it reads the table itself.",
+        c"A query planned while the node has no cache of the index uses a sequential scan; one planned before (a prepared statement, a generic plan) starts an index scan, which waits this long for the rebuild (cancellation and statement_timeout end the wait), then answers from a pass over the table under its snapshot: the same rows, at the cost of a sequential scan. 0 reads the table at once.",
         &rebuild::REBUILD_WAIT,
         0,
         i32::MAX,

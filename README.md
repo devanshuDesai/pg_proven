@@ -105,9 +105,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   no file, and the next scan that needs it starts another once a pause has passed that doubles
   with each failure in a row, from 2 s to 5 minutes. `SELECT * FROM proven_rebuilds` shows each:
   index, state, phase, rows done of the total, failures in a row, start. Meanwhile an index scan
-  waits up to `proven.rebuild_wait` (default 0) for the cache, then raises an ERROR that gives the
-  progress (SQLSTATE 55000), with a HINT: `SET enable_indexscan = off` to use a sequential scan,
-  or a longer `proven.rebuild_wait`. That is for plans made before: while a node has no cache of
+  waits up to `proven.rebuild_wait` (default 0) for the cache, then reads the table itself: one
+  pass under the scan's snapshot, as CREATE INDEX reads rows (each under its HOT chain's root,
+  past the index's predicate, its expressions computed as the table's owner), each row measured
+  exactly. It returns the rows the index would, at the cost of a sequential scan. That is for
+  plans made before (a prepared statement's generic plan): while a node has no cache of
   the index's build (nor a file to fold forward from), the planner prices the index out (as a
   disabled path, which loses even to a sequential scan that `enable_seqscan = off` disables) and
   starts the worker, so new queries take the exact sequential scan until the cache is made (on

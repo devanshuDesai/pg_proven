@@ -463,12 +463,15 @@ A node tries these in order:
   index's current generation? If not, the index costs `disable_cost`, and the worker is started. The
   planner then picks the exact sequential scan: 6.1 s at 10M (REPORT), the same answer, slower.
 - **Index scans already planned** (prepared statements, generic plans). `amrescan` waits for the
-  worker up to `proven.rebuild_wait` (default 0 s), then raises an ERROR:
-
-  > the index's cache is being made again from the table (N% done)
-
-  with a hint to retry or turn index scans off. The wait honours cancellation and
-  `statement_timeout`.
+  worker up to `proven.rebuild_wait` (default 0 s), then answers from a pass over the table: the
+  heap AM's `index_build_range_scan` under the scan's MVCC snapshot yields each visible row under
+  its HOT chain root's ctid (its index entry's), past the index's predicate, with the index's
+  expressions computed as the table's owner. Each row the filter quals keep is measured exactly
+  and handed out as the delta's rows are; the executor checks each on the heap as usual. Such a
+  scan costs a sequential scan (one pass for a LIMIT within what it prepared, another for four
+  times as many). Only a scan whose snapshot is not MVCC still raises the ERROR
+  "the index's cache is being made again from the table (N% done)". The wait honours
+  cancellation and `statement_timeout`.
 - **Inserts** encode with the model, read from the pages once per backend per generation, or taken
   from the cache when it is mapped. They append to the delta and never wait for a rebuild.
 - **Vacuum on a primary with no cache.** ambulkdelete writes its verdict to the pages and moves the
@@ -530,7 +533,7 @@ A node tries these in order:
 | Recovery conflicts on a standby (truncation lock, buffer pins) | n/a | locks per chunk, pins per row; a cancelled chunk is retried | R9 |
 | Inserts during a rebuild | wait for the copy (seconds) | encode from the model in pages; never wait | P5 |
 | Vacuum during a rebuild (primary) | n/a | writes its verdict without a cache; the rebuild rechecks and folds forward | R5, F4 |
-| Queries during a rebuild | wait for the copy | new plans use a seq scan; already-planned scans wait up to `rebuild_wait`, then ERROR | Q1, Q2 |
+| Queries during a rebuild | wait for the copy | new plans use a seq scan; already-planned scans wait up to `rebuild_wait`, then read the table | Q1, Q2 |
 | Cache on tmpfs, machine reboots | copy from pages (about 1 min) | table rebuild (3 to 7 min per 10M rows) | R1 |
 | Disk full while writing a cache | ERROR; temp file removed | same; seq scan plans remain; the worker retries with backoff | R8 |
 | Hash collision | n/a | a wrong member is taken only if a different vector in the same chain has the same keyed 64-bit hash: 2^-64 per comparison | K3 |
@@ -620,9 +623,10 @@ view.
 
 - **Q1, no cache means a seq scan (fails today: the first query waits for the copy).** With no
   cache, EXPLAIN shows a Seq Scan, and the worker starts. Once the rebuild ends, an Index Scan.
-- **Q2, planned scans wait or fail clearly (new risk).** A prepared generic plan with
-  `rebuild_wait = 1s` gets the documented ERROR within about 1 s. With `rebuild_wait = 600s` it
-  returns the right answer after the rebuild.
+- **Q2, planned scans answer (new risk).** A prepared generic plan run while the rebuild is under
+  way returns, at once, the rows a sequential scan returns, with HOT-updated rows among the
+  nearest, and with a filter column's qual. With `rebuild_wait = 600s` it returns the right
+  answer after the rebuild.
 
 **Phase 6: backups and upgrade.**
 
@@ -743,7 +747,7 @@ Phases 1 to 7 of the work plan; the tests are `tests/model.rs` in `proven` (K), 
   damaged): the scan that finds none clears the note, and a file that fails its checksum is removed
   as it is found, so plans made after that take the sequential scan while the worker runs. A plan
   made before (a prepared statement's generic plan, a PL/pgSQL function's) still takes the index,
-  and fails with "being made again" until the rebuild ends unless `proven.rebuild_wait` is set.
+  which reads the table until the rebuild ends.
   `proven.preload` starts rebuilds, and its checks (at start, after a replayed change to a
   database's directory, every five minutes) map each cache the node has, as a first scan does: the
   file is read and noted at start, and a standby's older cache is folded forward (S2). A standby

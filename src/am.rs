@@ -1766,6 +1766,188 @@ fn also<'a>(live: &'a Option<std::rc::Rc<store::Live>>, added: &'a [Option<Vec<u
     live.as_ref().map_or(Vec::new(), |l| l.batches.iter().zip(added).map(|((_, e), bits)| (&**e, bits.as_deref())).collect())
 }
 
+/// Exact distances to a scan's query, for the rows it measures itself (the delta's when they are
+/// kept as vectors, and the table's when the node has no cache): both bounds are the distance,
+/// widened by what the executor's arithmetic may differ by. Under inner product they are `<#>`
+/// itself; else the kernel's squared distance (between unit vectors, under cosine).
+struct Exact {
+    q: Vec<f64>,
+    qn: f64, // |q|
+    qs: f64, // what q is scaled by: 1 / |q| under cosine, else 1
+    ip: bool,
+    cosine: bool,
+    unit: f64,
+    tol: Tolerance,
+}
+
+impl Exact {
+    /// The query's first `dim` coordinates (under inner product it is lifted by one more, a 0).
+    fn new(st: &ScanState, dim: usize) -> Exact {
+        let q: Vec<f64> = st.query[..dim.min(st.query.len())].iter().map(|&x| x as f64).collect();
+        let qn = q.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let cosine = st.metric == Metric::Cosine;
+        Exact { qs: if cosine { 1.0 / qn.max(f64::MIN_POSITIVE) } else { 1.0 }, qn, ip: st.order == Order::Ip, cosine, unit: st.unit, tol: st.tol, q }
+    }
+
+    fn hit(&self, id: u64, v: &[f64]) -> Hit {
+        if self.ip {
+            let (dot, xn2) = self.q.iter().zip(v).fold((0.0, 0.0), |(dot, n2), (a, b)| (dot + a * b, n2 + b * b));
+            // pgvector's float4 sum is within unit * sum |q_i x_i| <= unit |q| |x| of q.x (and of
+            // ours, in f64, closer still), less what products below float4's normal range lose.
+            let err = 1.01 * self.unit * self.qn * xn2.sqrt() + self.q.len() as f64 * f32::MIN_POSITIVE as f64;
+            return Hit { id, lower: -dot - err, upper: -dot + err };
+        }
+        let vs = if self.cosine { 1.0 / v.iter().map(|x| x * x).sum::<f64>().sqrt().max(f64::MIN_POSITIVE) } else { 1.0 };
+        let dist: f64 = self.q.iter().zip(v).map(|(a, b)| (a * self.qs - b * vs) * (a * self.qs - b * vs)).sum();
+        Hit { id, lower: (dist * (1.0 - self.tol.relative) - self.tol.absolute).max(0.0), upper: dist * (1.0 + self.tol.relative) + self.tol.absolute }
+    }
+}
+
+/// What `search` keeps of the rows a pass meets one by one (`table_search`): those whose lower
+/// bound is within the k-th smallest upper bound, nearest first; then the nearest row left out,
+/// handed out at that bound, which lets the executor stop (every row left out is farther).
+struct Nearest {
+    k: usize,
+    uppers: std::collections::BinaryHeap<Far>, // the k smallest upper bounds met, the largest on top
+    hits: Vec<Hit>,                            // rows within the k-th upper bound when met
+    past: Option<Hit>,                         // the nearest row left out
+    rows: usize,
+}
+
+/// An upper bound, ordered (they are never NaN).
+#[derive(PartialEq)]
+struct Far(f64);
+impl Eq for Far {}
+impl PartialOrd for Far {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Far {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl Nearest {
+    fn new(k: usize) -> Nearest {
+        Nearest { k: k.max(1), uppers: std::collections::BinaryHeap::new(), hits: Vec::new(), past: None, rows: 0 }
+    }
+
+    fn kth(&self) -> f64 {
+        if self.uppers.len() < self.k { f64::INFINITY } else { self.uppers.peek().map_or(f64::INFINITY, |u| u.0) }
+    }
+
+    fn leave_out(&mut self, h: Hit) {
+        if self.past.is_none_or(|p| h.lower.total_cmp(&p.lower).then(h.id.cmp(&p.id)).is_lt()) {
+            self.past = Some(h);
+        }
+    }
+
+    fn push(&mut self, h: Hit) {
+        self.rows += 1;
+        if self.uppers.len() < self.k {
+            self.uppers.push(Far(h.upper));
+        } else if h.upper < self.kth() {
+            self.uppers.pop();
+            self.uppers.push(Far(h.upper));
+        }
+        let kth = self.kth();
+        if h.lower <= kth {
+            self.hits.push(h);
+        } else {
+            self.leave_out(h);
+        }
+        // (the k-th bound only falls: rows past it now stay past it)
+        if self.hits.len() >= 2 * self.k + 1024 {
+            for h in std::mem::take(&mut self.hits) {
+                if h.lower <= kth {
+                    self.hits.push(h);
+                } else {
+                    self.leave_out(h);
+                }
+            }
+        }
+    }
+
+    /// The rows to hand out, nearest lower bound first, and how many rows were met.
+    fn finish(mut self) -> (Vec<Hit>, usize) {
+        let kth = self.kth();
+        let mut hits = Vec::with_capacity(self.hits.len() + 1);
+        for h in std::mem::take(&mut self.hits) {
+            if h.lower <= kth {
+                hits.push(h);
+            } else {
+                self.leave_out(h);
+            }
+        }
+        hits.sort_unstable_by(|a, b| a.lower.total_cmp(&b.lower).then(a.id.cmp(&b.id)));
+        // (a row is left out only once k are met, so the bound is a number)
+        if let Some(mut closing) = self.past {
+            (closing.lower, closing.upper) = (kth, f64::INFINITY);
+            hits.push(closing);
+        }
+        (hits, self.rows)
+    }
+}
+
+/// What `each_table_row`'s callback works with.
+struct TableRows<'a> {
+    index: pg_sys::Relation,
+    reader: RowReader,
+    quals: &'a [Qual],
+    dim: usize,
+    cosine: bool,
+    f: &'a mut dyn FnMut(u64, &[f32]),
+}
+
+/// Each row of the table that the index would hold and `snapshot` sees, read as CREATE INDEX reads
+/// rows (the table AM's `index_build_range_scan`): under the ctid of its HOT chain's root, which
+/// is its index entry's; past the index's predicate; its index values computed as the table's
+/// owner computes them in REINDEX. `f` gets each vector of each row the quals keep (a set's members
+/// one after another), but no zero vector under cosine, which the index leaves out.
+unsafe fn each_table_row(index: pg_sys::Relation, snapshot: pg_sys::Snapshot, quals: &[Qual], dim: usize, cosine: bool, f: &mut dyn FnMut(u64, &[f32])) {
+    // SAFETY: an open index of ours and the MVCC snapshot of the scan; the table is opened with
+    // the lock the executor holds already; the build scan ends the table scan it is given.
+    unsafe {
+        let heap = pg_sys::table_open(pg_sys::IndexGetRelation((*index).rd_id, false), pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        let info = pg_sys::BuildIndexInfo(index);
+        // (the rows the snapshot sees, as a concurrent build reads them: no time checks of its own)
+        (*info).ii_Concurrent = true;
+        let mut state = TableRows { index, reader: RowReader::of(index, 0.0), quals, dim, cosine, f };
+        let am = (*heap).rd_tableam;
+        let flags = pg_sys::ScanOptions::SO_TYPE_SEQSCAN | pg_sys::ScanOptions::SO_ALLOW_STRAT | pg_sys::ScanOptions::SO_ALLOW_SYNC | pg_sys::ScanOptions::SO_ALLOW_PAGEMODE;
+        let table_scan = (*am).scan_begin.expect("table AM has scan_begin")(heap, snapshot, 0, std::ptr::null_mut(), std::ptr::null_mut(), flags);
+        let owner = crate::rebuild::OwnerContext::enter(heap);
+        (*am).index_build_range_scan.expect("table AM has index_build_range_scan")(heap, index, info, true, false, false, 0, pg_sys::InvalidBlockNumber, Some(table_row), (&raw mut state).cast(), table_scan);
+        owner.leave();
+        pg_sys::table_close(heap, pg_sys::NoLock as pg_sys::LOCKMODE);
+    }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn table_row(_index: pg_sys::Relation, tid: pg_sys::ItemPointer, values: *mut pg_sys::Datum, isnull: *mut bool, _alive: bool, state: *mut std::ffi::c_void) {
+    // SAFETY: the build scan's arguments; `state` is our TableRows.
+    unsafe {
+        if *isnull {
+            return; // NULL rows are not indexed
+        }
+        let TableRows { index, reader, quals, dim, cosine, f } = &mut *state.cast::<TableRows>();
+        for q in quals.iter() {
+            let c = q.column + 1;
+            if *isnull.add(c) || !q.passes(filter_value(*index, c, *values.add(c))) {
+                return;
+            }
+        }
+        let id = pack(*tid);
+        reader.each(*values, |v| {
+            if v.len() == *dim && !(*cosine && v.iter().all(|&x| x == 0.0)) {
+                f(id, v);
+            }
+        });
+    }
+}
+
 struct ScanState {
     active: bool,
     probes: usize, // lists to search; 0 for all
@@ -1799,6 +1981,11 @@ struct ScanState {
     matching: Option<Vec<(u64, bool)>>,  // a scan with no ORDER BY: the rows that may match, in ctid order, and whether each surely does
     guessed: bool,   // did a search drop rows without proof (some lists only, a tail below 1)?
     scratch: Scratch,
+    dim: usize,
+    /// This node has no cache of the index, and the scan was planned before that was known (a
+    /// prepared statement's generic plan): it answers from passes over the table under its
+    /// snapshot (`each_table_row`), as exact as the index. The index and the scan's snapshot.
+    table: Option<(pg_sys::Relation, pg_sys::Snapshot)>,
 }
 
 impl ScanState {
@@ -1812,44 +1999,68 @@ impl ScanState {
     fn delta_hits(&self) -> Vec<Hit> {
         let Some(live) = self.live.as_ref().filter(|_| self.levels == 0) else { return Vec::new() };
         let (d, f) = (self.query.len(), self.filter_columns);
-        if self.order == Order::Ip {
-            let q: Vec<f64> = self.query.iter().map(|&x| x as f64).collect();
-            let qn = q.iter().map(|x| x * x).sum::<f64>().sqrt();
-            let mut hits = Vec::new();
-            for record in live.delta.chunks_exact(self.size).filter(|r| self.keeps(r)) {
-                let v = record[16 + 8 * f..][..4 * d].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()) as f64);
-                let (dot, xn2) = q.iter().zip(v).fold((0.0, 0.0), |(dot, n2), (a, b)| (dot + a * b, n2 + b * b));
-                // pgvector's float4 sum is within unit * sum |q_i x_i| <= unit |q| |x| of q.x (and of
-                // ours, in f64, closer still), less what products below float4's normal range lose.
-                let err = 1.01 * self.unit * qn * xn2.sqrt() + d as f64 * f32::MIN_POSITIVE as f64;
-                hits.push(Hit { id: store::word(record, 0), lower: -dot - err, upper: -dot + err });
-            }
-            return hits;
-        }
-        let unit = |v: &[f64]| match self.metric {
-            Metric::L2 => 1.0,
-            Metric::Cosine => 1.0 / v.iter().map(|x| x * x).sum::<f64>().sqrt().max(f64::MIN_POSITIVE),
-        };
-        let q: Vec<f64> = self.query.iter().map(|&x| x as f64).collect();
-        let qs = unit(&q);
+        let exact = Exact::new(self, d);
+        let mut v = Vec::with_capacity(d);
         let mut hits = Vec::new();
-        for record in live.delta.chunks_exact(self.size) {
-            if !self.keeps(record) {
-                continue;
-            }
-            let id = store::word(record, 0);
-            let v: Vec<f64> = record[16 + 8 * f..][..4 * d].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()) as f64).collect();
-            let vs = unit(&v);
-            let dist: f64 = q.iter().zip(&v).map(|(a, b)| (a * qs - b * vs) * (a * qs - b * vs)).sum();
-            hits.push(Hit { id, lower: (dist * (1.0 - self.tol.relative) - self.tol.absolute).max(0.0), upper: dist * (1.0 + self.tol.relative) + self.tol.absolute });
+        for record in live.delta.chunks_exact(self.size).filter(|r| self.keeps(r)) {
+            v.clear();
+            v.extend(record[16 + 8 * f..][..4 * d].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()) as f64));
+            hits.push(exact.hit(store::word(record, 0), &v));
         }
         hits
+    }
+
+    /// `search` on a node with no cache of the index: one pass over the table under the scan's
+    /// snapshot (`each_table_row`) that measures each row the quals keep exactly, as `delta_hits`
+    /// measures the delta's, and keeps what `search` keeps (`Nearest`). Returns those and how many
+    /// rows the quals kept.
+    unsafe fn table_search(&self, index: pg_sys::Relation, snapshot: pg_sys::Snapshot, k: usize) -> (Vec<Hit>, usize) {
+        let exact = Exact::new(self, self.dim);
+        let mut near = Nearest::new(k);
+        let mut row: Option<Hit> = None;
+        let mut v = Vec::with_capacity(self.dim);
+        // SAFETY: the scan's index and snapshot.
+        unsafe {
+            each_table_row(index, snapshot, &self.quals, self.dim, self.order == Order::Cosine, &mut |id, member| {
+                v.clear();
+                v.extend(member.iter().map(|&x| x as f64));
+                let h = exact.hit(id, &v);
+                match &mut row {
+                    // (a set's members come one after another: the row is as near as its nearest)
+                    Some(r) if r.id == id => (r.lower, r.upper) = (r.lower.min(h.lower), r.upper.min(h.upper)),
+                    _ => {
+                        if let Some(r) = row.replace(h) {
+                            near.push(r);
+                        }
+                    }
+                }
+            })
+        };
+        if let Some(r) = row {
+            near.push(r);
+        }
+        near.finish()
     }
 
     /// The heap rows that may satisfy the scan's ==> keys, in ctid order, each with whether it surely
     /// does: those of every key (and of any of a key's queries, for `==> ANY`). Only the rows that are
     /// not sure are checked again on the heap.
     fn rows_that_may_match(&mut self, d: usize) -> Vec<(u64, bool)> {
+        if let Some((index, snapshot)) = self.table {
+            // No cache: every row the filter columns' quals keep, each checked on the heap.
+            let mut rows: Vec<(u64, bool)> = Vec::new();
+            // SAFETY: the scan's index and snapshot.
+            unsafe {
+                each_table_row(index, snapshot, &self.quals, d, self.order == Order::Cosine, &mut |id, _| {
+                    if rows.last().is_none_or(|&(last, _)| last != id) {
+                        rows.push((id, false));
+                    }
+                })
+            };
+            rows.sort_unstable();
+            rows.dedup();
+            return rows;
+        }
         if self.asked.is_empty() {
             // No ==> query: the planner wants the rows the filter columns' quals keep, and nothing
             // else is known to cost more through this index. Correct all the same.
@@ -1930,6 +2141,13 @@ impl ScanState {
 
     /// Searches for `k` rows: the segment by its bounds, the delta exactly, merged nearest lower bound first.
     fn search(&mut self, k: usize, probes: usize) {
+        if let Some((index, snapshot)) = self.table {
+            // SAFETY: the scan's index and snapshot, which last as long as the scan.
+            let (hits, rows) = unsafe { self.table_search(index, snapshot, k) };
+            (self.hits, self.at, self.k, self.done) = (hits, 0, k, k >= rows);
+            self.searches += 1;
+            return;
+        }
         let mut hits = match &self.mapped {
             Some(m) => {
                 // Every list: each row dropped is dropped with proof. Some lists: by proven.tail and
@@ -2009,6 +2227,8 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             asked: Vec::new(),
             matching: None,
             scratch: Scratch::default(),
+            dim: 0,
+            table: None,
         };
         (*scan).opaque = PgMemoryContexts::CurrentMemoryContext.leak_and_drop_on_delete(state).cast();
         if norderbys > 0 {
@@ -2044,7 +2264,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             (*(*scan).instrument).nsearches += 1;
         }
         (st.active, st.mapped, st.live, st.include, st.k, st.at, st.done, st.last) = (false, None, None, None, 0, 0, true, f64::NEG_INFINITY);
-        (st.searches, st.guessed, st.matching) = (0, false, None);
+        (st.searches, st.guessed, st.matching, st.table) = (0, false, None, None);
         st.asked.clear();
         st.added.clear();
         st.hits.clear();
@@ -2064,6 +2284,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             return; // nothing indexed yet
         }
         let dim = meta.dim as usize;
+        st.dim = dim;
         if ordered && floats((*(*scan).orderByData).sk_argument, kind(index), &mut st.query) != dim {
             error!("proven: the query has {} dimensions, the index {dim}", st.query.len());
         }
@@ -2138,8 +2359,22 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         let mut mapped = store::mapped(index, &mut meta);
         if mapped.is_none() && meta.v5() && meta.bytes > 0 {
             // No cache on this node, nor one to fold forward from: a worker makes it from the
-            // table, and a scan planned before that was known waits for it (proven.rebuild_wait).
-            mapped = Some(crate::rebuild::wait_for_cache(index, &mut meta));
+            // table. A scan planned before that was known waits for it up to proven.rebuild_wait,
+            // then reads the table itself: a pass under the scan's snapshot answers as the index
+            // would, at the cost of a sequential scan. (A scan with a snapshot that is not MVCC
+            // cannot; it raises an ERROR, as all of them did before.)
+            let snapshot = (*scan).xs_snapshot;
+            let mvcc = !snapshot.is_null() && matches!((*snapshot).snapshot_type, pg_sys::SnapshotType::SNAPSHOT_MVCC | pg_sys::SnapshotType::SNAPSHOT_HISTORIC_MVCC);
+            mapped = crate::rebuild::wait_for_cache(index, &mut meta, !mvcc);
+            if mapped.is_none() {
+                debug1!("proven: index {} has no cache on this node yet: the scan reads the table", (*index).rd_id.to_u32());
+                st.table = Some((index, snapshot));
+                (st.active, st.done) = (true, false);
+                if !ordered {
+                    st.matching = Some(st.rows_that_may_match(dim));
+                }
+                return;
+            }
         }
         let live = store::live(index, &meta, mapped.as_deref());
         st.size = meta.record_len();
