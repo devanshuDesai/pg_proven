@@ -816,57 +816,84 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
     // SAFETY: a test's pause point.
     unsafe { pause("before_fold") };
 
-    // 3. Under the fold lock: the dead bits again, the records up to the metapage's fold, and the
-    // cache published under the name the metapage gives it now.
-    let tmp = std::cell::RefCell::new(Some(tmp));
+    // 3. The cache of the metapage's fold as it is now. What it holds is read under the fold lock
+    // (the dead bits again, the records folded up to it); the file is written with no lock held, so
+    // that VACUUM and folds (which take the fold lock) and DDL on the table (behind which writes
+    // would queue) do not wait for it; then it is published under the fold lock again, as the cache
+    // of the fold it was made for. Should the metapage have moved on meanwhile (a VACUUM's fold),
+    // that fold is in its history: a scan folds the cache forward from it, as on a standby.
     // SAFETY: in the worker's transaction; the fold lock is a heavyweight lock, released at its end.
-    let rows = unsafe {
-        retrying(|| -> Result<usize, String> {
+    let read = unsafe {
+        retrying(|| -> Result<Option<(Meta, Vec<u8>, Vec<u8>, Vec<(std::path::PathBuf, store::TempFile)>)>, String> {
             let Some((heap, index)) = open(oid) else { return Err("the index is gone".to_owned()) };
             pg_sys::LockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
             let mut now = store::read_meta(index);
             let r = if now.generation != meta.generation {
                 Err("the index was built again".to_owned())
             } else if once::find(index, &mut now, once::Find::Named).is_some() {
-                Ok(0)
+                Ok(None)
             } else {
-                let dead = once::dead_bits(index, &now);
-                let is_dead = |p: usize| p < n && dead[p / 8] >> (p % 8) & 1 == 1;
-                let keep: Vec<u64> = present.iter().enumerate().map(|(w, &bits)| bits & !(0..64).fold(0u64, |m, b| m | (is_dead(w * 64 + b) as u64) << b)).collect();
-                let kept = keep.iter().map(|w| w.count_ones() as usize).sum::<usize>();
-                let tmp_path = tmp.borrow().as_ref().expect("the rebuild's file").to_path_buf();
-                let published = if kept == n && now.fold() == 0 && now.folded == 0 {
-                    // (every built row, at the build's own fold: the build's file, byte for byte)
-                    once::seal_as(&tmp_path, total, &now, n).and_then(|_| once::publish_rebuilt(index, &now, tmp.borrow_mut().take().expect("the rebuild's file"), &root))
-                } else {
-                    once::seal_as(&tmp_path, total, &now, n).and_then(|_| {
-                        let from = once::map_own(&tmp_path, &now)?;
-                        let records = once::delta(index, &now, now.folded);
-                        // (in the root the rows were written to, or else another: one may hold
-                        // the rows once but not twice)
-                        let mut roots = store::roots();
-                        roots.sort_by_key(|r| *r != root);
-                        let mut last = None;
-                        for r in &roots {
-                            let fin = once::temp_for(index, &now, r, "");
-                            match once::write_cache(&now, &from, Some(&keep), &records, &fin) {
-                                Ok(_) => return once::publish_rebuilt(index, &now, fin, r),
-                                Err(e) => {
-                                    log!("proven: could not write a rebuilt cache to {}: {e}", fin.display());
-                                    last = Some(e);
-                                }
-                            }
-                        }
-                        Err(last.unwrap_or_else(|| std::io::Error::other("no cache directory")))
-                    })
-                };
-                match published {
+                // (the final file in the root the rows were written to, or else another: one may
+                // hold the rows once but not twice)
+                let mut roots = store::roots();
+                roots.sort_by_key(|r| *r != root);
+                let fins = roots.into_iter().map(|r| (r.clone(), once::temp_for(index, &now, &r, ""))).collect();
+                Ok(Some((now, once::dead_bits(index, &now), once::delta(index, &now, now.folded), fins)))
+            };
+            pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+            close(heap, index);
+            r
+        })
+    };
+    let (now, dead, records, fins) = match read {
+        Err(why) => return Outcome::Gone(why),
+        Ok(None) => return Outcome::Found,
+        Ok(Some(r)) => r,
+    };
+    let is_dead = |p: usize| p < n && dead[p / 8] >> (p % 8) & 1 == 1;
+    let keep: Vec<u64> = present.iter().enumerate().map(|(w, &bits)| bits & !(0..64).fold(0u64, |m, b| m | (is_dead(w * 64 + b) as u64) << b)).collect();
+    let kept = keep.iter().map(|w| w.count_ones() as usize).sum::<usize>();
+    // SAFETY: a test's pause point.
+    unsafe { pause("writing") };
+    let written = once::seal_as(&tmp, total, &now, n).and_then(|_| {
+        if kept == n && now.fold() == 0 && now.folded == 0 {
+            // (every built row, at the build's own fold: the build's file, byte for byte)
+            return Ok((tmp, root.clone()));
+        }
+        let from = once::map_own(&tmp, &now)?;
+        let mut last = None;
+        for (r, fin) in fins {
+            match once::write_cache(&now, &from, Some(&keep), &records, &fin) {
+                Ok(_) => return Ok((fin, r)),
+                Err(e) => {
+                    log!("proven: could not write a rebuilt cache to {}: {e}", fin.display());
+                    last = Some(e);
+                }
+            }
+            pgrx::check_for_interrupts();
+        }
+        Err(last.unwrap_or_else(|| std::io::Error::other("no cache directory")))
+    });
+    let (file, file_root) = written.unwrap_or_else(|e| error!("proven: could not write the rebuilt cache: {e}"));
+    let file = std::cell::RefCell::new(Some(file));
+    // SAFETY: as above.
+    let rows = unsafe {
+        retrying(|| -> Result<usize, String> {
+            let Some((heap, index)) = open(oid) else { return Err("the index is gone".to_owned()) };
+            pg_sys::LockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+            let mut later = store::read_meta(index);
+            let r = if later.generation != meta.generation {
+                Err("the index was built again".to_owned())
+            } else if once::find(index, &mut later, once::Find::Named).is_some() {
+                Ok(kept)
+            } else {
+                match once::publish_rebuilt(index, &now, file.borrow_mut().take().expect("the rebuilt cache"), &file_root) {
                     Ok(path) => {
                         have(index, &now);
                         log!("proven: published {} (fold {})", path.display(), now.fold());
                         Ok(kept)
                     }
-                    Err(e) => error!("proven: could not write the rebuilt cache: {e}"),
+                    Err(e) => error!("proven: could not publish the rebuilt cache: {e}"),
                 }
             };
             pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
@@ -874,7 +901,6 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
             r
         })
     };
-    drop(tmp);
     match rows {
         Ok(rows) => Outcome::Made(rows, found),
         Err(why) => Outcome::Gone(why),

@@ -1418,6 +1418,44 @@ def t_x4_standby_set_tablespace():
     p.destroy()
 
 
+def t_x5_rebuild_writes_without_locks():
+    """X5: a rebuild's last step writes the whole cache (seconds to minutes at 10M rows). Meanwhile (the worker paused
+    there) VACUUM, which takes the index's fold lock, and an ALTER TABLE, behind which every INSERT would queue, must
+    each complete within lock_timeout 200ms; the cache published after is exact, VACUUM's deletions included."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=20_000, d=32)
+    n.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    n.sql("VACUUM items")  # (the visibility map set: the VACUUM below reaches the index at once)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    n.sql("DELETE FROM items WHERE id % 10 = 3")
+    lose_cache(n, "items_ix")
+    log0 = len(n.log())
+    n.flag("proven_pause_writing")
+    n.sql("SELECT proven_rebuild('items_ix'::regclass, false)")
+    paused = n.wait_log("pauses at writing", after=log0, timeout=60)
+    errs, took = [], {}
+    for q in ("VACUUM (INDEX_CLEANUP ON) items", "ALTER TABLE items ADD COLUMN extra int"):
+        t0 = time.time()
+        try:
+            with n.connect() as c:
+                c.execute("SET lock_timeout = '200ms'")
+                c.execute(q)
+        except psycopg.Error as e:
+            errs.append(f"{q.split()[0]}: {str(e).strip()[:60]}")
+        took[q.split()[0]] = round(time.time() - t0, 2)
+    fold = info(n, "items_ix")["fold"]
+    n.flag("proven_pause_writing", False)
+    with n.connect() as c:
+        c.execute("SET statement_timeout = '120s'")
+        c.execute("SELECT proven_rebuild('items_ix'::regclass)")
+    bad, plans = exact(n, d=32, nq=40, plan="index")
+    check("X5: VACUUM and ALTER TABLE do not wait for a rebuild writing its cache; then exact",
+          paused and not errs and fold >= 1 and bad == 0 and plans == {"index"},
+          f"paused {paused}; {errs or 'both completed'} {took}; fold after vacuum {fold}; {bad} differ")
+    n.destroy()
+
+
 def wait_rebuilt(node, index, timeout=300, db="postgres"):
     """Waits until the cache the index's metapage names is on the node; seconds waited (None: timed out)."""
     t0 = time.time()

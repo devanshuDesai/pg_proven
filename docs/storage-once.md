@@ -698,9 +698,12 @@ Phases 1 to 7 of the work plan; the tests are `tests/model.rs` in `proven` (K), 
 - **Phase 3. Publishing.** When every built row was found and the metapage is still at the
   build's fold, the rebuilt rows are the build's file byte for byte (R1), and the file is published
   as it is. Otherwise the rows read are sealed as an intermediate file, and the cache is written
-  from it, with the dead bits read again and the records up to the metapage's `folded`, under the
-  fold lock. That needs the cache's disk twice, briefly; the final file goes to the root the rows
-  were written to, or else to another (R8 fills a tmpfs `cache_dir` this way).
+  from it, with the dead bits read again and the records up to the metapage's `folded`. Those are
+  read under the fold lock, which is then let go: the file is written with no lock held (VACUUM,
+  folds and DDL on the table do not wait for it: X5), and published under the fold lock again as
+  the cache of the fold it was made for; should a VACUUM have folded meanwhile, the first scan
+  folds it forward. That needs the cache's disk twice, briefly; the final file goes to the root the
+  rows were written to, or else to another (R8 fills a tmpfs `cache_dir` this way).
 - **Phase 3. Versions the snapshot does not see are read in a subtransaction.** A dead version's
   TOAST can be vacuumed (the TOAST table is vacuumed on its own) while its heap tuple stays,
   because a page with room is not pruned. Reading its vector then raises "missing chunk number 0
