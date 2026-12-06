@@ -333,14 +333,15 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   Postgres (halfvec, 12,649 lists) the cache was 6.2 GB against 7.1 with the same recall at every
   number of lists, and searches 5% to 12% slower in median (4% to 7% fewer queries a second with 4
   clients), since the executor checks about 6% more rows. With 256-bit sketches the cache was 6.3 GB
-  against 7.2, and with 6, 4 or 3 GB of memory left for the cache and the 15.6 GB table, searches
-  took as long as with int8 levels, within the spread of two runs each (at 4 GB, 21 to 41 ms against
-  21 to 36 at 512 to 2,048 lists; the same 95th percentile): more of the smaller file stayed in
-  memory (36% against 30% at 4 GB), and the times did not change. So it is off by default: it saves
-  12% of the cache's disk and memory, not time. Format 4 (`codes_in_pages`) is always int8, so that
-  the 0.2.0 library can read it. `WITH (coded_dims = n)` keeps codes for only the first n (rounded
-  down to 16): the rest's part of a distance is bounded by its norm instead, so the bounds are wider
-  and the executor checks more rows, but a search stays exact. On Cohere 1M (halfvec), 384 made the
+  against 7.2; with all memory, searches were 4% to 6% slower in median (none at `proven.tail =
+  0.35`), and with 6, 4 or 3 GB of memory left for the cache and the 15.6 GB table, searches took as
+  long as with int8 levels, within the spread of two runs each (at 4 GB, 21 to 41 ms against 21 to
+  36 at 512 to 2,048 lists; the same 95th percentile): more of the smaller file stayed in memory
+  (36% against 30% at 4 GB), and the times did not change. So it is off by default: it saves 12% of
+  the cache's disk and memory, not time. Format 4 (`codes_in_pages`) is always int8, so that the
+  0.2.0 library can read it. `WITH (coded_dims = n)` keeps codes for only the first n (rounded down
+  to 16): the rest's part of a distance is bounded by its norm instead, so the bounds are wider and
+  the executor checks more rows, but a search stays exact. On Cohere 1M (halfvec), 384 made the
   index 21% smaller (481 MB against 610) and had the executor check 23 rows an exact query against
   17 (35 against 29 for a search of some lists), at the same recall and speed; 256 made it 45%
   smaller (336 MB) and had it check 105 to 160 rows, which costs little while the table is in memory
