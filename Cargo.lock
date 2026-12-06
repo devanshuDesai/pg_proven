@@ -1120,6 +1120,7 @@ dependencies = [
 [[package]]
 name = "proven"
 version = "0.1.0"
+source = "git+https://github.com/devanshuDesai/proven?rev=acd5560341ae35e54ec4064687a07c80c2fcfdb0#acd5560341ae35e54ec4064687a07c80c2fcfdb0"
 dependencies = [
  "faer",
  "rayon",
