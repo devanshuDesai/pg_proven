@@ -773,6 +773,7 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap_or_else(|e| error!("proven: could not start the rebuild's threads: {e}"));
     let per_chunk = 65_536usize.min(((32usize << 20) / (4 * d.max(1))).max(1024));
     let mut found = Found::default();
+    let mut stopped = false;
     let present = {
         let (seg_part, _) = map.split_at_mut(seg_len);
         let r = model.model.reencoder(&ids, seg_part).unwrap_or_else(|e| error!("proven: {e}"));
@@ -782,7 +783,10 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
             let mut done = 0u64;
             for group in order.chunks(per_chunk) {
                 // SAFETY: a chunk in a transaction of its own (tried again after a recovery conflict).
-                let (places, floats) = unsafe { retrying(|| read_chunk(oid, &ids, &hashes, group, &reader, d, &meta, &mut found)) };
+                let Some((places, floats)) = (unsafe { retrying(|| read_chunk(oid, &ids, &hashes, group, &reader, d, &meta, &mut found)) }) else {
+                    stopped = true;
+                    break;
+                };
                 if let Some(h) = busy.take() {
                     let (back, res) = h.join().unwrap_or_else(|_| error!("proven: a rebuild's encoding thread failed"));
                     res.unwrap_or_else(|e| error!("proven: could not encode the rows again: {e}"));
@@ -806,6 +810,9 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
             }
             idle.expect("the encoder")
         });
+        if stopped {
+            return Outcome::Gone("the index was dropped or built again while its rebuild read the table".to_owned());
+        }
         let present = r.present().to_vec();
         pool.install(|| r.finish()).unwrap_or_else(|e| error!("proven: could not encode the rows again: {e}"));
         present
@@ -909,15 +916,20 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
 
 /// Reads the rows at `group` (places, sorted by ctid) in the current transaction: for each, the
 /// vector of the first member of its HOT chain whose hash is the row's. Returns the places found
-/// and their floats.
+/// and their floats; `None` if the index is gone or was built again (a REINDEX, replayed on a
+/// standby too), whose rebuild must not wait for this one to read the rest of the table.
 #[allow(clippy::too_many_arguments)]
-unsafe fn read_chunk(oid: pg_sys::Oid, ids: &[u64], hashes: &[u64], group: &[u32], reader: &RowReader, d: usize, meta: &Meta, found: &mut Found) -> (Vec<u32>, Vec<f32>) {
+unsafe fn read_chunk(oid: pg_sys::Oid, ids: &[u64], hashes: &[u64], group: &[u32], reader: &RowReader, d: usize, meta: &Meta, found: &mut Found) -> Option<(Vec<u32>, Vec<f32>)> {
     let (mut places, mut floats) = (Vec::with_capacity(group.len()), Vec::with_capacity(group.len() * d));
     // SAFETY: the table and index opened and closed here; buffers pinned and locked one at a time
     // and released before the next; tuples copied out under the buffer's lock; the expression
     // state freed here (and with the transaction should anything fail).
     unsafe {
-        let Some((heap, index)) = open(oid) else { return (places, floats) };
+        let Some((heap, index)) = open(oid) else { return None };
+        if store::read_meta(index).generation != meta.generation {
+            close(heap, index);
+            return None;
+        }
         // The index's expressions (and the functions they call) run as the table's owner, as in
         // CREATE INDEX, REINDEX and VACUUM, never as this worker's bootstrap superuser: a user's
         // function would otherwise run with a superuser's rights.
@@ -1028,7 +1040,7 @@ unsafe fn read_chunk(oid: pg_sys::Oid, ids: &[u64], hashes: &[u64], group: &[u32
         owner.leave();
         close(heap, index);
     }
-    (places, floats)
+    Some((places, floats))
 }
 
 /// The user and security context a rebuild evaluates an index's expressions in: the table's owner,

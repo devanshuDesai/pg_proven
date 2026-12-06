@@ -1456,6 +1456,39 @@ def t_x5_rebuild_writes_without_locks():
     n.destroy()
 
 
+def t_x6_old_build_rebuild_stops():
+    """X6: a standby's rebuild of a build that a REINDEX on the primary replaces stops at its next chunk, rather than
+    reading the rest of the table (minutes at 10M rows) for a build no scan will use while the new build's rebuild,
+    which needs the same slot, waits for it."""
+    p = Node("pri", 28976).init().start()
+    extensions(p)
+    load(p, n=60_000)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    s = Node("sby", 28977).standby_of(p).start()
+    s.caught_up(p)
+    s.flag("proven_slow_chunks")  # (each chunk of about 11,000 rows holds on 1.5 s longer: six chunks)
+    log0 = len(s.log())
+    s.sql("SELECT proven_rebuild('items_ix'::regclass, false)")
+    started = s.wait_log("again from the table", after=log0, timeout=60)
+    time.sleep(2)
+    p.sql("REINDEX INDEX items_ix")
+    t0 = time.time()
+    s.caught_up(p)
+    stopped = s.wait_log("stopped: the index", after=log0, timeout=120)
+    took = time.time() - t0
+    s.flag("proven_slow_chunks", False)
+    with s.connect() as c:
+        c.execute("SET statement_timeout = '120s'")
+        c.execute("SELECT proven_rebuild('items_ix'::regclass)")
+    bad, plans = exact(s, nq=10, plan="index")
+    check("X6: a rebuild of a build replaced by a REINDEX stops within a chunk; the new build's cache follows, exact",
+          started and stopped and took < 5 and bad == 0 and plans == {"index"},
+          f"stopped {stopped} {took:.1f} s after the REINDEX; {bad} differ")
+    s.destroy()
+    p.destroy()
+
+
 def wait_rebuilt(node, index, timeout=300, db="postgres"):
     """Waits until the cache the index's metapage names is on the node; seconds waited (None: timed out)."""
     t0 = time.time()
