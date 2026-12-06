@@ -148,34 +148,47 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   the pages that searches read, and reads the others from disk when a search needs them. A search
   reads the sketches of the lists it probes in runs, and the system reads those ahead. Past the
   sketches it reads a few rows a list (about two in a hundred at Cohere 10M with 256-bit
-  sketches): their first level, then the deeper levels and the ids, a row at a time. The backend
-  maps the deeper levels and the ids for random reads (`MADV_RANDOM`), so a page that is not in
-  memory costs one page read, not a read-ahead window of rows the search does not need. With
-  `proven.prefetch` (default `auto`), a search also asks the system for each list's rows ahead
-  (`MADV_WILLNEED`), so that the disk reads them together, and while its searches ask, the backend
-  maps the first level for random reads too. (An exact search reads the first level list by list,
-  so it keeps the system's read-ahead.) The advice costs a system call a row, so `auto` asks only
-  in a backend whose searches had more than 128 major page faults, and stops after 128 searches
-  with fewer. At Cohere 10M (a 7.2 GB cache, a 15.6 GB table; one client, 300 queries, PRISM in
-  the same session; medians, two runs at 4 and 3 GB):
+  sketches). Each row's levels lie together in one record (format `PROVEN06`, the kernel's build
+  since aef3d3e), so such a row costs one page, not a page a level. Before the first list has a
+  bar, a search reads that list's 2k most likely rows to every level, and the rest of the list
+  through its sketches (kernel 7e385ec); before, it read the whole list. The backend maps the
+  records and the ids for random reads (`MADV_RANDOM`), so a page that is not in memory costs one
+  page read, not a read-ahead window of rows the search does not need. With `proven.prefetch`
+  (default `auto`), a search also asks the system for each list's rows ahead (`MADV_WILLNEED`), so
+  that the disk reads them together. The advice costs a system call a row, so `auto` asks only in a
+  backend whose searches had more than 128 major page faults, and stops after 128 searches with
+  fewer.
 
-  | memory | proven, 512 / 1,024 / 2,048 lists (0.988 / 0.996 / 0.9997) | PRISM, nprobe 320 / 640 / 1,280 (0.995 / 0.998 / 0.9987) |
-  |---|---|---|
-  | 6 GB | 7.1 / 7.7 / 11.9 ms | 21.2 / 28.1 / 48.8 ms |
-  | 4 GB | 20.5 to 23.0 / 26.0 to 29.9 / 34.2 to 35.6 ms | 17.9 to 20.2 / 25.5 to 39.8 / 47.7 to 68.7 ms |
-  | 3 GB | 34.1 to 34.7 / 40.6 to 41.5 / 45.7 to 47.9 ms | 17.0 to 19.0 / 31.9 to 32.9 / 59.3 to 61.5 ms |
+  Cohere 10M (a 7.2 GB cache, a 15.6 GB table), one client, PRISM in the same session. The budget
+  is the memory that Postgres, its 2 GB of shared buffers and the page cache can use together. For
+  each setting the server restarts, the page cache is dropped, 300 queries warm it, and 300 others
+  are timed once. Median ms, then p95 ms (recall):
 
-  With `proven.tail = 0.35` a search drops more rows a list and reads about half the bytes: at 4 GB,
-  768 lists (0.989) took 15.1 ms and 1,536 (0.994) 17.0; at 3 GB, 16.9 and 21.2. PRISM at nprobe
-  160 (0.982) took 5.2 and 8.3 ms. Proven's 95th percentile is two to ten times PRISM's at 4 and 3
-  GB (72 to 388 ms against 7 to 91): the queries whose rows pass their sketches most read the most
-  rows from disk. So give proven's cache file about its size in memory where the slowest queries
-  matter. A fold, `proven_prewarm` and a scan with only filter quals read a whole section or the
-  whole cache, so while they do, the backend has the whole map read ahead in order
-  (`MADV_SEQUENTIAL`), then marks the deeper sections random again: at 10M, a fold of a cache
+  | budget | proven, `sketch_dims = 256` | proven, `sketch_dims = 384` | PRISM |
+  |---|---|---|---|
+  | 4 GiB | 512 lists at `proven.tail = 0.35` (0.982): 8.0, p95 33 | 768 at 0.35 (0.986): 8.3, p95 19 | nprobe 160 (0.984): 11.6 to 13.0, p95 19 to 22 |
+  | 4 GiB | 1,024 (0.997): 16.7, p95 96 | 2,048 (0.998): 17.4, p95 45 | 640 (0.998): 31.0 to 32.8, p95 44 to 46 |
+  | 4 GiB | 2,048 (0.999): 21.5, p95 150 | 3,072 at 0.6 (0.9993): 26.3, p95 81 | 1,280 (0.9993): 54.3 to 54.6, p95 72 to 75 |
+  | 3 GiB | 1,024 (0.997): 19.4, p95 125 | 2,048 (0.998): 18.6, p95 55 | 640 (0.998): 33.4 to 37.3, p95 47 to 52 |
+  | 3 GiB | 2,048 (0.999): 22.2, p95 212 | 3,072 at 0.6 (0.9993): 27.4, p95 95 | 1,280 (0.9993): 62.8 to 66.2, p95 87 to 89 |
+
+  proven's median is lower than PRISM's at every recall. Its slowest queries are those whose rows
+  pass their sketches most, and they are bound by the pages they read from disk (about 60,000 a
+  second on the disk measured). With 256-bit sketches its p95 is 1.5 to 2.4 times PRISM's; with
+  384-bit sketches it is within 18% of PRISM's, and proven reads less from disk a query than PRISM
+  does (1.1 to 4.5 MiB against 2.3 to 16.6). With all memory, 384 bits raise the median 20% to 65%,
+  lower the p95 6% to 38%, and give the same or more queries a second with 4 clients up to 0.996
+  recall. So where the cache will not stay in memory, build with `sketch_dims = 384`, and for recall
+  above 0.998 set `proven.tail = 0.6` (at 0.5, 384 bits stop near 0.9987).
+  (Measurements before December 2026 gave budgets about 1.65 GiB too high: the memory holder did not
+  see the cgroup's limit. They also timed the queries they warmed with.)
+
+  A fold, `proven_prewarm` and a scan with only filter quals read a whole section or the whole
+  cache, so while they do, the backend has the whole map read ahead in order
+  (`MADV_SEQUENTIAL`), then marks the records and the ids random again: at 10M, a fold of a cache
   whose pages had left memory took 28 to 30 s, against 72.6 s with those sections read at random.
   Two side effects: since Linux 6.3 the system ignores use through a map marked random when it
-  chooses pages to free, so the levels read a row at a time leave memory before the sketches do;
+  chooses pages to free, so the records leave memory before the sketches do;
   and each map is split into about 9 regions (`vm.max_map_count`, 65,530 by default, bounds
   the regions of a process: some 7,000 large caches mapped by one backend). `proven.prefetch`
   counts major faults per cache, so a cache out of memory does not turn advice on for others.
@@ -369,7 +382,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   (16.5 to 17.7 ms against 21.6 to 22.0). The cache takes 8 bytes a row more (80 MB at 10M). With
   the cache not all in memory it reads fewer pages: at 4 GB left for the cache and table, 35 ms a
   query at 512 lists against 62. For tables of millions of rows, 256 is the better choice; on
-  Cohere 1M it cost 10% to 25% in median at high recall, in memory.
+  Cohere 1M it cost 10% to 25% in median at high recall, in memory. Where the cache will not stay
+  in memory, or the p95 and the throughput of several clients matter more than one client's
+  median, 384 is (see "When the cache is not all in memory"): at Cohere 10M with all memory, 20% to
+  65% more in median, 6% to 38% less at p95, and the same or more queries a second with 4 clients
+  up to 0.996 recall. With 384 bits, the default `proven.tail` (0.5) stops near 0.9987 recall;
+  0.6 reaches 0.9997.
 - **Build.** The segment is built by `max_parallel_maintenance_workers + 1` threads (as many as
   a parallel `CREATE INDEX` of Postgres's would use), or `WITH (build_threads = n)`. `WITH (lists = n)`
   sets the segment's list count (default: one list per 64 rows); fewer, larger lists rank fewer
