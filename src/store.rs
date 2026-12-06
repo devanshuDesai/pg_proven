@@ -961,6 +961,17 @@ fn sweep(db: u32, own: Option<u32>) {
     }
 }
 
+/// `sweep` of the database this backend is connected to: for the processes that see a REINDEX,
+/// TRUNCATE, SET TABLESPACE or DROP only by replay (a standby's rebuild worker and preload check),
+/// whose transactions run no `at_commit`. In a transaction.
+pub(crate) fn sweep_this_database() {
+    // SAFETY: set before any transaction of a process connected to a database.
+    let db = unsafe { pg_sys::MyDatabaseId }.to_u32();
+    if db != 0 {
+        sweep(db, None);
+    }
+}
+
 /// Removes the index's other cache files: those of other folds of its build. (A backend still
 /// mapping one keeps its bytes until it moves on to the new one. One that read the metapage just
 /// before the fold and opens the old file just after makes it again from the pages: work wasted,
@@ -1075,7 +1086,8 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
 }
 
 /// Tells the system that the sections a search reads a row at a time (each level past the first, and
-/// the ids: `Segment::read_by_row`) are read at random. When such a page is not in memory, the fault
+/// the ids: `Segment::read_by_row`; where rows have sketches, the rows' records, which hold every
+/// level of a row side by side) are read at random. When such a page is not in memory, the fault
 /// then reads that page alone, not a read-ahead window of neighbouring rows the search does not
 /// need; a window costs disk time on every query and pushes the probed lists' first levels and
 /// sketches, which are read list by list, out of memory. (Since Linux 6.3 the system also ignores
@@ -1114,7 +1126,8 @@ fn advise_sections(sections: &[&[u8]], advice: libc::c_int) {
 
 impl Mapped {
     /// Marks the rows' first level as read at random (`MADV_RANDOM`), or not, where the rows have
-    /// sketches (`Segment::first_level_past_sketches`). A search of some lists reads it only for the
+    /// sketches and a section a level (`Segment::first_level_past_sketches`; a segment that keeps
+    /// rows in records names none: `read_at_random` marks the records). A search of some lists reads it only for the
     /// rows their sketches let through, a few a list: at Cohere's 10M rows (256-bit sketches, 512
     /// lists), each such row's page fault read a read-ahead window, most of a list's first level, to
     /// use 128 bytes of it. A search that asks for its rows ahead (`am::advising`, when the cache is

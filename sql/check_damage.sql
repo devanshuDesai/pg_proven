@@ -57,8 +57,12 @@ BEGIN IF NOT ok THEN RAISE EXCEPTION 'failed: %', what; END IF; RETURN what; END
 -- (128 dimensions and four_bit_levels: format 5 keeps the last block of coordinates at 4 bits, so
 -- the cache made again from the table is one of 4-bit levels; format 4 ignores the option and keeps
 -- 0.2.0's int8 layout)
-SELECT proven_damage.check(encode(substr(pg_read_binary_file(proven_damage.path()), 1, 8), 'escape') = CASE WHEN :codes THEN 'PROVEN04' ELSE 'PROVEN05' END,
-  'the cache''s segment is ' || encode(substr(pg_read_binary_file(proven_damage.path()), 1, 8), 'escape')) AS damage;
+-- (the last level's bits: the high half of its header word, 0 in PROVEN04, whose words are widths
+-- alone; rows with sketches lie in records, PROVEN06, in either format)
+SELECT proven_damage.check(CASE WHEN :codes THEN magic IN ('PROVEN04', 'PROVEN06') AND bits IN (0, 8) ELSE magic IN ('PROVEN05', 'PROVEN06') AND bits = 4 END,
+  'the cache''s segment is ' || magic || ', its last level of ' || bits || ' bits') AS damage
+FROM (SELECT encode(substr(h, 1, 8), 'escape') AS magic, get_byte(h, (7 + get_byte(h, 48)) * 8 + 4) AS bits
+      FROM (SELECT pg_read_binary_file(proven_damage.path(), 0, 192) h) f) s;
 -- Each case: the sound file is saved, damaged as `how` says (of the file's bytes, $1), and
 -- the next backend must answer as a sequential scan does, from a cache made again (as its build
 -- made it: the index has not been folded) and not from the damaged bytes.
