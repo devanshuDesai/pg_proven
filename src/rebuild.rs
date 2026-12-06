@@ -946,6 +946,7 @@ unsafe fn read_chunk(oid: pg_sys::Oid, ids: &[u64], hashes: &[u64], group: &[u32
         let mut values = [pg_sys::Datum::from(0); pg_sys::INDEX_MAX_KEYS as usize];
         let mut isnull = [false; pg_sys::INDEX_MAX_KEYS as usize];
         let mut at = 0;
+        let mut dead_now: Option<Vec<u8>> = None;
         while at < group.len() {
             let ctid = ids[group[at] as usize];
             let end = at + group[at..].iter().take_while(|&&p| ids[p as usize] == ctid).count();
@@ -1008,13 +1009,18 @@ unsafe fn read_chunk(oid: pg_sys::Oid, ids: &[u64], hashes: &[u64], group: &[u32
                     if let Some(m) = members.iter().position(|&(_, visible)| visible) {
                         // The index and the table disagree (a row the snapshot sees whose vector
                         // is not the one indexed), unless vacuum marked the row since the first
-                        // read of the dead bits: then it is left out.
-                        let dead = once::dead_bits(index, &store::read_meta(index));
+                        // read of the dead bits: then it is left out. (The bits read again once a
+                        // chunk: every row may disagree, as with an index expression that is not
+                        // really immutable.)
+                        let dead = dead_now.get_or_insert_with(|| once::dead_bits(index, &store::read_meta(index)));
                         if dead[p as usize / 8] >> (p % 8) & 1 == 0 {
                             read_member(m, &mut vectors);
                             let vs = vectors[m].as_ref().unwrap();
                             if let Some(v) = vs.get(k.min(vs.len().saturating_sub(1))).filter(|v| v.len() == d) {
-                                warning!("proven: the row at ({block},{offset}) of the table has not the vector its index entry was made from (the index and the table disagree: corruption, or a bug); its visible version's vector is indexed in this node's cache, so exact answers stay exact (check the table with amcheck, and REINDEX the index)");
+                                // (the first few only: the count is in the rebuild's last message)
+                                if found.mismatched < 10 {
+                                    warning!("proven: the row at ({block},{offset}) of the table has not the vector its index entry was made from (the index and the table disagree: corruption, a bug, or an index expression that is not immutable); its visible version's vector is indexed in this node's cache, so exact answers stay exact (check the table with amcheck, and REINDEX the index)");
+                                }
                                 got = Some(v.clone());
                                 found.mismatched += 1;
                             }

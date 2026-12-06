@@ -1489,6 +1489,51 @@ def t_x6_old_build_rebuild_stops():
     p.destroy()
 
 
+def t_x7_every_row_disagrees():
+    """X7: an index on an expression declared IMMUTABLE that is not (it looks the vector up in another table, which then
+    changes): every row's vector differs from its index entry's when the cache is made again from the table. The
+    rebuild indexes each row's visible vector (so answers equal a sequential scan's), warns a few times, not once a
+    row (the server log), and reads the dead-row bits again once a chunk, not once a row."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    rows = 30_000
+    for q in ("CREATE TABLE lookup AS SELECT i AS id, (SELECT array_agg(sin(i * 0.37 + j) + cos(i * 0.011 * j))::vector(8) FROM generate_series(1, 8) j) AS v"
+              f" FROM generate_series(1, {rows}) i",
+              "CREATE UNIQUE INDEX ON lookup (id)",
+              f"CREATE TABLE t AS SELECT i AS id FROM generate_series(1, {rows}) i",
+              "CREATE FUNCTION public.lookup_v(int) RETURNS vector LANGUAGE sql IMMUTABLE AS 'SELECT v FROM public.lookup WHERE id = $1'",
+              "CREATE INDEX t_ix ON t USING proven ((public.lookup_v(id)) vector_l2_ops)",
+              "ANALYZE t",
+              "UPDATE lookup SET v = (SELECT array_agg(x + 0.5 * sin(id)) FROM unnest(v::real[]) x)::vector(8)"):
+        n.sql(q)
+    lose_cache(n, "t_ix")
+    log0 = len(n.log())
+    t0 = time.time()
+    with n.connect() as c:
+        c.execute("SET statement_timeout = '300s'")
+        c.execute("SELECT proven_rebuild('t_ix'::regclass)")
+    took = time.time() - t0
+    log = n.log()[log0:]
+    warned = log.count("has not the vector its index entry was made from")
+    counted = f"{rows} whose vector did not match" in log
+    bad = 0
+    with n.connect(autocommit=False) as c:
+        for k in range(1, rows, rows // 20):
+            q = c.execute("SELECT public.lookup_v(%s)::text", (k,)).fetchone()[0]
+            sql = f"SELECT array_agg(id) FROM (SELECT id FROM t ORDER BY public.lookup_v(id) <-> '{q}'::vector LIMIT 10) s"
+            c.execute("SET LOCAL enable_seqscan = off")
+            plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + sql).fetchall())
+            a = c.execute(sql).fetchone()[0]
+            c.execute("SET LOCAL enable_indexscan = off")
+            c.execute("SET LOCAL enable_seqscan = on")
+            b = c.execute(sql).fetchone()[0]
+            c.execute("COMMIT")
+            bad += a != b or "t_ix" not in plan
+    check("X7: every row disagrees with its entry: answers equal a sequential scan's, a few warnings, not one a row",
+          counted and warned <= 10 and bad == 0, f"{warned} warnings; count logged {counted}; rebuilt in {took:.1f} s; {bad} of 20 differ")
+    n.destroy()
+
+
 def wait_rebuilt(node, index, timeout=300, db="postgres"):
     """Waits until the cache the index's metapage names is on the node; seconds waited (None: timed out)."""
     t0 = time.time()
