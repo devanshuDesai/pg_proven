@@ -9,28 +9,33 @@ CREATE FUNCTION pg_temp.vec(i int) RETURNS vector LANGUAGE sql VOLATILE AS
   $$ SELECT array_agg((random() - 0.5) / (1 + j * 0.1) + (i % 17) * 0.05 * (j % 3))::vector(64) FROM generate_series(1, 64) j $$;
 CREATE TABLE proven_check AS SELECT i AS id, pg_temp.vec(i) AS embedding FROM generate_series(1, 20000) i;
 
--- Index scans against sequential scans for 40 queries, unfiltered and filtered, for one operator.
-CREATE FUNCTION pg_temp.differing(step text, op text) RETURNS text LANGUAGE plpgsql AS $$
-DECLARE q vector; a int[]; b int[]; bad int := 0; n int := 0; w text; plan text;
+-- Index scans against sequential scans for 40 queries, unfiltered and filtered, for one operator:
+-- the same rows with the same distances, in the same order. `tbl` is a table (id, embedding, ...)
+-- whose indexes are named after it; `typ` is its vector type.
+CREATE FUNCTION pg_temp.differing(step text, op text, tbl text DEFAULT 'proven_check', typ text DEFAULT 'vector',
+                                  filters text[] DEFAULT ARRAY['', 'WHERE id % 100 = 7 ', 'WHERE id % 100 = 7 AND id >= 2000 AND id < 15000 ']) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE q text; a text[]; b text[]; bad int := 0; n int := 0; w text; plan text; sql text;
 BEGIN
-  FOR q IN SELECT embedding FROM proven_check WHERE id % 487 = 3 ORDER BY id LIMIT 40 LOOP
-    FOREACH w IN ARRAY ARRAY['', 'WHERE id % 100 = 7 ', 'WHERE id % 100 = 7 AND id >= 2000 AND id < 15000 '] LOOP
+  FOR q IN EXECUTE format('SELECT embedding::text FROM %I WHERE id %% 487 = 3 ORDER BY id LIMIT 40', tbl) LOOP
+    FOREACH w IN ARRAY filters LOOP
+      sql := format('SELECT id, embedding %s %L::%s AS d FROM %I %s ORDER BY embedding %s %L::%s LIMIT 10', op, q, typ, tbl, w, op, q, typ);
       PERFORM set_config('enable_indexscan', 'on', true);
-      EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM proven_check %s ORDER BY embedding %s %L LIMIT 10', w, op, q) INTO plan;
-      IF plan NOT LIKE '%"Index Name": "proven_check_%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
-      EXECUTE format('SELECT array_agg(id) FROM (SELECT id FROM proven_check %s ORDER BY embedding %s %L LIMIT 10) s', w, op, q) INTO a;
+      EXECUTE 'EXPLAIN (FORMAT JSON) ' || sql INTO plan;
+      IF plan NOT LIKE '%"Index Name": "' || tbl || '_%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
+      EXECUTE format('SELECT array_agg(id || '':'' || d) FROM (%s) s', sql) INTO a;
       PERFORM set_config('enable_indexscan', 'off', true);
-      EXECUTE format('SELECT array_agg(id) FROM (SELECT id FROM proven_check %s ORDER BY embedding %s %L LIMIT 10) s', w, op, q) INTO b;
+      EXECUTE format('SELECT array_agg(id || '':'' || d) FROM (%s) s', sql) INTO b;
       n := n + 1;
       IF a IS DISTINCT FROM b THEN bad := bad + 1; END IF;
     END LOOP;
   END LOOP;
   PERFORM set_config('enable_indexscan', 'on', true);
+  IF bad > 0 THEN RAISE EXCEPTION '%s (%s): % of % queries differ from the sequential scan', step, op, bad, n; END IF;
   RETURN format('%s (%s): %s of %s queries differ from the sequential scan', step, op, bad, n);
 END $$;
 
 CREATE INDEX proven_check_l2 ON proven_check USING proven (embedding vector_l2_ops, (id % 100), id);
-CREATE INDEX proven_check_cos ON proven_check USING proven (embedding vector_cosine_ops, (id % 100), id);
+CREATE INDEX proven_check_cos ON proven_check USING proven (embedding vector_cosine_ops, (id % 100), id) WITH (build_threads = 1);
 ANALYZE proven_check;
 SELECT pg_temp.differing('after build', op) FROM unnest(ARRAY['<->', '<=>']) op;
 INSERT INTO proven_check SELECT 100000 + i, pg_temp.vec(i) FROM generate_series(1, 700) i;
@@ -61,6 +66,245 @@ INSERT INTO pg_temp.late SELECT i, ARRAY[i, i * 2, 1, 0, 0, 0, 0, 0]::vector(8) 
 SET enable_seqscan = off;
 SELECT array_agg(id) = ARRAY[7, 6, 8] AS empty_index_then_inserts FROM (SELECT id FROM pg_temp.late ORDER BY embedding <-> '[7,14,1,0,0,0,0,0]' LIMIT 3) s;
 DROP TABLE proven_check;
+RESET enable_seqscan;
+
+-- A fold that wrote vacuum's verdict to the pages but did not move the metapage on, as a crash
+-- between the two leaves it (here an injected ERROR there, which leaves the same pages). The next
+-- vacuum must still leave those rows out of the cache: once it is done their ctids are given to
+-- new rows, which a filter column must not see with the old rows' values.
+DROP TABLE IF EXISTS proven_crash;
+CREATE TABLE proven_crash (id int, cat int, embedding vector(4)) WITH (autovacuum_enabled = off, fillfactor = 100);
+INSERT INTO proven_crash SELECT i, i % 10, ARRAY[sin(i), cos(i * 1.3), sin(i * 0.7), 1]::vector(4) FROM generate_series(1, 5000) i;
+CREATE INDEX proven_crash_idx ON proven_crash USING proven (embedding vector_l2_ops, cat);
+DELETE FROM proven_crash WHERE cat = 3;
+SET proven.inject_fault = 'fold_before_metapage';
+\set ON_ERROR_STOP 0
+\echo 'an ERROR "injected fault" is expected next:'
+VACUUM (INDEX_CLEANUP ON) proven_crash;
+\set ON_ERROR_STOP 1
+RESET proven.inject_fault;
+VACUUM (INDEX_CLEANUP ON) proven_crash;
+-- (the freed ctids go to new rows, none of them in cat 3)
+INSERT INTO proven_crash SELECT 10000 + i, 5, ARRAY[sin(10000 + i), cos((10000 + i) * 1.3), sin((10000 + i) * 0.7), 1]::vector(4) FROM generate_series(1, 500) i;
+SET enable_seqscan = off;
+SET enable_bitmapscan = off;
+DO $$ DECLARE plan jsonb; found numeric; removed numeric; q vector; w text; a int[]; b int[]; BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, FORMAT JSON) SELECT id FROM proven_crash WHERE cat = 3 ORDER BY embedding <-> ''[0,0,0,1]'' LIMIT 100' INTO plan;
+  IF plan::text NOT LIKE '%"Node Type": "Index Scan"%"Index Name": "proven_crash_idx"%' THEN RAISE EXCEPTION 'the index scan was not used: %', plan; END IF;
+  found := jsonb_path_query_first(plan, 'strict $.**."Actual Rows"');
+  removed := jsonb_path_query_first(plan, 'strict $.**."Rows Removed by Index Recheck"');
+  -- no row is in cat 3 now: the index must return none, and (its cache holding none) give the
+  -- heap check none to remove either
+  IF found <> 0 OR removed <> 0 THEN RAISE EXCEPTION 'after a fold cut short, the index returned % rows of cat 3, and % more were caught on the heap', found, removed; END IF;
+  -- and every other query gives what a sort gives
+  FOR q IN SELECT embedding FROM proven_crash WHERE id % 211 = 5 LOOP
+    FOREACH w IN ARRAY ARRAY['', 'WHERE cat = 5', 'WHERE cat = 3', 'WHERE cat >= 4'] LOOP
+      PERFORM set_config('enable_indexscan', 'on', true);
+      EXECUTE format('SELECT array_agg(id) FROM (SELECT id FROM proven_crash %s ORDER BY embedding <-> %L LIMIT 20) s', w, q) INTO a;
+      PERFORM set_config('enable_indexscan', 'off', true);
+      PERFORM set_config('enable_seqscan', 'on', true);
+      EXECUTE format('SELECT array_agg(id) FROM (SELECT id FROM proven_crash %s ORDER BY embedding <-> %L LIMIT 20) s', w, q) INTO b;
+      PERFORM set_config('enable_indexscan', 'on', true);
+      PERFORM set_config('enable_seqscan', 'off', true);
+      IF a IS DISTINCT FROM b THEN RAISE EXCEPTION 'after a fold cut short, % differs from a sort: % against %', w, a, b; END IF;
+    END LOOP;
+  END LOOP;
+END $$;
+-- Index scans are counted, as other access methods count them (pg_stat_user_indexes.idx_scan).
+SELECT pg_stat_force_next_flush();
+DO $$ BEGIN
+  IF (SELECT idx_scan FROM pg_stat_user_indexes WHERE indexrelname = 'proven_crash_idx') = 0 THEN RAISE EXCEPTION 'idx_scan stayed 0'; END IF;
+END $$;
+DROP TABLE proven_crash;
+RESET enable_seqscan;
+RESET enable_bitmapscan;
+
+-- halfvec: the index reads the floats the halves stand for; the executor rechecks with halfvec's
+-- own operators.
+DROP TABLE IF EXISTS proven_half;
+CREATE TABLE proven_half AS SELECT i AS id, pg_temp.vec(i)::halfvec(64) AS embedding FROM generate_series(1, 12000) i;
+CREATE INDEX proven_half_l2 ON proven_half USING proven (embedding halfvec_l2_ops, (id % 100), id);
+CREATE INDEX proven_half_cos ON proven_half USING proven (embedding halfvec_cosine_ops, (id % 100), id);
+ANALYZE proven_half;
+SELECT pg_temp.differing('halfvec after build', op, 'proven_half', 'halfvec') FROM unnest(ARRAY['<->', '<=>']) op;
+INSERT INTO proven_half SELECT 100000 + i, pg_temp.vec(i + 7)::halfvec(64) FROM generate_series(1, 700) i;
+UPDATE proven_half SET embedding = pg_temp.vec(id + 1)::halfvec(64) WHERE id % 50 = 1;
+DELETE FROM proven_half WHERE id % 9 = 4;
+SELECT pg_temp.differing('halfvec after inserts, updates and deletes', op, 'proven_half', 'halfvec') FROM unnest(ARRAY['<->', '<=>']) op;
+VACUUM proven_half;
+INSERT INTO proven_half SELECT 300000 + i, pg_temp.vec(i)::halfvec(64) FROM generate_series(1, 11000) i;
+SELECT pg_temp.differing('halfvec after vacuum and 11000 more, folded by an insert', op, 'proven_half', 'halfvec') FROM unnest(ARRAY['<->', '<=>']) op;
+DROP TABLE proven_half;
+
+-- Inner product (<#>), on vectors of lengths from 0.5 to 2 times their direction's: not cosine in
+-- disguise. A longer row than the index admits is refused, and an index built empty measures <#>.
+CREATE FUNCTION pg_temp.scaled(v vector, s float8) RETURNS vector LANGUAGE sql AS
+  $$ SELECT (SELECT array_agg(e * s ORDER BY j) FROM unnest(v::real[]) WITH ORDINALITY u(e, j))::vector $$;
+DROP TABLE IF EXISTS proven_ip, proven_iph;
+CREATE TABLE proven_ip AS SELECT i AS id, pg_temp.scaled(pg_temp.vec(i), 0.5 + 1.5 * random()) AS embedding FROM generate_series(1, 12000) i;
+CREATE INDEX proven_ip_ip ON proven_ip USING proven (embedding vector_ip_ops, (id % 100), id);
+CREATE TABLE proven_iph AS SELECT id, embedding::halfvec(64) AS embedding FROM proven_ip;
+CREATE INDEX proven_iph_ip ON proven_iph USING proven (embedding halfvec_ip_ops, (id % 100), id) WITH (norm_headroom = 1.2);
+ANALYZE proven_ip, proven_iph;
+SELECT pg_temp.differing('inner product after build, ' || ty, '<#>', t, ty) FROM (VALUES ('proven_ip', 'vector'), ('proven_iph', 'halfvec')) v(t, ty);
+INSERT INTO proven_ip SELECT 100000 + i, pg_temp.scaled(pg_temp.vec(i + 3), 0.5 + 1.6 * random()) FROM generate_series(1, 700) i;
+INSERT INTO proven_iph SELECT 100000 + i, pg_temp.scaled(pg_temp.vec(i + 3), 0.5 + 1.6 * random())::halfvec(64) FROM generate_series(1, 700) i;
+SELECT pg_temp.differing('inner product after 700 inserts, ' || ty, '<#>', t, ty) FROM (VALUES ('proven_ip', 'vector'), ('proven_iph', 'halfvec')) v(t, ty);
+SELECT proven_fold('proven_ip_ip'::regclass) AS folded, proven_fold('proven_iph_ip'::regclass) AS folded_half;
+UPDATE proven_ip SET embedding = pg_temp.scaled(pg_temp.vec(id + 1), 1.3) WHERE id % 50 = 1;
+UPDATE proven_iph SET embedding = pg_temp.scaled(pg_temp.vec(id + 1), 1.3)::halfvec(64) WHERE id % 50 = 1;
+DELETE FROM proven_ip WHERE id % 9 = 4;
+DELETE FROM proven_iph WHERE id % 9 = 4;
+SELECT pg_temp.differing('inner product after folding, updates and deletes, ' || ty, '<#>', t, ty) FROM (VALUES ('proven_ip', 'vector'), ('proven_iph', 'halfvec')) v(t, ty);
+VACUUM proven_ip, proven_iph;
+INSERT INTO proven_ip SELECT 300000 + i, pg_temp.scaled(pg_temp.vec(i), 0.5 + 1.5 * random()) FROM generate_series(1, 11000) i;
+INSERT INTO proven_iph SELECT 300000 + i, pg_temp.scaled(pg_temp.vec(i), 0.5 + 1.5 * random())::halfvec(64) FROM generate_series(1, 11000) i;
+SELECT pg_temp.differing('inner product after vacuum and 11000 more, folded by an insert, ' || ty, '<#>', t, ty) FROM (VALUES ('proven_ip', 'vector'), ('proven_iph', 'halfvec')) v(t, ty);
+DO $$ BEGIN
+  INSERT INTO proven_ip SELECT -1, pg_temp.scaled(embedding, 100) FROM proven_ip WHERE id = 3;
+  RAISE EXCEPTION 'a row longer than the index admits was taken';
+EXCEPTION WHEN numeric_value_out_of_range THEN
+  IF SQLERRM NOT LIKE '%inner-product index admits rows up to%' THEN RAISE; END IF;
+END $$;
+TRUNCATE proven_ip;
+INSERT INTO proven_ip SELECT i, pg_temp.scaled(pg_temp.vec(i), 0.5 + 1.5 * random()) FROM generate_series(1, 3000) i;
+SELECT pg_temp.differing('inner product, an index built empty (or truncated)', '<#>', 'proven_ip');
+-- ... and given a segment by the insert that brings it to 10,000 rows (with lengths up to 2.2).
+INSERT INTO proven_ip SELECT 10000 + i, pg_temp.scaled(pg_temp.vec(i + 11), 0.5 + 1.7 * random()) FROM generate_series(1, 7500) i;
+SELECT count(*) > 0 AS truncated_ip_index_has_a_segment FROM proven_recall('proven_ip_ip'::regclass);
+SELECT pg_temp.differing('inner product, grown from empty', '<#>', 'proven_ip');
+-- Grown from its first rows, it admits rows up to twice as long as the longest of them (not
+-- norm_headroom's 1.1), and refuses a longer one with a HINT to REINDEX.
+CREATE TEMP TABLE longest AS SELECT max(sqrt(-(embedding <#> embedding))) AS n FROM proven_ip;
+INSERT INTO proven_ip SELECT -2, pg_temp.scaled(embedding, 1.8 * (SELECT n FROM longest) / sqrt(-(embedding <#> embedding))) FROM proven_ip WHERE id = 3;
+DO $$ DECLARE hint text; BEGIN
+  INSERT INTO proven_ip SELECT -3, pg_temp.scaled(embedding, 2.3 * (SELECT n FROM longest) / sqrt(-(embedding <#> embedding))) FROM proven_ip WHERE id = 3;
+  RAISE EXCEPTION 'a row longer than the index admits was taken';
+EXCEPTION WHEN numeric_value_out_of_range THEN
+  GET STACKED DIAGNOSTICS hint = PG_EXCEPTION_HINT;
+  IF SQLERRM NOT LIKE '%inner-product index admits rows up to%' OR hint NOT LIKE 'REINDEX it%' THEN RAISE; END IF;
+END $$;
+SELECT pg_temp.differing('inner product, grown, then a row 1.8 times the longest', '<#>', 'proven_ip');
+DROP TABLE proven_ip, proven_iph;
+
+-- An index built on an empty table keeps its rows as vectors until it has 10,000; the insert that
+-- brings it there gives it a segment made from them, as CREATE INDEX would. So does vacuum, or
+-- proven_fold, if that insert could not. Rows keep coming in through it, and are folded as usual.
+DROP TABLE IF EXISTS proven_grow;
+CREATE TABLE proven_grow (id int, embedding vector(64));
+CREATE INDEX proven_grow_l2 ON proven_grow USING proven (embedding vector_l2_ops, (id % 100), id);
+CREATE INDEX proven_grow_cos ON proven_grow USING proven (embedding vector_cosine_ops, (id % 100), id);
+INSERT INTO proven_grow SELECT i, pg_temp.vec(i) FROM generate_series(1, 9000) i;
+SELECT count(*) = 0 AS no_segment_yet FROM proven_recall('proven_grow_l2'::regclass);
+ANALYZE proven_grow;
+SELECT pg_temp.differing('built empty, 9000 rows as vectors', op, 'proven_grow') FROM unnest(ARRAY['<->', '<=>']) op;
+DELETE FROM proven_grow WHERE id % 10 = 3;
+VACUUM proven_grow;
+INSERT INTO proven_grow SELECT i, pg_temp.vec(i) FROM generate_series(9001, 12000) i;
+SELECT (SELECT count(*) > 0 FROM proven_recall('proven_grow_l2'::regclass)) AND (SELECT count(*) > 0 FROM proven_recall('proven_grow_cos'::regclass)) AS an_insert_gave_a_segment;
+SELECT pg_temp.differing('grown from empty by an insert', op, 'proven_grow') FROM unnest(ARRAY['<->', '<=>']) op;
+INSERT INTO proven_grow SELECT i, pg_temp.vec(i) FROM generate_series(12001, 13000) i;
+UPDATE proven_grow SET embedding = pg_temp.vec(id + 1) WHERE id % 50 = 1;
+DELETE FROM proven_grow WHERE id % 9 = 4;
+SELECT pg_temp.differing('grown, then inserts, updates and deletes', op, 'proven_grow') FROM unnest(ARRAY['<->', '<=>']) op;
+VACUUM proven_grow;
+INSERT INTO proven_grow SELECT i, pg_temp.vec(i) FROM generate_series(13001, 26000) i;
+SELECT pg_temp.differing('grown, vacuumed, then folded by an insert', op, 'proven_grow') FROM unnest(ARRAY['<->', '<=>']) op;
+TRUNCATE proven_grow;
+INSERT INTO proven_grow SELECT i, pg_temp.vec(i + 3) FROM generate_series(1, 10500) i;
+SELECT pg_temp.differing('truncated, grown again', op, 'proven_grow') FROM unnest(ARRAY['<->', '<=>']) op;
+-- By vacuum, when deletes kept the insert from it.
+TRUNCATE proven_grow;
+INSERT INTO proven_grow SELECT i, pg_temp.vec(i + 3) FROM generate_series(1, 9000) i;
+DELETE FROM proven_grow WHERE id <= 2000;
+VACUUM proven_grow;
+INSERT INTO proven_grow SELECT i, pg_temp.vec(i + 3) FROM generate_series(9001, 12000) i;
+SELECT count(*) = 0 AS too_few_rows_after_deletes FROM proven_recall('proven_grow_l2'::regclass);
+VACUUM proven_grow;
+SELECT count(*) > 0 AS vacuum_gave_a_segment FROM proven_recall('proven_grow_l2'::regclass);
+SELECT pg_temp.differing('grown by vacuum', op, 'proven_grow') FROM unnest(ARRAY['<->', '<=>']) op;
+DROP TABLE proven_grow;
+
+-- Rows a segment cannot be made from (all alike, or a single row) are kept as vectors, as in an index
+-- built empty, and searched exactly: CREATE INDEX, inserts and vacuum all go on without an error,
+-- and the index is given a segment once its rows differ (a backend that tried tries again at twice
+-- the rows). Ties make the order among equal distances arbitrary, so the distances are compared.
+CREATE FUNCTION pg_temp.same_distances(step text, op text, tbl text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE q text; a float8[]; b float8[]; bad int := 0; n int := 0; plan text; sql text;
+BEGIN
+  FOR q IN SELECT pg_temp.vec(k)::text FROM generate_series(1, 8) k UNION ALL SELECT array_fill(0, ARRAY[64])::vector::text WHERE op <> '<=>' LOOP
+    sql := format('SELECT embedding %s %L::vector AS d FROM %I ORDER BY embedding %s %L::vector LIMIT 10', op, q, tbl, op, q);
+    PERFORM set_config('enable_indexscan', 'on', true);
+    EXECUTE 'EXPLAIN (FORMAT JSON) ' || sql INTO plan;
+    IF plan NOT LIKE '%"Index Name": "' || tbl || '_%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
+    EXECUTE format('SELECT array_agg(d) FROM (%s) s', sql) INTO a;
+    PERFORM set_config('enable_indexscan', 'off', true);
+    EXECUTE format('SELECT array_agg(d) FROM (%s) s', sql) INTO b;
+    n := n + 1;
+    IF a IS DISTINCT FROM b OR coalesce(array_length(a, 1), 0) <> 10 THEN bad := bad + 1; END IF;
+  END LOOP;
+  PERFORM set_config('enable_indexscan', 'on', true);
+  RETURN format('%s (%s): %s of %s queries differ from the sequential scan', step, op, bad, n);
+END $$;
+CREATE TABLE proven_alike (id int, embedding vector(64));
+CREATE INDEX proven_alike_l2 ON proven_alike USING proven (embedding vector_l2_ops, id);
+CREATE INDEX proven_alike_ip ON proven_alike USING proven (embedding vector_ip_ops);
+INSERT INTO proven_alike SELECT i, '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]' FROM generate_series(1, 11000) i;
+DELETE FROM proven_alike WHERE id % 10 = 0;
+VACUUM proven_alike;
+INSERT INTO proven_alike SELECT i, '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]' FROM generate_series(11001, 12100) i;
+SELECT pg_temp.same_distances('identical rows, kept as vectors', op, 'proven_alike') FROM unnest(ARRAY['<->', '<#>']) op;
+CREATE INDEX proven_alike_cos ON proven_alike USING proven (embedding vector_cosine_ops);
+REINDEX INDEX proven_alike_l2; -- (a NOTICE says why it has no segment)
+VACUUM proven_alike;
+-- (Under cosine the kernel measures the rows' directions, which a float rounds apart: it takes them.)
+SELECT (SELECT count(*) FROM proven_recall('proven_alike_l2'::regclass)) + (SELECT count(*) FROM proven_recall('proven_alike_ip'::regclass)) = 0 AS identical_rows_have_no_segment;
+SELECT pg_temp.same_distances('identical rows, built and vacuumed', op, 'proven_alike') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+INSERT INTO proven_alike SELECT i, pg_temp.vec(i) FROM generate_series(20001, 33000) i;
+SELECT (SELECT count(*) > 0 FROM proven_recall('proven_alike_l2'::regclass)) AND (SELECT count(*) > 0 FROM proven_recall('proven_alike_ip'::regclass)) AND (SELECT count(*) > 0 FROM proven_recall('proven_alike_cos'::regclass)) AS rows_that_differ_give_a_segment;
+SELECT pg_temp.same_distances('identical rows, then rows that differ', op, 'proven_alike') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+-- Zero vectors (not indexed under cosine distance, which they have none of).
+TRUNCATE proven_alike;
+INSERT INTO proven_alike SELECT i, array_fill(0, ARRAY[64])::vector FROM generate_series(1, 11000) i;
+VACUUM proven_alike;
+SELECT pg_temp.same_distances('zero vectors', op, 'proven_alike') FROM unnest(ARRAY['<->', '<#>']) op;
+DROP TABLE proven_alike;
+-- A single row, indexed.
+CREATE TABLE pg_temp.one_row AS SELECT 1 AS id, '[1,2,3]'::vector AS embedding;
+CREATE INDEX ON pg_temp.one_row USING proven (embedding vector_l2_ops);
+SET enable_seqscan = off;
+SELECT (SELECT array_agg(id) FROM (SELECT id FROM pg_temp.one_row ORDER BY embedding <-> '[3,2,1]' LIMIT 5) s) = ARRAY[1] AS one_row_indexed;
+RESET enable_seqscan;
+
+-- Filter columns of more types, and IN lists, = ANY(array) and <> answered in the index.
+DROP TABLE IF EXISTS proven_filt;
+CREATE TABLE proven_filt AS SELECT i AS id, pg_temp.vec(i) AS embedding, CASE WHEN i % 31 = 0 THEN NULL ELSE (i % 13)::int2 END AS small,
+  i % 3 = 0 AS flag, date '2024-01-01' + i % 200 AS day, timestamp '2024-01-01' + (i % 500) * interval '1 hour' AS ts,
+  timestamptz '2024-01-01 00:00+00' + (i % 50) * interval '1 day' AS tstz, (i::int8 * 1000003) % 997 AS big FROM generate_series(1, 12000) i;
+CREATE INDEX proven_filt_l2 ON proven_filt USING proven (embedding, small, flag, day, ts, tstz, big);
+ANALYZE proven_filt;
+CREATE FUNCTION pg_temp.filters() RETURNS text[] LANGUAGE sql AS $$ SELECT ARRAY[
+  'WHERE small IN (1, 5, 9) ', 'WHERE small = ANY(''{2,3}''::int2[]) ', 'WHERE small IN (1, NULL) ', 'WHERE small = ANY(''{}''::int2[]) ',
+  'WHERE small = 3::int8 ', 'WHERE big < 100 AND small <> 4 ', 'WHERE small <> 7 ', 'WHERE small NOT IN (1, 2) ',
+  'WHERE big = ANY(ARRAY(SELECT generate_series(1, 997, 37)::int8)) ', 'WHERE big IN (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22) ',
+  'WHERE flag = true AND small IN (3, 4) ', 'WHERE flag <> true ', 'WHERE day >= ''2024-03-01'' AND day < ''2024-04-01'' ', 'WHERE day IN (''2024-01-05'', ''2024-02-05'') ',
+  'WHERE ts < ''2024-01-03 12:00'' ', 'WHERE tstz = ANY(ARRAY[timestamptz ''2024-01-03 00:00+00'', timestamptz ''2024-01-09 00:00+00'']) ',
+  'WHERE big > ANY(''{990, 995}''::int8[]) ', 'WHERE big <= ANY(''{3, 1}''::int8[]) '] $$;
+DO $$ DECLARE w text; plan text; BEGIN
+  FOREACH w IN ARRAY pg_temp.filters() LOOP
+    CONTINUE WHEN w LIKE '%NOT IN%';
+    EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM proven_filt %s ORDER BY embedding <-> (SELECT embedding FROM proven_filt WHERE id = 3) LIMIT 10', w) INTO plan;
+    IF plan NOT LIKE '%"Index Cond"%' THEN RAISE EXCEPTION 'not answered in the index: %: %', w, plan; END IF;
+  END LOOP;
+END $$;
+SELECT pg_temp.differing('filters after build', '<->', 'proven_filt', 'vector', pg_temp.filters());
+INSERT INTO proven_filt SELECT 100000 + i, pg_temp.vec(i + 5), CASE WHEN i % 29 = 0 THEN NULL ELSE (i % 11)::int2 END, i % 2 = 0, date '2024-01-01' + i % 150,
+  timestamp '2024-01-01' + (i % 300) * interval '1 hour', timestamptz '2024-01-01 00:00+00' + (i % 40) * interval '1 day', i % 997 FROM generate_series(1, 2000) i;
+SELECT pg_temp.differing('filters after 2000 inserts', '<->', 'proven_filt', 'vector', pg_temp.filters());
+DELETE FROM proven_filt WHERE id % 7 = 2;
+VACUUM proven_filt;
+SELECT pg_temp.differing('filters after deletes and vacuum', '<->', 'proven_filt', 'vector', pg_temp.filters());
+DROP TABLE proven_filt;
 
 -- Sets of vectors and TIN-like queries (==>): photos holding the faces of some of 40 people.
 -- Every line should again say 0 differ; the index's answer is compared with the heap's.
@@ -96,6 +340,7 @@ BEGIN
     END LOOP;
   END LOOP;
   IF total < 200 THEN RAISE EXCEPTION 'the queries match too few rows (%) to test anything', total; END IF;
+  IF bad > 0 THEN RAISE EXCEPTION '%: % of % ==> queries differ from the heap''s answer', step, bad, n; END IF;
   RETURN format('%s: %s of %s ==> queries differ from the heap''s answer (%s rows matched in all)', step, bad, n, total);
 END $$;
 CREATE INDEX proven_photos_cosine ON proven_photos USING proven (faces vector_set_cosine_ops);
@@ -107,9 +352,59 @@ DELETE FROM proven_photos WHERE id % 7 = 2;
 SELECT pg_temp.photos_differing('sets after inserts and deletes');
 VACUUM proven_photos;
 SELECT pg_temp.photos_differing('sets after vacuum');
+-- ==> ANY(an array of queries), and two ==> keys at once, as a bitmap scan and as a plain index
+-- scan, against the heap's answer.
+CREATE FUNCTION pg_temp.any_differing() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE w text; mode text; a int[]; b int[]; plan text; bad int := 0; n int := 0; total int := 0;
+BEGIN
+  FOREACH w IN ARRAY ARRAY[
+      'faces ==> ANY(ARRAY[vquery(''p3'', ''pg_temp.people'', 0.02), vquery(''p5 AND p9'', ''pg_temp.people'', 0.02)])',
+      'faces ==> ANY(ARRAY[vquery(''p3 AND NOT p16'', ''pg_temp.people'', 0.02), NULL, vquery(''p16'', ''pg_temp.people'', 0.02)])',
+      'faces ==> ANY(ARRAY[vquery_l2(''p7'', ''pg_temp.people'', 0.9), vquery_l2(''p8 OR p30'', ''pg_temp.people'', 0.9)])',
+      'faces ==> ANY(ARRAY[NULL::vquery])',
+      'faces ==> vquery(''p3 OR p16'', ''pg_temp.people'', 0.02) AND faces ==> vquery(''p16 OR p7'', ''pg_temp.people'', 0.02)',
+      'faces ==> ANY(ARRAY[vquery(''p3'', ''pg_temp.people'', 0.02), vquery(''p7'', ''pg_temp.people'', 0.02)]) AND faces ==> vquery(''p3 OR p8'', ''pg_temp.people'', 0.02)'] LOOP
+    PERFORM set_config('enable_indexscan', 'off', true);
+    PERFORM set_config('enable_bitmapscan', 'off', true);
+    EXECUTE 'SELECT array_agg(id ORDER BY id) FROM proven_photos WHERE ' || w INTO b;
+    total := total + coalesce(array_length(b, 1), 0);
+    PERFORM set_config('enable_seqscan', 'off', true);
+    FOREACH mode IN ARRAY ARRAY['Bitmap Index Scan', 'Index Scan'] LOOP
+      PERFORM set_config('enable_indexscan', (mode = 'Index Scan')::text, true);
+      PERFORM set_config('enable_bitmapscan', (mode <> 'Index Scan')::text, true);
+      EXECUTE 'EXPLAIN (FORMAT JSON) SELECT id FROM proven_photos WHERE ' || w INTO plan;
+      IF plan NOT LIKE '%"Node Type": "' || mode || '"%"Index Name": "proven_photos_%' THEN RAISE EXCEPTION 'no % of the index for %: %', mode, w, plan; END IF;
+      EXECUTE 'SELECT array_agg(id ORDER BY id) FROM proven_photos WHERE ' || w INTO a;
+      n := n + 1;
+      IF a IS DISTINCT FROM b THEN bad := bad + 1; RAISE NOTICE '% (%): % rows, the heap %', w, mode, coalesce(array_length(a, 1), 0), coalesce(array_length(b, 1), 0); END IF;
+    END LOOP;
+    PERFORM set_config('enable_seqscan', 'on', true);
+    PERFORM set_config('enable_indexscan', 'on', true);
+    PERFORM set_config('enable_bitmapscan', 'on', true);
+  END LOOP;
+  IF total < 200 THEN RAISE EXCEPTION 'the queries match too few rows (%) to test anything', total; END IF;
+  RETURN format('==> ANY and two ==> keys: %s of %s scans differ from the heap''s answer (%s rows matched in all)', bad, n, total);
+END $$;
+SELECT pg_temp.any_differing();
 -- Nearest by a set's nearest member, against a sort.
 SELECT (SELECT array_agg(id) FROM (SELECT id FROM proven_photos ORDER BY faces <=> (SELECT embedding FROM pg_temp.people WHERE name = 'p7'), id LIMIT 15) s)
      = (SELECT array_agg(id) FROM (SELECT id FROM proven_photos ORDER BY proven_set_cosine_distance(faces, (SELECT embedding FROM pg_temp.people WHERE name = 'p7')), id LIMIT 15) s) AS nearest_by_set_member;
+-- A set of halfvecs, by its nearest member, against a sort.
+CREATE TABLE pg_temp.photos_half AS SELECT id, faces::halfvec(24)[] AS faces FROM proven_photos;
+CREATE INDEX ON pg_temp.photos_half USING proven (faces halfvec_set_cosine_ops);
+CREATE INDEX ON pg_temp.photos_half USING proven (faces halfvec_set_l2_ops);
+SELECT embedding::halfvec AS hq FROM pg_temp.people WHERE name = 'p7' \gset
+SET proven_check.hq = :'hq';
+SET enable_seqscan = off;
+SELECT (SELECT array_agg(id || ':' || d) FROM (SELECT id, faces <=> :'hq' AS d FROM pg_temp.photos_half ORDER BY faces <=> :'hq' LIMIT 15) s)
+     = (SELECT array_agg(id || ':' || d) FROM (SELECT id, proven_set_cosine_distance(faces, :'hq') AS d FROM pg_temp.photos_half ORDER BY 2 LIMIT 15) s)
+   AND (SELECT array_agg(id || ':' || d) FROM (SELECT id, faces <-> :'hq' AS d FROM pg_temp.photos_half ORDER BY faces <-> :'hq' LIMIT 15) s)
+     = (SELECT array_agg(id || ':' || d) FROM (SELECT id, proven_set_l2_distance(faces, :'hq') AS d FROM pg_temp.photos_half ORDER BY 2 LIMIT 15) s) AS halfvec_sets_nearest_by_member;
+DO $$ DECLARE plan text; BEGIN
+  EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM pg_temp.photos_half ORDER BY faces <-> %L::halfvec LIMIT 15', current_setting('proven_check.hq')) INTO plan;
+  IF plan NOT LIKE '%"Index Name": "photos_half_faces_idx%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
+END $$;
+RESET enable_seqscan;
 -- A single-vector column answers ==> too, and TIN's other constructs are refused by name.
 CREATE INDEX ON pg_temp.people USING proven (embedding vector_cosine_ops);
 SELECT array_agg(name ORDER BY name) = ARRAY['p3', 'p7'] AS one_vector_a_row FROM pg_temp.people WHERE embedding ==> vquery('p3 OR p7', 'pg_temp.people', 0.001);
@@ -126,6 +421,18 @@ DO $$ BEGIN
 EXCEPTION WHEN internal_error OR raise_exception THEN
   IF SQLERRM NOT LIKE '%nests deeper than%' THEN RAISE; END IF;
 END $$;
+-- Index options are checked, and a build reports its phases by name.
+DO $$ BEGIN
+  CREATE INDEX ON proven_photos USING proven (faces) WITH (build_threads = -1);
+  RAISE EXCEPTION 'a negative build_threads was taken';
+EXCEPTION WHEN invalid_parameter_value THEN NULL;
+END $$;
+DO $$ BEGIN
+  CREATE INDEX ON proven_photos USING proven (faces) WITH (probes = 3);
+  RAISE EXCEPTION 'an unknown option was taken';
+EXCEPTION WHEN invalid_parameter_value THEN NULL;
+END $$;
+SELECT array_agg(pg_indexam_progress_phasename((SELECT oid FROM pg_am WHERE amname = 'proven'), p) ORDER BY p) AS build_phases FROM generate_series(1, 6) p;
 -- The index's functions need SELECT on its table.
 CREATE ROLE proven_check_reader;
 SET ROLE proven_check_reader;
@@ -138,3 +445,942 @@ RESET ROLE;
 DROP ROLE proven_check_reader;
 DROP TABLE proven_photos;
 
+
+-- sparsevec: indexed as the dense vector of its declared dimension, rechecked with sparsevec's own
+-- operators; inner product through the same lift as vector_ip_ops (here on rows whose lengths vary
+-- by a factor of 3). About a quarter of each row's coordinates are set.
+CREATE FUNCTION pg_temp.sparse(i int) RETURNS sparsevec LANGUAGE sql VOLATILE AS
+  $$ SELECT (SELECT array_agg(CASE WHEN random() < 0.25 THEN ((random() - 0.5) / (1 + j * 0.02) + (i % 17) * 0.05 * (j % 3)) * (1 + (i % 5) * 0.5) ELSE 0 END ORDER BY j) FROM generate_series(1, 200) j)::vector(200)::sparsevec(200) $$;
+DROP TABLE IF EXISTS proven_sparse;
+CREATE TABLE proven_sparse AS SELECT i AS id, pg_temp.sparse(i) AS embedding FROM generate_series(1, 12000) i;
+CREATE INDEX proven_sparse_l2 ON proven_sparse USING proven (embedding sparsevec_l2_ops, (id % 100), id);
+CREATE INDEX proven_sparse_cos ON proven_sparse USING proven (embedding sparsevec_cosine_ops, (id % 100), id);
+CREATE INDEX proven_sparse_ip ON proven_sparse USING proven (embedding sparsevec_ip_ops, (id % 100), id) WITH (norm_headroom = 1.5);
+ANALYZE proven_sparse;
+SELECT pg_temp.differing('sparsevec after build', op, 'proven_sparse', 'sparsevec') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+INSERT INTO proven_sparse SELECT 100000 + i, pg_temp.sparse(i + 7) FROM generate_series(1, 700) i;
+UPDATE proven_sparse SET embedding = pg_temp.sparse(id + 1) WHERE id % 50 = 1;
+DELETE FROM proven_sparse WHERE id % 9 = 4;
+SELECT pg_temp.differing('sparsevec after inserts, updates and deletes', op, 'proven_sparse', 'sparsevec') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+VACUUM proven_sparse;
+INSERT INTO proven_sparse SELECT 300000 + i, pg_temp.sparse(i) FROM generate_series(1, 11000) i;
+SELECT pg_temp.differing('sparsevec after vacuum and 11000 more, folded by an insert', op, 'proven_sparse', 'sparsevec') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+TRUNCATE proven_sparse;
+INSERT INTO proven_sparse SELECT i, pg_temp.sparse(i + 3) FROM generate_series(1, 3000) i;
+SELECT pg_temp.differing('sparsevec, an index built empty (or truncated)', op, 'proven_sparse', 'sparsevec') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+INSERT INTO proven_sparse SELECT 10000 + i, pg_temp.sparse(i + 11) FROM generate_series(1, 7500) i;
+SELECT count(*) > 0 AS sparse_index_grown_from_empty FROM proven_recall('proven_sparse_ip'::regclass);
+SELECT pg_temp.differing('sparsevec, grown from empty', op, 'proven_sparse', 'sparsevec') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+DROP TABLE proven_sparse;
+-- A sparsevec of more dimensions than a row can be indexed as is refused, with a HINT: when the
+-- column declares them (rows or none), and row by row when it does not.
+CREATE TABLE pg_temp.wide (id int, embedding sparsevec(20000));
+CREATE TABLE pg_temp.wide_any (id int, embedding sparsevec);
+INSERT INTO pg_temp.wide_any VALUES (1, '{1:1,19999:2}/20000');
+CREATE TABLE pg_temp.wide_later (id int, embedding sparsevec);
+CREATE INDEX ON pg_temp.wide_later USING proven (embedding);
+CREATE FUNCTION pg_temp.refused(statement text, expect text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE hint text; BEGIN
+  EXECUTE statement;
+  RAISE EXCEPTION 'not refused: %', statement;
+EXCEPTION WHEN program_limit_exceeded THEN
+  GET STACKED DIAGNOSTICS hint = PG_EXCEPTION_HINT;
+  IF SQLERRM NOT LIKE expect OR hint NOT LIKE '%at most 16000%' THEN RAISE; END IF;
+  RETURN 'refused: ' || statement;
+END $$;
+SELECT pg_temp.refused('CREATE INDEX ON pg_temp.wide USING proven (embedding sparsevec_l2_ops)', '%sparsevec of 20000 dimensions is too long to index%');
+SELECT pg_temp.refused('CREATE INDEX ON pg_temp.wide_any USING proven (embedding sparsevec_ip_ops)', '%sparsevec of 20000 dimensions is too long to index%');
+SELECT pg_temp.refused('INSERT INTO pg_temp.wide_later VALUES (1, ''{1:1}/16001'')', '%sparsevec of 16001 dimensions is too long to index%');
+
+-- bit, by Hamming distance (<~>): each bit string is indexed as its vector of 0s and 1s, whose
+-- squared Euclidean distance is the Hamming distance. Distances are small integers, so rows tie;
+-- the comparison takes the distances in order to be the sort's exactly, and the rows nearer than
+-- the tenth to be the same rows (which of the rows at the tenth distance come back is the
+-- executor's choice, with an index or without).
+CREATE FUNCTION pg_temp.bits(i int) RETURNS bit(256) LANGUAGE sql VOLATILE AS
+  $$ SELECT string_agg(CASE WHEN random() < 0.2 + 0.6 * (((i % 23) * 7 + j * (1 + i % 3)) % 5 = 0)::int THEN '1' ELSE '0' END, '' ORDER BY j)::bit(256) FROM generate_series(1, 256) j $$;
+CREATE FUNCTION pg_temp.hamming_differing(step text, tbl text,
+                                          filters text[] DEFAULT ARRAY['', 'WHERE id % 100 = 7 ', 'WHERE id % 100 = 7 AND id >= 2000 AND id < 15000 ']) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE q text; w text; plan text; sql text; ai int[]; ad float8[]; bi int[]; bd float8[]; bad int := 0; n int := 0; tied int := 0;
+BEGIN
+  FOR q IN EXECUTE format('SELECT embedding::text FROM %I WHERE id %% 487 = 3 ORDER BY id LIMIT 40', tbl) LOOP
+    FOREACH w IN ARRAY filters LOOP
+      sql := format('SELECT id, embedding <~> %L::bit(%s) AS d FROM %I %s ORDER BY embedding <~> %L::bit(%s) LIMIT 10', q, length(q), tbl, w, q, length(q));
+      PERFORM set_config('enable_indexscan', 'on', true);
+      EXECUTE 'EXPLAIN (FORMAT JSON) ' || sql INTO plan;
+      IF plan NOT LIKE '%"Index Name": "' || tbl || '_%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
+      EXECUTE format('SELECT array_agg(id ORDER BY o), array_agg(d ORDER BY o) FROM (SELECT row_number() OVER () AS o, * FROM (%s) s) s', sql) INTO ai, ad;
+      PERFORM set_config('enable_indexscan', 'off', true);
+      EXECUTE format('SELECT array_agg(id ORDER BY o), array_agg(d ORDER BY o) FROM (SELECT row_number() OVER () AS o, * FROM (%s) s) s', sql) INTO bi, bd;
+      n := n + 1;
+      IF ai IS DISTINCT FROM bi THEN tied := tied + 1; END IF;
+      IF ad IS DISTINCT FROM bd
+         OR (SELECT count(DISTINCT x) FROM unnest(ai) x) <> coalesce(array_length(ai, 1), 0)
+         OR (SELECT array_agg(x ORDER BY x) FROM unnest(ai, ad) u(x, y) WHERE y < ad[array_length(ad, 1)])
+            IS DISTINCT FROM (SELECT array_agg(x ORDER BY x) FROM unnest(bi, bd) u(x, y) WHERE y < bd[array_length(bd, 1)]) THEN
+        bad := bad + 1;
+      END IF;
+    END LOOP;
+  END LOOP;
+  PERFORM set_config('enable_indexscan', 'on', true);
+  IF bad > 0 THEN RAISE EXCEPTION '%s (<~>): % of % queries differ from the sequential scan', step, bad, n; END IF;
+  RETURN format('%s (<~>): %s of %s queries differ from the sequential scan (%s chose other rows among ties at the tenth distance)', step, bad, n, tied);
+END $$;
+DROP TABLE IF EXISTS proven_bits;
+CREATE TABLE proven_bits AS SELECT i AS id, pg_temp.bits(i) AS embedding FROM generate_series(1, 12000) i;
+CREATE INDEX proven_bits_hamming ON proven_bits USING proven (embedding bit_hamming_ops, (id % 100), id);
+ANALYZE proven_bits;
+SELECT pg_temp.hamming_differing('bit after build', 'proven_bits');
+INSERT INTO proven_bits SELECT 100000 + i, pg_temp.bits(i + 7) FROM generate_series(1, 700) i;
+UPDATE proven_bits SET embedding = pg_temp.bits(id + 1) WHERE id % 50 = 1;
+DELETE FROM proven_bits WHERE id % 9 = 4;
+SELECT pg_temp.hamming_differing('bit after inserts, updates and deletes', 'proven_bits');
+VACUUM proven_bits;
+INSERT INTO proven_bits SELECT 300000 + i, pg_temp.bits(i) FROM generate_series(1, 11000) i;
+SELECT pg_temp.hamming_differing('bit after vacuum and 11000 more, folded by an insert', 'proven_bits');
+TRUNCATE proven_bits;
+INSERT INTO proven_bits SELECT i, pg_temp.bits(i + 3) FROM generate_series(1, 3000) i;
+SELECT pg_temp.hamming_differing('bit, an index built empty (or truncated)', 'proven_bits');
+-- The values the index hands the executor are the distances' lower bounds as <~> counts them:
+-- with no recheck the order would be wrong; with it, every distance comes back as <~> computes it.
+SET enable_seqscan = off;
+SELECT bool_and(d = (SELECT embedding FROM proven_bits WHERE id = 5) <~> e) AS hamming_values_are_pgvectors
+  FROM (SELECT embedding AS e, embedding <~> (SELECT embedding FROM proven_bits WHERE id = 5) AS d FROM proven_bits ORDER BY embedding <~> (SELECT embedding FROM proven_bits WHERE id = 5) LIMIT 50) s;
+RESET enable_seqscan;
+DROP TABLE proven_bits;
+-- Longer bit strings than a row can be indexed as are refused; bit has no default class here.
+CREATE TABLE pg_temp.long_bits (id int, embedding bit(16001));
+SELECT pg_temp.refused('CREATE INDEX ON pg_temp.long_bits USING proven (embedding bit_hamming_ops)', '%bit string of 16001 bits is too long to index%');
+DO $$ BEGIN EXECUTE format('CREATE TABLE pg_temp.long_any AS SELECT 1 AS id, B%L AS embedding', repeat('10', 8001)); END $$;
+SELECT pg_temp.refused('CREATE INDEX ON pg_temp.long_any USING proven (embedding bit_hamming_ops)', '%bit string of 16002 bits is too long to index%');
+DO $$ BEGIN
+  CREATE INDEX ON pg_temp.long_bits USING proven (embedding);
+  RAISE EXCEPTION 'a bit column was indexed without bit_hamming_ops';
+EXCEPTION WHEN undefined_object THEN NULL;
+END $$;
+-- An empty bit string is refused, by CREATE INDEX and by an insert: the index would otherwise take
+-- its dimension, 0, for having no rows, and a search would return none of them.
+CREATE TABLE pg_temp.empty_bits (id int, embedding varbit);
+INSERT INTO pg_temp.empty_bits VALUES (1, B''), (2, B'');
+CREATE FUNCTION pg_temp.refused_empty(statement text) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+  EXECUTE statement;
+  RAISE EXCEPTION 'not refused: %', statement;
+EXCEPTION WHEN others THEN
+  IF SQLERRM NOT LIKE '%cannot index an empty bit string%' THEN RAISE; END IF;
+  RETURN 'refused: ' || statement;
+END $$;
+SELECT pg_temp.refused_empty('CREATE INDEX ON pg_temp.empty_bits USING proven (embedding bit_hamming_ops)');
+INSERT INTO pg_temp.empty_bits VALUES (3, B'101');
+SELECT pg_temp.refused_empty('CREATE INDEX ON pg_temp.empty_bits USING proven (embedding bit_hamming_ops)');
+DELETE FROM pg_temp.empty_bits;
+CREATE INDEX ON pg_temp.empty_bits USING proven (embedding bit_hamming_ops);
+SELECT pg_temp.refused_empty('INSERT INTO pg_temp.empty_bits VALUES (4, B'''')');
+
+-- A cancel during CREATE INDEX (here statement_timeout) takes effect while the kernel builds the
+-- segment, within about a second, and leaves no file behind; the next CREATE INDEX works.
+-- 20,000 rows of 1,024 random coordinates take the kernel several seconds on one thread.
+DROP TABLE IF EXISTS proven_cancel;
+CREATE TABLE proven_cancel (id int, embedding vector(1024));
+ALTER TABLE proven_cancel ALTER COLUMN embedding SET STORAGE PLAIN;
+INSERT INTO proven_cancel SELECT i, (SELECT array_agg(random() - 0.5 + (i - i) + j * 0) FROM generate_series(1, 1024) j)::vector(1024) FROM generate_series(1, 20000) i;
+ANALYZE proven_cancel;
+CREATE TEMP TABLE cache_files AS SELECT pg_ls_dir(d) AS f FROM (SELECT 'pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()) AS d) s;
+SELECT clock_timestamp() AS cancel_t0 \gset
+SET statement_timeout = '1500ms';
+\set ON_ERROR_STOP 0
+\echo 'an ERROR "canceling statement due to statement timeout" is expected next:'
+CREATE INDEX proven_cancel_l2 ON proven_cancel USING proven (embedding) WITH (build_threads = 1);
+\set ON_ERROR_STOP 1
+RESET statement_timeout;
+SELECT extract(epoch FROM clock_timestamp() - :'cancel_t0') AS cancelled_after \gset
+SELECT (SELECT count(*) FROM pg_ls_dir('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database())) f WHERE f NOT IN (SELECT f FROM cache_files)) AS new_files_after_the_cancel,
+       (SELECT count(*) FROM pg_class WHERE relname = 'proven_cancel_l2') AS index_left;
+SELECT clock_timestamp() AS build_t0 \gset
+CREATE INDEX proven_cancel_l2 ON proven_cancel USING proven (embedding) WITH (build_threads = 1);
+SELECT extract(epoch FROM clock_timestamp() - :'build_t0') AS built_in \gset
+-- (A whole build outlasts the timeout by far, so the cancel came in the middle of it.)
+CREATE FUNCTION pg_temp.check(ok bool, what text) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN IF NOT ok THEN RAISE EXCEPTION 'failed: %', what; END IF; RETURN what; END $$;
+SELECT pg_temp.check(:cancelled_after <= 2.5 AND :built_in >= :cancelled_after + 1.5,
+  format('a cancel 1.5 s into CREATE INDEX ended it %s s in; a whole build takes %s s', round(:cancelled_after::numeric, 2), round(:built_in::numeric, 2))) AS cancel;
+SELECT count(*) AS stray_temporary_files FROM pg_ls_dir('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database())) f WHERE f LIKE '%tmp%';
+SELECT pg_temp.differing('built after a cancelled build', '<->', 'proven_cancel', 'vector', ARRAY['']);
+-- A backend that ends while it builds a segment (pg_terminate_backend, transaction_timeout, a lost
+-- client: a FATAL error, which unwinds nothing) removes the build's cache file as it exits. Here a
+-- second session, through dblink when the server has it, is ended once its file exists.
+SELECT count(*) = 1 AS have_dblink FROM pg_available_extensions WHERE name = 'dblink' \gset
+\if :have_dblink
+CREATE EXTENSION IF NOT EXISTS dblink;
+SELECT dblink_connect('proven_fatal', format('host=%s port=%s dbname=%s user=%s', coalesce(nullif(split_part(current_setting('unix_socket_directories'), ',', 1), ''), 'localhost'), current_setting('port'), current_database(), current_user)) AS connected;
+SELECT set_config('check.fatal_pid', pid::text, false) AS fatal_pid FROM dblink('proven_fatal', 'SELECT pg_backend_pid()') AS t(pid int) \gset
+SELECT dblink_send_query('proven_fatal', 'CREATE INDEX proven_cancel_fatal ON proven_cancel USING proven (embedding) WITH (build_threads = 1)') AS sent;
+DO $$
+DECLARE dir text := 'pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()); phase text; started timestamptz := clock_timestamp();
+  fpid int := current_setting('check.fatal_pid')::int;
+BEGIN
+  LOOP
+    PERFORM pg_stat_clear_snapshot();
+    SELECT p.phase INTO phase FROM pg_stat_progress_create_index p WHERE p.pid = fpid;
+    EXIT WHEN phase IN ('building index: measuring recall', 'building index: writing index');
+    IF clock_timestamp() - started > interval '120 s' THEN RAISE EXCEPTION 'the build never reached its file (phase %)', phase; END IF;
+    PERFORM pg_sleep(0.02);
+  END LOOP;
+  IF (SELECT count(*) FROM pg_ls_dir(dir) f WHERE f LIKE '%tmp.' || fpid) <> 1 THEN RAISE EXCEPTION 'no cache file under way (phase %)', phase; END IF;
+  IF NOT pg_terminate_backend(fpid, 30000) THEN RAISE EXCEPTION 'the backend did not end'; END IF;
+  IF (SELECT count(*) FROM pg_ls_dir(dir) f WHERE f LIKE '%tmp.%') <> 0 THEN RAISE EXCEPTION 'a backend ended in the phase "%" left its cache file', phase; END IF;
+END $$;
+SELECT dblink_disconnect('proven_fatal') AS disconnected;
+SELECT count(*) AS files_left_by_a_terminated_build FROM pg_ls_dir('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database())) f WHERE f LIKE '%tmp%';
+\else
+\echo 'skipped (no dblink): a backend terminated during a build leaves no cache file'
+\endif
+DROP TABLE proven_cancel;
+
+-- A halfvec column's index is the index of the same numbers in a vector column: the build keeps a
+-- halfvec's rows in 16 bits and reads them back as the floats they are, and lifts rows for inner
+-- product as it reads them. One table holds both columns, so the rows have the same ctids: the
+-- segments match byte for byte, and so do the rows they return (each with the distance its own
+-- type's sequential scan gives: pgvector computes a halfvec's in an order of its own).
+DROP TABLE IF EXISTS proven_twins;
+CREATE TABLE proven_twins (id int, h halfvec(96), v vector(96));
+INSERT INTO proven_twins SELECT i, e, e::vector(96) FROM (
+  SELECT i, (SELECT array_agg(((i % 23) * 0.04 + sin(i * 0.37 + j * 1.1) * 0.6 + (i % 7) * 0.03 * cos(j * 0.5))::real ORDER BY j) FROM generate_series(1, 96) j)::halfvec(96) AS e
+  FROM generate_series(1, 8000) i) s;
+ANALYZE proven_twins;
+CREATE INDEX proven_twins_h_l2 ON proven_twins USING proven (h halfvec_l2_ops);
+CREATE INDEX proven_twins_v_l2 ON proven_twins USING proven (v vector_l2_ops);
+CREATE INDEX proven_twins_h_cos ON proven_twins USING proven (h halfvec_cosine_ops);
+CREATE INDEX proven_twins_v_cos ON proven_twins USING proven (v vector_cosine_ops);
+CREATE INDEX proven_twins_h_ip ON proven_twins USING proven (h halfvec_ip_ops);
+CREATE INDEX proven_twins_v_ip ON proven_twins USING proven (v vector_ip_ops);
+CREATE FUNCTION pg_temp.segment(ix text) RETURNS bytea LANGUAGE sql AS $$
+  SELECT pg_read_binary_file(d || '/' || f) FROM (SELECT 'pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()) AS d) s, pg_ls_dir(s.d) f
+  WHERE f LIKE (SELECT oid FROM pg_class WHERE relname = ix) || '-%' $$;
+CREATE FUNCTION pg_temp.twins(op text, kind text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE q record; a text[]; b text[]; a0 text[]; b0 text[]; plan text; n int := 0; sql text;
+BEGIN
+  IF pg_temp.segment('proven_twins_h_' || kind) IS NULL OR pg_temp.segment('proven_twins_h_' || kind) IS DISTINCT FROM pg_temp.segment('proven_twins_v_' || kind) THEN
+    RAISE EXCEPTION 'the halfvec and vector indexes (%) hold different segments', kind;
+  END IF;
+  FOR q IN SELECT h::text AS t FROM proven_twins WHERE id % 211 = 5 LOOP
+    FOREACH plan IN ARRAY ARRAY['h', 'v'] LOOP
+      EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM proven_twins ORDER BY %s %s %L::%s LIMIT 10', plan, op, q.t, CASE plan WHEN 'h' THEN 'halfvec' ELSE 'vector' END) INTO plan;
+      IF plan NOT LIKE '%"Index Name": "proven_twins_%' || kind || '"%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
+    END LOOP;
+    sql := 'SELECT array_agg(id || '':'' || d) FROM (SELECT id, %s %s %L::%s AS d FROM proven_twins ORDER BY %s %s %L::%s LIMIT 10) s';
+    EXECUTE format(sql, 'h', op, q.t, 'halfvec', 'h', op, q.t, 'halfvec') INTO a;
+    EXECUTE format(sql, 'v', op, q.t, 'vector', 'v', op, q.t, 'vector') INTO b;
+    PERFORM set_config('enable_indexscan', 'off', true);
+    EXECUTE format(sql, 'h', op, q.t, 'halfvec', 'h', op, q.t, 'halfvec') INTO a0;
+    EXECUTE format(sql, 'v', op, q.t, 'vector', 'v', op, q.t, 'vector') INTO b0;
+    PERFORM set_config('enable_indexscan', 'on', true);
+    IF a IS DISTINCT FROM a0 OR b IS DISTINCT FROM b0 THEN RAISE EXCEPTION 'an index (%) differs from the sequential scan: % against %, % against %', op, a, a0, b, b0; END IF;
+    IF (SELECT array_agg(split_part(x, ':', 1)) FROM unnest(a) x) IS DISTINCT FROM (SELECT array_agg(split_part(x, ':', 1)) FROM unnest(b) x) THEN
+      RAISE EXCEPTION 'halfvec and vector return different rows (%): % against %', op, a, b;
+    END IF;
+    n := n + 1;
+  END LOOP;
+  RETURN format('halfvec and vector (%s): the same segment, and the same rows (each as its sequential scan gives them) for %s queries', op, n);
+END $$;
+SELECT pg_temp.twins('<->', 'l2') AS twins UNION ALL SELECT pg_temp.twins('<=>', 'cos') UNION ALL SELECT pg_temp.twins('<#>', 'ip');
+DROP TABLE proven_twins;
+
+-- WITH (lists = n) sets the segment's list count (0, the default: one list per 64 rows). With every
+-- list searched (proven.probes = 0) an index of 7 lists and one of the default count both return
+-- what a sequential scan does; a negative count is refused.
+DROP TABLE IF EXISTS proven_lists;
+CREATE TABLE proven_lists (id int, embedding vector(16));
+INSERT INTO proven_lists SELECT i, (SELECT array_agg(sin(i * 0.37 + j * 1.1) + (i % 11) * 0.2 * cos(j) ORDER BY j) FROM generate_series(1, 16) j)::vector(16) FROM generate_series(1, 5000) i;
+ANALYZE proven_lists;
+SET proven.probes = 0;
+SET enable_seqscan = off;
+CREATE INDEX proven_lists_seven ON proven_lists USING proven (embedding vector_l2_ops) WITH (lists = 7);
+SELECT pg_temp.check((SELECT max(lists) FROM proven_recall('proven_lists_seven'::regclass)) <= 7, 'WITH (lists = 7): an index of at most 7 lists') AS lists;
+SELECT pg_temp.differing('WITH (lists = 7)', op, 'proven_lists', 'vector', ARRAY['', 'WHERE id % 3 = 1 ']) FROM unnest(ARRAY['<->']) op;
+DROP INDEX proven_lists_seven;
+CREATE INDEX proven_lists_default ON proven_lists USING proven (embedding vector_l2_ops);
+SELECT pg_temp.check((SELECT max(lists) FROM proven_recall('proven_lists_default'::regclass)) > 7, 'by default: more than 7 lists for 5,000 rows') AS lists;
+SELECT pg_temp.differing('lists by default', op, 'proven_lists', 'vector', ARRAY['', 'WHERE id % 3 = 1 ']) FROM unnest(ARRAY['<->']) op;
+DO $$ BEGIN
+  CREATE INDEX ON proven_lists USING proven (embedding vector_l2_ops) WITH (lists = -1);
+  RAISE EXCEPTION 'a negative lists was taken';
+EXCEPTION WHEN invalid_parameter_value THEN NULL;
+END $$;
+RESET proven.probes;
+RESET enable_seqscan;
+DROP TABLE proven_lists;
+
+-- proven.hedge: with some lists searched, the share of each row's bounds that counts as overlap
+-- with the k-th row's. Over 30 queries of 3 lists each, 1 finds at least as many of the true 10
+-- nearest as 0, every query gets 10 rows either way, and with every list searched it changes
+-- nothing (a search of every list proves). A value outside 0..1 is refused.
+DROP TABLE IF EXISTS proven_hedge;
+CREATE TABLE proven_hedge (id int, embedding vector(16));
+INSERT INTO proven_hedge SELECT i, (SELECT array_agg(sin(i * 0.53 + j * 0.9) + (i % 13) * 0.25 * cos(j * 1.3) ORDER BY j) FROM generate_series(1, 16) j)::vector(16) FROM generate_series(1, 6000) i;
+ANALYZE proven_hedge;
+CREATE INDEX proven_hedge_idx ON proven_hedge USING proven (embedding vector_l2_ops);
+SET enable_seqscan = off;
+-- (found of the true 10 nearest, queries that got fewer than 10 rows) at a hedge and a list count
+CREATE FUNCTION pg_temp.hedged(hedge float8, probes int) RETURNS int[] LANGUAGE plpgsql AS $$
+DECLARE q vector; got int[]; truth int[]; found int := 0; short int := 0;
+BEGIN
+  PERFORM set_config('proven.hedge', hedge::text, true), set_config('proven.probes', probes::text, true);
+  FOR i IN 1..30 LOOP
+    q := (SELECT embedding + '[0.01,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0.02]' FROM proven_hedge WHERE id = i * 191);
+    got := ARRAY(SELECT id FROM proven_hedge ORDER BY embedding <-> q LIMIT 10);
+    truth := ARRAY(SELECT id FROM proven_hedge ORDER BY (embedding <-> q) + 0, id LIMIT 10); -- (not an order the index serves)
+    found := found + cardinality(ARRAY(SELECT unnest(got) INTERSECT SELECT unnest(truth)));
+    short := short + (cardinality(got) < 10)::int;
+  END LOOP;
+  RETURN ARRAY[found, short];
+END $$;
+BEGIN;
+SELECT pg_temp.hedged(0, 3) AS narrow, pg_temp.hedged(1, 3) AS whole, pg_temp.hedged(0, 0) AS proof0, pg_temp.hedged(1, 0) AS proof1 \gset
+COMMIT;
+SELECT pg_temp.check((:'narrow'::int[])[1] <= (:'whole'::int[])[1] AND (:'narrow'::int[])[2] + (:'whole'::int[])[2] = 0,
+  'proven.hedge 1 finds as many of the true nearest as 0 in 3 lists, and every query gets 10 rows') AS hedge;
+SELECT pg_temp.check((:'proof0'::int[])[1] = 300 AND (:'proof1'::int[])[1] = 300, 'with every list searched, any hedge finds all 300') AS hedge;
+DO $$ BEGIN
+  SET proven.hedge = 1.5;
+  RAISE EXCEPTION 'a hedge above 1 was taken';
+EXCEPTION WHEN invalid_parameter_value THEN NULL;
+END $$;
+RESET enable_seqscan;
+
+-- proven.recall's table is measured at proven.tail 0.5 and proven.hedge 0.4, whatever the session
+-- that builds the index (or grows one built empty) has set, and a search whose lists proven.recall
+-- chose runs at 0.5 and 0.4 too, whatever the searching session has set. Built (or grown) at
+-- hedge 1 and tail 1, an index records the table one built at the defaults does; proven.recall
+-- 0.95 and 0.8 then find the same rows at any hedge and tail, and at least the share asked for
+-- (less 0.05: the table's queries are not these). (When the table was measured at the building
+-- session's hedge 1 and proven's hedge was a fixed share, it promised 0.95 from 4 lists, and a
+-- search at the default hedge found 0.817 of the true 10.)
+SET proven.hedge = 1;
+SET proven.tail = 1;
+CREATE INDEX proven_hedge_wide ON proven_hedge USING proven (embedding vector_l2_ops);
+RESET proven.hedge;
+RESET proven.tail;
+CREATE FUNCTION pg_temp.recall_table(idx regclass) RETURNS text LANGUAGE sql AS
+  $$ SELECT string_agg(lists || ':' || recall, ' ' ORDER BY lists) FROM proven_recall(idx) $$;
+SELECT pg_temp.check(pg_temp.recall_table('proven_hedge_wide') = pg_temp.recall_table('proven_hedge_idx'),
+  format('an index built at proven.hedge 1 and proven.tail 1 measures recall as one built at the defaults (%s; %s)',
+         pg_temp.recall_table('proven_hedge_wide'), pg_temp.recall_table('proven_hedge_idx'))) AS recall_table;
+-- On these rows what a row's codes got wrong is most of its bounds (16 dimensions, rank 3). When
+-- the hedge kept a fixed share of every row's bounds, the table stalled at 0.857 from 8 lists to
+-- 64 of 93 (0.6925 on the grown index below), and only a search of every list found them all. A
+-- row now keeps two standard deviations of that error, and the hedge and tail go toward 1 with
+-- the share of lists searched: the table rises with the lists and reaches 0.99 by 16 of them, and
+-- searches of 2, 8, 46 and 92 lists at the defaults find more and more of the true 10 nearest,
+-- 99% of them by 46.
+CREATE FUNCTION pg_temp.rises(idx regclass) RETURNS bool LANGUAGE sql AS $$
+  SELECT bool_and(recall >= coalesce(before, 0) - 0.005) AND min(lists) FILTER (WHERE recall >= 0.99) <= 16
+  FROM (SELECT lists, recall, lag(recall) OVER (ORDER BY lists) AS before FROM proven_recall(idx)) t $$;
+SELECT pg_temp.check(pg_temp.rises('proven_hedge_idx'),
+  format('the recall table rises with the lists and reaches 0.99 by 16 of %s (%s)',
+         (SELECT count(*) FROM proven_hedge) / 64, pg_temp.recall_table('proven_hedge_idx'))) AS recall_rises;
+SET enable_seqscan = off;
+BEGIN;
+SELECT pg_temp.hedged(0.4, 2) AS p2, pg_temp.hedged(0.4, 8) AS p8, pg_temp.hedged(0.4, 46) AS p46, pg_temp.hedged(0.4, 92) AS p92 \gset
+COMMIT;
+SELECT pg_temp.check((:'p2'::int[])[1] <= (:'p8'::int[])[1] AND (:'p8'::int[])[1] <= (:'p46'::int[])[1] AND (:'p46'::int[])[1] <= (:'p92'::int[])[1]
+                     AND (:'p46'::int[])[1] >= 297,
+  format('at the default hedge, 2, 8, 46 and 92 lists find %s, %s, %s and %s of the true 300 nearest',
+         (:'p2'::int[])[1], (:'p8'::int[])[1], (:'p46'::int[])[1], (:'p92'::int[])[1])) AS recall_rises;
+RESET enable_seqscan;
+CREATE TABLE proven_hedge_grown (id int, embedding vector(16));
+CREATE TABLE proven_hedge_grown_wide (LIKE proven_hedge_grown);
+CREATE INDEX proven_hedge_grown_idx ON proven_hedge_grown USING proven (embedding vector_l2_ops);
+CREATE INDEX proven_hedge_grown_wide_idx ON proven_hedge_grown_wide USING proven (embedding vector_l2_ops);
+INSERT INTO proven_hedge_grown SELECT i, (SELECT array_agg(sin(i * 0.53 + j * 0.9) + (i % 13) * 0.25 * cos(j * 1.3) ORDER BY j) FROM generate_series(1, 16) j)::vector(16) FROM generate_series(1, 10000) i;
+SET proven.hedge = 1;
+SET proven.tail = 1;
+INSERT INTO proven_hedge_grown_wide SELECT * FROM proven_hedge_grown ORDER BY id;
+RESET proven.hedge;
+RESET proven.tail;
+SELECT pg_temp.check(pg_temp.recall_table('proven_hedge_grown_wide_idx') = pg_temp.recall_table('proven_hedge_grown_idx') AND pg_temp.recall_table('proven_hedge_grown_idx') IS NOT NULL,
+  format('an index grown by an insert at proven.hedge 1 and proven.tail 1 measures recall as one grown at the defaults (%s; %s)',
+         pg_temp.recall_table('proven_hedge_grown_wide_idx'), pg_temp.recall_table('proven_hedge_grown_idx'))) AS recall_table;
+SELECT pg_temp.check(pg_temp.rises('proven_hedge_grown_idx'),
+  format('the grown index''s recall table rises with the lists and reaches 0.99 by 16 (%s)', pg_temp.recall_table('proven_hedge_grown_idx'))) AS recall_rises;
+DROP TABLE proven_hedge_grown, proven_hedge_grown_wide;
+DROP INDEX proven_hedge_idx;
+SET enable_seqscan = off;
+-- (found of the true 10 nearest over 100 queries, and the rows found) at proven.recall `target`
+CREATE FUNCTION pg_temp.recalled(target float8, hedge float8, tail float8) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE q vector; got int[]; truth int[]; found int := 0; seen text := '';
+BEGIN
+  PERFORM set_config('proven.hedge', hedge::text, true), set_config('proven.tail', tail::text, true), set_config('proven.recall', target::text, true);
+  FOR i IN 1..100 LOOP
+    q := (SELECT embedding FROM proven_hedge WHERE id = i * 59);
+    got := ARRAY(SELECT id FROM proven_hedge WHERE id <> i * 59 ORDER BY embedding <-> q LIMIT 10);
+    truth := ARRAY(SELECT id FROM proven_hedge WHERE id <> i * 59 ORDER BY (embedding <-> q) + 0, id LIMIT 10);
+    found := found + cardinality(ARRAY(SELECT unnest(got) INTERSECT SELECT unnest(truth)));
+    seen := seen || got::text;
+  END LOOP;
+  RETURN found || ' ' || md5(seen);
+END $$;
+BEGIN;
+SELECT pg_temp.recalled(0.95, 0.25, 0.5) AS r95, pg_temp.recalled(0.95, 1, 1) AS r95_wide, pg_temp.recalled(0.95, 0, 0.05) AS r95_narrow,
+       pg_temp.recalled(0.8, 0.25, 0.5) AS r80, pg_temp.recalled(0.8, 1, 1) AS r80_wide, pg_temp.recalled(0.8, 0, 0.05) AS r80_narrow \gset
+COMMIT;
+SELECT pg_temp.check(:'r95' = :'r95_wide' AND :'r95' = :'r95_narrow' AND split_part(:'r95', ' ', 1)::int >= 900,
+  format('proven.recall 0.95 finds %s of 1000 at the default hedge and tail, %s at 1 and 1, %s at 0 and 0.05',
+         split_part(:'r95', ' ', 1), split_part(:'r95_wide', ' ', 1), split_part(:'r95_narrow', ' ', 1))) AS recall;
+SELECT pg_temp.check(:'r80' = :'r80_wide' AND :'r80' = :'r80_narrow' AND split_part(:'r80', ' ', 1)::int >= 750,
+  format('proven.recall 0.8 finds %s of 1000 at the default hedge and tail, %s at 1 and 1, %s at 0 and 0.05',
+         split_part(:'r80', ' ', 1), split_part(:'r80_wide', ' ', 1), split_part(:'r80_narrow', ' ', 1))) AS recall;
+RESET enable_seqscan;
+DROP TABLE proven_hedge;
+
+-- Lists can be empty (a centre no row chose keeps its place), and a query far from the rows can
+-- rank those nearest. A search of one list does not spend it on an empty one: 600 copies each of
+-- five points in 64 lists, and queries far from them, get 10 rows.
+DROP TABLE IF EXISTS proven_far;
+CREATE TABLE proven_far (id int, embedding vector(8));
+INSERT INTO proven_far SELECT i, (SELECT array_agg(sin((i % 5) * 1.7 + j * 0.8) ORDER BY j) FROM generate_series(1, 8) j)::vector(8) FROM generate_series(1, 3000) i;
+ANALYZE proven_far;
+CREATE INDEX proven_far_idx ON proven_far USING proven (embedding vector_l2_ops) WITH (lists = 64);
+SET enable_seqscan = off;
+SET proven.probes = 1;
+SELECT pg_temp.check(bool_and((SELECT count(*) FROM (SELECT id FROM proven_far ORDER BY embedding <-> q LIMIT 10) a) = 10),
+  'a query far from the rows, one list: 10 rows') AS far
+FROM (SELECT (SELECT array_agg(40 * cos(k * 2.3 + j * 1.9) ORDER BY j) FROM generate_series(1, 8) j)::vector(8) AS q FROM generate_series(1, 20) k) qs;
+RESET proven.probes;
+RESET enable_seqscan;
+DROP TABLE proven_far;
+
+-- WITH (coded_dims = n) keeps int8 codes for only the n leading coordinates of the index's basis
+-- (rounded down to 16; the rest are one norm a row, which bounds their part of a distance): a
+-- smaller index, still exact, whose search hands the executor more rows to check. Through inserts,
+-- a fold, updates, deletes, vacuum and REINDEX (which keeps the option) each operator returns what
+-- a sequential scan does; more than the dimension codes all of it; a negative count is refused.
+DROP TABLE IF EXISTS proven_coded;
+CREATE TABLE proven_coded AS SELECT i AS id, pg_temp.vec(i) AS embedding FROM generate_series(1, 6000) i;
+CREATE INDEX proven_coded_full ON proven_coded USING proven (embedding vector_l2_ops);
+SELECT pg_relation_size('proven_coded_full') AS full_size \gset
+DROP INDEX proven_coded_full;
+CREATE INDEX proven_coded_l2 ON proven_coded USING proven (embedding vector_l2_ops, (id % 100), id) WITH (coded_dims = 16);
+CREATE INDEX proven_coded_cos ON proven_coded USING proven (embedding vector_cosine_ops, (id % 100), id) WITH (coded_dims = 40);
+CREATE INDEX proven_coded_ip ON proven_coded USING proven (embedding vector_ip_ops, (id % 100), id) WITH (coded_dims = 16);
+ANALYZE proven_coded;
+SELECT pg_temp.check(pg_relation_size('proven_coded_l2') < 0.6 * :full_size AND pg_relation_size('proven_coded_cos') < 0.8 * :full_size,
+  format('WITH (coded_dims = 16): %s bytes, 40: %s bytes, against %s by default', pg_relation_size('proven_coded_l2'), pg_relation_size('proven_coded_cos'), :full_size)) AS coded_dims;
+SELECT pg_temp.differing('coded_dims, after build', op, 'proven_coded') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+INSERT INTO proven_coded SELECT 100000 + i, pg_temp.vec(i + 7) FROM generate_series(1, 700) i;
+SELECT pg_temp.differing('coded_dims, after 700 inserts', op, 'proven_coded') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+SELECT proven_fold('proven_coded_l2'::regclass) AS folded_l2, proven_fold('proven_coded_cos'::regclass) AS folded_cos, proven_fold('proven_coded_ip'::regclass) AS folded_ip;
+UPDATE proven_coded SET embedding = pg_temp.vec(id + 3) WHERE id % 40 = 1;
+DELETE FROM proven_coded WHERE id % 11 = 5;
+VACUUM proven_coded;
+SELECT pg_temp.differing('coded_dims, after a fold, updates, deletes and vacuum', op, 'proven_coded') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+SET proven.probes = 4;
+SELECT pg_temp.check((SELECT count(*) FROM (SELECT id FROM proven_coded ORDER BY embedding <-> (SELECT embedding FROM proven_coded WHERE id = 100) LIMIT 10) s) = 10,
+  'coded_dims, a search of 4 lists: 10 rows') AS coded_dims;
+RESET proven.probes;
+REINDEX TABLE proven_coded;
+SELECT pg_temp.check(pg_relation_size('proven_coded_l2') < 0.6 * :full_size AND (SELECT reloptions FROM pg_class WHERE relname = 'proven_coded_l2') = '{coded_dims=16}',
+  'REINDEX keeps coded_dims') AS coded_dims;
+SELECT pg_temp.differing('coded_dims, after reindex', op, 'proven_coded') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
+ALTER INDEX proven_coded_l2 SET (coded_dims = 1000);
+REINDEX INDEX proven_coded_l2;
+SELECT pg_temp.check(pg_relation_size('proven_coded_l2') >= 0.95 * :full_size, 'coded_dims past the dimension codes all of it') AS coded_dims;
+SELECT pg_temp.differing('coded_dims past the dimension', op, 'proven_coded') FROM unnest(ARRAY['<->']) op;
+DO $$ BEGIN
+  CREATE INDEX ON proven_coded USING proven (embedding vector_l2_ops) WITH (coded_dims = -16);
+  RAISE EXCEPTION 'a negative coded_dims was taken';
+EXCEPTION WHEN invalid_parameter_value THEN NULL;
+END $$;
+DROP TABLE proven_coded;
+
+-- proven.cache_dir puts the caches in another directory than pg_proven (one on a RAM-backed file
+-- system keeps the index on disk once, in its pages), under a directory for this cluster: a build,
+-- a fold and a search that makes a missing cache write there; a cache already in pg_proven is
+-- still found, and a fold moves it; DROP INDEX removes the files there; and a directory that cannot
+-- be made leaves the caches in pg_proven. (A relative path is taken from the data directory.)
+DROP TABLE IF EXISTS proven_ram;
+CREATE TABLE proven_ram AS SELECT i AS id, pg_temp.vec(i) AS embedding FROM generate_series(1, 4000) i;
+CREATE INDEX proven_ram_old ON proven_ram USING proven (embedding vector_l2_ops);
+ANALYZE proven_ram;
+-- The cache files of index `ix` in pg_proven, and in the cache_dir of this check.
+CREATE FUNCTION pg_temp.disk_files(ix oid) RETURNS text[] LANGUAGE sql AS $$
+  SELECT coalesce(array_agg(f ORDER BY f), '{}') FROM pg_ls_dir('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()), true, false) f WHERE f LIKE ix || '-%' $$;
+CREATE FUNCTION pg_temp.ram_files(ix oid) RETURNS text[] LANGUAGE sql AS $$
+  SELECT coalesce(array_agg(f ORDER BY f), '{}') FROM pg_ls_dir('pg_proven_check_ram', true, false) c,
+    pg_ls_dir('pg_proven_check_ram/' || c || '/' || (SELECT oid FROM pg_database WHERE datname = current_database()), true, false) f WHERE f LIKE ix || '-%' $$;
+ALTER SYSTEM SET proven.cache_dir = 'pg_proven_check_ram';
+SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
+SELECT pg_temp.check(current_setting('proven.cache_dir') = 'pg_proven_check_ram', 'proven.cache_dir is set') AS cache_dir;
+SELECT pg_temp.differing('cache_dir, a cache made before it was set', '<->', 'proven_ram', 'vector', ARRAY['']);
+SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_ram_old'::regclass)) = 1 AND cardinality(pg_temp.ram_files('proven_ram_old'::regclass)) = 0,
+  'a cache in pg_proven is found there') AS cache_dir;
+CREATE INDEX proven_ram_new ON proven_ram USING proven (embedding vector_cosine_ops);
+SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_ram_new'::regclass)) = 0 AND cardinality(pg_temp.ram_files('proven_ram_new'::regclass)) = 1,
+  'a build writes its cache to cache_dir') AS cache_dir;
+SELECT pg_temp.check((SELECT count(*) FROM pg_ls_dir('pg_proven_check_ram') c) = 1, 'under one directory for the cluster') AS cache_dir;
+SELECT pg_temp.differing('cache_dir, built there', '<=>', 'proven_ram', 'vector', ARRAY['']);
+INSERT INTO proven_ram SELECT 10000 + i, pg_temp.vec(i + 11) FROM generate_series(1, 500) i;
+SELECT proven_fold('proven_ram_old'::regclass) AS folded_old, proven_fold('proven_ram_new'::regclass) AS folded_new;
+SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_ram_old'::regclass)) = 0 AND cardinality(pg_temp.ram_files('proven_ram_old'::regclass)) = 1
+  AND cardinality(pg_temp.ram_files('proven_ram_new'::regclass)) = 1, 'a fold writes the new cache to cache_dir and removes the old one, wherever it was') AS cache_dir;
+SELECT pg_temp.differing('cache_dir, after a fold', op, 'proven_ram', 'vector', ARRAY['']) FROM unnest(ARRAY['<->', '<=>']) op;
+SELECT 'proven_ram_new'::regclass::oid AS ram_new \gset
+DROP INDEX proven_ram_new;
+SELECT pg_temp.check(cardinality(pg_temp.ram_files(:ram_new)) = 0, 'DROP INDEX removes its cache from cache_dir') AS cache_dir;
+-- A directory that cannot be made: builds and folds write to pg_proven instead.
+ALTER SYSTEM SET proven.cache_dir = '/proc/pg_proven_check_cannot_be_made';
+SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
+CREATE INDEX proven_ram_fallback ON proven_ram USING proven (embedding vector_cosine_ops);
+SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_ram_fallback'::regclass)) = 1, 'a cache_dir that cannot be made: the build''s cache goes to pg_proven') AS cache_dir;
+INSERT INTO proven_ram SELECT 20000 + i, pg_temp.vec(i + 13) FROM generate_series(1, 300) i;
+SELECT proven_fold('proven_ram_fallback'::regclass) AS folded, proven_fold('proven_ram_old'::regclass) AS folded_old;
+SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_ram_fallback'::regclass)) = 1 AND cardinality(pg_temp.disk_files('proven_ram_old'::regclass)) = 1,
+  '... and so do folds') AS cache_dir;
+SELECT pg_temp.differing('cache_dir that cannot be made', op, 'proven_ram', 'vector', ARRAY['']) FROM unnest(ARRAY['<->', '<=>']) op;
+ALTER SYSTEM RESET proven.cache_dir;
+SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
+SELECT pg_temp.check(current_setting('proven.cache_dir') = '', 'proven.cache_dir is reset') AS cache_dir;
+SELECT 'proven_ram_old'::regclass::oid AS ram_old, 'proven_ram_fallback'::regclass::oid AS ram_fallback \gset
+DROP TABLE proven_ram;
+SELECT pg_temp.check(cardinality(pg_temp.disk_files(:ram_old)) + cardinality(pg_temp.disk_files(:ram_fallback)) = 0, 'DROP TABLE removes the caches') AS cache_dir;
+-- A fold that wrote its cache file but did not move the metapage on (an ERROR between the two, as
+-- here; a crash that loses its WAL record, or a timeline that pg_rewind or a restore leaves, does
+-- as much) is done again later, from other rows, under the same fold number. The file it left in
+-- cache_dir is not taken for the cache of the fold done again, which went to pg_proven (here with
+-- cache_dir unset meanwhile; a cache_dir that was full, or a backend that had not read its new
+-- value yet, does as much), though it has the length the metapage gives.
+DROP TABLE IF EXISTS proven_undone;
+CREATE TABLE proven_undone (id int, embedding vector(64)) WITH (autovacuum_enabled = off);
+INSERT INTO proven_undone SELECT i, pg_temp.vec(i) FROM generate_series(1, 3000) i;
+ALTER SYSTEM SET proven.cache_dir = 'pg_proven_check_ram';
+SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
+CREATE INDEX proven_undone_i ON proven_undone USING proven (embedding vector_l2_ops);
+ANALYZE proven_undone;
+INSERT INTO proven_undone SELECT 10000 + i, pg_temp.vec(i + 5) FROM generate_series(1, 1500) i;
+DELETE FROM proven_undone WHERE id % 10 = 0;
+SET proven.inject_fault = 'fold_before_metapage';
+\set ON_ERROR_STOP 0
+\echo 'an ERROR "injected fault" is expected next:'
+VACUUM proven_undone;
+\set ON_ERROR_STOP 1
+RESET proven.inject_fault;
+SELECT pg_temp.check(cardinality(pg_temp.ram_files('proven_undone_i'::regclass)) = 2, 'the undone fold left its file in cache_dir') AS cache_dir;
+ALTER SYSTEM RESET proven.cache_dir;
+SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
+-- (a cache as long as the undone fold's: added rows, queries among them, moved to new ctids)
+INSERT INTO proven_undone SELECT id + 487000, embedding FROM proven_undone WHERE id BETWEEN 10000 AND 20000 AND (id % 487 = 3 OR id % 5 = 2);
+DELETE FROM proven_undone WHERE id BETWEEN 10000 AND 20000 AND (id % 487 = 3 OR id % 5 = 2);
+VACUUM proven_undone;
+SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_undone_i'::regclass)) = 1, 'the fold done again wrote to pg_proven') AS cache_dir;
+ALTER SYSTEM SET proven.cache_dir = 'pg_proven_check_ram';
+SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
+SELECT pg_temp.differing('a fold done again, the undone one''s file left in cache_dir', '<->', 'proven_undone', 'vector', ARRAY['']);
+SELECT 'proven_undone_i'::regclass::oid AS undone \gset
+DROP TABLE proven_undone;
+SELECT pg_temp.check(cardinality(pg_temp.ram_files(:undone)) + cardinality(pg_temp.disk_files(:undone)) = 0, 'DROP TABLE removes the caches, the undone fold''s too') AS cache_dir;
+ALTER SYSTEM RESET proven.cache_dir;
+SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
+
+-- An index's cache file (as large as the index) goes when the transaction that drops it, or gives
+-- it a new file, commits, and not before: a rollback, of the transaction or of a savepoint, keeps
+-- it. A build's file goes when the build is rolled back. Every backend that has the file mapped lets
+-- go of it at the end of its next transaction, so its disk is free.
+DROP TABLE IF EXISTS proven_drop;
+CREATE TABLE proven_drop (id int, embedding vector(16));
+INSERT INTO proven_drop SELECT i, (SELECT array_agg(cos(i * 0.21 + j * 0.7) + (i % 7) * 0.3 * sin(j) ORDER BY j) FROM generate_series(1, 16) j)::vector(16) FROM generate_series(1, 4000) i;
+ANALYZE proven_drop;
+-- The cache files of index `ix`, and the cache files that backend `pid` maps whose names are gone.
+CREATE FUNCTION pg_temp.files(ix oid) RETURNS text[] LANGUAGE sql AS $$
+  SELECT coalesce(array_agg(f ORDER BY f), '{}') FROM pg_ls_dir('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database())) f WHERE f LIKE ix || '-%' $$;
+CREATE FUNCTION pg_temp.deleted_maps(pid int) RETURNS int LANGUAGE sql AS $$
+  SELECT count(*)::int FROM regexp_split_to_table(pg_read_file('/proc/' || pid || '/maps'), E'\n') l WHERE l LIKE '%/pg_proven/%(deleted)' $$;
+CREATE FUNCTION pg_temp.make_a() RETURNS oid LANGUAGE plpgsql AS $$
+BEGIN
+  CREATE INDEX proven_drop_a ON proven_drop USING proven (embedding vector_l2_ops);
+  PERFORM pg_temp.differing('built', '<->', 'proven_drop', 'vector', ARRAY['']);  -- (which maps its file)
+  RETURN 'proven_drop_a'::regclass;
+END $$;
+SELECT pg_temp.make_a() AS a \gset
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 1, 'an index has one cache file') AS drop;
+DROP INDEX proven_drop_a;
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 0, 'DROP INDEX removes it') AS drop;
+SELECT pg_temp.check(pg_temp.deleted_maps(pg_backend_pid()) = 0, 'and the dropping backend maps no removed file') AS drop;
+-- Rolled back: the transaction, a savepoint, a savepoint inside a released one. The same file stays.
+SELECT pg_temp.make_a() AS a \gset
+SELECT pg_temp.files(:a) AS a_files \gset
+BEGIN; DROP INDEX proven_drop_a; ROLLBACK;
+BEGIN; SAVEPOINT s; DROP INDEX proven_drop_a; ROLLBACK TO s; COMMIT;
+BEGIN; SAVEPOINT s1; SAVEPOINT s2; DROP INDEX proven_drop_a; RELEASE s2; ROLLBACK TO s1; COMMIT;
+SELECT pg_temp.check(pg_temp.files(:a) = :'a_files', 'a DROP INDEX rolled back (transaction, savepoint, nested savepoint) keeps the file') AS drop;
+SELECT pg_temp.differing('after DROP INDEX rolled back', '<->', 'proven_drop', 'vector', ARRAY['']);
+-- A DROP in a released savepoint: the file stays until the commit.
+BEGIN;
+SAVEPOINT s; DROP INDEX proven_drop_a; RELEASE s;
+SELECT pg_temp.check(pg_temp.files(:a) = :'a_files', 'before the commit, the file stays') AS drop;
+COMMIT;
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 0, 'a DROP in a released savepoint removes it at the commit') AS drop;
+-- A commit that fails after the file went (an ON COMMIT check that comes later in the commit):
+-- the index is still there, and its first search makes the file again from the index's pages.
+SELECT pg_temp.make_a() AS a \gset
+BEGIN;
+DROP INDEX proven_drop_a;
+CREATE TEMP TABLE proven_pk (id int PRIMARY KEY) ON COMMIT DELETE ROWS;
+CREATE TEMP TABLE proven_fk (id int REFERENCES proven_pk);
+\set ON_ERROR_STOP 0
+\echo 'an ERROR "unsupported ON COMMIT and foreign key combination" is expected next:'
+COMMIT;
+\set ON_ERROR_STOP 1
+SELECT pg_temp.check(to_regclass('proven_drop_a') IS NOT NULL AND cardinality(pg_temp.files(:a)) = 0, 'a failed commit leaves the index without its file') AS drop;
+SELECT pg_temp.differing('after a failed commit of DROP INDEX', '<->', 'proven_drop', 'vector', ARRAY['']);
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 1, 'which its first search makes again') AS drop;
+-- REINDEX: the old file goes at the commit; rolled back, the new one goes and the old one stays.
+SELECT pg_temp.files(:a) AS a_files \gset
+REINDEX INDEX proven_drop_a;
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 1 AND pg_temp.files(:a) <> :'a_files', 'REINDEX leaves one file, a new one') AS drop;
+SELECT pg_temp.files(:a) AS a_files \gset
+BEGIN; REINDEX INDEX proven_drop_a; ROLLBACK;
+BEGIN; SAVEPOINT s; REINDEX TABLE proven_drop; ROLLBACK TO s; COMMIT;
+SELECT pg_temp.check(pg_temp.files(:a) = :'a_files', 'a REINDEX rolled back (transaction, savepoint) keeps the old file and leaves no new one') AS drop;
+SELECT pg_temp.differing('after REINDEX rolled back', '<->', 'proven_drop', 'vector', ARRAY['']);
+REINDEX TABLE proven_drop;
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 1 AND pg_temp.files(:a) <> :'a_files', 'REINDEX TABLE leaves one file, a new one') AS drop;
+REINDEX INDEX CONCURRENTLY proven_drop_a;
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 0 AND cardinality(pg_temp.files('proven_drop_a'::regclass)) = 1, 'REINDEX CONCURRENTLY removes the old index''s file') AS drop;
+SELECT pg_temp.differing('after REINDEX CONCURRENTLY', '<->', 'proven_drop', 'vector', ARRAY['']);
+SELECT 'proven_drop_a'::regclass::oid AS a \gset
+-- CREATE INDEX rolled back, in a transaction or a savepoint, leaves no file.
+BEGIN;
+CREATE INDEX proven_drop_b ON proven_drop USING proven (embedding vector_cosine_ops);
+SELECT 'proven_drop_b'::regclass::oid AS b \gset
+SELECT pg_temp.check(cardinality(pg_temp.files(:b)) = 1, 'a build makes a file') AS drop;
+ROLLBACK;
+BEGIN;
+SAVEPOINT s;
+CREATE INDEX proven_drop_b ON proven_drop USING proven (embedding vector_cosine_ops);
+SELECT 'proven_drop_b'::regclass::oid AS b2 \gset
+ROLLBACK TO s;
+SELECT pg_temp.check(cardinality(pg_temp.files(:b2)) = 0, 'a build rolled back to a savepoint leaves none') AS drop;
+COMMIT;
+SELECT pg_temp.check(cardinality(pg_temp.files(:b)) = 0, 'nor one rolled back with its transaction') AS drop;
+-- TRUNCATE: the index is empty and has no file; rows added again are found.
+TRUNCATE proven_drop;
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 0, 'TRUNCATE removes the file') AS drop;
+INSERT INTO proven_drop SELECT i, (SELECT array_agg(cos(i * 0.21 + j * 0.7) + (i % 7) * 0.3 * sin(j) ORDER BY j) FROM generate_series(1, 16) j)::vector(16) FROM generate_series(1, 4000) i;
+SELECT pg_temp.differing('after TRUNCATE and inserts', '<->', 'proven_drop', 'vector', ARRAY['']);
+REINDEX INDEX proven_drop_a;
+-- DROP INDEX CONCURRENTLY, DROP TABLE, DROP SCHEMA ... CASCADE.
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 1, 'REINDEX gives it a file again') AS drop;
+DROP INDEX CONCURRENTLY proven_drop_a;
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 0, 'DROP INDEX CONCURRENTLY removes it') AS drop;
+SELECT pg_temp.make_a() AS a \gset
+CREATE INDEX proven_drop_c ON proven_drop USING proven (embedding vector_cosine_ops);
+SELECT 'proven_drop_c'::regclass::oid AS c \gset
+DROP TABLE proven_drop;
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) + cardinality(pg_temp.files(:c)) = 0, 'DROP TABLE removes its indexes'' files') AS drop;
+CREATE SCHEMA proven_drop_schema;
+CREATE TABLE proven_drop_schema.t (id int, embedding vector(3));
+INSERT INTO proven_drop_schema.t SELECT i, ARRAY[i, i % 7, 1]::vector(3) FROM generate_series(1, 500) i;
+CREATE INDEX proven_drop_s ON proven_drop_schema.t USING proven (embedding);
+SELECT 'proven_drop_schema.proven_drop_s'::regclass::oid AS s \gset
+SELECT pg_temp.check(cardinality(pg_temp.files(:s)) = 1, 'an index in a schema has its file') AS drop;
+DROP SCHEMA proven_drop_schema CASCADE;
+SELECT pg_temp.check(cardinality(pg_temp.files(:s)) = 0, 'DROP SCHEMA ... CASCADE removes it') AS drop;
+SELECT pg_temp.check(pg_temp.deleted_maps(pg_backend_pid()) = 0, 'and this backend maps no removed file') AS drop;
+
+-- A parallel worker removes no file. It loads pg_proven (when not preloaded) in a transaction of
+-- its own, before it takes on its leader's: there it neither sees the leader's uncommitted catalog
+-- rows nor waits on the leader's locks. A stray cache file of no index (oid 4000000000) stays
+-- through a parallel query, and the next build's sweep removes it; the file of the leader's
+-- uncommitted CREATE INDEX, REINDEX, or TRUNCATE followed by inserts stays through one. (Run with
+-- pg_proven preloaded, a worker loads nothing, and these pass either way.)
+CREATE TABLE proven_drop2 (id int, embedding vector(16));
+INSERT INTO proven_drop2 SELECT i, (SELECT array_agg(cos(i * 0.21 + j * 0.7) + (i % 7) * 0.3 * sin(j) ORDER BY j) FROM generate_series(1, 16) j)::vector(16) FROM generate_series(1, 4000) i;
+ANALYZE proven_drop2;
+CREATE TABLE proven_drop_rows AS SELECT i AS id FROM generate_series(1, 20000) i;
+ANALYZE proven_drop_rows;
+-- Runs a query under debug_parallel_query, and says how many parallel workers it had.
+CREATE FUNCTION pg_temp.in_parallel(q text) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE plan json;
+BEGIN
+  PERFORM set_config('debug_parallel_query', 'on', true);
+  EXECUTE 'EXPLAIN (ANALYZE, FORMAT JSON) ' || q INTO plan;
+  PERFORM set_config('debug_parallel_query', 'off', true);
+  RETURN coalesce((plan->0->'Plan'->>'Workers Launched')::int, 0);
+END $$;
+SELECT current_setting('data_directory') || '/pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()) || '/4000000000-0-4000000000-0000000000000001-0.seg' AS stray \gset
+COPY (SELECT 1) TO :'stray';
+SELECT pg_temp.check(pg_temp.in_parallel('SELECT count(*) FROM proven_drop_rows') > 0, 'a parallel query had a worker') AS parallel;
+SELECT pg_temp.check(cardinality(pg_temp.files(4000000000)) = 1, 'a parallel worker sweeps nothing') AS drop;
+BEGIN;
+CREATE INDEX proven_drop2_p ON proven_drop2 USING proven (embedding);
+SELECT 'proven_drop2_p'::regclass::oid AS p \gset
+SELECT pg_temp.check(pg_temp.in_parallel('SELECT count(*) FROM proven_drop_rows') > 0, 'a parallel query had a worker') AS parallel;
+SELECT pg_temp.check(cardinality(pg_temp.files(:p)) = 1, 'a parallel query leaves the file of its transaction''s CREATE INDEX') AS drop;
+COMMIT;
+SELECT pg_temp.check(cardinality(pg_temp.files(4000000000)) = 0, 'the build''s sweep removed the stray file') AS drop;
+SELECT pg_temp.files(:p) AS p_files \gset
+BEGIN;
+REINDEX INDEX proven_drop2_p;
+SELECT pg_temp.check(pg_temp.in_parallel('SELECT count(*) FROM proven_drop_rows') > 0, 'a parallel query had a worker') AS parallel;
+SELECT pg_temp.check(cardinality(pg_temp.files(:p)) = 2, 'a parallel query leaves the file of its transaction''s REINDEX (and the old one)') AS drop;
+COMMIT;
+SELECT pg_temp.check(cardinality(pg_temp.files(:p)) = 1 AND pg_temp.files(:p) <> :'p_files', 'the REINDEX''s commit leaves its new file') AS drop;
+BEGIN;
+TRUNCATE proven_drop2;
+INSERT INTO proven_drop2 SELECT i, (SELECT array_agg(cos(i * 0.21 + j * 0.7) + (i % 7) * 0.3 * sin(j) ORDER BY j) FROM generate_series(1, 16) j)::vector(16) FROM generate_series(1, 10000) i;
+SELECT pg_temp.check(cardinality(pg_temp.files(:p)) = 2, 'TRUNCATE and 10,000 inserts give the index a segment, and a file') AS drop;
+SELECT pg_temp.check(pg_temp.in_parallel('SELECT count(*) FROM proven_drop_rows') > 0, 'a parallel query had a worker') AS parallel;
+SELECT pg_temp.check(cardinality(pg_temp.files(:p)) = 2, 'a parallel query leaves that file') AS drop;
+COMMIT;
+SELECT pg_temp.check(cardinality(pg_temp.files(:p)) = 1, 'the TRUNCATE''s commit leaves the new file') AS drop;
+SELECT pg_temp.differing('after a TRUNCATE, inserts and a parallel query', '<->', 'proven_drop2', 'vector', ARRAY['']);
+-- ON COMMIT DROP and ON COMMIT DELETE ROWS act after the pre-commit step: the file goes at that
+-- commit all the same, and stays gone when the next transaction aborts.
+BEGIN;
+CREATE TEMP TABLE proven_drop_tt ON COMMIT DROP AS SELECT * FROM proven_drop2 WHERE id <= 4000;
+CREATE INDEX proven_drop_tt_i ON proven_drop_tt USING proven (embedding);
+SELECT 'proven_drop_tt_i'::regclass::oid AS tt \gset
+SELECT pg_temp.check(cardinality(pg_temp.files(:tt)) = 1, 'an index of an ON COMMIT DROP table has its file') AS drop;
+COMMIT;
+BEGIN; ROLLBACK;
+SELECT pg_temp.check(cardinality(pg_temp.files(:tt)) = 0, 'ON COMMIT DROP removes it at the commit (the next transaction aborted)') AS drop;
+CREATE TEMP TABLE proven_drop_dr (id int, embedding vector(16)) ON COMMIT DELETE ROWS;
+CREATE INDEX proven_drop_dr_i ON proven_drop_dr USING proven (embedding);
+SELECT 'proven_drop_dr_i'::regclass::oid AS dr \gset
+BEGIN;
+INSERT INTO proven_drop_dr SELECT * FROM proven_drop2 WHERE id <= 4000;
+REINDEX INDEX proven_drop_dr_i;
+SELECT pg_temp.check(cardinality(pg_temp.files(:dr)) = 1, 'an index of an ON COMMIT DELETE ROWS table has its file') AS drop;
+COMMIT;
+BEGIN; ROLLBACK;
+SELECT pg_temp.check(cardinality(pg_temp.files(:dr)) = 0, 'ON COMMIT DELETE ROWS removes it at the commit (the next transaction aborted)') AS drop;
+BEGIN;
+INSERT INTO proven_drop_dr SELECT * FROM proven_drop2 WHERE id <= 4000;
+SELECT pg_temp.differing('ON COMMIT DELETE ROWS, filled again', '<->', 'proven_drop_dr', 'vector', ARRAY['']);
+COMMIT;
+DROP TABLE proven_drop_dr;
+-- A transaction that used a temporary table cannot be prepared: its DROP INDEX keeps the file.
+BEGIN;
+DROP INDEX proven_drop2_p;
+CREATE TEMP TABLE proven_drop_tmp (i int);
+\set ON_ERROR_STOP 0
+\echo 'an ERROR "cannot PREPARE a transaction that has operated on temporary objects" is expected next:'
+PREPARE TRANSACTION 'proven_drop_temp';
+\set ON_ERROR_STOP 1
+SELECT pg_temp.check(to_regclass('proven_drop2_p') IS NOT NULL AND cardinality(pg_temp.files(:p)) = 1, 'a PREPARE that fails for a temporary table keeps the file') AS drop;
+-- A TRUNCATE in place (of a table the transaction created) builds the index again under the same
+-- file number: the file of the build it replaced goes at the commit, the file of a segment the
+-- index was given after it stays, and a savepoint rolled back keeps what it needs.
+BEGIN;
+CREATE TABLE proven_drop3 AS SELECT * FROM proven_drop2 WHERE id <= 4000;
+CREATE INDEX proven_drop3_i ON proven_drop3 USING proven (embedding);
+SELECT 'proven_drop3_i'::regclass::oid AS t3 \gset
+TRUNCATE proven_drop3;
+COMMIT;
+SELECT pg_temp.check(cardinality(pg_temp.files(:t3)) = 0, 'a TRUNCATE in place removes the file of the build it emptied') AS drop;
+BEGIN;
+CREATE TABLE proven_drop4 AS SELECT * FROM proven_drop2 WHERE id <= 4000;
+CREATE INDEX proven_drop4_i ON proven_drop4 USING proven (embedding);
+SELECT 'proven_drop4_i'::regclass::oid AS t4 \gset
+TRUNCATE proven_drop4;
+INSERT INTO proven_drop4 SELECT * FROM proven_drop2;
+SELECT pg_temp.check(cardinality(pg_temp.files(:t4)) = 2, 'TRUNCATE in place and 10,000 inserts: the old build''s file and the new segment''s') AS drop;
+COMMIT;
+SELECT pg_temp.check(cardinality(pg_temp.files(:t4)) = 1, 'the commit leaves one file') AS drop;
+SELECT pg_temp.files(:t4) AS t4_files \gset
+SELECT pg_temp.differing('after a TRUNCATE in place and inserts', '<->', 'proven_drop4', 'vector', ARRAY['']);
+SELECT pg_temp.check(pg_temp.files(:t4) = :'t4_files', 'the one the index searches') AS drop;
+BEGIN;
+CREATE TABLE proven_drop5 AS SELECT * FROM proven_drop2 WHERE id <= 4000;
+CREATE INDEX proven_drop5_i ON proven_drop5 USING proven (embedding);
+SELECT 'proven_drop5_i'::regclass::oid AS t5 \gset
+SELECT pg_temp.files(:t5) AS t5_files \gset
+SAVEPOINT s5;
+TRUNCATE proven_drop5;
+ROLLBACK TO s5;
+SAVEPOINT s6;
+CREATE TABLE proven_drop6 AS SELECT * FROM proven_drop2 WHERE id <= 4000;
+CREATE INDEX proven_drop6_i ON proven_drop6 USING proven (embedding);
+SELECT 'proven_drop6_i'::regclass::oid AS t6 \gset
+TRUNCATE proven_drop6;
+ROLLBACK TO s6;
+COMMIT;
+SELECT pg_temp.check(pg_temp.files(:t5) = :'t5_files' AND cardinality(pg_temp.files(:t6)) = 0, 'a TRUNCATE rolled back to a savepoint keeps the file; one in place rolled back with its table leaves none') AS drop;
+SELECT pg_temp.differing('after a TRUNCATE rolled back', '<->', 'proven_drop5', 'vector', ARRAY['']);
+DROP TABLE proven_drop2, proven_drop3, proven_drop4, proven_drop5, proven_drop_rows;
+
+-- Through a second session: a PREPAREd DROP (the file goes at the PREPARE) committed or rolled back
+-- from another session; a DROP INDEX in a new session (which loads pg_proven only as it drops the
+-- index); a backend that mapped an index another one dropped lets go of it at its next
+-- transaction; DROP EXTENSION ... CASCADE and DROP DATABASE.
+SELECT count(*) = 1 AS have_dblink FROM pg_available_extensions WHERE name = 'dblink' \gset
+\if :have_dblink
+CREATE EXTENSION IF NOT EXISTS dblink;
+SELECT format('host=%s port=%s user=%s', coalesce(nullif(split_part(current_setting('unix_socket_directories'), ',', 1), ''), 'localhost'), current_setting('port'), current_user) AS conn \gset
+CREATE TABLE proven_drop (id int, embedding vector(16));
+INSERT INTO proven_drop SELECT i, (SELECT array_agg(cos(i * 0.21 + j * 0.7) + (i % 7) * 0.3 * sin(j) ORDER BY j) FROM generate_series(1, 16) j)::vector(16) FROM generate_series(1, 4000) i;
+ANALYZE proven_drop;
+SELECT current_setting('max_prepared_transactions')::int > 0 AS have_2pc \gset
+\if :have_2pc
+SELECT pg_temp.make_a() AS a \gset
+BEGIN; DROP INDEX proven_drop_a; PREPARE TRANSACTION 'proven_drop_rollback';
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 0, 'PREPARE TRANSACTION of a DROP INDEX removes the file') AS drop;
+SELECT dblink_exec(:'conn' || ' dbname=' || current_database(), 'ROLLBACK PREPARED ''proven_drop_rollback''') AS other_session;
+SELECT pg_temp.differing('after ROLLBACK PREPARED of DROP INDEX', '<->', 'proven_drop', 'vector', ARRAY['']);
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 1, 'rolled back, its first search makes it again') AS drop;
+BEGIN; DROP INDEX proven_drop_a; PREPARE TRANSACTION 'proven_drop_commit';
+SELECT dblink_exec(:'conn' || ' dbname=' || current_database(), 'COMMIT PREPARED ''proven_drop_commit''') AS other_session;
+SELECT pg_temp.check(to_regclass('proven_drop_a') IS NULL AND cardinality(pg_temp.files(:a)) = 0, 'COMMIT PREPARED from another session: the index and its file are gone') AS drop;
+\else
+\echo 'skipped (max_prepared_transactions = 0): DROP INDEX in a prepared transaction'
+\endif
+SELECT pg_temp.make_a() AS a \gset
+SELECT dblink_exec(:'conn' || ' dbname=' || current_database(), 'DROP INDEX proven_drop_a') AS new_session;
+SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 0, 'a DROP INDEX in a new session removes the file') AS drop;
+SELECT pg_temp.make_a() AS a \gset
+SELECT dblink_connect('proven_reader', :'conn' || ' dbname=' || current_database()) AS connected;
+SELECT pid AS reader FROM dblink('proven_reader', 'SET enable_seqscan = off; SELECT pg_backend_pid()') AS t(pid int) \gset
+SELECT n AS read FROM dblink('proven_reader', 'SELECT count(*) FROM (SELECT id FROM proven_drop ORDER BY embedding <-> (SELECT embedding FROM proven_drop WHERE id = 1) LIMIT 5) s') AS t(n int);
+DROP INDEX proven_drop_a;
+SELECT pg_temp.check(pg_temp.deleted_maps(:reader) >= 1, 'another backend that mapped the file still maps it') AS drop;
+SELECT n AS one FROM dblink('proven_reader', 'SELECT 1') AS t(n int);
+SELECT pg_temp.check(pg_temp.deleted_maps(:reader) = 0, 'until its next transaction') AS drop;
+SELECT dblink_disconnect('proven_reader') AS disconnected;
+DROP TABLE proven_drop;
+DROP DATABASE IF EXISTS proven_drop_db;
+CREATE DATABASE proven_drop_db;
+SELECT oid AS db FROM pg_database WHERE datname = 'proven_drop_db' \gset
+SELECT dblink_connect('proven_db', :'conn' || ' dbname=proven_drop_db') AS connected;
+SELECT dblink_exec('proven_db', $sql$
+  CREATE EXTENSION vector; CREATE EXTENSION pg_proven;
+  CREATE TABLE t AS SELECT i AS id, ARRAY[i, i % 7, 1]::vector(3) AS embedding FROM generate_series(1, 500) i;
+  CREATE INDEX ON t USING proven (embedding); CREATE INDEX ON t USING proven (embedding vector_cosine_ops) $sql$) AS made;
+SELECT pg_temp.check((SELECT count(*) FROM pg_ls_dir('pg_proven/' || :db) f) = 2, 'a database''s directory holds its indexes'' files') AS drop;
+SELECT dblink_exec('proven_db', 'DROP EXTENSION pg_proven CASCADE') AS dropped;
+SELECT pg_temp.check((SELECT count(*) FROM pg_ls_dir('pg_proven/' || :db) f) = 0, 'DROP EXTENSION ... CASCADE removes them') AS drop;
+SELECT dblink_exec('proven_db', 'CREATE EXTENSION pg_proven; CREATE INDEX ON t USING proven (embedding)') AS made;
+SELECT dblink_disconnect('proven_db') AS disconnected;
+SELECT pg_temp.check((SELECT count(*) FROM pg_ls_dir('pg_proven') d WHERE d = :'db') = 1, 'the database has its directory') AS drop;
+DROP DATABASE proven_drop_db WITH (FORCE);
+SELECT pg_temp.check((SELECT count(*) FROM pg_ls_dir('pg_proven') d WHERE d = :'db') = 0, 'DROP DATABASE removes it') AS drop;
+\else
+\echo 'skipped (no dblink): DROP INDEX in a prepared transaction or a new session, and DROP DATABASE'
+\endif
+
+-- A damaged cache file. A backend checks the checksum a cache file ends with once a file in each
+-- run of the server (the backend that writes the file, or the first that maps it, reads it whole
+-- and notes it by its inode, length, times and checksum in shared memory); another backend that
+-- finds the file as noted maps it without reading it. Damage done through the file system (here a
+-- rewrite in place of the file by lo_export: same inode, new times) must not be taken for the
+-- noted file: the next query, in a new backend, makes the cache again from the index's pages and
+-- answers as a sequential scan does. Zeroed blocks, truncations, and a bit flipped in the middle
+-- of the cache, in its last byte, in the checksum and in the file's last byte; the index's cache
+-- written by its build, by a backend that made it again, by one that read it whole, and by a fold.
+-- (The helpers live in a schema of their own: each case reconnects, which drops pg_temp.)
+DROP SCHEMA IF EXISTS proven_damage CASCADE;
+CREATE SCHEMA proven_damage;
+CREATE TABLE proven_damage.t AS SELECT i AS id, pg_temp.vec(i) AS embedding FROM generate_series(1, 20000) i;
+CREATE INDEX t_l2 ON proven_damage.t USING proven (embedding vector_l2_ops);
+ANALYZE proven_damage.t;
+-- The index's cache file, by its full path.
+CREATE FUNCTION proven_damage.path() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE dir text := 'pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()); f text[];
+BEGIN
+  f := ARRAY(SELECT x FROM pg_ls_dir(dir) x WHERE x LIKE 'proven_damage.t_l2'::regclass::oid || '-%.seg');
+  IF cardinality(f) <> 1 THEN RAISE EXCEPTION 'the index has % cache files: %', cardinality(f), f; END IF;
+  RETURN current_setting('data_directory') || '/' || dir || '/' || f[1];
+END $$;
+-- Writes `bytes` over the file at `path`, in place (open with O_TRUNC: the same inode).
+CREATE FUNCTION proven_damage.write(path text, bytes bytea) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE lo oid := lo_from_bytea(0, bytes);
+BEGIN PERFORM lo_export(lo, path); PERFORM lo_unlink(lo); END $$;
+-- Queries (all rows' 40th) whose ten nearest by the index differ from the sequential scan's.
+CREATE FUNCTION proven_damage.differing() RETURNS int LANGUAGE plpgsql AS $$
+DECLARE q vector; a text[]; b text[]; bad int := 0; plan text;
+BEGIN
+  SET LOCAL enable_seqscan = off;
+  FOR q IN SELECT embedding FROM proven_damage.t WHERE id % 500 = 7 LOOP
+    SET LOCAL enable_indexscan = on;
+    EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM proven_damage.t ORDER BY embedding <-> %L::vector LIMIT 10', q) INTO plan;
+    IF plan NOT LIKE '%"Index Name": "t_l2"%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
+    SELECT array_agg(id || ':' || d) INTO a FROM (SELECT id, embedding <-> q AS d FROM proven_damage.t ORDER BY embedding <-> q LIMIT 10) s;
+    SET LOCAL enable_indexscan = off;
+    SELECT array_agg(id || ':' || d) INTO b FROM (SELECT id, embedding <-> q AS d FROM proven_damage.t ORDER BY embedding <-> q LIMIT 10) s;
+    IF a IS DISTINCT FROM b THEN bad := bad + 1; END IF;
+  END LOOP;
+  RETURN bad;
+END $$;
+CREATE FUNCTION proven_damage.check(ok bool, what text) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN IF NOT ok THEN RAISE EXCEPTION 'failed: %', what; END IF; RETURN what; END $$;
+-- Each case: the sound file is saved, damaged as `how` says (of the file's bytes, $1), and
+-- the next backend must answer as a sequential scan does, from a cache made again (as its build
+-- made it: the index has not been folded) and not from the damaged bytes.
+CREATE TABLE proven_damage.cases (n int, how text, sound bytea, damaged bytea);
+INSERT INTO proven_damage.cases (n, how) VALUES
+  (1, 'overlay($1 placing decode(repeat(''00'', 65536), ''hex'') from length($1) / 2)'),  -- 64 KiB zeroed in the middle
+  (2, 'overlay($1 placing decode(repeat(''00'', 8192), ''hex'') from 1)'),  -- the first 8 KiB zeroed
+  (3, 'substr($1, 1, length($1) / 2)'),                                     -- truncated to half
+  (4, 'substr($1, 1, length($1) - 16)'),                                    -- the checksum and trailer cut off
+  (5, 'set_byte($1, length($1) / 2, get_byte($1, length($1) / 2) # 16)'),   -- a bit flipped in the middle
+  (6, 'set_byte($1, length($1) - 17, get_byte($1, length($1) - 17) # 1)'),  -- in the cache's last byte
+  (7, 'set_byte($1, length($1) - 13, get_byte($1, length($1) - 13) # 128)'),  -- in the checksum
+  (8, 'set_byte($1, length($1) - 1, get_byte($1, length($1) - 1) # 2)');    -- in the file's last byte
+CREATE FUNCTION proven_damage.damage(c int) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE b bytea := pg_read_binary_file(proven_damage.path()); how text := (SELECT how FROM proven_damage.cases WHERE n = c); d bytea;
+BEGIN
+  -- (a query first, so that this backend has mapped the file: noted, by whichever backend)
+  PERFORM proven_damage.check(proven_damage.differing() = 0, 'the index answers as the sequential scan before the damage');
+  EXECUTE 'SELECT ' || how INTO d USING b;
+  IF d = b THEN RAISE EXCEPTION 'case % damages nothing', c; END IF;
+  UPDATE proven_damage.cases SET sound = b, damaged = d WHERE n = c;
+  PERFORM pg_sleep(0.02); -- (past the file system's clock tick since the file was last changed)
+  PERFORM proven_damage.write(proven_damage.path(), d);
+  RETURN how;
+END $$;
+CREATE FUNCTION proven_damage.after(c int) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE bad int := proven_damage.differing(); now bytea := pg_read_binary_file(proven_damage.path()); k proven_damage.cases;
+BEGIN
+  SELECT * INTO k FROM proven_damage.cases WHERE n = c;
+  PERFORM proven_damage.check(bad = 0, format('damaged by %s: %s of 40 queries in a new backend differ from the sequential scan', k.how, bad));
+  PERFORM proven_damage.check(now = k.sound, format('damaged by %s: the cache is made again as it was', k.how));
+  RETURN format('damage %s (%s): a new backend made the cache again, and 0 of 40 queries differ', c, k.how);
+END $$;
+\c
+SELECT proven_damage.damage(1) AS damage;
+\c
+SELECT proven_damage.after(1) AS damage;
+SELECT proven_damage.damage(2) AS damage;
+\c
+SELECT proven_damage.after(2) AS damage;
+SELECT proven_damage.damage(3) AS damage;
+\c
+SELECT proven_damage.after(3) AS damage;
+SELECT proven_damage.damage(4) AS damage;
+\c
+SELECT proven_damage.after(4) AS damage;
+-- A file rewritten as it was is read whole by the next backend, found sound and noted (by a
+-- reader, not a writer); damage after that is found too.
+SELECT proven_damage.write(proven_damage.path(), pg_read_binary_file(proven_damage.path())) AS rewritten;
+\c
+SELECT proven_damage.check(proven_damage.differing() = 0, 'a file rewritten as it was: the index answers as the sequential scan') AS damage;
+SELECT proven_damage.damage(5) AS damage;
+\c
+SELECT proven_damage.after(5) AS damage;
+SELECT proven_damage.damage(6) AS damage;
+\c
+SELECT proven_damage.after(6) AS damage;
+SELECT proven_damage.damage(7) AS damage;
+\c
+SELECT proven_damage.after(7) AS damage;
+SELECT proven_damage.damage(8) AS damage;
+\c
+SELECT proven_damage.after(8) AS damage;
+-- A fold writes a new file, which it notes; damaged, it is made again from the pages too (not
+-- byte for byte as the fold wrote it: the rows are the same).
+INSERT INTO proven_damage.t SELECT 100000 + i, (SELECT array_agg((random() - 0.5) * 0.3 + (i - i) + j * 0) FROM generate_series(1, 64) j)::vector(64) FROM generate_series(1, 300) i;
+SELECT proven_fold('proven_damage.t_l2'::regclass) AS folded;
+SELECT proven_damage.damage(1) AS damage;
+\c
+SELECT proven_damage.check(proven_damage.differing() = 0, 'a fold''s file damaged: 0 of 40 queries in a new backend differ from the sequential scan') AS damage;
+SELECT proven_damage.check(pg_read_binary_file(proven_damage.path()) <> (SELECT damaged FROM proven_damage.cases WHERE n = 1), 'a fold''s file damaged: the cache is made again') AS damage;
+DROP SCHEMA proven_damage CASCADE;

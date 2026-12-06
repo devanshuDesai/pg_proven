@@ -17,6 +17,7 @@ SELECT id FROM items ORDER BY embedding <=> $1 LIMIT 10;                     -- 
 SELECT id FROM items WHERE tenant_id = 7 ORDER BY embedding <=> $1 LIMIT 10; -- exact, filtered in the index
 SET proven.recall = 0.95;   -- about 95% of the true nearest, faster
 SET proven.probes = 128;    -- or name the number of lists to search (there is one for every 64 rows)
+SET proven.hedge = 0.5;     -- with proven.probes: the executor checks a few more rows and fewer neighbours are missed (default 0.4)
 SET proven.k = 100;         -- rows a scan prepares for (default 0: the query's LIMIT, or 10 if the planner saw none)
 
 -- Rows that hold sets of vectors, and queries over named vectors in TIN's words:
@@ -36,6 +37,18 @@ cargo pgrx init --pg18 $(which pg_config)
 cargo pgrx install --release --pg-config $(which pg_config)
 ```
 
+The crate builds for Postgres 18 by default. For Postgres 17, initialize pgrx with `--pg17` and
+build without the default feature:
+
+```bash
+cargo pgrx init --pg17 $(which pg_config)
+cargo pgrx install --release --no-default-features --features pg17 --pg-config $(which pg_config)
+```
+
+On 17, EXPLAIN ANALYZE shows no "Index Searches" for a proven scan (Postgres 18 added that
+count), and a proven index path the planner should not take (no ORDER BY by distance and no `==>`
+query) is priced out rather than also marked disabled, as 17's planner has no disabled-node count.
+
 The kernel is a Git dependency pinned to a revision (`Cargo.toml`). How the kernel bounds a row is
 in its [README](https://github.com/devanshuDesai/proven#how-it-works).
 
@@ -51,10 +64,97 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   from there to the index's pages through Postgres's bulk writer, so it is logged, replicated and
   backed up like any index. Searches do not read those pages: they read the cache, which every
   backend maps. A cache is derived data, made again from the pages by a node that has none (a
-  standby, a restored backup). So the index takes its size twice on disk, and once in memory.
-- **Filter columns.** Columns after the vector (`int4`, `int8`) are stored beside the codes. Their
-  comparisons in WHERE become a bitmap of rows, and the search only considers those rows, so a
-  filtered query is exact too and costs less the fewer rows pass.
+  standby, a restored backup) or whose file fails the checksum it ends with. That checksum is read
+  once a file in each run of the server: the backend that writes a file (and sums it as it does), or
+  else the first that maps it (and reads it whole), notes it in shared memory by its inode, length,
+  modification and change times and checksum (`shared_preload_libraries` is not needed), and a
+  backend that finds the file as noted maps it without reading it. So a new connection's first query
+  no longer reads the whole cache first: on Cohere 1M (608 MB) it took 19 to 44 ms with the file in
+  the page cache, against 100 to 190 ms, its search alone 15 to 20 ms; and 170 to 360 ms with the
+  file out of it, against 260 to 380 (what is left is the search's own reads). A file changed
+  through the file system since it was noted (written, truncated, replaced) has other times and is
+  read whole again; bytes that change under the file system without its knowing (bad media) are not
+  looked for again until the server restarts, as a backend that has the file mapped never looks for
+  them. Each fold names its
+  file by a number it draws and logs with the metapage, so a file that a fold left and that the
+  pages do not name (the fold's WAL record lost in a crash, its timeline left by `pg_rewind` or a
+  restore) is never taken for the cache of a fold done again. So by default the
+  index takes its size twice on disk, and once in memory. `proven.cache_dir` (set in
+  `postgresql.conf`) puts the cache files in another directory, under one of this cluster's own:
+  on a RAM-backed file system (`proven.cache_dir = '/dev/shm/pg_proven'`) the index is on disk
+  once, in its pages, and its cache is made again from them by the first search after a reboot
+  (0.8 s for 1M rows of Cohere's 768 dimensions, 608 MB, against 1.3 s to disk; some 10 s at 10M).
+  The cache then holds memory that cannot be evicted (and that a container's memory limit
+  counts), all of it, where a file on disk holds page cache only for what searches read (an exact
+  search reads a quarter of it). A cache that does not
+  fit there, or that the server cannot write there, goes to `$PGDATA/pg_proven` (the server makes
+  the directory if it is missing, for its own OS user only: clusters run by other users need
+  directories of their own), and a cache in either place is used. Files under a
+  directory it no longer names are not removed, nor is the cluster's directory there once its
+  name changes (it is named by the system identifier and the data directory's path: so after
+  `pg_upgrade`, or once the data directory has moved).
+- **Giving the disk back.** An index's cache file is removed as the transaction commits (or
+  prepares) that drops the index (`DROP INDEX`, `TABLE`, `SCHEMA`, `EXTENSION`, `OWNED`, a
+  temporary table's `ON COMMIT DROP`, and `REINDEX CONCURRENTLY`'s old index), gives it a new file
+  (`REINDEX`, `TRUNCATE`, `VACUUM FULL`, `CLUSTER`, `SET TABLESPACE`), builds it again in its file
+  (`TRUNCATE` of a table created in the same transaction, `ON COMMIT DELETE ROWS`) or drops its
+  database; a rollback, of the transaction or of a savepoint, keeps it. A build's file goes when
+  the build is rolled back. Parallel workers remove no files. Should a commit fail
+  after the file went (a check later in the commit, such as an `ON COMMIT` action, a serialization
+  failure, or a `ROLLBACK PREPARED`), the index's first search makes it again from the pages. A
+  backend that has a dropped index's cache mapped, which keeps its disk in use, lets go of it at the
+  end of its next transaction: an idle session holds it until then. What this misses is removed by
+  the next build, fold or rebuild in the database: files left by a crash; a standby's files (replay
+  runs no extension code, so a standby removes a dropped index's file when a backend that has it
+  mapped ends its next transaction, and otherwise at the next rebuild there); and a database dropped
+  by a backend that has not loaded pg_proven (one connected to another database:
+  `shared_preload_libraries = 'pg_proven'` loads it in every backend).
+- **halfvec.** `halfvec_l2_ops` and `halfvec_cosine_ops` (and `halfvec_set_l2_ops`,
+  `halfvec_set_cosine_ops` for `halfvec[]`) index the floats a halfvec's halves stand for, which is
+  exactly what pgvector's halfvec operators compute with: they convert each half to float4 and sum
+  in float4, as for `vector`, so the bounds are widened the same way and the executor rechecks with
+  halfvec's own operators.
+- **sparsevec.** `sparsevec_l2_ops`, `sparsevec_cosine_ops` and `sparsevec_ip_ops` index each
+  row as the dense vector of its declared dimension (zero where it has no element), which is what
+  pgvector's sparsevec operators compute with (float4 sums over the elements the rows have, so the
+  bounds are widened as for `vector`); the executor rechecks with sparsevec's own operators, and
+  inner product is lifted as below. A sparsevec of more than 16,000 dimensions (pgvector's limit
+  for `vector` and `halfvec`) is refused with an error and a HINT, at `CREATE INDEX` when the
+  column declares it, else row by row: the build's memory grows with the square of the dimension
+  and its time with the cube, so this is for sparse vectors of moderate dimension, not for
+  30,000-term vocabularies.
+- **bit.** `bit_hamming_ops` orders `bit` columns by Hamming distance (`<~>`), which is the squared
+  Euclidean distance between the bit strings' vectors of 0s and 1s: each row is indexed as that
+  vector, the kernel's bound on the squared distance is handed out as the bound on `<~>` as it is,
+  and the executor rechecks with `<~>`, so the rows and the distances are the sequential scan's
+  (among rows tied at the last distance, which come back is the executor's choice either way).
+  Bit strings of 1 to 16,000 bits; longer ones are refused with an error and a HINT, and so is an
+  empty one (`B''`), by `CREATE INDEX` and by an insert. It is not
+  the default class for `bit` (name it). Jaccard distance (`<%>`) is no Euclidean distance between
+  fixed vectors of the rows, so it has no class here.
+- **Inner product.** `vector_ip_ops`, `halfvec_ip_ops` and `sparsevec_ip_ops` order by `<#>` (which is -q.x) exactly.
+  The kernel measures Euclidean distance, and inner product reduces to it: with M at least as long
+  as every row, a row x is indexed as (x, sqrt(M^2 - |x|^2)) and a query q is searched as (q, 0),
+  whose squared distance is |q|^2 + M^2 - 2 q.x. A lower bound on it is a lower bound on `<#>`,
+  widened by pgvector's float4 rounding of q.x (at most about dim * 2^-24 |q| M) and by the float
+  rounding of the added coordinate. M is set when the index is given its segment: by `CREATE INDEX`
+  or `REINDEX`, the longest row then in the table times `norm_headroom` (an index option, default
+  1.1; `WITH (norm_headroom = 2)`); by the insert or vacuum that gives an index built empty its
+  segment (see Inserts), the longest of its rows then times the larger of `norm_headroom` and 2,
+  since its first rows say less about the rows to come. An insert is refused, with an error, exactly
+  when the index has a segment and the row is longer than M; an index with no segment yet admits
+  rows of any length. More room costs speed: the query lies about M from the rows along the added
+  coordinate, which widens every bound. On 20,000 Cohere rows scaled by 0.5 to 2, an exact scan
+  checked 54 rows on the heap at 1.0, 73 at 1.1, 135 at 1.5 and 286 at 3.
+- **Filter columns.** Columns after the vector (`int2`, `int4`, `int8`, `bool`, `date`,
+  `timestamp`, `timestamptz`) are stored beside the codes, each as an int8 that orders as its
+  type does. Their comparisons in WHERE (`<`, `<=`, `=`, `>=`, `>`, `<>`, and `IN` lists or
+  `= ANY(array)`; across int2, int4 and int8 too) become a bitmap of rows, and the search only
+  considers those rows, so a filtered query is exact too and costs less the fewer rows pass.
+  (A backend keeps the bitmaps of its last eight sets of filter values, so a filter it has seen
+  does not read the columns, 8 bytes a row each, again.)
+  (`NOT IN`, and a bare boolean column without `= true`, are left to the executor.) The executor
+  checks them again on each heap row it fetches (a comparison a row), as a safety net.
 - **Inserts.** A row added after the build is encoded with the segment's basis, filed under its
   nearest list and appended to a delta in the index's pages (generic WAL). Each backend lays out
   the rows not yet folded in batches, each at most half the size of the one before, so a backend
@@ -66,12 +166,53 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   lists stay the build's: on Cohere, an index built on 200k rows and grown to 400k this way was 7
   to 8% slower at equal recall than the same rows indexed afresh, and its exact search faster.
   `REINDEX` is for when that matters, or the data has drifted from what the basis was made on.
+  An index built on an empty table, or truncated, has no basis to encode rows with: it keeps their
+  vectors and scores them exactly, until it has 10,000. The insert that brings it there (or vacuum,
+  or `proven_fold`, if rows were removed meanwhile) builds a segment from them as `CREATE INDEX`
+  would, writes it after them in the index's pages, encodes the rows other sessions added while it
+  was built, and moves the metapage to it in one WAL record. (Under inner product, if one of those
+  rows is longer than M, the segment is made again from all the rows, up to three times.) The
+  kernel needs rows that differ: their largest distance from their mean between 1e-12 and 1e12.
+  Rows that do not (all the same vector, or a single row) are kept as vectors, by `CREATE INDEX`
+  too, which says so in a NOTICE; the insert or vacuum that finds them so leaves the index as it
+  is, without an error (the server log says why), and that backend tries again once the index has
+  twice the rows.
 - **Deletes.** Vacuum marks dead rows (a bit per built row, a tombstone per delta record) and folds,
-  so no cache holds a row whose ctid may since belong to another.
+  so no cache holds a row whose ctid may since belong to another: it writes a new cache whenever
+  any row of the current one is dead, including rows a fold cut short by a crash had marked.
+- **Smaller codes.** A row keeps int8 codes for the leading coordinates of the index's PCA basis
+  that hold all but 0.6% of the rows' variance (512 of Cohere's 768: 608 bytes a row in all, of
+  which 512 are codes), and one norm for the rest. `WITH (coded_dims = n)` keeps codes for only the
+  first n (rounded down to 16): the rest's part of a distance is bounded by its norm instead, so
+  the bounds are wider and the executor checks more rows, but a search stays exact. On Cohere 1M
+  (halfvec), 384 made the index 21% smaller (481 MB against 610) and had the executor check 23 rows
+  an exact query against 17 (35 against 29 for a search of some lists), at the same recall and
+  speed; 256 made it 45% smaller (336 MB) and had it check 105 to 160 rows, which costs little
+  while the table is in memory and a read each when it is not. 128 is for small budgets only: on
+  100k rows the executor checked 9,600 rows an exact query. More than the dimension codes all of it.
+- **Build.** The segment is built by `max_parallel_maintenance_workers + 1` threads (as many as
+  a parallel `CREATE INDEX` of Postgres's would use), or `WITH (build_threads = n)`. `WITH (lists = n)`
+  sets the segment's list count (default: one list per 64 rows); fewer, larger lists rank fewer
+  centres per query and build faster, which matters past a few million rows. The table scan
+  and the recall measurement run in the backend itself. `pg_stat_progress_create_index` shows the
+  phases: scanning table, building segment, measuring recall, writing index. While the kernel's
+  threads build the segment, the backend waits on its latch (wait event `Extension`) and services
+  interrupts: a cancel, `statement_timeout` or `pg_terminate_backend` sets a flag the kernel reads
+  between blocks of rows and steps of its partition, the build stops, its file is removed, and the
+  statement fails as it would anywhere else. On 20,000 rows of 1,024 dimensions, one thread, a
+  timeout ended the build 10 to 60 ms after it fired (the build takes 7 s). The kernel's
+  eigendecomposition is the one step it does not divide: some 0.1 s at 768 dimensions, growing
+  with the cube of the dimension.
 - **Recall.** At build, up to 200 indexed rows are used as queries to measure what share of the
   true 10 nearest each number of lists finds; `proven.recall` picks from that table
   (`SELECT * FROM proven_recall('idx'::regclass)` shows it). It is a measurement on the index's own
-  rows, not a guarantee: queries unlike the rows, and rows added later, can do worse.
+  rows, not a guarantee: queries unlike the rows, and rows added later, can do worse. The table is
+  always measured at `proven.tail` 0.5 and `proven.hedge` 0.4 (their defaults), whatever the
+  session that builds the index, or grows one built empty, has set; and a scan whose list count
+  `proven.recall` chose searches at 0.5 and 0.4 too, ignoring the session's `proven.tail` and
+  `proven.hedge`, so it finds what the table says. Those two settings apply to scans whose list
+  count `proven.probes` names. (An index built when the hedge's default was 0.25 keeps the table
+  measured then until it is rebuilt; its scans run at 0.4, which as a rule finds at least as much.)
 - **Store the vectors inline.** The executor checks about a dozen candidates a query against the
   heap, and Postgres TOASTs a vector of more than about 500 floats by default, which makes each
   check a TOAST index lookup and several chunk fetches. `ALTER TABLE t ALTER COLUMN embedding SET
@@ -106,20 +247,44 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
   then has to search again for more rows: still exact, several times slower.
 - `SELECT ctid ... ORDER BY ... LIMIT` returns invalid ctids for rows that passed through the
   executor's reorder queue: a Postgres quirk that affects every index using this protocol.
-- Inner product (`<#>`), `halfvec` and `sparsevec`.
+- `sparsevec` of more than 16,000 dimensions: the kernel codes dense coordinates in a PCA basis,
+  which a sparse vector of 100,000 dimensions does not fit. Jaccard distance on `bit`.
+- Under inner product, a row longer than the index admits (M: see Inner product) is refused until
+  a `REINDEX`: it cannot be lifted, and the delta keeps no vectors once there is a segment.
+- An index with no segment keeps each row as 4-byte floats (a halfvec's too), so it takes rows of
+  at most about 4,080 dimensions (fewer with filter columns); a longer row is refused with an error
+  that says so. A built index encodes its rows, which are smaller.
+- Cancelling `CREATE INDEX` waits for the step of the kernel's build under way: a block of 4,096
+  rows (well under a second at 1,024 dimensions on one thread; four times as long at twice the
+  dimension), or the eigendecomposition. Writing the index's pages at the end does not look for
+  interrupts.
 - Building within `maintenance_work_mem`: the vectors (a Postgres temporary file) and the index
   being made (its cache file) are maps of files, so they cost page cache, but about 170 bytes a
   row of working data (the rows' leading coordinates as int8, their lists and places) and some
-  200 MB of buffers are held in memory whatever the setting says.
+  200 MB of buffers are held in memory whatever the setting says. The temporary file holds each
+  row once, as the column does: 2 bytes a dimension for `halfvec` (and for `bit`), 4 for `vector`
+  and `sparsevec` (densified), so 20,000 rows of `halfvec(768)` take 30.7 MB of it and 10 million
+  15.4 GB (`temp_file_limit` applies). Inner product adds nothing: the kernel lifts each row as it
+  reads it.
 - Folding in the background: the insert that crosses the line folds (about 0.1 s at 50k rows,
   more as the index grows: a fold writes the whole cache). Concurrent inserts take turns on the
   metapage (eight clients: 10,000 to 15,000 rows a second).
 - A node that makes a folded cache again reads every folded record into memory at once.
-- An index built on an empty table keeps the rows added to it as vectors, scored one by one,
-  until a `REINDEX`: it has no basis to encode them with, and nothing to fold them into.
-- Filter columns of other types, and `IN` lists.
+- An index built on an empty table (or truncated) keeps the rows added to it as vectors, scored
+  one by one, until it has 10,000 of them; then it is given a segment made from them (see
+  Inserts), and the delta those vectors filled stays in the index's file, unused, until a `REINDEX`.
+- Filter columns of other types (text, uuid, numeric: anything that does not order as an int8).
 - For `==>`: a selectivity estimate (the planner assumes few rows match); narrowing an ORDER BY
   scan to the rows that match (they are checked one by one on the heap); per-name radii.
+
+## Upgrading
+
+`ALTER EXTENSION pg_proven UPDATE` takes an install of 0.1.0 to 0.2.0
+(`sql/pg_proven--0.1.0--0.2.0.sql`, installed by `cargo pgrx install` beside the generated
+`pg_proven--0.2.0.sql`), and leaves the catalog as a fresh `CREATE EXTENSION` of 0.2.0 makes it.
+Indexes built by 0.1.0 go on answering, and the 0.2.0 library reads them before the update too.
+Sessions open during the update should reconnect: until they do, they keep the operator families
+they read before it, and leave a filter on an `int8` column to the executor.
 
 ## License
 
