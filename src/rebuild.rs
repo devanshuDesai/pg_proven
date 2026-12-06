@@ -938,6 +938,9 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
                     Ok(path) => {
                         have(index, &now);
                         log!("proven: published {} (fold {})", path.display(), now.fold());
+                        // The caches of files that are gone: on a standby, nothing else removes
+                        // those of the files a REINDEX replaced, which may be as large as this one.
+                        store::sweep_this_database();
                         Ok(kept)
                     }
                     Err(e) => error!("proven: could not publish the rebuilt cache: {e}"),

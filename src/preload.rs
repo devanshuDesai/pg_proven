@@ -139,13 +139,19 @@ pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
         .unwrap_or_default();
         let (mut started, mut read) = (0, 0);
         for oid in oids {
+            // Each index in a subtransaction of its own: an ERROR on one (its file gone meanwhile)
+            // passes it over, not the indexes after it.
             // SAFETY: an index of ours by the catalog, opened (if it is still there) and closed here.
-            unsafe {
+            let done = unsafe { crate::rebuild::in_subtransaction("a preload check could not look at an index", || {
                 let rel = pg_sys::try_index_open(pg_sys::Oid::from(oid as u32), pg_sys::AccessShareLock as pg_sys::LOCKMODE);
                 if rel.is_null() {
-                    continue;
+                    return (0, 0);
                 }
-                if !crate::rebuild::cache_ready(rel) {
+                let (mut started, mut read) = (0, 0);
+                if pg_sys::RelationGetNumberOfBlocksInFork(rel, pg_sys::ForkNumber::MAIN_FORKNUM) == 0 {
+                    // (not built yet: CREATE INDEX CONCURRENTLY between its first two transactions,
+                    // or replaying them. Its metapage would be read past the file's end.)
+                } else if !crate::rebuild::cache_ready(rel) {
                     started += 1;
                 } else {
                     // A cache this node has: mapped once here, as a query's first scan maps it, so
@@ -163,8 +169,15 @@ pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
                     }
                 }
                 pg_sys::index_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+                (started, read)
+            }) };
+            if let Some((s, r)) = done {
+                (started, read) = (started + s, read + r);
             }
         }
+        // The caches of files that are gone (a REINDEX, TRUNCATE or DROP replayed: a standby's
+        // transactions run no `at_commit`), also after a restart.
+        crate::store::sweep_this_database();
         (started, read)
     });
     let (started, read) = started;

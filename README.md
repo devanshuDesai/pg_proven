@@ -196,9 +196,13 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   named `pgsql_tmp...`, which `pg_basebackup` skips. On 300,000 rows, a backup holds 182 MB of the
   index in format 5 (a 175 MB cache), and 350 MB in format 4 (pages and cache).
   `proven.cache_in_backups = off` (in `postgresql.conf`; reloaded) puts new cache files in
-  `$PGDATA/pg_proven/pgsql_tmp`, which `pg_basebackup` and `pg_rewind` skip: the index takes 6 MB of
+  `$PGDATA/pg_proven/pgsql_tmp`, which `pg_basebackup` skips: the index takes 6 MB of
   that backup, and a node restored from it makes each cache again, from the table (format 5) or the
-  pages (format 4). `pg_upgrade` does not copy caches: after it, format 4 indexes make theirs from
+  pages (format 4). `pg_rewind` copies the files it does not skip whole from the node it rewinds
+  to: by default, that node's caches (on Cohere 100k, 2 files of 60 MB: 5.5 s against 0.8 s), so
+  the rewound node has them as they are there. Files in a `pgsql_tmp` directory it removes from the
+  node it rewinds and does not copy: with `proven.cache_in_backups = off`, the rewound node makes
+  each cache again from the table, and its planner passes over the index until then. `pg_upgrade` does not copy caches: after it, format 4 indexes make theirs from
   the pages, format 5 ones from the table.
 - **Checksums.** A cache file ends with a checksum (and, in format 5, the build, fold and fold
   number it is the cache of), which is read
@@ -247,9 +251,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   or from the pages by its first search (format 4). A
   backend that has a dropped index's cache mapped, which keeps its disk in use, lets go of it at the
   end of its next transaction: an idle session holds it until then. What this misses is removed by
-  the next build, fold or rebuild in the database: files left by a crash; a standby's files (replay
-  runs no extension code, so a standby removes a dropped index's file when a backend that has it
-  mapped ends its next transaction, and otherwise at the next rebuild there); and a database dropped
+  the next build, fold or rebuild in the database, or by the first cache a backend maps there:
+  files left by a crash; a standby's files (replay runs no extension code, so a standby removes the
+  file of an index dropped or built again on the primary when a backend that has it mapped ends its
+  next transaction, a rebuild or fold forward there ends, a new backend maps its first cache, or,
+  with `proven.preload`, a check of the database runs: at start, after a build is replayed, and
+  every five minutes); and a database dropped
   by a backend that has not loaded pg_proven (one connected to another database:
   `shared_preload_libraries = 'pg_proven'` loads it in every backend).
 - **halfvec.** `halfvec_l2_ops` and `halfvec_cosine_ops` (and `halfvec_set_l2_ops`,

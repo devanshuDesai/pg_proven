@@ -74,6 +74,8 @@ pub(crate) struct OwnedModel {
 thread_local! {
     /// The model of each index this backend has read, by (database, file number) and generation.
     static MODELS: RefCell<HashMap<Rel, (u64, Rc<OwnedModel>)>> = RefCell::new(HashMap::new());
+    /// Whether this backend has swept its database's cache directory (see `find`).
+    static SWEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The index's model, read from its pages once per backend per build.
@@ -234,6 +236,13 @@ pub(crate) unsafe fn find(index: pg_sys::Relation, meta: &mut Meta, how: Find) -
     let remember = |m: Rc<Mapped>, meta: &Meta| {
         MAPPED.with(|ms| ms.borrow_mut().insert(rel, ((meta.generation, meta.fold), ident(index), m.clone())));
         crate::rebuild::have(index, meta);
+        // A backend's first cache: the caches of files that are gone are removed (`sweep`). On a
+        // standby, whose transactions run no `at_commit`, this is what removes those of indexes
+        // dropped or built again on the primary when no rebuild or preload check comes first, and
+        // after a restart. (A few file names and catalog lookups, once a backend.)
+        if !SWEPT.with(|s| s.replace(true)) {
+            sweep(rel.0, None);
+        }
         m
     };
     if let Some(m) = roots().iter().find_map(|root| open_named(&meta_path(root, index, meta), meta)) {
@@ -286,6 +295,11 @@ unsafe fn forward(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>
                 if !is_own(index, &from_path) {
                     // (a cache of the index's file before a SET TABLESPACE, which is this one's now)
                     let _ = fs::remove_file(&from_path);
+                }
+                // (and the caches of files that are gone: on a standby, nothing else removes those
+                // of the files a REINDEX replaced)
+                if let Some(db) = db_of(&path) {
+                    sweep(db, None);
                 }
                 return Some(m);
             }
