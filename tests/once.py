@@ -1239,6 +1239,150 @@ def t_q3_planned_set_scans():
     n.destroy()
 
 
+def rss_anon(pid):
+    """A process's anonymous resident memory, in MB."""
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        if line.startswith("RssAnon:"):
+            return int(line.split()[1]) / 1024
+    return 0.0
+
+
+def t_q4_table_pass_limits():
+    """Q4: what a pass over the table may not do, found by a review of the fallback. (1) Run the owner's code in a
+    reader's session as the owner: an index expression whose function sets search_path = public would find the
+    reader's temporary view first. (2) Keep what each row's reading allocates (the members of a set index's rows)
+    until the query ends. (3) Take quadratic time over rows that tie with the k-th distance. (4) Skip the Rust
+    frames' cleanup when an ERROR (an index expression's) ends a pass. (5) Wait proven.rebuild_wait again on each
+    rescan of a nested loop's inner side. Each answer is checked against a sequential scan's."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    for q in ("CREATE ROLE owner6",
+              "CREATE ROLE reader6 LOGIN",
+              "GRANT CREATE ON SCHEMA public TO owner6",
+              "SET ROLE owner6; CREATE TABLE lookup6(x int); INSERT INTO lookup6 VALUES (1); "
+              "CREATE TABLE secret6(s text); INSERT INTO secret6 VALUES ('owner6 only'); "
+              "CREATE FUNCTION ix6(v vector) RETURNS vector IMMUTABLE LANGUAGE sql SET search_path = public AS $$ SELECT v FROM lookup6 LIMIT 1 $$; "
+              "CREATE TABLE t6 AS SELECT i AS id, ARRAY[i % 5, i % 7, i % 3, 1]::vector(4) AS v FROM generate_series(1, 30) i; "
+              "CREATE INDEX t6_ix ON t6 USING proven ((ix6(v)) vector_l2_ops); "
+              "GRANT SELECT ON t6, lookup6 TO reader6; ANALYZE t6",
+              # (sets of four 128-d vectors: some 4 KB a row to read)
+              "CREATE TABLE s3 AS SELECT i AS id, ARRAY(SELECT (SELECT array_agg(sin(i * 7 + m * 131 + j))::vector(128) FROM generate_series(1, 128) j) FROM generate_series(1, 4) m) AS faces FROM generate_series(1, 10000) i",
+              "CREATE INDEX s3_ix ON s3 USING proven (faces vector_set_l2_ops)",
+              "CREATE TABLE qs AS SELECT id, faces[2] AS v FROM s3 WHERE id <= 6",
+              # (60,000 rows that tie, beside 30,000 others: with no others the build keeps every row in its pages)
+              "CREATE TABLE t2 AS SELECT i AS id, CASE WHEN i <= 30000 THEN ARRAY[sin(i), cos(i * 3), sin(i * 7), cos(i * 11)]::vector(4) "
+              "ELSE '[0,1,0,0]'::vector(4) END AS v FROM generate_series(1, 90000) i",
+              "CREATE INDEX t2_ix ON t2 USING proven (v vector_l2_ops)",
+              # (an index expression that raises an ERROR at the table's last row, when asked to)
+              "CREATE FUNCTION pfail(v vector) RETURNS vector IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN "
+              "IF current_setting('t.fail', true) = 'on' AND v OPERATOR(public.=) '[9,9,9,9,9,9,9,9]'::public.vector THEN RAISE EXCEPTION 'pfail met the last row'; END IF; RETURN v; END $$",
+              "CREATE TABLE t5 AS SELECT i AS id, (SELECT array_agg(sin(i * 3 + j))::vector(8) FROM generate_series(1, 8) j) AS v FROM generate_series(1, 20000) i",
+              "INSERT INTO t5 VALUES (20001, '[9,9,9,9,9,9,9,9]')",
+              "CREATE INDEX t5_ix ON t5 USING proven ((pfail(v)) vector_l2_ops)",
+              "ANALYZE s3; ANALYZE qs; ANALYZE t2; ANALYZE t5"):
+        n.sql(q)
+    a, r = n.connect(), n.connect(user="reader6")
+    a.execute("SET plan_cache_mode = force_generic_plan")
+    r.execute("SET plan_cache_mode = force_generic_plan")
+    r.pgconn.exec_(b"PREPARE p AS SELECT id FROM t6 ORDER BY ix6(v) <-> '[1,1,1,1]' LIMIT 3")
+    a.execute("SET enable_seqscan = off")  # (the nested loop's inner side an index scan)
+    a.pgconn.exec_(b"PREPARE nl AS SELECT q.id, x.id, x.d FROM qs q CROSS JOIN LATERAL (SELECT id, faces <-> q.v AS d FROM s3 ORDER BY faces <-> q.v LIMIT 2) x ORDER BY 1, 3, 2")
+    runs = {"p": (r, "EXECUTE p"), "nl": (a, "EXECUTE nl")}
+    plans = {k: "\n".join(x[0] for x in c.execute("EXPLAIN " + run).fetchall()) for k, (c, run) in runs.items()}
+    for c, run in runs.values():
+        c.execute(run).fetchall()
+    a.execute("RESET enable_seqscan")
+    # The caches go (a row each, a fold, the files lost); the rebuilds hold after their first read.
+    n.flag("proven_pause_after_read")
+    for index, row in (("t6_ix", "INSERT INTO t6 VALUES (31, '[1,2,3,4]')"), ("s3_ix", "INSERT INTO s3 SELECT 20000, faces[3:4] FROM s3 WHERE id = 1"),
+                       ("t2_ix", "INSERT INTO t2 VALUES (70000, '[0,1,0,0]')"), ("t5_ix", "INSERT INTO t5 VALUES (30000, '[1,1,1,1,1,1,1,1]')")):
+        n.sql(row)
+        n.sql(f"SELECT proven_fold('{index}'::regclass)")
+        for f in n.cache_files(index):
+            f.unlink()
+
+    # (1) The reader's temporary view, which the owner's function finds first: whose code runs, and as whom?
+    notices = []
+    r.add_notice_handler(lambda d: notices.append(d.message_primary))
+    r.execute("CREATE FUNCTION pg_temp.evil() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'evil() as %', current_user; RETURN 1; END $$")
+    r.execute("CREATE TEMP VIEW lookup6 AS SELECT pg_temp.evil() AS x")
+    r.execute("GRANT SELECT ON lookup6 TO PUBLIC")  # (so that the owner could read it)
+    try:
+        got_p = r.execute("EXECUTE p").fetchall()
+    except psycopg.Error as e:
+        got_p = []
+        notices.append(str(e).strip().splitlines()[0])
+    as_owner = [m for m in notices if "owner6" in m]
+    r.close()
+    check("Q4: a pass over the table runs no code as the table's owner in a reader's session (index expression, reader's temporary view)",
+          "Index Scan using t6_ix" in plans["p"] and not as_owner and any("reader6" in m for m in notices) and len(got_p) == 3,
+          f"{len(notices)} notices, {len(as_owner)} as owner6: {sorted(set(notices))[:3]}")
+
+    # (2) and (5) A nested loop over 6 rows, the set index on its inner side, with rebuild_wait = 1s: one wait,
+    # 6 passes, and the memory of a row's reading freed row by row.
+    a.execute("SET proven.rebuild_wait = '1s'")
+    pid = a.execute("SELECT pg_backend_pid()").fetchone()[0]
+    base, peak, stop = rss_anon(pid), [0.0], threading.Event()
+
+    def watch():
+        while not stop.is_set():
+            peak[0] = max(peak[0], rss_anon(pid))
+            time.sleep(0.01)
+
+    w = threading.Thread(target=watch)
+    w.start()
+    t0 = time.time()
+    got_nl = a.execute("EXECUTE nl").fetchall()
+    took_nl = time.time() - t0
+    stop.set()
+    w.join()
+    a.execute("RESET proven.rebuild_wait")
+    with n.connect() as c:
+        c.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+        want_nl = c.execute("SELECT q.id, x.id, x.d FROM qs q CROSS JOIN LATERAL (SELECT id, proven_set_l2_distance(faces, q.v) AS d FROM s3 ORDER BY 2, 1 LIMIT 2) x ORDER BY 1, 3, 2").fetchall()
+    grew = peak[0] - base
+    check("Q4: a nested loop's rescans wait once, and a set index's pass frees each row's memory",
+          "Index Scan using s3_ix" in plans["nl"] and got_nl == want_nl and took_nl < 3.5 and grew < 40,
+          f"{len(got_nl)} rows, same: {got_nl == want_nl}; {took_nl:.2f} s for 6 rescans; anonymous memory grew {grew:.0f} MB")
+
+    # (3) 60,000 rows at the same distance, in a session that never mapped the cache (one that did would fold
+    # forward from it); a fresh plan takes the index only when everything else is off too.
+    said = []
+    with n.connect() as b:
+        b.add_notice_handler(lambda d: said.append(d.message_primary))
+        b.execute("SET enable_seqscan = off; SET enable_sort = off")
+        tie = "SELECT id, v <-> '[0,1,0,0]' AS d FROM t2 ORDER BY v <-> '[0,1,0,0]' LIMIT 10"
+        plan_tie = "\n".join(x[0] for x in b.execute("EXPLAIN " + tie).fetchall())
+        b.execute("SET client_min_messages = debug1")
+        t0 = time.time()
+        got_tie = b.execute(tie).fetchall()
+        took_tie = time.time() - t0
+    read = any("the scan reads the table" in m for m in said)
+    check("Q4: a pass over 90,000 rows, 60,000 of them tied, takes about as long as a sequential scan",
+          "Index Scan using t2_ix" in plan_tie and read and len({x[0] for x in got_tie}) == 10 and all(x[1] == 0 for x in got_tie) and took_tie < 0.5,
+          f"read the table: {read}; {took_tie * 1000:.0f} ms")
+
+    # (4) 100 passes ended by an index expression's ERROR, each caught: memory stays flat. (A fresh plan, with the
+    # cache gone, takes the index only when everything else is off too.)
+    a.execute("SET enable_seqscan = off; SET enable_sort = off; SET t.fail = 'on'")
+    plan5 = "\n".join(x[0] for x in a.execute("EXPLAIN SELECT id FROM t5 ORDER BY pfail(v) <-> '[0,0,0,0,0,0,0,0]' LIMIT 20000").fetchall())
+    loop = ("DO $$ DECLARE e text; BEGIN FOR i IN 1..{n} LOOP BEGIN "
+            "PERFORM count(*) FROM (SELECT id FROM t5 ORDER BY pfail(v) <-> '[0,0,0,0,0,0,0,0]' LIMIT 20000) s; "
+            "EXCEPTION WHEN others THEN e := SQLERRM; END; END LOOP; RAISE NOTICE 'last: %', e; END $$")
+    said = []
+    a.add_notice_handler(lambda d: said.append(d.message_primary))
+    a.execute(loop.format(n=5))
+    before = rss_anon(pid)
+    a.execute(loop.format(n=100))
+    grew5 = rss_anon(pid) - before
+    a.close()
+    n.flag("proven_pause_after_read", False)
+    check("Q4: passes ended by an ERROR free what they held",
+          "Index Scan using t5_ix" in plan5 and said and "pfail met the last row" in said[-1] and grew5 < 15,
+          f"{said[-1:] or 'no notice'}; anonymous memory grew {grew5:.1f} MB over 100 errors")
+    n.destroy()
+
+
 # ---------------------------------------------------------------------------------------------
 # Phase 6: backups and upgrade
 

@@ -107,8 +107,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   index, state, phase, rows done of the total, failures in a row, start. Meanwhile an index scan
   waits up to `proven.rebuild_wait` (default 0) for the cache, then reads the table itself: one
   pass under the scan's snapshot, as CREATE INDEX reads rows (each under its HOT chain's root,
-  past the index's predicate, its expressions computed as the table's owner), each row measured
-  exactly. It returns the rows the index would, at the cost of a sequential scan. That is for
+  past the index's predicate), each row measured exactly. The index's expressions and predicate
+  are computed by the user running the query, as an INSERT computes them, never as the table's
+  owner: the reader's own temporary objects come first on a function's search path, and would
+  otherwise run as the owner. It returns the rows the index would, at the cost of a sequential
+  scan; the first pass prepares for 1,000 rows, and each rescan (a nested loop's inner side)
+  waits for the cache only once. That is for
   plans made before (a prepared statement's generic plan): while a node has no cache of
   the index's build (nor a file to fold forward from), the planner prices the index out (as a
   disabled path, which loses even to a sequential scan that `enable_seqscan = off` disables) and

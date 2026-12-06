@@ -1054,7 +1054,8 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
         let mut state = BuildState { index, is_set: is_set(index), kind, order, d: 0, vectors: Spool::new(matches!(kind, Kind::Half | Kind::Bit)), longest: 0.0, ids: Vec::new(), filters: vec![Vec::new(); filter_columns], hash_key, hashes: Vec::new() };
         report_phase(2);
         let am = (*heap).rd_tableam;
-        let heap_tuples = (*am).index_build_range_scan.expect("heap AM has index_build_range_scan")(
+        // (called through a pointer, which pgrx does not guard: an ERROR unwinds the Rust frames)
+        let heap_tuples = pg_sys::ffi::pg_guard_ffi_boundary(|| (*am).index_build_range_scan.expect("heap AM has index_build_range_scan")(
             heap,
             index,
             info,
@@ -1066,7 +1067,7 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
             Some(build_row),
             (&raw mut state).cast(),
             std::ptr::null_mut(),
-        );
+        ));
         let map = state.vectors.map();
         let n = state.ids.len();
         // Under inner product the kernel indexes each row lifted by one coordinate: lifted as the
@@ -1812,6 +1813,7 @@ struct Nearest {
     hits: Vec<Hit>,                            // rows within the k-th upper bound when met
     past: Option<Hit>,                         // the nearest row left out
     rows: usize,
+    room: usize, // hits held before they are sifted again: twice what the last sifting kept
 }
 
 /// An upper bound, ordered (they are never NaN).
@@ -1831,7 +1833,8 @@ impl Ord for Far {
 
 impl Nearest {
     fn new(k: usize) -> Nearest {
-        Nearest { k: k.max(1), uppers: std::collections::BinaryHeap::new(), hits: Vec::new(), past: None, rows: 0 }
+        let k = k.max(1);
+        Nearest { k, uppers: std::collections::BinaryHeap::new(), hits: Vec::new(), past: None, rows: 0, room: 2 * k + 1024 }
     }
 
     fn kth(&self) -> f64 {
@@ -1858,8 +1861,9 @@ impl Nearest {
         } else {
             self.leave_out(h);
         }
-        // (the k-th bound only falls: rows past it now stay past it)
-        if self.hits.len() >= 2 * self.k + 1024 {
+        // (the k-th bound only falls: rows past it now stay past it. Rows that tie with it all
+        // stay, so the room doubles with what is kept: a pass over n tied rows sifts log n times.)
+        if self.hits.len() >= self.room {
             for h in std::mem::take(&mut self.hits) {
                 if h.lower <= kth {
                     self.hits.push(h);
@@ -1867,6 +1871,7 @@ impl Nearest {
                     self.leave_out(h);
                 }
             }
+            self.room = self.room.max(2 * self.hits.len());
         }
     }
 
@@ -1894,6 +1899,7 @@ impl Nearest {
 /// What `each_table_row`'s callback works with.
 struct TableRows<'a> {
     index: pg_sys::Relation,
+    memory: pg_sys::MemoryContext, // what a row's reading allocates, freed after each row
     reader: RowReader,
     quals: &'a [Qual],
     dim: usize,
@@ -1903,9 +1909,12 @@ struct TableRows<'a> {
 
 /// Each row of the table that the index would hold and `snapshot` sees, read as CREATE INDEX reads
 /// rows (the table AM's `index_build_range_scan`): under the ctid of its HOT chain's root, which
-/// is its index entry's; past the index's predicate; its index values computed as the table's
-/// owner computes them in REINDEX. `f` gets each vector of each row the quals keep (a set's members
-/// one after another), but no zero vector under cosine, which the index leaves out.
+/// is its index entry's; past the index's predicate; its index values computed by the user running
+/// the query, as Postgres computes them for an INSERT (never as the table's owner: the reader's
+/// session, its temporary objects first on the search path, would then run code as the owner).
+/// `f` gets each vector of each row the quals keep (a set's members one after another), but no
+/// zero vector under cosine, which the index leaves out. An ERROR met on the way (a cancel, an
+/// index expression's) unwinds through the Rust frames before it reaches Postgres.
 unsafe fn each_table_row(index: pg_sys::Relation, snapshot: pg_sys::Snapshot, quals: &[Qual], dim: usize, cosine: bool, f: &mut dyn FnMut(u64, &[f32])) {
     // SAFETY: an open index of ours and the MVCC snapshot of the scan; the table is opened with
     // the lock the executor holds already; the build scan ends the table scan it is given.
@@ -1914,13 +1923,17 @@ unsafe fn each_table_row(index: pg_sys::Relation, snapshot: pg_sys::Snapshot, qu
         let info = pg_sys::BuildIndexInfo(index);
         // (the rows the snapshot sees, as a concurrent build reads them: no time checks of its own)
         (*info).ii_Concurrent = true;
-        let mut state = TableRows { index, reader: RowReader::of(index, 0.0), quals, dim, cosine, f };
+        // (a child of the query's context, so an ERROR frees it with the query's)
+        let memory = PgMemoryContexts::new("proven table pass");
+        let mut state = TableRows { index, memory: memory.value(), reader: RowReader::of(index, 0.0), quals, dim, cosine, f };
         let am = (*heap).rd_tableam;
         let flags = pg_sys::ScanOptions::SO_TYPE_SEQSCAN | pg_sys::ScanOptions::SO_ALLOW_STRAT | pg_sys::ScanOptions::SO_ALLOW_SYNC | pg_sys::ScanOptions::SO_ALLOW_PAGEMODE;
-        let table_scan = (*am).scan_begin.expect("table AM has scan_begin")(heap, snapshot, 0, std::ptr::null_mut(), std::ptr::null_mut(), flags);
-        let owner = crate::rebuild::OwnerContext::enter(heap);
-        (*am).index_build_range_scan.expect("table AM has index_build_range_scan")(heap, index, info, true, false, false, 0, pg_sys::InvalidBlockNumber, Some(table_row), (&raw mut state).cast(), table_scan);
-        owner.leave();
+        // (the table AM's functions are called through pointers, which pgrx does not guard)
+        pg_sys::ffi::pg_guard_ffi_boundary(|| {
+            let table_scan = (*am).scan_begin.expect("table AM has scan_begin")(heap, snapshot, 0, std::ptr::null_mut(), std::ptr::null_mut(), flags);
+            (*am).index_build_range_scan.expect("table AM has index_build_range_scan")(heap, index, info, true, false, false, 0, pg_sys::InvalidBlockNumber, Some(table_row), (&raw mut state).cast(), table_scan)
+        });
+        drop(memory);
         pg_sys::table_close(heap, pg_sys::NoLock as pg_sys::LOCKMODE);
     }
 }
@@ -1929,10 +1942,22 @@ unsafe fn each_table_row(index: pg_sys::Relation, snapshot: pg_sys::Snapshot, qu
 unsafe extern "C-unwind" fn table_row(_index: pg_sys::Relation, tid: pg_sys::ItemPointer, values: *mut pg_sys::Datum, isnull: *mut bool, _alive: bool, state: *mut std::ffi::c_void) {
     // SAFETY: the build scan's arguments; `state` is our TableRows.
     unsafe {
+        let rows = &mut *state.cast::<TableRows>();
+        let old = pg_sys::MemoryContextSwitchTo(rows.memory);
+        table_row_in(rows, tid, values, isnull);
+        pg_sys::MemoryContextSwitchTo(old);
+        pg_sys::MemoryContextReset(rows.memory);
+    }
+}
+
+/// `table_row`'s work, in the pass's memory context.
+unsafe fn table_row_in(rows: &mut TableRows, tid: pg_sys::ItemPointer, values: *mut pg_sys::Datum, isnull: *mut bool) {
+    // SAFETY: as `table_row`.
+    unsafe {
         if *isnull {
             return; // NULL rows are not indexed
         }
-        let TableRows { index, reader, quals, dim, cosine, f } = &mut *state.cast::<TableRows>();
+        let TableRows { index, reader, quals, dim, cosine, f, .. } = rows;
         for q in quals.iter() {
             let c = q.column + 1;
             if *isnull.add(c) || !q.passes(filter_value(*index, c, *values.add(c))) {
@@ -1986,6 +2011,8 @@ struct ScanState {
     /// prepared statement's generic plan): it answers from passes over the table under its
     /// snapshot (`each_table_row`), as exact as the index. The index and the scan's snapshot.
     table: Option<(pg_sys::Relation, pg_sys::Snapshot)>,
+    /// Did a rescan of this scan wait for the cache in vain? Later ones then only look.
+    waited: bool,
 }
 
 impl ScanState {
@@ -2142,6 +2169,9 @@ impl ScanState {
     /// Searches for `k` rows: the segment by its bounds, the delta exactly, merged nearest lower bound first.
     fn search(&mut self, k: usize, probes: usize) {
         if let Some((index, snapshot)) = self.table {
+            // (each pass reads the whole table; keeping a thousand rows costs little beside that,
+            // and saves the passes a larger LIMIT than the planner saw would take)
+            let k = k.max(1000);
             // SAFETY: the scan's index and snapshot, which last as long as the scan.
             let (hits, rows) = unsafe { self.table_search(index, snapshot, k) };
             (self.hits, self.at, self.k, self.done) = (hits, 0, k, k >= rows);
@@ -2229,6 +2259,7 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             scratch: Scratch::default(),
             dim: 0,
             table: None,
+            waited: false,
         };
         (*scan).opaque = PgMemoryContexts::CurrentMemoryContext.leak_and_drop_on_delete(state).cast();
         if norderbys > 0 {
@@ -2364,9 +2395,12 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             // would, at the cost of a sequential scan. (A scan with a snapshot that is not MVCC
             // cannot; it raises an ERROR, as all of them did before.)
             let snapshot = (*scan).xs_snapshot;
-            let mvcc = !snapshot.is_null() && matches!((*snapshot).snapshot_type, pg_sys::SnapshotType::SNAPSHOT_MVCC | pg_sys::SnapshotType::SNAPSHOT_HISTORIC_MVCC);
-            mapped = crate::rebuild::wait_for_cache(index, &mut meta, !mvcc);
+            // (not a historic one, of logical decoding, in which a table scan is refused)
+            let mvcc = !snapshot.is_null() && (*snapshot).snapshot_type == pg_sys::SnapshotType::SNAPSHOT_MVCC;
+            // (a rescan, as of a nested loop's inner side, does not wait again once a wait ran out)
+            mapped = crate::rebuild::wait_for_cache(index, &mut meta, !mvcc, !st.waited);
             if mapped.is_none() {
+                st.waited = true;
                 debug1!("proven: index {} has no cache on this node yet: the scan reads the table", (*index).rd_id.to_u32());
                 st.table = Some((index, snapshot));
                 (st.active, st.done) = (true, false);

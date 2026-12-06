@@ -278,10 +278,12 @@ fn failed(t: &Shared, i: usize, why: &str) {
 /// The index's cache, for an index scan that found none: has this node's rebuild of it started,
 /// and waits for it up to `proven.rebuild_wait` (honouring cancellation and statement_timeout).
 /// `None` if it is not there by then: the scan answers from the table instead, unless `or_error`
-/// (a scan that cannot), which raises an ERROR. `meta` may move on to a later fold.
-pub(crate) unsafe fn wait_for_cache(index: pg_sys::Relation, meta: &mut Meta, or_error: bool) -> Option<Rc<Mapped>> {
+/// (a scan that cannot), which raises an ERROR. Without `patient` it only looks, and does not
+/// wait. `meta` may move on to a later fold.
+pub(crate) unsafe fn wait_for_cache(index: pg_sys::Relation, meta: &mut Meta, or_error: bool, patient: bool) -> Option<Rc<Mapped>> {
+    let limit = if patient { REBUILD_WAIT.get().max(0) as i64 * 1000 } else { 0 };
     // SAFETY: an open index of ours.
-    let got = unsafe { wait(index, meta, Some(REBUILD_WAIT.get().max(0) as i64 * 1000)) };
+    let got = unsafe { wait(index, meta, Some(limit)) };
     if !or_error {
         return got.ok();
     }

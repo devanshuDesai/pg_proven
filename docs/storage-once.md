@@ -465,11 +465,19 @@ A node tries these in order:
 - **Index scans already planned** (prepared statements, generic plans). `amrescan` waits for the
   worker up to `proven.rebuild_wait` (default 0 s), then answers from a pass over the table: the
   heap AM's `index_build_range_scan` under the scan's MVCC snapshot yields each visible row under
-  its HOT chain root's ctid (its index entry's), past the index's predicate, with the index's
-  expressions computed as the table's owner. Each row the filter quals keep is measured exactly
-  and handed out as the delta's rows are; the executor checks each on the heap as usual. Such a
-  scan costs a sequential scan (one pass for a LIMIT within what it prepared, another for four
-  times as many). Only a scan whose snapshot is not MVCC still raises the ERROR
+  its HOT chain root's ctid (its index entry's), past the index's predicate. The index's
+  expressions and predicate are computed by the user running the query, as Postgres computes them
+  for that user's INSERT. They are not computed as the table's owner (as REINDEX and the rebuild
+  worker do): in the reader's session the reader's temporary objects come first on a function's
+  search path, so a reader with only SELECT could run code as the owner (Q4). Each row the filter
+  quals keep is measured exactly and handed out as the delta's rows are; the executor checks each
+  on the heap as usual. Such a scan costs a sequential scan: one pass for a LIMIT within what it
+  prepared (at least 1,000 rows), another for four times as many. What a row's reading allocates
+  (a set's de-toasted members) is freed after each row; rows that tie with the k-th distance are
+  sifted a logarithmic number of times; an ERROR in a pass (a cancel, an index expression's)
+  unwinds through the Rust frames, which free what they hold; a rescan (a nested loop's inner
+  side) waits for the cache only once per scan (Q4). Only a scan whose snapshot is not MVCC (or
+  is a historic one, of logical decoding) still raises the ERROR
   "the index's cache is being made again from the table (N% done)". The wait honours
   cancellation and `statement_timeout`.
 - **Inserts** encode with the model, read from the pages once per backend per generation, or taken
@@ -533,7 +541,7 @@ A node tries these in order:
 | Recovery conflicts on a standby (truncation lock, buffer pins) | n/a | locks per chunk, pins per row; a cancelled chunk is retried | R9 |
 | Inserts during a rebuild | wait for the copy (seconds) | encode from the model in pages; never wait | P5 |
 | Vacuum during a rebuild (primary) | n/a | writes its verdict without a cache; the rebuild rechecks and folds forward | R5, F4 |
-| Queries during a rebuild | wait for the copy | new plans use a seq scan; already-planned scans wait up to `rebuild_wait`, then read the table | Q1, Q2 |
+| Queries during a rebuild | wait for the copy | new plans use a seq scan; already-planned scans wait up to `rebuild_wait`, then read the table | Q1–Q4 |
 | Cache on tmpfs, machine reboots | copy from pages (about 1 min) | table rebuild (3 to 7 min per 10M rows) | R1 |
 | Disk full while writing a cache | ERROR; temp file removed | same; seq scan plans remain; the worker retries with backoff | R8 |
 | Hash collision | n/a | a wrong member is taken only if a different vector in the same chain has the same keyed 64-bit hash: 2^-64 per comparison | K3 |
@@ -627,6 +635,14 @@ view.
   way returns, at once, the rows a sequential scan returns, with HOT-updated rows among the
   nearest, and with a filter column's qual. With `rebuild_wait = 600s` it returns the right
   answer after the rebuild.
+- **Q3, planned scans of a set index (new risk).** Q2 for `vector[]` sets: `==>` as an index scan
+  and as a bitmap scan, and the sets nearest a vector by their nearest member.
+- **Q4, what a pass may not do (found by review).** A reader with only SELECT, whose temporary
+  view an index expression's function finds first, runs no code as the owner. A nested loop with
+  the set index on its inner side and `rebuild_wait = 1s` takes one wait, not one a rescan, and its
+  memory stays flat (it grew 236 MB over 6 passes before). A pass over 60,000 tied rows takes
+  19 ms (3.2 s before). 100 passes ended by an index expression's ERROR leave memory flat (62 MB
+  before). Each check fails on the build before the fix.
 
 **Phase 6: backups and upgrade.**
 
