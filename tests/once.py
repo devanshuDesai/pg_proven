@@ -1874,14 +1874,18 @@ def t_s2_preload_reads_and_folds():
     while not target.exists() and time.time() - t0 < 40:
         time.sleep(0.1)
     waited = time.time() - t0
-    # (the file is renamed into place before the line is logged)
-    s.wait_log(f"forward from fold 0 to fold {fold}", timeout=10, after=log0)
-    log = s.log()[log0:]
-    forward = f"forward from fold 0 to fold {fold}" in log and "again from the table" not in log
+    # (the file is renamed into place before the line is logged. The launcher also checks the database 1, 3, 7, 15
+    # and 30 s after it starts: a check that comes between the folds folds forward to the fold of its time, and the
+    # next one from there. So the folds since the cache was noted, a chain from fold 0 to this one.)
+    s.wait_log(f"to fold {fold} (", timeout=10, after=0)
+    log = s.log()[s.log().index("are read and noted"):]
+    steps = [tuple(map(int, m)) for m in re.findall(r"forward from fold (\d+) to fold (\d+) ", log)]
+    chain = bool(steps) and steps[0][0] == 0 and steps[-1][1] == fold and all(a[1] == b[0] for a, b in zip(steps, steps[1:]))
+    forward = chain and "again from the table" not in log
     bad, plans = exact(s, plan="index", nq=40)
     check("S2: with preload, a standby reads and notes its cache at start and folds it forward after folds on the primary, with no query",
           bool(noted) and target.exists() and forward and bad == 0 and plans == {"index"},
-          f"noted at start: {bool(noted)}; fold {fold}; the folded cache there {waited:.1f} s after the CREATE TABLE replayed; forward: {forward}; {bad} differ")
+          f"noted at start: {bool(noted)}; fold {fold}; the folded cache there {waited:.1f} s after the CREATE TABLE replayed; forward: {forward} {steps}; {bad} differ")
     s.destroy()
     p.destroy()
 
