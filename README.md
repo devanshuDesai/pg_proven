@@ -327,21 +327,25 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
 - **Smaller codes.** A row keeps codes for the leading coordinates of the index's PCA basis that
   hold all but 0.6% of the rows' variance (512 of Cohere's 768): 608 bytes a row in all, of which
   512 are codes, and one norm for the rest. `WITH (four_bit_levels = true)` (format 5 only) keeps
-  the last block of them at 4-bit codes, two a byte: on Cohere's 768 dimensions, levels of 128,
-  192 and 192 coordinates at 8, 8 and 4 bits, 512 bytes a row. A 4-bit code is off by more, and
-  the row's stored error norm charges it, so the bounds are wider and still bounds. On Cohere 10M
-  in Postgres (halfvec, 12,649 lists) the cache was 6.2 GB against 7.1 with the same recall at
-  every number of lists, and searches 5% to 12% slower in median (4% to 7% fewer queries a second
-  with 4 clients), since the executor checks about 6% more rows. So it is off by default: for
-  when memory is short. Format 4 (`codes_in_pages`) is always int8, so that the 0.2.0 library can
-  read it. `WITH (coded_dims = n)` keeps codes for only the first n (rounded down to 16): the
-  rest's part of a distance is bounded by its norm instead, so the bounds are wider and the
-  executor checks more rows, but a search stays exact. On Cohere 1M
-  (halfvec), 384 made the index 21% smaller (481 MB against 610) and had the executor check 23 rows
-  an exact query against 17 (35 against 29 for a search of some lists), at the same recall and
-  speed; 256 made it 45% smaller (336 MB) and had it check 105 to 160 rows, which costs little
-  while the table is in memory and a read each when it is not. 128 is for small budgets only: on
-  100k rows the executor checked 9,600 rows an exact query. More than the dimension codes all of it.
+  the last block of them at 4-bit codes, two a byte: on Cohere's 768 dimensions, levels of 128, 192
+  and 192 coordinates at 8, 8 and 4 bits, 512 bytes a row. A 4-bit code is off by more, and the
+  row's stored error norm charges it, so the bounds are wider and still bounds. On Cohere 10M in
+  Postgres (halfvec, 12,649 lists) the cache was 6.2 GB against 7.1 with the same recall at every
+  number of lists, and searches 5% to 12% slower in median (4% to 7% fewer queries a second with 4
+  clients), since the executor checks about 6% more rows. With 256-bit sketches the cache was 6.3 GB
+  against 7.2, and with 6, 4 or 3 GB of memory left for the cache and the 15.6 GB table, searches
+  took as long as with int8 levels, within the spread of two runs each (at 4 GB, 21 to 41 ms against
+  21 to 36 at 512 to 2,048 lists; the same 95th percentile): more of the smaller file stayed in
+  memory (36% against 30% at 4 GB), and the times did not change. So it is off by default: it saves
+  12% of the cache's disk and memory, not time. Format 4 (`codes_in_pages`) is always int8, so that
+  the 0.2.0 library can read it. `WITH (coded_dims = n)` keeps codes for only the first n (rounded
+  down to 16): the rest's part of a distance is bounded by its norm instead, so the bounds are wider
+  and the executor checks more rows, but a search stays exact. On Cohere 1M (halfvec), 384 made the
+  index 21% smaller (481 MB against 610) and had the executor check 23 rows an exact query against
+  17 (35 against 29 for a search of some lists), at the same recall and speed; 256 made it 45%
+  smaller (336 MB) and had it check 105 to 160 rows, which costs little while the table is in memory
+  and a read each when it is not. 128 is for small budgets only: on 100k rows the executor checked
+  9,600 rows an exact query. More than the dimension codes all of it.
 - **Sketch size.** A search of some lists reads each row's sketch first: a sign bit for each of
   the leading coordinates of the index's basis, from which a bound passes over most rows without
   their codes. The build keeps as few (in 64s) as leave at most 18% of the variance past them: 192
