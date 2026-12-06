@@ -212,6 +212,56 @@ fn half_to_f32(h: u16) -> f32 {
 /// spooled halves costs, a lookup.
 static HALVES: std::sync::LazyLock<Vec<f32>> = std::sync::LazyLock::new(|| (0..=u16::MAX).map(half_to_f32).collect());
 
+/// The `n` halves at `src` (unaligned) as floats, appended to `out`: by the CPU's F16C where it has
+/// it and converts every half that is not a NaN to the same float `half_to_f32` does (checked once:
+/// pgvector admits no NaN), else by `HALVES`.
+///
+/// # Safety
+/// `src` points to `2 * n` readable bytes.
+unsafe fn halves(src: *const u8, n: usize, out: &mut Vec<f32>) {
+    #[cfg(target_arch = "x86_64")]
+    if *F16C {
+        // SAFETY: the CPU has F16C and AVX; the caller's bytes.
+        return unsafe { halves_f16c(src, n, out) };
+    }
+    // SAFETY: the caller's bytes.
+    out.extend((0..n).map(|i| HALVES[unsafe { src.add(2 * i).cast::<u16>().read_unaligned() } as usize]));
+}
+
+#[cfg(target_arch = "x86_64")]
+static F16C: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    if !(is_x86_feature_detected!("f16c") && is_x86_feature_detected!("avx")) {
+        return false;
+    }
+    let all: Vec<u16> = (0..=u16::MAX).collect();
+    let mut out = Vec::new();
+    // SAFETY: the CPU has F16C and AVX; `all` is 2 * 65536 bytes.
+    unsafe { halves_f16c(all.as_ptr().cast(), all.len(), &mut out) };
+    all.iter().zip(&out).all(|(&h, x)| (h >> 10 & 0x1f == 0x1f && h & 0x3ff != 0) || x.to_bits() == half_to_f32(h).to_bits())
+});
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "f16c,avx")]
+unsafe fn halves_f16c(src: *const u8, n: usize, out: &mut Vec<f32>) {
+    use std::arch::x86_64::{__m128i, _mm256_cvtph_ps, _mm256_storeu_ps, _mm_loadu_si128};
+    out.reserve(n);
+    let at = out.len();
+    // SAFETY: room for `n` more floats was reserved; `src` has `2 * n` bytes (the caller's).
+    unsafe {
+        let dst = out.as_mut_ptr().add(at);
+        let mut i = 0;
+        while i + 8 <= n {
+            _mm256_storeu_ps(dst.add(i), _mm256_cvtph_ps(_mm_loadu_si128(src.add(2 * i).cast::<__m128i>())));
+            i += 8;
+        }
+        while i < n {
+            *dst.add(i) = HALVES[src.add(2 * i).cast::<u16>().read_unaligned() as usize];
+            i += 1;
+        }
+        out.set_len(at + n);
+    }
+}
+
 /// The half-precision float that `x` is, which came from one (by `half_to_f32`); an error if it
 /// did not, so a value the build spools as 16 bits is read back as exactly the float it was.
 fn f32_to_half(x: f32) -> u16 {
@@ -293,7 +343,7 @@ pub(crate) unsafe fn floats(datum: pg_sys::Datum, kind: Kind, out: &mut Vec<f32>
                     damaged(dim as i64);
                 }
                 if kind == Kind::Half {
-                    out.extend((0..dim).map(|i| half_to_f32(data.add(4 + 2 * i).cast::<u16>().read_unaligned())));
+                    halves(data.add(4), dim, out);
                 } else {
                     out.extend((0..dim).map(|i| data.add(4 + 4 * i).cast::<f32>().read_unaligned()));
                 }
@@ -1773,8 +1823,9 @@ fn also<'a>(live: &'a Option<std::rc::Rc<store::Live>>, added: &'a [Option<Vec<u
 /// itself; else the kernel's squared distance (between unit vectors, under cosine).
 struct Exact {
     q: Vec<f64>,
-    qn: f64, // |q|
-    qs: f64, // what q is scaled by: 1 / |q| under cosine, else 1
+    qq: Vec<f64>, // q, scaled by 1 / |q| under cosine
+    qq2: f64,     // |qq|^2
+    qn: f64,      // |q|
     ip: bool,
     cosine: bool,
     unit: f64,
@@ -1787,21 +1838,92 @@ impl Exact {
         let q: Vec<f64> = st.query[..dim.min(st.query.len())].iter().map(|&x| x as f64).collect();
         let qn = q.iter().map(|x| x * x).sum::<f64>().sqrt();
         let cosine = st.metric == Metric::Cosine;
-        Exact { qs: if cosine { 1.0 / qn.max(f64::MIN_POSITIVE) } else { 1.0 }, qn, ip: st.order == Order::Ip, cosine, unit: st.unit, tol: st.tol, q }
+        let qs = if cosine { 1.0 / qn.max(f64::MIN_POSITIVE) } else { 1.0 };
+        let qq: Vec<f64> = q.iter().map(|a| a * qs).collect();
+        Exact { qq2: qq.iter().map(|a| a * a).sum(), qq, qn, ip: st.order == Order::Ip, cosine, unit: st.unit, tol: st.tol, q }
     }
 
-    fn hit(&self, id: u64, v: &[f64]) -> Hit {
-        if self.ip {
-            let (dot, xn2) = self.q.iter().zip(v).fold((0.0, 0.0), |(dot, n2), (a, b)| (dot + a * b, n2 + b * b));
-            // pgvector's float4 sum is within unit * sum |q_i x_i| <= unit |q| |x| of q.x (and of
-            // ours, in f64, closer still), less what products below float4's normal range lose.
-            let err = 1.01 * self.unit * self.qn * xn2.sqrt() + self.q.len() as f64 * f32::MIN_POSITIVE as f64;
-            return Hit { id, lower: -dot - err, upper: -dot + err };
+    /// A row's bounds, from its floats. The sums are in f64 in eight lanes (a table pass makes one a
+    /// row: one chain would wait on each add); their order moves them by far less than `tol`.
+    fn hit(&self, id: u64, v: &[f32]) -> Hit {
+        #[cfg(target_arch = "x86_64")]
+        if *AVX2_FMA {
+            // SAFETY: the CPU has AVX2 and FMA.
+            return unsafe { self.hit_fma(id, v) };
         }
-        let vs = if self.cosine { 1.0 / v.iter().map(|x| x * x).sum::<f64>().sqrt().max(f64::MIN_POSITIVE) } else { 1.0 };
-        let dist: f64 = self.q.iter().zip(v).map(|(a, b)| (a * self.qs - b * vs) * (a * self.qs - b * vs)).sum();
+        self.hit_lanes::<false>(id, v)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    fn hit_fma(&self, id: u64, v: &[f32]) -> Hit {
+        self.hit_lanes::<true>(id, v)
+    }
+
+    #[inline(always)]
+    fn hit_lanes<const FMA: bool>(&self, id: u64, v: &[f32]) -> Hit {
+        let madd = |x: f64, y: f64, acc: f64| if FMA { x.mul_add(y, acc) } else { acc + x * y };
+        if self.ip || self.cosine {
+            let (dot, xn2) = dot_norm(&self.qq, v, madd);
+            if self.ip {
+                // pgvector's float4 sum is within unit * sum |q_i x_i| <= unit |q| |x| of q.x (and of
+                // ours, in f64, closer still), less what products below float4's normal range lose.
+                let err = 1.01 * self.unit * self.qn * xn2.sqrt() + self.q.len() as f64 * f32::MIN_POSITIVE as f64;
+                return Hit { id, lower: -dot - err, upper: -dot + err };
+            }
+            // |q/|q| - x/|x||^2 from the same pass: each of its terms is within about dim * 2^-52 of
+            // its value, which cancelling cannot raise past a millionth of `tol` (4 * (dim + 8) * 2^-24).
+            let vs = 1.0 / xn2.sqrt().max(f64::MIN_POSITIVE);
+            let dist = (self.qq2 + vs * vs * xn2 - 2.0 * vs * dot).max(0.0);
+            return Hit { id, lower: (dist * (1.0 - self.tol.relative) - self.tol.absolute).max(0.0), upper: dist * (1.0 + self.tol.relative) + self.tol.absolute };
+        }
+        // (the differences themselves: a squared distance near 0 is bounded relative to itself)
+        let dist = lanes(&self.q, v, |a, b, acc| madd(a - b, a - b, acc));
         Hit { id, lower: (dist * (1.0 - self.tol.relative) - self.tol.absolute).max(0.0), upper: dist * (1.0 + self.tol.relative) + self.tol.absolute }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+static AVX2_FMA: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"));
+
+/// The sum of f(q_i, v_i, ·) over the pairs (as far as the shorter goes), in f64, in eight lanes.
+#[inline(always)]
+fn lanes(q: &[f64], v: &[f32], f: impl Fn(f64, f64, f64) -> f64) -> f64 {
+    let n = q.len().min(v.len());
+    let (q, v) = (&q[..n], &v[..n]);
+    let (qc, vc) = (q.chunks_exact(8), v.chunks_exact(8));
+    let tail = qc.remainder().iter().zip(vc.remainder()).fold(0.0, |acc, (&a, &b)| f(a, b as f64, acc));
+    let mut acc = [0.0f64; 8];
+    for (a, b) in qc.zip(vc) {
+        for j in 0..8 {
+            acc[j] = f(a[j], b[j] as f64, acc[j]);
+        }
+    }
+    ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7])) + tail
+}
+
+/// q.v (as far as the shorter goes) and |v|^2, in f64, in one pass of eight lanes; `madd(x, y, acc)` is acc + x y.
+#[inline(always)]
+fn dot_norm(q: &[f64], v: &[f32], madd: impl Fn(f64, f64, f64) -> f64) -> (f64, f64) {
+    let n = q.len().min(v.len());
+    let (qc, vc) = (q[..n].chunks_exact(8), v[..n].chunks_exact(8));
+    let (mut dot, mut n2) = (0.0, 0.0);
+    for (&a, &b) in qc.remainder().iter().zip(vc.remainder()) {
+        (dot, n2) = (madd(a, b as f64, dot), madd(b as f64, b as f64, n2));
+    }
+    for &b in &v[n..] {
+        n2 = madd(b as f64, b as f64, n2);
+    }
+    let (mut d, mut s) = ([0.0f64; 8], [0.0f64; 8]);
+    for (a, b) in qc.zip(vc) {
+        for j in 0..8 {
+            let x = b[j] as f64;
+            d[j] = madd(a[j], x, d[j]);
+            s[j] = madd(x, x, s[j]);
+        }
+    }
+    let sum = |a: [f64; 8]| ((a[0] + a[4]) + (a[1] + a[5])) + ((a[2] + a[6]) + (a[3] + a[7]));
+    (sum(d) + dot, sum(s) + n2)
 }
 
 /// What `search` keeps of the rows a pass meets one by one (`table_search`): those whose lower
@@ -2031,7 +2153,7 @@ impl ScanState {
         let mut hits = Vec::new();
         for record in live.delta.chunks_exact(self.size).filter(|r| self.keeps(r)) {
             v.clear();
-            v.extend(record[16 + 8 * f..][..4 * d].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()) as f64));
+            v.extend(record[16 + 8 * f..][..4 * d].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())));
             hits.push(exact.hit(store::word(record, 0), &v));
         }
         hits
@@ -2045,13 +2167,10 @@ impl ScanState {
         let exact = Exact::new(self, self.dim);
         let mut near = Nearest::new(k);
         let mut row: Option<Hit> = None;
-        let mut v = Vec::with_capacity(self.dim);
         // SAFETY: the scan's index and snapshot.
         unsafe {
             each_table_row(index, snapshot, &self.quals, self.dim, self.order == Order::Cosine, &mut |id, member| {
-                v.clear();
-                v.extend(member.iter().map(|&x| x as f64));
-                let h = exact.hit(id, &v);
+                let h = exact.hit(id, member);
                 match &mut row {
                     // (a set's members come one after another: the row is as near as its nearest)
                     Some(r) if r.id == id => (r.lower, r.upper) = (r.lower.min(h.lower), r.upper.min(h.upper)),

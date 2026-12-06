@@ -1490,6 +1490,59 @@ def t_q5_saved_plans_follow_the_cache():
     n.destroy()
 
 
+def t_q6_table_pass_every_distance():
+    """Q6: the table pass measures each row in f64 in one pass of eight lanes (FMA where the CPU has it) and reads
+    halves by the CPU's F16C. Under each distance (cosine, L2, inner product), on vector and halfvec, at 768
+    dimensions and at 100 (not a multiple of eight), a plan made with the cache returns, once the cache is gone,
+    the rows and distances a sequential scan returns, position by position."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    cases = [("halfvec", 768, "cosine", "<=>"), ("halfvec", 768, "l2", "<->"), ("halfvec", 768, "ip", "<#>"),
+             ("vector", 100, "cosine", "<=>"), ("vector", 100, "l2", "<->"), ("vector", 100, "ip", "<#>"), ("halfvec", 100, "ip", "<#>")]
+    a = n.connect()
+    a.execute("SET plan_cache_mode = force_generic_plan")
+    qs = {}
+    for i, (typ, d, ops, op) in enumerate(cases):
+        load(n, table=f"q6_{i}", n=20_000, typ=typ, d=d)
+        n.sql(f"ALTER TABLE q6_{i} SET (autovacuum_enabled = false)")
+        n.sql(f"CREATE INDEX q6_{i}_ix ON q6_{i} USING proven (embedding {typ}_{ops}_ops)")
+        a.pgconn.exec_(f"PREPARE p{i}({typ}) AS SELECT id, embedding {op} $1 AS d FROM q6_{i} ORDER BY embedding {op} $1 LIMIT 20".encode())
+        wrap = HalfVector if typ == "halfvec" else Vector
+        qs[i] = [n.one("SELECT %s::text", wrap(np.asarray(q, dtype=np.float32))) for q in queries(3, d)]
+        a.execute(f"EXECUTE p{i}('{qs[i][0]}')").fetchall()  # (the cache, mapped by this session)
+    for i in range(len(cases)):
+        n.sql(f"INSERT INTO q6_{i} SELECT 100000 + id, embedding, cat FROM q6_{i} WHERE id < 20")
+        n.sql(f"SELECT proven_fold('q6_{i}_ix'::regclass)")
+    n.flag("proven_pause_after_read")
+    for i in range(len(cases)):
+        for f in n.cache_files(f"q6_{i}_ix"):
+            f.unlink()
+    want = {}
+    with n.connect() as c:
+        c.execute("SET enable_indexscan = off")
+        c.execute("SET enable_bitmapscan = off")
+        for i, (typ, d, ops, op) in enumerate(cases):
+            want[i] = [c.execute(f"SELECT id, embedding {op} '{q}' AS d FROM q6_{i} ORDER BY embedding {op} '{q}' LIMIT 20").fetchall() for q in qs[i]]
+    bad, plans = [], set()
+    # (one transaction: the plans made with the cache run, though the first pass makes the backends plan again)
+    a.execute("BEGIN")
+    for i, (typ, d, ops, op) in enumerate(cases):
+        for j, q in enumerate(qs[i]):
+            plans.add("Index Scan using" in "\n".join(r[0] for r in a.execute(f"EXPLAIN EXECUTE p{i}('{q}')").fetchall()))
+            got = a.execute(f"EXECUTE p{i}('{q}')").fetchall()
+            if got != want[i][j]:
+                bad.append(f"{typ}({d}) {ops} query {j}: {[(r[0], round(r[1], 6)) for r in got[:3]]} vs {[(r[0], round(r[1], 6)) for r in want[i][j][:3]]}")
+    a.execute("COMMIT")
+    states = {r[0] for r in n.sql("SELECT state FROM proven_rebuilds")}
+    check("Q6: with no cache, a saved index plan returns the rows and distances of a sequential scan under every distance, on vector and halfvec, at 768 and 100 dimensions",
+          not bad and plans == {True} and "done" not in states,
+          f"{len(cases)} cases x 3 queries; {len(bad)} differ {bad[:2]}; plans index: {plans}; rebuilds {sorted(states)}")
+    n.flag("proven_pause_after_read", False)
+    a.close()
+    n.destroy()
+
+
+
 # ---------------------------------------------------------------------------------------------
 # Phase 6: backups and upgrade
 

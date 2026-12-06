@@ -110,13 +110,15 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   past the index's predicate), each row measured exactly. The index's expressions and predicate
   are computed by the user running the query, as an INSERT computes them, never as the table's
   owner: the reader's own temporary objects come first on a function's search path, and would
-  otherwise run as the owner. It returns the rows the index would, at the cost of a sequential
-  scan; the first pass prepares for 1,000 rows, and each rescan (a nested loop's inner side)
+  otherwise run as the owner. It returns the rows the index would, at about the cost of a
+  sequential scan in one process (on 1,000,000 Cohere rows, 0.87 s against 0.72 s: each row is
+  measured in f64 in one pass of eight lanes, and halves are read with the CPU's F16C
+  instruction where it has it); the first pass prepares for 1,000 rows, and each rescan (a nested loop's inner side)
   waits for the cache only once. That is for
   plans made before (a prepared statement's generic plan). The first scan that finds the cache
   gone makes the node's backends plan the table's statements again (a relcache invalidation, as
   ANALYZE sends), so such a plan reads the table once, and its next execution takes the
-  planner's parallel sequential scan. When the cache is made again, the backends plan again once
+  planner's sequential scan, in parallel where the settings allow it. When the cache is made again, the backends plan again once
   more, and the saved plans take the index; without that, a plan made during the rebuild would
   keep its sequential scan. While a node has no cache of
   the index's build (nor a file to fold forward from), the planner prices the index out (as a
