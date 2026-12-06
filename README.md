@@ -99,8 +99,9 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   is the build's file byte for byte. A row none of whose versions has the vector its hash names
   (the table and the index disagree) is logged as a WARNING, and its visible version is indexed.
   On 100,000 Cohere rows (halfvec(768)) a rebuild took 2.7 s, on 50,000 `vector(1536)` rows kept
-  in TOAST 3.5 s. It needs a free `max_worker_processes` slot, and runs as the bootstrap
-  superuser in the index's database. A rebuild that fails (an error, a cancel, a full disk) leaves
+  in TOAST 3.5 s. It needs a free `max_worker_processes` slot, and connects as the bootstrap
+  superuser in the index's database, and evaluates the index's expressions as the table's owner
+  (with a restricted search_path, as REINDEX does), so a function in one runs with its owner's rights. A rebuild that fails (an error, a cancel, a full disk) leaves
   no file, and the next scan that needs it starts another once a pause has passed that doubles
   with each failure in a row, from 2 s to 5 minutes. `SELECT * FROM proven_rebuilds` shows each:
   index, state, phase, rows done of the total, failures in a row, start. Meanwhile an index scan
