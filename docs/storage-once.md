@@ -736,10 +736,17 @@ Phases 1 to 7 of the work plan; the tests are `tests/model.rs` in `proven` (K), 
   when `enable_seqscan = off` disables that too (one disabled node each, and the cheaper wins).
   On PG17 the 1e10 alone does it, as `disable_cost` did.
 - **Phase 5. The planner's flag is "noted, or a file to use".** A cache noted in shared memory
-  (by a backend that mapped or made it) or a file of the build in the metapage's history means
-  "ready". A noted cache can be lost since (deleted, damaged): the scan that finds none clears the
-  note, and a file that fails its checksum is removed as it is found, so plans made after that take
-  the sequential scan while the worker runs.
+  (by a backend that mapped or made it, with the index's file number and the fold it was made at)
+  or a file of the build in the metapage's history means "ready". A note counts only while its fold
+  is the metapage's or in its history and the index has the same file (X3: a standby after more
+  than 128 folds; X4 and check.sql: SET TABLESPACE). A noted cache can be lost since (deleted,
+  damaged): the scan that finds none clears the note, and a file that fails its checksum is removed
+  as it is found, so plans made after that take the sequential scan while the worker runs. A plan
+  made before (a prepared statement's generic plan, a PL/pgSQL function's) still takes the index,
+  and fails with "being made again" until the rebuild ends unless `proven.rebuild_wait` is set.
+  `proven.preload` starts rebuilds; it does not fold a warm standby's cache forward as WAL arrives
+  (the first scan does), so a standby left unqueried through more than 128 folds rebuilds from the
+  table.
 - **Phase 6. `cache_in_backups = off` uses a directory, not a file prefix.** New files go to
   `$PGDATA/pg_proven/pgsql_tmp/<db>/`, under their usual names. pg_basebackup skips any entry
   named with the `pgsql_tmp` prefix, directories included, so the effect is the same, and the
