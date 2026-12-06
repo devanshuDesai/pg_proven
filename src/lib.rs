@@ -39,6 +39,8 @@ pub(crate) static HEDGE: GucSetting<f64> = GucSetting::<f64>::new(MEASURED.hedge
 pub(crate) static K: GucSetting<i32> = GucSetting::<i32>::new(0);
 /// A directory for the indexes' cache files other than `$PGDATA/pg_proven` (see `store::roots`).
 pub(crate) static CACHE_DIR: GucSetting<Option<std::ffi::CString>> = GucSetting::<Option<std::ffi::CString>>::new(None);
+/// Are cache files under `$PGDATA` put where base backups and pg_rewind copy them (see `store::roots`)?
+pub(crate) static CACHE_IN_BACKUPS: GucSetting<bool> = GucSetting::<bool>::new(true);
 /// For tests: the point at which a proven operation fails on purpose (see `fault`).
 static FAULT: GucSetting<Option<std::ffi::CString>> = GucSetting::<Option<std::ffi::CString>>::new(None);
 
@@ -109,8 +111,16 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_string_guc(
         c"proven.cache_dir",
         c"A directory for proven's cache files, in place of $PGDATA/pg_proven: a RAM-backed file system keeps an index's bytes on disk once.",
-        c"Searches read a cache file that every backend maps, made from the index's pages (which are what is logged, replicated and backed up). By default it is under $PGDATA/pg_proven, so the index takes its size twice on disk. Set to a directory on a RAM-backed file system (/dev/shm, say), the caches go there instead (under a subdirectory for this cluster), and are made again from the pages by the first search that needs one after a reboot. They then take memory that cannot be evicted, the whole index, rather than page cache. A cache that does not fit there goes to $PGDATA/pg_proven. Set it in postgresql.conf before the server starts: files under a directory it no longer names are not removed.",
+        c"Searches read a cache file that every backend maps, made from what the index's pages hold (which are what is logged, replicated and backed up). By default it is under $PGDATA/pg_proven, where in format 4 (codes_in_pages) the index takes its size twice on disk. Set to a directory on a RAM-backed file system (/dev/shm, say), the caches go there instead (under a subdirectory for this cluster), and are made again after a reboot (from the table in format 5, from the pages by the first search in format 4). They then take memory that cannot be evicted, the whole index, rather than page cache. A cache that does not fit there goes to $PGDATA/pg_proven. Set it in postgresql.conf before the server starts: files under a directory it no longer names are not removed.",
         &CACHE_DIR,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"proven.cache_in_backups",
+        c"Whether base backups (pg_basebackup) and pg_rewind copy the cache files under $PGDATA.",
+        c"On (the default), a backup holds each index twice in format 4 (its pages and its cache) and its cache besides its small pages in format 5, and a node restored from it maps or folds forward that cache at once. Off puts new cache files in $PGDATA/pg_proven/pgsql_tmp, a directory both tools skip: backups are smaller by the caches' size, and a node restored from one makes each cache again, from the table (format 5) or the pages (format 4). Files already written stay where they are, and are used, until a fold or rebuild replaces them.",
+        &CACHE_IN_BACKUPS,
         GucContext::Sighup,
         GucFlags::default(),
     );

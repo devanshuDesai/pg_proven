@@ -116,6 +116,16 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   while a rebuild publishes. A rebuild needs disk for the cache once, or twice when rows were
   left out or the index was folded since the build (the rows read, then the cache made from them
   and the rows inserted since): in `proven.cache_dir` first, else in `$PGDATA/pg_proven`.
+- **Backups.** A base backup (`pg_basebackup`) copies `$PGDATA/pg_proven` with the rest, so a
+  node restored from it has each index's cache of the backup's time and folds it forward over the
+  WAL replayed since, without reading the table (a restore to the end of the archive two folds
+  later: no table read). On 300,000 rows that is 182 MB of the backup for a 175 MB cache in format
+  5, and 350 MB in format 4 (pages and cache). `proven.cache_in_backups = off` (in
+  `postgresql.conf`; reloaded) puts new cache files in `$PGDATA/pg_proven/pgsql_tmp`, which
+  `pg_basebackup` and `pg_rewind` skip: the index takes 6 MB of that backup, and a node restored
+  from it makes each cache again, from the table (format 5) or the pages (format 4). `pg_upgrade`
+  does not copy caches: after it, format 4 indexes make theirs from the pages, format 5 ones from
+  the table.
 - **Checksums.** A cache file ends with a checksum (and, in format 5, the build, fold and fold
   number it is the cache of), which is read
   once a file in each run of the server: the backend that writes a file (and sums it as it does), or

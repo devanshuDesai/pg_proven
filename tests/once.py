@@ -1136,6 +1136,151 @@ def t_q2_planned_scans_wait():
     n.destroy()
 
 
+# ---------------------------------------------------------------------------------------------
+# Phase 6: backups and upgrade
+
+
+def backup_sizes(node, index="items_ix"):
+    """Streams a base backup (tar, no WAL) and measures it without writing it: (bytes in all, bytes of
+    the index's relation files, bytes of its cache files)."""
+    import tarfile
+    db = node.one("SELECT oid FROM pg_database WHERE datname = 'postgres'")
+    filenode = node.one("SELECT pg_relation_filenode(%s)", index)
+    oid = node.one("SELECT %s::regclass::oid", index)
+    rel = re.compile(rf"^base/{db}/{filenode}(\.\d+|_fsm|_vm|_init)?$")
+    proc = subprocess.Popen(AS + [str(node.bin / "pg_basebackup"), "-h", "localhost", "-p", str(node.port), "-U", "bench", "-D", "-", "-Ft", "-X", "none", "-c", "fast"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    total = pages = cache = 0
+    with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+        for m in tf:
+            total += m.size
+            if rel.match(m.name):
+                pages += m.size
+            elif m.name.startswith("pg_proven/") and Path(m.name).name.startswith(f"{oid}-"):
+                cache += m.size
+    proc.wait()
+    if proc.returncode:
+        raise RuntimeError(f"pg_basebackup failed: {proc.stderr.read().decode()[:300]}")
+    return total, pages, cache
+
+
+def t_b1_backup_size():
+    """B1: the index's share of a base backup is under 1.1 times its cache (its small pages and the cache), and
+    under 0.1 times with proven.cache_in_backups = off. Today's layout holds the index twice (pages and cache)."""
+    n = big()
+    try:
+        for codes, in_backups in ((True, True), (False, True), (False, False)):
+            n.sql(f"ALTER SYSTEM SET proven.cache_in_backups = {'on' if in_backups else 'off'}")
+            n.sql("SELECT pg_reload_conf()")
+            time.sleep(0.3)
+            n.sql("DROP INDEX IF EXISTS items_ix")
+            n.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops) WITH (codes_in_pages = {str(codes).lower()})")
+            oid = n.one("SELECT 'items_ix'::regclass::oid")
+            files = list((n.dir / "pg_proven").rglob(f"{oid}-*.seg"))
+            size = sum(f.stat().st_size for f in files)
+            where = sorted({str(f.parent.relative_to(n.dir)) for f in files})
+            total, pages, cache = backup_sizes(n)
+            table = n.one("SELECT pg_table_size('items') + pg_relation_size('items_id')")
+            share = (pages + cache) / size
+            detail = f"index in the backup {(pages + cache) >> 20} MB (pages {pages >> 20}, cache {cache >> 20}) = {share:.2f} x the cache ({size >> 20} MB, in {where}); backup {total >> 20} MB, less the table {(total - table) >> 20} MB"
+            if codes:
+                check("B1 fails on today's layout (codes_in_pages): the backup holds the index twice", share >= 1.1, detail)
+            elif in_backups:
+                check("B1: the backup holds the index's cache and small pages: under 1.1 times the cache", share < 1.1, detail)
+            else:
+                check("B1: with cache_in_backups = off, the backup holds the pages only: under 0.1 times the cache", share < 0.1 and where == ["pg_proven/pgsql_tmp/5"], detail)
+    finally:
+        n.sql("ALTER SYSTEM RESET proven.cache_in_backups")
+        n.sql("SELECT pg_reload_conf()")
+        n.sql("DROP INDEX IF EXISTS items_ix")
+
+
+def t_b2_pitr_folds_forward():
+    """B2: a base backup, two folds, then a restore to the end of the archive: the restored node folds the backup's
+    cache forward, with no table rebuild, and is exact."""
+    arch = ROOT / "once-arch"
+    shutil.rmtree(arch, ignore_errors=True)
+    arch.mkdir()
+    if AS:
+        shutil.chown(arch, "vecbench")
+    try:
+        n = Node("r", 28975).init(conf=f"archive_mode = on\narchive_command = 'cp %p {arch}/%f'").start()
+        extensions(n)
+        load(n, n=20_000)
+        n.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+        n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        b = Node("b2", 28978)
+        b.destroy()
+        Node.made.add(b)
+        b.dir.mkdir(mode=0o700)
+        if AS:
+            shutil.chown(b.dir, "vecbench")
+        n.pg("pg_basebackup", "-h", "localhost", "-p", n.port, "-U", "bench", "-D", b.dir, "-X", "stream", "-c", "fast")
+        for k in range(2):
+            more_rows(n, 300, 100_000 + 300 * k, 30_000 + 300 * k)
+            n.sql("SELECT proven_fold('items_ix'::regclass)")
+        fold = info(n, "items_ix")["fold"]
+        seg = n.one("SELECT pg_walfile_name(pg_current_wal_lsn())")
+        n.sql("SELECT pg_switch_wal()")
+        t0 = time.time()
+        while (n.one("SELECT last_archived_wal FROM pg_stat_archiver") or "") < seg and time.time() - t0 < 60:
+            time.sleep(0.2)
+        n.stop()
+        (b.dir / "server.log").unlink(missing_ok=True)
+        b.conf(f"port = {b.port}\nunix_socket_directories = '{b.dir}'\narchive_mode = off\nrestore_command = 'cp {arch}/%f %p'")
+        (b.dir / "recovery.signal").write_text("")
+        if AS:
+            shutil.chown(b.dir / "recovery.signal", "vecbench")
+        b.start()
+        t0 = time.time()
+        while b.one("SELECT pg_is_in_recovery()") and time.time() - t0 < 120:
+            time.sleep(0.2)
+        restored = info(b, "items_ix")
+        log0 = len(b.log())
+        b.one("SELECT proven_rebuild('items_ix'::regclass)")
+        log = b.log()[log0:]
+        bad, plans = exact(b, nq=40)
+        rows = b.one("SELECT count(*) FROM items")
+        check("B2: restored to the end of the archive, the node folds the backup's cache forward, no table rebuild, exact",
+              restored["fold"] == fold == 2 and f"forward from fold 0 to fold {fold}" in log and "again from the table" not in log and bad == 0 and plans == {"index"} and rows == 20_600,
+              f"fold {restored['fold']} of {fold}; {rows} rows; {bad} differ")
+        b.destroy()
+        n.destroy()
+    finally:
+        shutil.rmtree(arch, ignore_errors=True)
+
+
+def t_b3_pg_upgrade():
+    """B3: pg_upgrade of a cluster with a format 4 and a format 5 index (each with rows inserted and folded since its
+    build): both answer exactly afterwards, the format 5 one after its cache is made from the table."""
+    old = Node("u1", 28978).init().start()
+    extensions(old)
+    load(old, n=20_000)
+    load(old, table="items4", n=20_000)
+    old.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    old.sql("CREATE INDEX items4_ix ON items4 USING proven (embedding halfvec_cosine_ops) WITH (codes_in_pages = true)")
+    for t, ix in (("items", "items_ix"), ("items4", "items4_ix")):
+        old.sql(f"INSERT INTO {t} SELECT 100000 + id, embedding, cat FROM {t} WHERE id < 200")
+        old.sql(f"SELECT proven_fold('{ix}'::regclass)")
+    old.stop()
+    new = Node("u2", 28979).init()
+    r = run([BIN / "pg_upgrade", "-b", BIN, "-B", BIN, "-d", old.dir, "-D", new.dir, "-p", old.port, "-P", new.port, "-U", "bench", "--copy"], check=False, cwd=new.dir)
+    if r.returncode:
+        print(r.stdout[-1500:], flush=True)
+    new.start()
+    formats = {ix: info(new, ix)["format"] for ix in ("items_ix", "items4_ix")}
+    plan5 = plan_of(new, "SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10", HalfVector(queries(1)[0]))
+    log0 = len(new.log())
+    bad4, plans4 = exact(new, table="items4", nq=40)
+    new.one("SELECT proven_rebuild('items_ix'::regclass)")
+    bad5, plans5 = exact(new, nq=40)
+    log = new.log()[log0:]
+    check("B3: after pg_upgrade both formats answer exactly; format 5 after a rebuild from the table",
+          r.returncode == 0 and formats == {"items_ix": 5, "items4_ix": 4} and plan5 == "seq" and bad4 == 0 and bad5 == 0 and plans4 == plans5 == {"index"} and "again from the table" in log,
+          f"pg_upgrade {r.returncode}; formats {formats}; format 5 planned {plan5} before its rebuild; {bad4} + {bad5} differ")
+    new.destroy()
+    old.destroy()
+
+
 def wait_rebuilt(node, index, timeout=300, db="postgres"):
     """Waits until the cache the index's metapage names is on the node; seconds waited (None: timed out)."""
     t0 = time.time()

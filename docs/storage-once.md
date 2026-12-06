@@ -736,3 +736,12 @@ Phases 1 to 7 of the work plan; the tests are `tests/model.rs` in `proven` (K), 
   "ready". A noted cache can be lost since (deleted, damaged): the scan that finds none clears the
   note, and a file that fails its checksum is removed as it is found, so plans made after that take
   the sequential scan while the worker runs.
+- **Phase 6. `cache_in_backups = off` uses a directory, not a file prefix.** New files go to
+  `$PGDATA/pg_proven/pgsql_tmp/<db>/`, under their usual names. pg_basebackup skips any entry
+  named with the `pgsql_tmp` prefix, directories included, so the effect is the same, and the
+  names, their parsing and the sweep are unchanged. Files are looked for and removed in both
+  places, so changing the setting needs no migration.
+- **Phase 6. B1 at 300,000 rows, measured on the backup stream.** The backup is streamed as a tar
+  and summed by member, never written (disk budget). "The backup minus the table" is taken as the
+  index's own members (its relation files and its cache files): a fresh cluster's catalogs alone are
+  some 30 MB, more than a tenth of the cache at this size.

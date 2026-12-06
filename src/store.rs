@@ -65,6 +65,9 @@ const TRAILER5: u64 = u64::from_le_bytes(*b"PGPVSUM2");
 const TRAILER5_LEN: usize = 56;
 /// The directory under `$PGDATA` that holds cache files, unless `proven.cache_dir` names another.
 const ROOT: &str = "pg_proven";
+/// Where caches go under `$PGDATA` while `proven.cache_in_backups` is off: a directory named with
+/// Postgres's prefix for temporary files, which pg_basebackup and pg_rewind skip.
+const ROOT_NOT_BACKED_UP: &str = "pg_proven/pgsql_tmp";
 /// A delta record's ctid once vacuum has removed the row.
 pub(crate) const GONE: u64 = u64::MAX;
 
@@ -563,8 +566,10 @@ pub(crate) unsafe fn live(index: pg_sys::Relation, meta: &Meta, mapped: Option<&
 
 /// The directories cache files may be in, where new ones go first: this cluster's directory under
 /// `proven.cache_dir` if it is set (a RAM-backed file system, say, so that the index's bytes are on
-/// disk once, in its pages), then `$PGDATA/pg_proven`. A cache is written to the first that takes
-/// it, and looked for, and removed, in all of them. (Every file is named by the index, its build and
+/// disk once, in its pages), then `$PGDATA/pg_proven`, or first `$PGDATA/pg_proven/pgsql_tmp`
+/// while `proven.cache_in_backups` is off (backups skip it). A cache is written to the first that
+/// takes it, and looked for, and removed, in all of them (so files written before the setting
+/// changed are used and cleaned up as well). (Every file is named by the index, its build and
 /// its fold, and checked for length and checksum (`verified`) when mapped, so a file in either is
 /// as good.)
 pub(crate) fn roots() -> Vec<PathBuf> {
@@ -572,7 +577,9 @@ pub(crate) fn roots() -> Vec<PathBuf> {
     if let Some(dir) = crate::CACHE_DIR.get().and_then(|d| d.to_str().ok().map(str::to_owned)).filter(|d| !d.is_empty()) {
         roots.push(Path::new(&dir).join(cluster_name()));
     }
-    roots.push(PathBuf::from(ROOT));
+    let (first, then) = if crate::CACHE_IN_BACKUPS.get() { (ROOT, ROOT_NOT_BACKED_UP) } else { (ROOT_NOT_BACKED_UP, ROOT) };
+    roots.push(PathBuf::from(first));
+    roots.push(PathBuf::from(then));
     roots
 }
 
