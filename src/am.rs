@@ -929,9 +929,9 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     o.lists = unsafe { options(index).lists }.max(0) as usize;
     // SAFETY: as above.
     o.levels = levels_for(rows.dim(), unsafe { options(index).coded_dims }.max(0) as usize);
-    // 4-bit codes for the last block of coordinates, in format 5 (on Cohere's 768 dimensions, a
-    // row of 512 bytes against 608); format 4 keeps 0.2.0's layout, byte for byte, which 0.2.0
-    // can read.
+    // WITH (four_bit_levels = true): 4-bit codes for the last block of coordinates, in format 5
+    // (on Cohere's 768 dimensions, a row of 512 bytes against 608); format 4 keeps 0.2.0's
+    // layout, byte for byte, which 0.2.0 can read.
     // SAFETY: as above.
     let opts = unsafe { options(index) };
     o.four_bit_tail = opts.four_bit_levels && !opts.codes_in_pages;
@@ -1412,8 +1412,8 @@ struct Options {
     /// Keep the segment's codes in the index's pages too (format 4, as 0.2.0 does), so that a node
     /// without the cache makes it from the pages rather than the table.
     codes_in_pages: bool,
-    /// Keep the last block of coordinates at 4-bit codes (format 5 only): a smaller index whose
-    /// searches hand the executor a few more rows to check.
+    /// Keep the last block of coordinates at 4-bit codes (format 5 only; off by default): a smaller
+    /// cache whose searches hand the executor a few more rows to check.
     four_bit_levels: bool,
 }
 
@@ -1422,7 +1422,7 @@ unsafe fn options(index: pg_sys::Relation) -> Options {
     // SAFETY: an open index; rd_options is NULL or what amoptions made.
     unsafe {
         let o = (*index).rd_options.cast::<Options>();
-        if o.is_null() { Options { vl_len_: 0, build_threads: 0, norm_headroom: NORM_HEADROOM, lists: 0, coded_dims: 0, codes_in_pages: false, four_bit_levels: true } } else { o.read() }
+        if o.is_null() { Options { vl_len_: 0, build_threads: 0, norm_headroom: NORM_HEADROOM, lists: 0, coded_dims: 0, codes_in_pages: false, four_bit_levels: false } } else { o.read() }
     }
 }
 

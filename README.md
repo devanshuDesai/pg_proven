@@ -126,7 +126,10 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   worker connected to the database for milliseconds that starts the rebuild of each proven index
   with no cache on this node (template0 and template1 are not checked). On a standby of 100,000
   rows, the cache of an index REINDEXed on the primary was there 1.6 s after the REINDEX returned,
-  with no query; the rebuild itself took 1.6 s.
+  with no query; the rebuild itself took 1.6 s. A check also maps each cache the node has, as a
+  query's first scan would: at server start it reads and notes the file, so a new connection's
+  first query does not read it whole (at Cohere 10M, 1.75 s for the first query after a restart
+  otherwise), and on a standby it folds an older cache forward to the current fold.
 - **Backups.** A base backup (`pg_basebackup`) copies `$PGDATA/pg_proven` with the rest, so a
   node restored from it has each index's cache of the backup's time and folds it forward over the
   WAL replayed since, without reading the table (a restore to the end of the archive two folds
@@ -261,17 +264,18 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   so no cache holds a row whose ctid may since belong to another: it writes a new cache whenever
   any row of the current one is dead, including rows a fold cut short by a crash had marked.
 - **Smaller codes.** A row keeps codes for the leading coordinates of the index's PCA basis that
-  hold all but 0.6% of the rows' variance (512 of Cohere's 768), and one norm for the rest. In
-  format 5 the last block of them keeps 4-bit codes, two a byte (`four_bit_levels`, on by default):
-  on Cohere's 768 dimensions, levels of 128, 192 and 192 coordinates at 8, 8 and 4 bits, 512 bytes
-  a row in all against 608 with every level int8. A 4-bit code is off by more, and the row's stored
-  error norm charges it, so the bounds are wider and still bounds: on Cohere 1M (proven's lab, k =
-  10) recall is the same at every number of lists searched, the time the same within the noise,
-  and the executor checks about 6% more rows (8% more for an exact search). `WITH
-  (four_bit_levels = false)` keeps every level int8; format 4 (`codes_in_pages`) always does, so
-  that the 0.2.0 library can read it. `WITH (coded_dims = n)` keeps codes for only the
-  first n (rounded down to 16): the rest's part of a distance is bounded by its norm instead, so
-  the bounds are wider and the executor checks more rows, but a search stays exact. On Cohere 1M
+  hold all but 0.6% of the rows' variance (512 of Cohere's 768): 608 bytes a row in all, of which
+  512 are codes, and one norm for the rest. `WITH (four_bit_levels = true)` (format 5 only) keeps
+  the last block of them at 4-bit codes, two a byte: on Cohere's 768 dimensions, levels of 128,
+  192 and 192 coordinates at 8, 8 and 4 bits, 512 bytes a row. A 4-bit code is off by more, and
+  the row's stored error norm charges it, so the bounds are wider and still bounds. On Cohere 10M
+  in Postgres (halfvec, 12,649 lists) the cache was 6.2 GB against 7.1 with the same recall at
+  every number of lists, and searches 5% to 12% slower in median (4% to 7% fewer queries a second
+  with 4 clients), since the executor checks about 6% more rows. So it is off by default: for
+  when memory is short. Format 4 (`codes_in_pages`) is always int8, so that the 0.2.0 library can
+  read it. `WITH (coded_dims = n)` keeps codes for only the first n (rounded down to 16): the
+  rest's part of a distance is bounded by its norm instead, so the bounds are wider and the
+  executor checks more rows, but a search stays exact. On Cohere 1M
   (halfvec), 384 made the index 21% smaller (481 MB against 610) and had the executor check 23 rows
   an exact query against 17 (35 against 29 for a search of some lists), at the same recall and
   speed; 256 made it 45% smaller (336 MB) and had it check 105 to 160 rows, which costs little

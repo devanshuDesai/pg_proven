@@ -209,8 +209,8 @@ pub extern "C-unwind" fn _PG_init() {
         pg_sys::add_bool_reloption(
             RELOPT_KIND as pg_sys::bits32,
             c"four_bit_levels".as_ptr(),
-            c"Keep the last block of the index's coded coordinates at 4-bit codes, two a byte, rather than int8 (format 5 only; format 4 keeps 0.2.0's layout). On Cohere's 768 dimensions a row of the cache is 512 bytes against 608, with the same recall; searches hand the executor some 6% more rows to check (8% to 18% more for an exact search). Taken at CREATE INDEX, REINDEX, and when an index built empty gets its segment".as_ptr(),
-            true,
+            c"Keep the last block of the index's coded coordinates at 4-bit codes, two a byte, rather than int8 (format 5 only; format 4 keeps 0.2.0's layout). On Cohere 10M (768 dimensions) the cache is 13% smaller (6.2 GB against 7.1), with the same recall, and searches are 5% to 12% slower, as they hand the executor some 6% more rows to check. Off by default. Taken at CREATE INDEX, REINDEX, and when an index built empty gets its segment".as_ptr(),
+            false,
             pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE,
         );
         pg_sys::add_int_reloption(

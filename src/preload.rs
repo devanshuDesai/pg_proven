@@ -137,7 +137,7 @@ pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
         .ok()
         .flatten()
         .unwrap_or_default();
-        let mut started = 0;
+        let (mut started, mut read) = (0, 0);
         for oid in oids {
             // SAFETY: an index of ours by the catalog, opened (if it is still there) and closed here.
             unsafe {
@@ -147,13 +147,31 @@ pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
                 }
                 if !crate::rebuild::cache_ready(rel) {
                     started += 1;
+                } else {
+                    // A cache this node has: mapped once here, as a query's first scan maps it, so
+                    // that this run of the server has read it whole and noted it (a new connection's
+                    // first query then maps it without reading it: 1.7 s at Cohere 10M), and so that
+                    // a standby folds an older cache forward to the current fold between queries. A
+                    // file that fails its checksum is removed by the mapping, and its rebuild started.
+                    let mut meta = crate::store::read_meta(rel);
+                    let fresh = meta.v5() && !crate::rebuild::noted(rel, &meta);
+                    let mapped = crate::rebuild::in_subtransaction("a preload check could not map an index's cache", || crate::store::mapped(rel, &mut meta).is_some());
+                    match mapped {
+                        Some(true) if fresh => read += 1,
+                        Some(false) if !crate::rebuild::cache_ready(rel) => started += 1,
+                        _ => {}
+                    }
                 }
                 pg_sys::index_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
             }
         }
-        started
+        (started, read)
     });
+    let (started, read) = started;
     if started > 0 {
         log!("proven: preload: {started} index(es) of database {db} have no cache on this node: their rebuilds are started");
+    }
+    if read > 0 {
+        log!("proven: preload: the caches of {read} index(es) of database {db} are read and noted");
     }
 }

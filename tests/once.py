@@ -1322,6 +1322,42 @@ def t_s1_preload():
     p.destroy()
 
 
+def t_s2_preload_reads_and_folds():
+    """S2: with proven.preload on, a standby's check maps the caches it has: at server start its cache is read and
+    noted before any query (so a new connection's first query does not read it whole), and after three folds on
+    the primary it is folded forward with no query (a check follows a change to the database's directory: here
+    a CREATE TABLE replayed). Without the mapping, only a query's first scan did either."""
+    p = Node("pri", 28976).init().start()
+    extensions(p)
+    load(p, n=100_000)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    s = Node("sby", 28977).standby_of(p, conf="shared_preload_libraries = 'pg_proven'\nproven.preload = on", cache=True).start()
+    s.caught_up(p)
+    noted = s.wait_log("are read and noted", timeout=30)
+    for k in range(3):
+        more_rows(p, 1000, 100_000 + 1000 * k, 100_000 + 1000 * k)
+        p.sql("SELECT proven_fold('items_ix'::regclass)")
+    s.caught_up(p)
+    log0 = len(s.log())
+    p.sql("CREATE TABLE s2_poke (x int)")
+    s.caught_up(p)
+    fold = info(p, "items_ix")["fold"]
+    target = s.dir / "pg_proven" / "5" / info(p, "items_ix")["cache_file"]
+    t0 = time.time()
+    while not target.exists() and time.time() - t0 < 40:
+        time.sleep(0.1)
+    waited = time.time() - t0
+    log = s.log()[log0:]
+    forward = f"forward from fold 0 to fold {fold}" in log and "again from the table" not in log
+    bad, plans = exact(s, plan="index", nq=40)
+    check("S2: with preload, a standby reads and notes its cache at start and folds it forward after folds on the primary, with no query",
+          bool(noted) and target.exists() and forward and bad == 0 and plans == {"index"},
+          f"noted at start: {bool(noted)}; fold {fold}; the folded cache there {waited:.1f} s after the CREATE TABLE replayed; forward: {forward}; {bad} differ")
+    s.destroy()
+    p.destroy()
+
+
 # ---------------------------------------------------------------------------------------------
 # Review: attacks on the workers, the planner's flag, and the rebuild's waits
 

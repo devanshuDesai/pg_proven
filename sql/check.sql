@@ -927,25 +927,24 @@ EXCEPTION WHEN invalid_parameter_value THEN NULL;
 END $$;
 DROP TABLE proven_coded;
 
--- four_bit_levels (on by default, format 5 only): the last block of the index's coded coordinates
+-- WITH (four_bit_levels = true) (format 5 only): the last block of the index's coded coordinates
 -- keeps 4-bit codes, two a byte, so the cache is smaller; the bounds charge what the codes get
--- wrong, so answers stay exact, through inserts and a fold. WITH (four_bit_levels = false) keeps
--- every level int8, as format 4 always does. (check_damage.sql makes such a cache again from the
--- table, byte for byte.)
+-- wrong, so answers stay exact, through inserts and a fold. By default every level is int8, as
+-- format 4 always is. (check_damage.sql makes a 4-bit cache again from the table, byte for byte.)
 CREATE FUNCTION pg_temp.vec192(i int) RETURNS vector LANGUAGE sql VOLATILE AS
   $$ SELECT array_agg((random() - 0.5) / (1 + j * 0.05) + (i % 13) * 0.04 * (j % 4))::vector(192) FROM generate_series(1, 192) j $$;
 CREATE TABLE proven_four AS SELECT i AS id, pg_temp.vec192(i) AS embedding FROM generate_series(1, 6000) i;
-CREATE INDEX proven_four_int8 ON proven_four USING proven (embedding vector_l2_ops, (id % 100), id) WITH (four_bit_levels = false);
+CREATE INDEX proven_four_int8 ON proven_four USING proven (embedding vector_l2_ops, (id % 100), id);
 SELECT pg_temp.cache_size('proven_four_int8') AS int8_size \gset
 SELECT encode(substr(pg_read_binary_file('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()) || '/' || f), 1, 8), 'escape') AS int8_magic
   FROM pg_ls_dir('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database())) f WHERE f LIKE 'proven_four_int8'::regclass::oid || '-%.seg' \gset
 DROP INDEX proven_four_int8;
-CREATE INDEX proven_four_l2 ON proven_four USING proven (embedding vector_l2_ops, (id % 100), id);
+CREATE INDEX proven_four_l2 ON proven_four USING proven (embedding vector_l2_ops, (id % 100), id) WITH (four_bit_levels = true);
 SELECT encode(substr(pg_read_binary_file('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()) || '/' || f), 1, 8), 'escape') AS four_magic
   FROM pg_ls_dir('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database())) f WHERE f LIKE 'proven_four_l2'::regclass::oid || '-%.seg' \gset
 ANALYZE proven_four;
 SELECT pg_temp.check(:'int8_magic' = 'PROVEN04' AND :'four_magic' = 'PROVEN05' AND pg_temp.cache_size('proven_four_l2') < 0.95 * :int8_size,
-  format('four_bit_levels: a %s segment of %s bytes, against a %s segment of %s with every level int8', :'four_magic', pg_temp.cache_size('proven_four_l2'), :'int8_magic', :int8_size)) AS four_bit_levels;
+  format('four_bit_levels: a %s segment of %s bytes, against a %s segment of %s with every level int8 (the default)', :'four_magic', pg_temp.cache_size('proven_four_l2'), :'int8_magic', :int8_size)) AS four_bit_levels;
 SELECT pg_temp.differing('four_bit_levels, after build', '<->', 'proven_four');
 INSERT INTO proven_four SELECT 100000 + i, pg_temp.vec192(i + 5) FROM generate_series(1, 700) i;
 SELECT pg_temp.differing('four_bit_levels, after 700 inserts', '<->', 'proven_four');

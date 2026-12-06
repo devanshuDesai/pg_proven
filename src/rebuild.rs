@@ -554,7 +554,7 @@ unsafe fn transaction<R>(f: impl FnOnce() -> R) -> Option<R> {
 /// table's own page was pruned): its vector cannot be the one indexed then, and the rebuild goes
 /// on without it. (A recovery conflict met inside the subtransaction ends the worker, as Postgres
 /// does for any; the next attempt starts over after the pause.)
-unsafe fn in_subtransaction<R>(f: impl FnOnce() -> R) -> Option<R> {
+pub(crate) unsafe fn in_subtransaction<R>(what: &str, f: impl FnOnce() -> R) -> Option<R> {
     // SAFETY: the usual subtransaction pattern (as PL/pgSQL's exception blocks): the memory
     // context and resource owner restored after it, whichever way it ends.
     unsafe {
@@ -569,7 +569,7 @@ unsafe fn in_subtransaction<R>(f: impl FnOnce() -> R) -> Option<R> {
         .catch_others(|e| {
             pg_sys::MemoryContextSwitchTo(cx);
             pg_sys::RollbackAndReleaseCurrentSubTransaction();
-            pgrx::debug1!("proven: a rebuild could not read a version of a row the snapshot does not see ({}): passed over", caught_message(&e));
+            pgrx::debug1!("proven: {what} ({}): passed over", caught_message(&e));
             None
         })
         .execute();
@@ -992,7 +992,7 @@ unsafe fn read_chunk(oid: pg_sys::Oid, ids: &[u64], hashes: &[u64], group: &[u32
                         }
                         out
                     };
-                    vectors[m] = Some(if visible { read() } else { in_subtransaction(read).unwrap_or_default() });
+                    vectors[m] = Some(if visible { read() } else { in_subtransaction("a rebuild could not read a version of a row the snapshot does not see", read).unwrap_or_default() });
                 }
             };
             for (k, &p) in same.iter().enumerate() {

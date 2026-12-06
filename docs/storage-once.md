@@ -744,9 +744,10 @@ Phases 1 to 7 of the work plan; the tests are `tests/model.rs` in `proven` (K), 
   as it is found, so plans made after that take the sequential scan while the worker runs. A plan
   made before (a prepared statement's generic plan, a PL/pgSQL function's) still takes the index,
   and fails with "being made again" until the rebuild ends unless `proven.rebuild_wait` is set.
-  `proven.preload` starts rebuilds; it does not fold a warm standby's cache forward as WAL arrives
-  (the first scan does), so a standby left unqueried through more than 128 folds rebuilds from the
-  table.
+  `proven.preload` starts rebuilds, and its checks (at start, after a replayed change to a
+  database's directory, every five minutes) map each cache the node has, as a first scan does: the
+  file is read and noted at start, and a standby's older cache is folded forward (S2). A standby
+  that goes through more than 128 folds between two checks still rebuilds from the table.
 - **Phase 6. `cache_in_backups = off` uses a directory, not a file prefix.** New files go to
   `$PGDATA/pg_proven/pgsql_tmp/<db>/`, under their usual names. pg_basebackup skips any entry
   named with the `pgsql_tmp` prefix, directories included, so the effect is the same, and the
