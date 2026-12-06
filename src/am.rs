@@ -412,7 +412,7 @@ pub(crate) unsafe fn kind_of(ty: pg_sys::Oid) -> Kind {
 }
 
 /// The kind of vector the index's first column holds (or holds sets of).
-unsafe fn kind(index: pg_sys::Relation) -> Kind {
+pub(crate) unsafe fn kind(index: pg_sys::Relation) -> Kind {
     // SAFETY: an open index.
     unsafe {
         let ty = *(*index).rd_opcintype;

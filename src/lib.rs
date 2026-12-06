@@ -13,6 +13,7 @@ use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
 use pgrx::prelude::*;
 
 mod am;
+mod onceproto;
 mod store;
 mod verified;
 mod vquery;
