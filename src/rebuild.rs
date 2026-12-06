@@ -140,6 +140,31 @@ pub(crate) fn have(index: pg_sys::Relation, generation: u64) {
     });
 }
 
+/// Forgets a note of `have` (a scan found no cache after all: the file was lost since).
+fn forget(index: pg_sys::Relation) {
+    let Some(t) = shared() else { return };
+    let (db, oid) = (my_db(), oid_of(index));
+    locked(t, || {
+        for h in t.have.iter().filter(|h| h.db.load(Relaxed) == db && h.index.load(Relaxed) == oid) {
+            h.index.store(0, Relaxed);
+        }
+    });
+}
+
+/// For the planner: can a scan of `index` have its cache on this node without reading the table
+/// (an index with no segment, format 4, a cache noted, or a file to map or fold forward from)?
+/// If not, the rebuild is started, and the planner prices the index out.
+pub(crate) unsafe fn cache_ready(index: pg_sys::Relation) -> bool {
+    // SAFETY: an open index of ours.
+    let meta = unsafe { store::read_meta(index) };
+    if !meta.v5() || meta.bytes == 0 || noted(index, meta.generation) || once::has_cache_file(index, &meta) {
+        return true;
+    }
+    // SAFETY: as above.
+    unsafe { request(index, &meta) };
+    false
+}
+
 /// Has this node noted a cache of `index`'s build `generation` (`have`)? (A miss means: look.)
 pub(crate) fn noted(index: pg_sys::Relation, generation: u64) -> bool {
     let Some(t) = shared() else { return false };
@@ -249,6 +274,7 @@ unsafe fn wait(index: pg_sys::Relation, meta: &mut Meta, limit: Option<i64>) -> 
         if let Some(m) = unsafe { once::find(index, meta, once::Find::Forward) } {
             return Ok(m);
         }
+        forget(index);
         // SAFETY: as above.
         let slot = unsafe { request(index, meta) };
         let (state, done, all, failures) = match (shared(), slot) {

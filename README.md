@@ -106,9 +106,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   index, state, phase, rows done of the total, failures in a row, start. Meanwhile an index scan
   waits up to `proven.rebuild_wait` (default 0) for the cache, then raises an ERROR that gives the
   progress (SQLSTATE 55000), with a HINT: `SET enable_indexscan = off` to use a sequential scan,
-  or a longer `proven.rebuild_wait`. CAUTION: in this version the planner does not know that a
-  node has no cache, so it plans index scans there as anywhere else (planning a sequential scan
-  then comes next). Inserts, updates and deletes never wait for a rebuild or fail for want of a
+  or a longer `proven.rebuild_wait`. That is for plans made before: while a node has no cache of
+  the index's build (nor a file to fold forward from), the planner prices the index out (as a
+  disabled path, which loses even to a sequential scan that `enable_seqscan = off` disables) and
+  starts the worker, so new queries take the exact sequential scan until the cache is made (on
+  100,000 rows: a sequential scan, then an index scan 1.8 s later). A cache file that fails its
+  checksum is removed when a scan finds it so, and the planner stops counting on it. Inserts, updates and deletes never wait for a rebuild or fail for want of a
   cache; vacuum writes its verdict to the pages without a cache, and waits for the fold lock only
   while a rebuild publishes. A rebuild needs disk for the cache once, or twice when rows were
   left out or the index was folded since the build (the rows read, then the cache made from them

@@ -157,8 +157,21 @@ pub(crate) unsafe fn delta(index: pg_sys::Relation, meta: &Meta, to: u64) -> Vec
 fn open_named(path: &Path, meta: &Meta) -> Option<Rc<Mapped>> {
     let file = File::open(path).ok()?;
     let stat = file.metadata().ok()?;
-    let m = map_cache(path, meta, &file, Check::Sum(stat), false)?;
+    let Some(m) = map_cache(path, meta, &file, Check::Sum(stat.clone()), false) else {
+        damaged(path, &stat);
+        return None;
+    };
     m.id.filter(|id| id.names(&meta.cache_id(0))).map(|_| m)
+}
+
+/// Removes a cache file that fails its checksum (`stat`, as it was opened: not a file published
+/// under its name since), so that the planner stops counting on it while it is made again.
+fn damaged(path: &Path, stat: &fs::Metadata) {
+    use std::os::unix::fs::MetadataExt;
+    log!("proven: the cache file {} fails its checksum: it is removed, and the cache made again", path.display());
+    if fs::metadata(path).is_ok_and(|now| now.ino() == stat.ino() && now.dev() == stat.dev()) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// The files that may hold a cache of the index's build `generation`, in every root: (path, fold,
@@ -240,8 +253,8 @@ unsafe fn forward(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>
     for (path, fold, nonce) in candidates {
         let Ok(file) = File::open(&path) else { continue };
         let Ok(stat) = file.metadata() else { continue };
-        let Some(from) = map_cache(&path, meta, &file, Check::Sum(stat), false) else {
-            log!("proven: the cache file {} has not the checksum it should: it is not folded forward from", path.display());
+        let Some(from) = map_cache(&path, meta, &file, Check::Sum(stat.clone()), false) else {
+            damaged(&path, &stat);
             continue;
         };
         let Some(id) = from.id.filter(|id| id.generation == meta.generation && (id.fold, id.nonce) == (fold, nonce) && meta.in_history(fold, nonce) == Some(id.folded) && id.folded <= meta.folded) else { continue };

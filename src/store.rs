@@ -147,9 +147,6 @@ impl Meta {
     pub(crate) fn rows(&self) -> usize {
         self.rows as usize
     }
-    pub(crate) fn seg_start_block(&self) -> pg_sys::BlockNumber {
-        self.seg_start()
-    }
     /// Is (fold, nonce) a fold of this metapage's history, at most its own fold?
     pub(crate) fn in_history(&self, fold: u64, nonce: u64) -> Option<u64> {
         let e = self.history[fold as usize % HISTORY];

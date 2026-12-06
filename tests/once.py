@@ -573,6 +573,7 @@ def t_r4_pruned_once():
     ts = [threading.Thread(target=query, args=(k,)) for k in range(4)]
     [t.start() for t in ts]
     [t.join() for t in ts]
+    n.one("SELECT proven_rebuild('items_ix'::regclass)")  # (the four plan sequential scans now: wait for the one rebuild)
     rebuilds = [l for l in n.log()[log0:].splitlines() if f"making the cache of index {oid} again" in l]
     pruned = re.findall(r"(\d+) as pruned", made(n, log0))
     bad, _ = exact(n, plan="index", nq=60)
@@ -1041,6 +1042,98 @@ def t_f5_ctid_reuse():
               x_ctid == y_ctid and f"forward from fold {base['fold']} to fold {top['fold']}" in log and "again from the table" not in log and near_new.count(900001) == 1 and x not in near_old and x not in near_new and bad == 0,
               f"ctid {x_ctid} -> {y_ctid}; folds {base['fold']} -> {top['fold']}; nearest the new vector {near_new}, the old {near_old}; {bad} differ")
         n.destroy()
+
+
+# ---------------------------------------------------------------------------------------------
+# Phase 5: planning and waiting
+
+
+def plan_of(node, sql, *args, conn=None):
+    c = conn or node.connect()
+    try:
+        p = "\n".join(r[0] for r in c.execute("EXPLAIN " + sql, args or None).fetchall())
+    finally:
+        if conn is None:
+            c.close()
+    return "index" if "Index Scan" in p else "seq" if "Seq Scan" in p else p
+
+
+def t_q1_no_cache_seq_scan():
+    """Q1: with no cache, the planner takes a sequential scan (default settings) and the worker starts without
+    being asked; once the rebuild ends, an index scan. Today's layout (codes_in_pages) plans the index scan, and the
+    first query makes the cache from the pages."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=100_000)
+    q = HalfVector(queries(1)[0])
+    sql = "SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10"
+    for codes in (True, False):
+        n.sql("DROP INDEX IF EXISTS items_ix")
+        n.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops) WITH (codes_in_pages = {str(codes).lower()})")
+        lose_cache(n, "items_ix")
+        log0 = len(n.log())
+        before = plan_of(n, sql, q)
+        if codes:
+            t0 = time.time()
+            n.sql(sql, q)
+            check("Q1 fails on today's layout (codes_in_pages): with no cache the planner takes the index, whose first query makes the cache", before == "index", f"plan {before}; the first query took {time.time() - t0:.2f} s")
+            continue
+        time.sleep(0.5)
+        started = n.sql("SELECT state, phase FROM proven_rebuilds")
+        waited = wait_rebuilt(n, "items_ix", timeout=120)
+        made(n, log0)
+        after = plan_of(n, sql, q)
+        bad, plans = exact(n, nq=40)
+        check("Q1: no cache: a sequential scan, and the worker starts; after the rebuild, an index scan; exact",
+              before == "seq" and started and waited is not None and after == "index" and bad == 0 and plans == {"index"},
+              f"plans {before} -> {after}; rebuild {started}, cache in {waited and round(waited, 1)} s; {bad} differ")
+    n.destroy()
+
+
+def t_q2_planned_scans_wait():
+    """Q2: a generic plan made while the cache was there, run once it is gone: with proven.rebuild_wait = 1s it
+    fails within about a second with the documented ERROR (SQLSTATE 55000); with 600s it returns the right rows once
+    the rebuild is done."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=100_000)
+    n.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    q = HalfVector(queries(1)[0])
+    a = n.connect()
+    a.execute("SET plan_cache_mode = force_generic_plan")
+    a.pgconn.exec_(b"PREPARE near(halfvec) AS SELECT id, embedding <=> $1 AS d FROM items ORDER BY embedding <=> $1 LIMIT 10")  # (simple protocol: $1 is the statement's)
+    # (EXECUTE takes no bind parameters: the query vector as a literal)
+    run = "EXECUTE near('" + n.one("SELECT %s::text", q) + "')"
+    first = a.execute(run).fetchall()
+    plan = "\n".join(r[0] for r in a.execute("EXPLAIN " + run).fetchall())
+    # The cache goes (a fold elsewhere, and the files lost), the plan stays.
+    more_rows(n, 100, 200_000, 50_000)
+    n.sql("SELECT proven_fold('items_ix'::regclass)")
+    for f in n.cache_files("items_ix"):
+        f.unlink()
+    n.flag("proven_slow_chunks")  # (a rebuild of some seconds)
+    a.execute("SET proven.rebuild_wait = '1s'")
+    t0 = time.time()
+    code, msg = None, ""
+    try:
+        a.execute(run).fetchall()
+    except psycopg.Error as e:
+        code, msg = e.sqlstate, str(e).strip().splitlines()[0]
+    took = time.time() - t0
+    check("Q2: a planned scan with rebuild_wait = 1s fails with the documented ERROR within about 1 s",
+          "Index Scan" in plan and code == "55000" and "being made again from the table" in msg and 0.9 <= took <= 3, f"{code} after {took:.2f} s: {msg[:90]}")
+    a.execute("SET proven.rebuild_wait = '600s'")
+    t0 = time.time()
+    got = a.execute(run).fetchall()
+    took = time.time() - t0
+    n.flag("proven_slow_chunks", False)
+    with n.connect() as c:
+        c.execute("SET enable_indexscan = off")
+        want = c.execute("SELECT id, embedding <=> %s AS d FROM items ORDER BY embedding <=> %s LIMIT 10", (q, q)).fetchall()
+    a.close()
+    check("Q2: with rebuild_wait = 600s it returns the right rows after the rebuild", [r[1] for r in got] == [r[1] for r in want] and len(first) == 10, f"waited {took:.1f} s")
+    n.destroy()
 
 
 def wait_rebuilt(node, index, timeout=300, db="postgres"):

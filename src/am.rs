@@ -1330,10 +1330,26 @@ unsafe extern "C-unwind" fn amcostestimate(
     correlation: *mut f64,
     pages: *mut f64,
 ) {
-    // SAFETY: the planner's path and out-pointers.
+    // SAFETY: the planner's path and out-pointers; the planner holds a lock on the index.
     unsafe {
         let info = (*path).indexinfo;
         let rows = (*info).tuples.max(1.0);
+        // A format 5 index on a node with no cache of its build (and none to fold forward from)
+        // is priced out while a worker makes it from the table: the planner takes the exact
+        // sequential scan meanwhile, rather than a scan that would wait (proven.rebuild_wait).
+        let rel = pg_sys::index_open((*info).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
+        let ready = crate::rebuild::cache_ready(rel);
+        pg_sys::index_close(rel, pg_sys::NoLock as pg_sys::LOCKMODE);
+        let price_out = |startup: *mut pg_sys::Cost, total: *mut pg_sys::Cost| {
+            if !ready {
+                *startup += 1.0e10;
+                *total += 1.0e10;
+                #[cfg(feature = "pg18")]
+                {
+                    (*path).path.disabled_nodes += 1;
+                }
+            }
+        };
         if (*path).indexorderbys.is_null() {
             // Without an ORDER BY the index answers a ==> query on its first column, and nothing else.
             let asked = pgrx::PgList::<pg_sys::IndexClause>::from_pg((*path).indexclauses).iter_ptr().any(|c| (*c).indexcol == 0);
@@ -1352,6 +1368,7 @@ unsafe extern "C-unwind" fn amcostestimate(
             *startup = rows * pg_sys::cpu_operator_cost * 0.01;
             *total = *startup + rows * kept * pg_sys::cpu_index_tuple_cost;
             (*selectivity, *correlation, *pages) = (kept, 0.0, (*info).pages as f64);
+            price_out(startup, total);
             return;
         }
         // No LIMIT reaches an index scan, but the planner knows it here. Remember it for the scan
@@ -1366,6 +1383,7 @@ unsafe extern "C-unwind" fn amcostestimate(
         *startup = rows * pg_sys::cpu_operator_cost * (0.002 + 0.02 * kept);
         *total = *startup + rows * kept * pg_sys::cpu_index_tuple_cost;
         (*selectivity, *correlation, *pages) = (kept, 0.0, (*info).pages as f64);
+        price_out(startup, total);
     }
 }
 

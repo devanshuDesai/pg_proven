@@ -727,3 +727,12 @@ Phases 1 to 7 of the work plan; the tests are `tests/model.rs` in `proven` (K), 
 - **Phase 4. F2 keeps the former primary's file in `proven.cache_dir`.** pg_rewind makes the
   target's `pg_proven` a copy of the source's, which removes the target's own file there. The file
   of the lost timeline survives only outside the data directory, which is where the test puts it.
+- **Phase 5. "Disabled" in PG18 terms.** PG18 has no `disable_cost` on paths; the index path gets
+  one more `disabled_nodes` and 1e10 added to its cost, so it loses to the sequential scan even
+  when `enable_seqscan = off` disables that too (one disabled node each, and the cheaper wins).
+  On PG17 the 1e10 alone does it, as `disable_cost` did.
+- **Phase 5. The planner's flag is "noted, or a file to use".** A cache noted in shared memory
+  (by a backend that mapped or made it) or a file of the build in the metapage's history means
+  "ready". A noted cache can be lost since (deleted, damaged): the scan that finds none clears the
+  note, and a file that fails its checksum is removed as it is found, so plans made after that take
+  the sequential scan while the worker runs.
