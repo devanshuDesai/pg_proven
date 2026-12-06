@@ -494,13 +494,13 @@ fn norm_bound(longest: f64, headroom: f64) -> f64 {
 /// An index with no segment (built empty, truncated, or over rows the kernel refuses) keeps each
 /// row's vector as it is, in 4-byte floats (a halfvec's too), in a record of at most two pages
 /// (`store::append`): this many dimensions at most, with `filter_columns` filter columns.
-fn raw_dims(filter_columns: usize) -> usize {
-    (2 * store::CAPACITY - 16 - 8 * filter_columns) / 4
+fn raw_dims(filter_columns: usize, v5: bool) -> usize {
+    (2 * store::CAPACITY - 16 - 8 * filter_columns - 8 * v5 as usize) / 4
 }
 
 /// An error if an index with no segment cannot keep a row of `dim` dimensions.
-fn check_raw_dims(dim: usize, filter_columns: usize) {
-    let most = raw_dims(filter_columns);
+fn check_raw_dims(dim: usize, filter_columns: usize, v5: bool) {
+    let most = raw_dims(filter_columns, v5);
     if dim > most {
         pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("proven: an index with no segment yet keeps each row as 4-byte floats, up to {most} dimensions, and this row has {dim}"), pgrx::function_name!())
             .set_detail("An index has no segment when it was built on an empty table, or truncated, or its rows were all alike; it keeps rows as they are until it has 10,000.")
@@ -628,6 +628,9 @@ struct BuildState {
     longest: f64, // the largest |x|^2 among them
     ids: Vec<u64>,
     filters: Vec<Vec<Option<i64>>>, // per filter column, per indexed row
+    /// Format 5: each indexed row's vector's hash under `hash_key` (`store::once::vector_hash`).
+    hash_key: Option<u64>,
+    hashes: Vec<u64>,
 }
 
 #[pg_guard]
@@ -655,6 +658,9 @@ unsafe extern "C-unwind" fn build_row(_index: pg_sys::Relation, tid: pg_sys::Ite
             }
             s.longest = s.longest.max(v.iter().map(|&x| x as f64 * x as f64).sum());
             s.vectors.push(v);
+            if let Some(key) = s.hash_key {
+                s.hashes.push(store::once::vector_hash(key, v));
+            }
             s.ids.push(pack(*tid));
             for (c, column) in s.filters.iter_mut().enumerate() {
                 column.push((!*isnull.add(c + 1)).then(|| filter_value(s.index, c + 1, *values.add(c + 1))));
@@ -864,6 +870,8 @@ struct Made {
     segment_bytes: usize,
     shape: (usize, usize, usize),
     recall: [(u32, f32); 16],
+    /// The row (index into `ids`) at each place of the segment.
+    order: Vec<u32>,
 }
 
 /// Builds a segment over `rows` (as the kernel indexes them: lifted, under inner product), row i
@@ -889,6 +897,7 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     (o.metric, o.cancel) = (metric, Some(stop.clone()));
     let words = n.div_ceil(64);
+    let places_ids: Vec<u64> = (0..n as u64).collect();
     let mut segment_bytes = 0;
     if progress {
         report_phase(3);
@@ -904,7 +913,9 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
             if let Some(why) = kernel_refuses(rows, metric) {
                 return Err(NotMade::Refused(why));
             }
-            proven::build_rows(rows, ids, &o, |len| {
+            // (built with each row named by its index, so that the build's order of the rows is
+            // known whatever their ids: the ids are written in after)
+            proven::build_rows(rows, &places_ids, &o, |len| {
                 // (not once the backend is stopping the build: it may be exiting, its temporary
                 // files removed or about to be)
                 if stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -948,6 +959,14 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     }
     // (a map is page-aligned, as reading the segment back needs)
     let (seg_part, columns) = map.split_at_mut(segment_bytes);
+    let (at, rows_in) = proven::ids_at(&seg_part[..proven::HEAD_BYTES]).unwrap_or_else(|e| error!("proven: {e}"));
+    let mut order = Vec::with_capacity(rows_in);
+    for p in 0..rows_in {
+        let slot = &mut seg_part[at + 8 * p..][..8];
+        let i = u64::from_ne_bytes(slot.try_into().unwrap()) as usize;
+        slot.copy_from_slice(&ids[i].to_ne_bytes());
+        order.push(i as u32);
+    }
     let seg = Segment::from_bytes(seg_part).unwrap_or_else(|e| error!("proven: {e}"));
     let shape = (seg.shape().0, seg.shape().1, seg.sketch_bytes());
     // Rows by id, for the build's own lookups (a sort, not a map: 4 bytes a row).
@@ -963,15 +982,15 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     }
     let (values, nulls) = columns.split_at_mut(filter_columns * 8 * n);
     for c in 0..filter_columns {
-        for (r, id) in seg.ids().iter().enumerate() {
-            match filter(c, row_of(*id)) {
+        for (r, &i) in order.iter().enumerate() {
+            match filter(c, i as usize) {
                 Some(v) => values[8 * (c * n + r)..][..8].copy_from_slice(&v.to_le_bytes()),
                 None => nulls[8 * (c * words + r / 64) + (r % 64) / 8] |= 1 << (r % 8),
             }
         }
     }
     drop(seg);
-    Ok(Made { map, tmp, path, generation, segment_bytes, shape, recall })
+    Ok(Made { map, tmp, path, generation, segment_bytes, shape, recall, order })
 }
 
 #[pg_guard]
@@ -989,7 +1008,9 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
         if matches!(kind, Kind::Sparse | Kind::Bit) && typmod > 0 {
             check_dense_dim(typmod as usize, kind);
         }
-        let mut state = BuildState { index, is_set: is_set(index), kind, order, d: 0, vectors: Spool::new(matches!(kind, Kind::Half | Kind::Bit)), longest: 0.0, ids: Vec::new(), filters: vec![Vec::new(); filter_columns] };
+        let v5 = !options(index).codes_in_pages;
+        let hash_key = v5.then(store::new_generation);
+        let mut state = BuildState { index, is_set: is_set(index), kind, order, d: 0, vectors: Spool::new(matches!(kind, Kind::Half | Kind::Bit)), longest: 0.0, ids: Vec::new(), filters: vec![Vec::new(); filter_columns], hash_key, hashes: Vec::new() };
         report_phase(2);
         let am = (*heap).rd_tableam;
         let heap_tuples = (*am).index_build_range_scan.expect("heap AM has index_build_range_scan")(
@@ -1023,9 +1044,10 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
             }
         };
         let mut generation = 0;
+        let empty_v5 = hash_key.map(|k| (0, k));
         if made.is_none() && n > 0 {
-            check_raw_dims(state.d, filter_columns);
-            let meta = store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &[], 0, filter_columns, 0, state.d, (0, 0, 0), order.metric(), [(0, 0.0); 16], store::new_generation(), 0.0);
+            check_raw_dims(state.d, filter_columns, v5);
+            let meta = store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &[], 0, 0, filter_columns, 0, state.d, (0, 0, 0), order.metric(), [(0, 0.0); 16], store::new_generation(), 0.0, empty_v5);
             generation = meta.generation;
             let (mut record, mut v) = (Vec::with_capacity(meta.record_len()), vec![0f32; state.d]);
             let plain = Kept { m2: None, ..rows };
@@ -1038,6 +1060,10 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
                 (0..filter_columns).for_each(|c| record.extend_from_slice(&state.filters[c][i].unwrap_or(0).to_le_bytes()));
                 v.iter().for_each(|x| record.extend_from_slice(&x.to_le_bytes()));
                 record.resize(meta.record_len(), 0);
+                if meta.v5() {
+                    let at = meta.hash_at();
+                    record[at..].copy_from_slice(&state.hashes[i].to_le_bytes());
+                }
                 store::append(index, &record, state.d, meta.generation).expect("the index's own generation");
                 if i % 1024 == 0 {
                     pgrx::check_for_interrupts();
@@ -1049,10 +1075,25 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
         let path = made.as_ref().map(|m| m.path.clone());
         if let Some(m) = made {
             generation = m.generation;
-            store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &m.map[..], m.segment_bytes as u64, filter_columns, n, state.d, m.shape, order.metric(), m.recall, m.generation, norm);
-            store::finish_cache(m.map, &m.tmp, &m.path).unwrap_or_else(|e| warning!("proven: could not write cache file {}: {e}", m.path.display()));
+            let cache_bytes = m.map.len() as u64;
+            let id = match hash_key {
+                // Format 5: the model, the ctids and hashes, and the filter columns go to the pages;
+                // the segment's codes only to the cache file.
+                Some(key) => {
+                    let seg = Segment::from_bytes(&m.map[..m.segment_bytes]).unwrap_or_else(|e| error!("proven: {e}"));
+                    let hashes: Vec<u64> = m.order.iter().map(|&i| state.hashes[i as usize]).collect();
+                    let (bytes, model_bytes) = store::once::v5_bytes(&seg, &hashes, &m.map[m.segment_bytes..]);
+                    let meta = store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &bytes, m.segment_bytes as u64, cache_bytes, filter_columns, n, state.d, m.shape, order.metric(), m.recall, m.generation, norm, Some((model_bytes, key)));
+                    Some(meta.cache_id(seg.rows()))
+                }
+                None => {
+                    store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &m.map[..], m.segment_bytes as u64, cache_bytes, filter_columns, n, state.d, m.shape, order.metric(), m.recall, m.generation, norm, None);
+                    None
+                }
+            };
+            store::finish_cache(m.map, &m.tmp, &m.path, id).unwrap_or_else(|e| warning!("proven: could not write cache file {}: {e}", m.path.display()));
         } else if n == 0 {
-            generation = store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &[], 0, filter_columns, 0, state.d, (0, 0, 0), order.metric(), [(0, 0.0); 16], store::new_generation(), 0.0).generation;
+            generation = store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &[], 0, 0, filter_columns, 0, state.d, (0, 0, 0), order.metric(), [(0, 0.0); 16], store::new_generation(), 0.0, empty_v5).generation;
         }
         store::built(index, path.as_deref(), generation);
         let mut result = PgBox::<pg_sys::IndexBuildResult>::alloc0();
@@ -1065,7 +1106,10 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
 #[pg_guard]
 unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
     // SAFETY: the init fork of an index being created.
-    unsafe { store::write_new(index, pg_sys::ForkNumber::INIT_FORKNUM, &[], 0, (*(*index).rd_index).indnkeyatts as usize - 1, 0, 0, (0, 0, 0), order_of(index).metric(), [(0, 0.0); 16], store::new_generation(), 0.0) };
+    unsafe {
+        let v5 = (!options(index).codes_in_pages).then(|| (0, store::new_generation()));
+        store::write_new(index, pg_sys::ForkNumber::INIT_FORKNUM, &[], 0, 0, (*(*index).rd_index).indnkeyatts as usize - 1, 0, 0, (0, 0, 0), order_of(index).metric(), [(0, 0.0); 16], store::new_generation(), 0.0, v5)
+    };
 }
 
 /// A row added after the build goes to the delta: its ctid, filter values and vector, as they are.
@@ -1089,11 +1133,23 @@ unsafe extern "C-unwind" fn aminsert(
         // A built index encodes the row now, as the build would have, and files it under a list: a
         // scan then reads it as any other row. An index built empty has nothing to encode with and
         // keeps the vector.
+        // A format 5 index encodes with its cache if this node has it at hand, else with its model,
+        // read from the pages: an insert never waits for a cache to be made.
+        let encoders = |meta: &mut store::Meta| match meta.levels {
+            0 => (None, None),
+            _ if meta.v5() => {
+                let m = store::once::find(index, meta, store::once::Find::Named);
+                let model = m.is_none().then(|| store::once::model(index, meta));
+                (m, model)
+            }
+            _ => (store::mapped(index, meta), None),
+        };
         let mut meta = store::read_meta(index);
-        let mut mapped = if meta.levels > 0 { store::mapped(index, &mut meta) } else { None };
+        let (mut mapped, mut model) = encoders(&mut meta);
         let (mut now, mut appended) = (meta, 0);
         let mut lifted = Vec::new();
         crate::vquery::each_vector(*values, is_set(index), kind(index), |vector| {
+            let raw = vector;
             let dim = vector.len();
             if order == Order::Cosine {
                 if vector.iter().all(|&x| x == 0.0) {
@@ -1113,9 +1169,9 @@ unsafe extern "C-unwind" fn aminsert(
             // (Made again if the index was given a segment since it was read: `grow`.)
             loop {
                 record.truncate(header);
-                match mapped.as_ref().map(|m| &m.seg) {
-                    Some(seg) => {
-                        if seg.dims() != dim + (order == Order::Ip) as usize {
+                match mapped.as_ref().map(|m| m.seg.dims()).or(model.as_ref().map(|m| m.model.dims())) {
+                    Some(dims) => {
+                        if dims != dim + (order == Order::Ip) as usize {
                             error!("proven: the row has {dim} dimensions, the index {}", meta.dim);
                         }
                         let vector = if order == Order::Ip {
@@ -1132,23 +1188,34 @@ unsafe extern "C-unwind" fn aminsert(
                         } else {
                             vector
                         };
-                        let Some(row) = seg.encode(vector) else {
+                        let row = match (&mapped, &model) {
+                            (Some(m), _) => m.seg.encode(vector),
+                            (None, Some(m)) => m.model.encode(vector),
+                            (None, None) => unreachable!("an encoder"),
+                        };
+                        let Some(row) = row else {
                             ereport!(ERROR, PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "proven: cannot index a vector that is not finite or lies more than 1e12 from the others");
                         };
                         store::encoded_record(&mut record, &row);
                     }
                     None => {
-                        check_raw_dims(dim, filter_columns);
+                        check_raw_dims(dim, filter_columns, meta.v5());
                         vector.iter().for_each(|x| record.extend_from_slice(&x.to_le_bytes()));
                     }
                 }
-                record.resize({ let mut m = meta; m.dim = dim as u32; m.record_len() }, 0);
+                let shape = { let mut m = meta; m.dim = dim as u32; m };
+                record.resize(shape.record_len(), 0);
+                if meta.v5() {
+                    // (the vector's hash, which a later rebase of the delta into the pages keeps)
+                    let at = shape.hash_at();
+                    record[at..].copy_from_slice(&store::once::vector_hash(meta.hash_key, raw).to_le_bytes());
+                }
                 if let Some(m) = store::append(index, &record, dim, meta.generation) {
                     (now, appended) = (m, appended + 1);
                     break;
                 }
                 meta = store::read_meta(index);
-                mapped = if meta.levels > 0 { store::mapped(index, &mut meta) } else { None };
+                (mapped, model) = encoders(&mut meta);
             }
         });
         // Too many rows unfolded, and no fold under way: fold them now (as an insert into a GIN
@@ -1283,6 +1350,9 @@ struct Options {
     /// Leading rotated coordinates a row keeps int8 codes for; 0 for the kernel's choice (as many
     /// as leave at most 0.6% of the rows' variance past them).
     coded_dims: i32,
+    /// Keep the segment's codes in the index's pages too (format 4, as 0.2.0 does), so that a node
+    /// without the cache makes it from the pages rather than the table.
+    codes_in_pages: bool,
 }
 
 /// The index's options, or the defaults.
@@ -1290,7 +1360,7 @@ unsafe fn options(index: pg_sys::Relation) -> Options {
     // SAFETY: an open index; rd_options is NULL or what amoptions made.
     unsafe {
         let o = (*index).rd_options.cast::<Options>();
-        if o.is_null() { Options { vl_len_: 0, build_threads: 0, norm_headroom: NORM_HEADROOM, lists: 0, coded_dims: 0 } } else { o.read() }
+        if o.is_null() { Options { vl_len_: 0, build_threads: 0, norm_headroom: NORM_HEADROOM, lists: 0, coded_dims: 0, codes_in_pages: false } } else { o.read() }
     }
 }
 
@@ -1356,6 +1426,7 @@ unsafe extern "C-unwind" fn amoptions(reloptions: pg_sys::Datum, validate: bool)
         option(c"build_threads", pg_sys::relopt_type::RELOPT_TYPE_INT, std::mem::offset_of!(Options, build_threads)),
         option(c"lists", pg_sys::relopt_type::RELOPT_TYPE_INT, std::mem::offset_of!(Options, lists)),
         option(c"coded_dims", pg_sys::relopt_type::RELOPT_TYPE_INT, std::mem::offset_of!(Options, coded_dims)),
+        option(c"codes_in_pages", pg_sys::relopt_type::RELOPT_TYPE_BOOL, std::mem::offset_of!(Options, codes_in_pages)),
     ];
     // SAFETY: Postgres's arguments passed on, with our options' layout.
     unsafe { pg_sys::build_reloptions(reloptions, validate, crate::relopt_kind(), size_of::<Options>(), table.as_ptr(), table.len() as i32).cast() }
@@ -1465,14 +1536,25 @@ unsafe fn grow_once(index: pg_sys::Relation, meta: &store::Meta) -> Result<bool,
             Some(record)
         };
         let n = ids.len();
-        let what = store::Made { bytes: &made.map[..], segment_bytes: made.segment_bytes as u64, rows: n, shape: made.shape, recall: made.recall, generation: made.generation, norm_bound: norm };
+        // Format 5: the model, the rows' ctids and their hashes (which their records kept), and the
+        // filter columns go to the pages; the codes only to the cache file.
+        let v5 = meta.v5().then(|| {
+            let hashes: Vec<u64> = made.order.iter().map(|&i| store::word(live[i as usize], meta.hash_at() / 8)).collect();
+            store::once::v5_bytes(&seg, &hashes, &made.map[made.segment_bytes..])
+        });
+        let (bytes, model_bytes) = match &v5 {
+            Some((b, m)) => (&b[..], *m),
+            None => (&made.map[..], 0),
+        };
+        let what = store::Made { bytes, segment_bytes: made.segment_bytes as u64, rows: n, shape: made.shape, recall: made.recall, generation: made.generation, norm_bound: norm, model_bytes, cache_bytes: made.map.len() as u64 };
         let adopted = store::adopt(index, meta, &what, encode);
         drop(seg);
+        let id = meta.v5().then(|| store::CacheId { generation: made.generation, fold: 0, nonce: 0, rows: n as u64, folded: 0 });
         if adopted {
             debug1!("proven: made a segment of {n} rows for an index built empty ({} rows added meanwhile)", store::read_meta(index).unfolded());
             // (Named without sweeping the directory for dropped indexes' files: an insert's catalog
             // snapshot does not see an index another transaction is creating.)
-            store::name_cache(made.map, &made.tmp, &made.path).unwrap_or_else(|e| warning!("proven: could not write cache file {}: {e}", made.path.display()));
+            store::name_cache(made.map, &made.tmp, &made.path, id).unwrap_or_else(|e| warning!("proven: could not write cache file {}: {e}", made.path.display()));
         }
         Ok(adopted)
     }
@@ -1990,7 +2072,12 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             };
             st.quals.push(qual);
         }
-        let mapped = store::mapped(index, &mut meta);
+        let mut mapped = store::mapped(index, &mut meta);
+        if mapped.is_none() && meta.v5() && meta.bytes > 0 {
+            // No cache on this node, nor one to fold forward from: a worker makes it from the
+            // table, and a scan planned before that was known waits for it (proven.rebuild_wait).
+            mapped = Some(crate::rebuild::wait_for_cache(index, &mut meta));
+        }
         let live = store::live(index, &meta, mapped.as_deref());
         st.size = meta.record_len();
         if let Some(mapped) = mapped.as_deref().filter(|_| !st.quals.is_empty()) {
@@ -2136,6 +2223,19 @@ fn proven_recall(index: pg_sys::Oid) -> TableIterator<'static, (name!(lists, i32
     // SAFETY: one of our indexes, open.
     let table = with_index(index, |rel| unsafe { store::read_meta(rel) }.recall);
     TableIterator::new(table.into_iter().filter(|&(p, _)| p > 0).map(|(p, r)| (p as i32, r)))
+}
+
+/// What the index's metapage says: its format (4: codes in pages, as 0.2.0; 5: codes in the cache
+/// file alone), its build and fold, the rows built, the bytes written at build (and of them the
+/// model's), the delta's bytes and how many are folded, and the name of the cache file it names.
+#[pg_extern(stable, parallel_safe)]
+fn proven_index_info(index: pg_sys::Oid) -> TableIterator<'static, (name!(format, i32), name!(generation, String), name!(fold, i64), name!(nonce, String), name!(built_rows, i64), name!(built_bytes, i64), name!(model_bytes, i64), name!(delta_bytes, i64), name!(folded, i64), name!(cache_file, String))> {
+    // SAFETY: one of our indexes, open.
+    let row = with_index(index, |rel| unsafe {
+        let m = store::read_meta(rel);
+        (if m.v5() { 5 } else { 4 }, format!("{:016x}", m.generation), m.fold() as i64, format!("{:016x}", m.fold_nonce()), m.rows() as i64, m.bytes as i64, m.model_bytes as i64, m.delta_bytes as i64, m.folded as i64, store::cache_name(rel, &m))
+    });
+    TableIterator::new(vec![row])
 }
 
 /// Reads the index's mapped bytes once so later searches find them in memory; returns how many.

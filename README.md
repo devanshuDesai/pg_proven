@@ -60,11 +60,27 @@ computes the real distance with the query's own operator and reorders. So the ro
 order a sort would give, and the index needs no copy of the vectors. The bounds are widened by what
 pgvector's float4 sums can be off by, so they hold for the value the executor computes.
 
-- **Storage.** The build writes the segment into a cache file under `$PGDATA/pg_proven/`, and
-  from there to the index's pages through Postgres's bulk writer, so it is logged, replicated and
-  backed up like any index. Searches do not read those pages: they read the cache, which every
-  backend maps. A cache is derived data, made again from the pages by a node that has none (a
-  standby, a restored backup) or whose file fails the checksum it ends with. That checksum is read
+- **Storage.** The build writes the segment into a cache file under `$PGDATA/pg_proven/`, which
+  searches read and every backend maps. The index's pages (format 5, the default) hold what it
+  takes to make the codes again, written through Postgres's bulk writer so they are logged,
+  replicated and backed up like any index: the segment's model (mean, basis, steps, the lists'
+  centres and sizes: some 2 MB at 768 dimensions, more with more lists), each built row's ctid and
+  a keyed 64-bit hash of its vector, the filter columns, the dead-row bits, and the rows inserted
+  since the build. That is 16 bytes a built row against some 600 in the cache: on 300,000 Cohere
+  rows (halfvec), 7 MB of pages and of build WAL for a 175 MB cache. The codes are stored once, in
+  the cache file. Inserts encode with the model in the pages, and never wait for a cache. A node
+  with no cache of the index's build (a standby after a REINDEX, a restored backup, a file that
+  fails its checksum) cannot search the index until it has one again: CAUTION, in this version an
+  index scan there raises an ERROR (making it again from the table comes next).
+- **`WITH (codes_in_pages = true)`** keeps the codes in the pages too (format 4, as 0.2.0 wrote
+  every index): twice the disk, a build or REINDEX writes as much WAL as the cache's size (176 MB
+  on the 300,000 rows above), and a base backup holds the index twice; but a node with no cache
+  makes it again from the pages (about a minute at 10M rows) rather than from the table, so a
+  standby is ready as soon as a REINDEX replays. Format 5 suits most: its cost is the time a node
+  without a cache takes to make one, during which queries use a sequential scan. The option is
+  taken at CREATE INDEX and REINDEX; both formats answer exactly.
+- **Checksums.** A cache file ends with a checksum (and, in format 5, the build, fold and fold
+  number it is the cache of), which is read
   once a file in each run of the server: the backend that writes a file (and sums it as it does), or
   else the first that maps it (and reads it whole), notes it in shared memory by its inode, length,
   modification and change times and checksum (`shared_preload_libraries` is not needed), and a
@@ -279,10 +295,13 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
 
 ## Upgrading
 
-`ALTER EXTENSION pg_proven UPDATE` takes an install of 0.1.0 to 0.2.0
-(`sql/pg_proven--0.1.0--0.2.0.sql`, installed by `cargo pgrx install` beside the generated
-`pg_proven--0.2.0.sql`), and leaves the catalog as a fresh `CREATE EXTENSION` of 0.2.0 makes it.
-Indexes built by 0.1.0 go on answering, and the 0.2.0 library reads them before the update too.
+`ALTER EXTENSION pg_proven UPDATE` takes an install of 0.1.0 to 0.2.0 and 0.2.0 to 0.3.0
+(`sql/pg_proven--*--*.sql`, installed by `cargo pgrx install` beside the generated
+`pg_proven--0.3.0.sql`), and leaves the catalog as a fresh `CREATE EXTENSION` makes it.
+Indexes built by 0.1.0 and 0.2.0 (format 4) go on answering, and the 0.3.0 library reads them
+before the update too; REINDEX (or `REINDEX INDEX CONCURRENTLY`, without downtime) makes them
+format 5 unless they have `codes_in_pages = true`. A format 5 index under the 0.2.0 library fails
+with an ERROR that says to REINDEX it; it does not crash the server.
 Sessions open during the update should reconnect: until they do, they keep the operator families
 they read before it, and leave a filter on an `int8` column to the executor.
 

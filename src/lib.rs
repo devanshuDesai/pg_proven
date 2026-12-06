@@ -14,6 +14,7 @@ use pgrx::prelude::*;
 
 mod am;
 mod onceproto;
+mod rebuild;
 mod store;
 mod verified;
 mod vquery;
@@ -151,6 +152,13 @@ pub extern "C-unwind" fn _PG_init() {
             0,
             100_000,
             pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE,
+        );
+        pg_sys::add_bool_reloption(
+            RELOPT_KIND as pg_sys::bits32,
+            c"codes_in_pages".as_ptr(),
+            c"Keep the index's codes in its pages as well as in its cache file (format 4, as 0.2.0). Off (format 5): the pages keep only the model, each row's ctid and a hash of its vector, so the index takes half the disk, its build writes a fortieth of the WAL and backups hold it once; but a node with no cache of the current build (a standby after a REINDEX, a restored backup without caches, pg_upgrade) makes it again from the table, minutes at 10M rows, during which queries use a sequential scan. On: a standby is ready at once after a REINDEX, at twice the disk and WAL. Taken at CREATE INDEX and REINDEX".as_ptr(),
+            false,
+            pg_sys::AccessExclusiveLock as pg_sys::LOCKMODE,
         );
         pg_sys::add_int_reloption(
             RELOPT_KIND as pg_sys::bits32,

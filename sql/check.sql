@@ -641,7 +641,9 @@ DROP TABLE proven_cancel;
 -- halfvec's rows in 16 bits and reads them back as the floats they are, and lifts rows for inner
 -- product as it reads them. One table holds both columns, so the rows have the same ctids: the
 -- segments match byte for byte, and so do the rows they return (each with the distance its own
--- type's sequential scan gives: pgvector computes a halfvec's in an order of its own).
+-- type's sequential scan gives: pgvector computes a halfvec's in an order of its own). (A format 5
+-- cache file's trailer names its index's generation, which differs; the segment before it is
+-- compared.)
 DROP TABLE IF EXISTS proven_twins;
 CREATE TABLE proven_twins (id int, h halfvec(96), v vector(96));
 INSERT INTO proven_twins SELECT i, e, e::vector(96) FROM (
@@ -655,8 +657,9 @@ CREATE INDEX proven_twins_v_cos ON proven_twins USING proven (v vector_cosine_op
 CREATE INDEX proven_twins_h_ip ON proven_twins USING proven (h halfvec_ip_ops);
 CREATE INDEX proven_twins_v_ip ON proven_twins USING proven (v vector_ip_ops);
 CREATE FUNCTION pg_temp.segment(ix text) RETURNS bytea LANGUAGE sql AS $$
-  SELECT pg_read_binary_file(d || '/' || f) FROM (SELECT 'pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()) AS d) s, pg_ls_dir(s.d) f
-  WHERE f LIKE (SELECT oid FROM pg_class WHERE relname = ix) || '-%' $$;
+  SELECT substr(b, 1, length(b) - CASE WHEN substr(b, length(b) - 7) = 'PGPVSUM2'::bytea THEN 56 ELSE 16 END)
+  FROM (SELECT pg_read_binary_file(d || '/' || f) AS b FROM (SELECT 'pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()) AS d) s, pg_ls_dir(s.d) f
+  WHERE f LIKE (SELECT oid FROM pg_class WHERE relname = ix) || '-%') s $$;
 CREATE FUNCTION pg_temp.twins(op text, kind text) RETURNS text LANGUAGE plpgsql AS $$
 DECLARE q record; a text[]; b text[]; a0 text[]; b0 text[]; plan text; n int := 0; sql text;
 BEGIN
@@ -855,17 +858,21 @@ DROP TABLE proven_far;
 -- smaller index, still exact, whose search hands the executor more rows to check. Through inserts,
 -- a fold, updates, deletes, vacuum and REINDEX (which keeps the option) each operator returns what
 -- a sequential scan does; more than the dimension codes all of it; a negative count is refused.
+-- (The codes are in the cache file: in an index's pages too only WITH (codes_in_pages = true).)
 DROP TABLE IF EXISTS proven_coded;
+CREATE FUNCTION pg_temp.cache_size(ix regclass) RETURNS bigint LANGUAGE sql AS $$
+  SELECT sum((pg_stat_file(d || '/' || f)).size)::bigint FROM (SELECT 'pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()) AS d) s, pg_ls_dir(s.d) f
+  WHERE f LIKE ix::oid || '-%.seg' $$;
 CREATE TABLE proven_coded AS SELECT i AS id, pg_temp.vec(i) AS embedding FROM generate_series(1, 6000) i;
 CREATE INDEX proven_coded_full ON proven_coded USING proven (embedding vector_l2_ops);
-SELECT pg_relation_size('proven_coded_full') AS full_size \gset
+SELECT pg_temp.cache_size('proven_coded_full') AS full_size \gset
 DROP INDEX proven_coded_full;
 CREATE INDEX proven_coded_l2 ON proven_coded USING proven (embedding vector_l2_ops, (id % 100), id) WITH (coded_dims = 16);
 CREATE INDEX proven_coded_cos ON proven_coded USING proven (embedding vector_cosine_ops, (id % 100), id) WITH (coded_dims = 40);
 CREATE INDEX proven_coded_ip ON proven_coded USING proven (embedding vector_ip_ops, (id % 100), id) WITH (coded_dims = 16);
 ANALYZE proven_coded;
-SELECT pg_temp.check(pg_relation_size('proven_coded_l2') < 0.6 * :full_size AND pg_relation_size('proven_coded_cos') < 0.8 * :full_size,
-  format('WITH (coded_dims = 16): %s bytes, 40: %s bytes, against %s by default', pg_relation_size('proven_coded_l2'), pg_relation_size('proven_coded_cos'), :full_size)) AS coded_dims;
+SELECT pg_temp.check(pg_temp.cache_size('proven_coded_l2') < 0.6 * :full_size AND pg_temp.cache_size('proven_coded_cos') < 0.8 * :full_size,
+  format('WITH (coded_dims = 16): %s bytes, 40: %s bytes, against %s by default', pg_temp.cache_size('proven_coded_l2'), pg_temp.cache_size('proven_coded_cos'), :full_size)) AS coded_dims;
 SELECT pg_temp.differing('coded_dims, after build', op, 'proven_coded') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
 INSERT INTO proven_coded SELECT 100000 + i, pg_temp.vec(i + 7) FROM generate_series(1, 700) i;
 SELECT pg_temp.differing('coded_dims, after 700 inserts', op, 'proven_coded') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
@@ -879,12 +886,12 @@ SELECT pg_temp.check((SELECT count(*) FROM (SELECT id FROM proven_coded ORDER BY
   'coded_dims, a search of 4 lists: 10 rows') AS coded_dims;
 RESET proven.probes;
 REINDEX TABLE proven_coded;
-SELECT pg_temp.check(pg_relation_size('proven_coded_l2') < 0.6 * :full_size AND (SELECT reloptions FROM pg_class WHERE relname = 'proven_coded_l2') = '{coded_dims=16}',
+SELECT pg_temp.check(pg_temp.cache_size('proven_coded_l2') < 0.6 * :full_size AND (SELECT reloptions FROM pg_class WHERE relname = 'proven_coded_l2') = '{coded_dims=16}',
   'REINDEX keeps coded_dims') AS coded_dims;
 SELECT pg_temp.differing('coded_dims, after reindex', op, 'proven_coded') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
 ALTER INDEX proven_coded_l2 SET (coded_dims = 1000);
 REINDEX INDEX proven_coded_l2;
-SELECT pg_temp.check(pg_relation_size('proven_coded_l2') >= 0.95 * :full_size, 'coded_dims past the dimension codes all of it') AS coded_dims;
+SELECT pg_temp.check(pg_temp.cache_size('proven_coded_l2') >= 0.95 * :full_size, 'coded_dims past the dimension codes all of it') AS coded_dims;
 SELECT pg_temp.differing('coded_dims past the dimension', op, 'proven_coded') FROM unnest(ARRAY['<->']) op;
 DO $$ BEGIN
   CREATE INDEX ON proven_coded USING proven (embedding vector_l2_ops) WITH (coded_dims = -16);
@@ -994,9 +1001,9 @@ CREATE FUNCTION pg_temp.files(ix oid) RETURNS text[] LANGUAGE sql AS $$
   SELECT coalesce(array_agg(f ORDER BY f), '{}') FROM pg_ls_dir('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database())) f WHERE f LIKE ix || '-%' $$;
 CREATE FUNCTION pg_temp.deleted_maps(pid int) RETURNS int LANGUAGE sql AS $$
   SELECT count(*)::int FROM regexp_split_to_table(pg_read_file('/proc/' || pid || '/maps'), E'\n') l WHERE l LIKE '%/pg_proven/%(deleted)' $$;
-CREATE FUNCTION pg_temp.make_a() RETURNS oid LANGUAGE plpgsql AS $$
+CREATE FUNCTION pg_temp.make_a(codes_in_pages bool DEFAULT false) RETURNS oid LANGUAGE plpgsql AS $$
 BEGIN
-  CREATE INDEX proven_drop_a ON proven_drop USING proven (embedding vector_l2_ops);
+  EXECUTE format('CREATE INDEX proven_drop_a ON proven_drop USING proven (embedding vector_l2_ops) WITH (codes_in_pages = %s)', codes_in_pages);
   PERFORM pg_temp.differing('built', '<->', 'proven_drop', 'vector', ARRAY['']);  -- (which maps its file)
   RETURN 'proven_drop_a'::regclass;
 END $$;
@@ -1021,7 +1028,8 @@ COMMIT;
 SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 0, 'a DROP in a released savepoint removes it at the commit') AS drop;
 -- A commit that fails after the file went (an ON COMMIT check that comes later in the commit):
 -- the index is still there, and its first search makes the file again from the index's pages.
-SELECT pg_temp.make_a() AS a \gset
+-- (Format 4, whose pages hold the codes, until format 5's cache is made again from the table.)
+SELECT pg_temp.make_a(true) AS a \gset
 BEGIN;
 DROP INDEX proven_drop_a;
 CREATE TEMP TABLE proven_pk (id int PRIMARY KEY) ON COMMIT DELETE ROWS;
@@ -1222,7 +1230,8 @@ INSERT INTO proven_drop SELECT i, (SELECT array_agg(cos(i * 0.21 + j * 0.7) + (i
 ANALYZE proven_drop;
 SELECT current_setting('max_prepared_transactions')::int > 0 AS have_2pc \gset
 \if :have_2pc
-SELECT pg_temp.make_a() AS a \gset
+-- (format 4: see "a failed commit" above)
+SELECT pg_temp.make_a(true) AS a \gset
 BEGIN; DROP INDEX proven_drop_a; PREPARE TRANSACTION 'proven_drop_rollback';
 SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 0, 'PREPARE TRANSACTION of a DROP INDEX removes the file') AS drop;
 SELECT dblink_exec(:'conn' || ' dbname=' || current_database(), 'ROLLBACK PREPARED ''proven_drop_rollback''') AS other_session;
@@ -1280,7 +1289,8 @@ SELECT pg_temp.check((SELECT count(*) FROM pg_ls_dir('pg_proven') d WHERE d = :'
 DROP SCHEMA IF EXISTS proven_damage CASCADE;
 CREATE SCHEMA proven_damage;
 CREATE TABLE proven_damage.t AS SELECT i AS id, pg_temp.vec(i) AS embedding FROM generate_series(1, 20000) i;
-CREATE INDEX t_l2 ON proven_damage.t USING proven (embedding vector_l2_ops);
+-- (Format 4, whose pages hold the codes, until format 5's cache is made again from the table.)
+CREATE INDEX t_l2 ON proven_damage.t USING proven (embedding vector_l2_ops) WITH (codes_in_pages = true);
 ANALYZE proven_damage.t;
 -- The index's cache file, by its full path.
 CREATE FUNCTION proven_damage.path() RETURNS text LANGUAGE plpgsql AS $$

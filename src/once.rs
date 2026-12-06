@@ -1,0 +1,306 @@
+//! Format 5: the index's pages keep the segment's model, each built row's ctid and a keyed hash of
+//! its vector, the filter columns, the dead-row bits and the delta; the segment's codes are in the
+//! cache file alone (docs/storage-once.md). A node finds the cache the metapage names, or folds
+//! forward from an older cache of the same build (`find`), or else has it made again from the
+//! table by a background worker (`crate::rebuild`).
+
+use super::*;
+
+/// How far `find` goes for a cache.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Find {
+    /// The file the metapage names, or none (an insert: it never waits).
+    Named,
+    /// That, or one folded forward from an older cache of the same build, under the fold lock.
+    Forward,
+}
+
+/// SipHash-1-3 of a vector's floats (their bits, little-endian), keyed by the index's hash key:
+/// what ties a built row to the vector its codes were made from.
+pub(crate) fn vector_hash(key: u64, v: &[f32]) -> u64 {
+    let (k0, k1) = (key, key.rotate_left(32) ^ 0x0123_4567_89ab_cdef);
+    let mut s = [k0 ^ 0x736f_6d65_7073_6575, k1 ^ 0x646f_7261_6e64_6f6d, k0 ^ 0x6c79_6765_6e65_7261, k1 ^ 0x7465_6462_7974_6573];
+    fn round(s: &mut [u64; 4]) {
+        s[0] = s[0].wrapping_add(s[1]);
+        s[1] = s[1].rotate_left(13) ^ s[0];
+        s[0] = s[0].rotate_left(32);
+        s[2] = s[2].wrapping_add(s[3]);
+        s[3] = s[3].rotate_left(16) ^ s[2];
+        s[0] = s[0].wrapping_add(s[3]);
+        s[3] = s[3].rotate_left(21) ^ s[0];
+        s[2] = s[2].wrapping_add(s[1]);
+        s[1] = s[1].rotate_left(17) ^ s[2];
+        s[2] = s[2].rotate_left(32);
+    }
+    let mut eat = |m: u64| {
+        s[3] ^= m;
+        round(&mut s);
+        s[0] ^= m;
+    };
+    let mut pairs = v.chunks_exact(2);
+    for p in &mut pairs {
+        eat(p[0].to_bits() as u64 | (p[1].to_bits() as u64) << 32);
+    }
+    let len = (4 * v.len()) as u64;
+    eat(pairs.remainder().first().map_or(0, |x| x.to_bits() as u64) | len << 56);
+    s[2] ^= 0xff;
+    (0..3).for_each(|_| round(&mut s));
+    s[0] ^ s[1] ^ s[2] ^ s[3]
+}
+
+/// A format 5 index's built bytes: the segment's model (padded to 8), the rows' ctids and hashes in
+/// the segment's row order, then the filter columns as the cache has them (`columns`). Returns the
+/// bytes and the model's padded length.
+pub(crate) fn v5_bytes(seg: &Segment, hashes: &[u64], columns: &[u8]) -> (Vec<u8>, u64) {
+    let model = seg.model_len().next_multiple_of(8);
+    let n = seg.rows();
+    let mut out = vec![0u8; model + 16 * n + columns.len()];
+    seg.write_model(&mut out[..model]).unwrap_or_else(|e| error!("proven: {e}"));
+    for (p, (&id, &h)) in seg.ids().iter().zip(hashes).enumerate() {
+        out[model + 8 * p..][..8].copy_from_slice(&id.to_le_bytes());
+        out[model + 8 * (n + p)..][..8].copy_from_slice(&h.to_le_bytes());
+    }
+    out[model + 16 * n..].copy_from_slice(columns);
+    (out, model as u64)
+}
+
+/// A model read from an index's pages, with the bytes it views.
+pub(crate) struct OwnedModel {
+    // (fields drop in order: the view before the bytes)
+    pub(crate) model: proven::Model<'static>,
+    _words: Vec<u64>,
+}
+
+thread_local! {
+    /// The model of each index this backend has read, by (database, file number) and generation.
+    static MODELS: RefCell<HashMap<Rel, (u64, Rc<OwnedModel>)>> = RefCell::new(HashMap::new());
+}
+
+/// The index's model, read from its pages once per backend per build.
+pub(crate) unsafe fn model(index: pg_sys::Relation, meta: &Meta) -> Rc<OwnedModel> {
+    let rel = rel(index);
+    if let Some(m) = MODELS.with(|m| m.borrow().get(&rel).filter(|(g, _)| *g == meta.generation).map(|(_, m)| m.clone())) {
+        return m;
+    }
+    let mut bytes = Vec::new();
+    // SAFETY: the built bytes, as the metapage counts them.
+    unsafe { read_run(index, meta.seg_start(), 0, meta.model_bytes as usize, &mut bytes) };
+    let mut words = vec![0u64; bytes.len().div_ceil(8)];
+    // SAFETY: the words hold at least the bytes.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast::<u8>(), bytes.len()) };
+    // SAFETY: the words live as long as the model, in the same struct, and are never changed.
+    let view: &'static [u8] = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), bytes.len()) };
+    let model = proven::Model::from_bytes(view).unwrap_or_else(|e| error!("proven: the index's model is damaged: {e} (REINDEX it)"));
+    let m = Rc::new(OwnedModel { model, _words: words });
+    MODELS.with(|ms| ms.borrow_mut().insert(rel, (meta.generation, m.clone())));
+    m
+}
+
+/// The built rows' ctids and their vectors' hashes, in the segment's row order, from the pages.
+pub(crate) unsafe fn built_rows(index: pg_sys::Relation, meta: &Meta) -> (Vec<u64>, Vec<u64>) {
+    let (at, n) = (meta.model_bytes as usize, meta.rows as usize);
+    let mut bytes = Vec::new();
+    // SAFETY: the built bytes, as the metapage counts them.
+    unsafe { read_run(index, meta.seg_start(), at, at + 16 * n, &mut bytes) };
+    let words: Vec<u64> = bytes.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+    let (ids, hashes) = words.split_at(n);
+    (ids.to_vec(), hashes.to_vec())
+}
+
+/// The filter columns as the pages keep them (as a cache of the built segment has them after it).
+pub(crate) unsafe fn built_columns(index: pg_sys::Relation, meta: &Meta) -> Vec<u8> {
+    let at = meta.model_bytes as usize + 16 * meta.rows as usize;
+    let mut out = Vec::new();
+    // SAFETY: as above.
+    unsafe { read_run(index, meta.seg_start(), at, meta.bytes as usize, &mut out) };
+    out
+}
+
+/// The dead-row bits, a byte per eight built rows.
+pub(crate) unsafe fn dead_bits(index: pg_sys::Relation, meta: &Meta) -> Vec<u8> {
+    let mut out = Vec::new();
+    // SAFETY: the dead-row bits as the metapage counts them.
+    unsafe { read_run(index, meta.dead_start, 0, (meta.rows as usize).div_ceil(8), &mut out) };
+    out
+}
+
+/// The delta's first `to` bytes (the folded records, for `to` = `meta.folded`).
+pub(crate) unsafe fn delta(index: pg_sys::Relation, meta: &Meta, to: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    // SAFETY: the delta as the metapage counts it.
+    unsafe { read_run(index, meta.delta_start, 0, to as usize, &mut out) };
+    out
+}
+
+/// The cache file `meta` names, in `path`, if it verifies and says it is that cache.
+fn open_named(path: &Path, meta: &Meta) -> Option<Rc<Mapped>> {
+    let file = File::open(path).ok()?;
+    let stat = file.metadata().ok()?;
+    let m = map_cache(path, meta, &file, Check::Sum(stat), false)?;
+    m.id.filter(|id| id.names(&meta.cache_id(0))).map(|_| m)
+}
+
+/// The files that may hold a cache of the index's build `generation`, in every root: (path, fold,
+/// nonce) by their names.
+pub(crate) fn files_of(index: pg_sys::Relation, generation: u64) -> Vec<(PathBuf, u64, u64)> {
+    let ((oid, spc, number), db) = (ident(index), rel(index).0);
+    let prefix = format!("{oid}-{spc}-{number}-{generation:016x}-");
+    let mut out = Vec::new();
+    for dir in db_dirs(db) {
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(rest) = name.strip_prefix(&prefix).and_then(|r| r.strip_suffix(".seg")) else { continue };
+            let (fold, nonce) = match rest.split_once('.') {
+                Some((f, n)) => (f.parse().ok(), u64::from_str_radix(n, 16).ok()),
+                None => (rest.parse().ok(), Some(0)),
+            };
+            if let (Some(fold), Some(nonce)) = (fold, nonce) {
+                out.push((entry.path(), fold, nonce));
+            }
+        }
+    }
+    out
+}
+
+/// Does this node have a file that may give the index the cache `meta` names without reading the
+/// table: that file, or one of the same build in the metapage's fold history? (By the files'
+/// names: whether they verify is found when they are mapped.)
+pub(crate) fn has_cache_file(index: pg_sys::Relation, meta: &Meta) -> bool {
+    files_of(index, meta.generation).iter().any(|&(_, fold, nonce)| meta.in_history(fold, nonce).is_some() || (fold, nonce) == (meta.fold, meta.fold_nonce))
+}
+
+/// The index's cache for `meta` (format 5), mapped: the file the metapage names, or (`Find::Forward`)
+/// one folded forward from an older cache of the build, written under the fold lock; `None` if this
+/// node has neither (the cache must be made from the table: `crate::rebuild`). Folding forward may
+/// move `meta` on to a later fold.
+pub(crate) unsafe fn find(index: pg_sys::Relation, meta: &mut Meta, how: Find) -> Option<Rc<Mapped>> {
+    if meta.bytes == 0 {
+        return None;
+    }
+    let rel = rel(index);
+    let key = (meta.generation, meta.fold);
+    if let Some(m) = MAPPED.with(|m| m.borrow().get(&rel).filter(|(k, ..)| *k == key).map(|(.., m)| m.clone())).filter(|m| m.id.is_some_and(|id| id.nonce == meta.fold_nonce)) {
+        return Some(m);
+    }
+    let remember = |m: Rc<Mapped>, meta: &Meta| {
+        MAPPED.with(|ms| ms.borrow_mut().insert(rel, ((meta.generation, meta.fold), ident(index), m.clone())));
+        crate::rebuild::have(index, meta.generation);
+        m
+    };
+    if let Some(m) = roots().iter().find_map(|root| open_named(&meta_path(root, index, meta), meta)) {
+        return Some(remember(m, meta));
+    }
+    if how == Find::Named {
+        return None;
+    }
+    // SAFETY: an open index; the fold lock is a heavyweight lock, released at the end of the
+    // transaction should anything below fail.
+    unsafe { pg_sys::LockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) };
+    let found = unsafe { forward(index, meta) };
+    // SAFETY: as above.
+    unsafe { pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) };
+    found.map(|m| remember(m, meta))
+}
+
+/// Under the fold lock: the cache the metapage names now, if another backend made it meanwhile, or
+/// one folded forward from the latest cache of the build in its history that verifies.
+unsafe fn forward(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>> {
+    // SAFETY: an open index of ours.
+    let now = unsafe { read_meta(index) };
+    if now.generation != meta.generation {
+        return None;
+    }
+    *meta = now;
+    if let Some(m) = roots().iter().find_map(|root| open_named(&meta_path(root, index, meta), meta)) {
+        return Some(m);
+    }
+    let mut candidates: Vec<(PathBuf, u64, u64)> = files_of(index, meta.generation).into_iter().filter(|&(_, f, n)| meta.in_history(f, n).is_some()).collect();
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
+    for (path, fold, nonce) in candidates {
+        let Ok(file) = File::open(&path) else { continue };
+        let Ok(stat) = file.metadata() else { continue };
+        let Some(from) = map_cache(&path, meta, &file, Check::Sum(stat), false) else {
+            log!("proven: the cache file {} has not the checksum it should: it is not folded forward from", path.display());
+            continue;
+        };
+        let Some(id) = from.id.filter(|id| id.generation == meta.generation && (id.fold, id.nonce) == (fold, nonce) && meta.in_history(fold, nonce) == Some(id.folded) && id.folded <= meta.folded) else { continue };
+        let t0 = std::time::Instant::now();
+        // SAFETY: as above.
+        match unsafe { fold_forward(index, meta, &from, &id) } {
+            Ok((path, m)) => {
+                log!("proven: folded the cache of index {} forward from fold {} to fold {} ({} rows) in {:.1} s, without reading the table", ident(index).0, id.fold, meta.fold, m.seg.rows(), t0.elapsed().as_secs_f64());
+                if crate::fault("fold_forward_before_cleanup") {
+                    return Some(m);
+                }
+                remove_others(&path);
+                return Some(m);
+            }
+            Err(e) => warning!("proven: could not fold the cache forward: {e}"),
+        }
+    }
+    None
+}
+
+/// Folds `from` (a cache of the build at an earlier fold, `id`) forward to the cache `meta` names:
+/// its rows whose ctids are alive in the pages (a built row whose dead bit is clear, or a record
+/// before `id.folded` not marked gone), then the records from `id.folded` to `meta.folded` not
+/// marked gone. No two alive entries share a ctid (a ctid is given to a new row only once vacuum has
+/// marked its old one), so no row comes twice. Writes it, published under the name `meta` gives it,
+/// in the first root that takes it; returns its path and the cache, mapped.
+unsafe fn fold_forward(index: pg_sys::Relation, meta: &Meta, from: &Mapped, id: &CacheId) -> io::Result<(PathBuf, Rc<Mapped>)> {
+    // SAFETY: the pages as the metapage counts them, read under their share locks.
+    let (ids, dead, records) = unsafe { (built_rows(index, meta).0, dead_bits(index, meta), delta(index, meta, meta.folded)) };
+    let size = meta.record_len();
+    let mut alive: Vec<u64> = ids.iter().enumerate().filter(|&(p, _)| dead[p / 8] >> (p % 8) & 1 == 0).map(|(_, &id)| id).collect();
+    alive.extend(records[..id.folded as usize].chunks_exact(size).map(|r| word(r, 0)).filter(|&c| c != GONE));
+    alive.sort_unstable();
+    let keep: Vec<u64> = from.seg.ids().chunks(64).map(|c| c.iter().enumerate().fold(0u64, |w, (i, id)| w | (alive.binary_search(id).is_ok() as u64) << i)).collect();
+    let added = &records[id.folded as usize..];
+    let mut failed = None;
+    for root in roots() {
+        let path = meta_path(&root, index, meta);
+        let tmp = TempFile::new(&path, "");
+        match write_fold(meta, from, Some(&keep), added, |_| false, &tmp, Some(meta.cache_id(0))).and_then(|_| tmp.publish(&path)) {
+            Ok(()) => {
+                let file = File::open(&path)?;
+                let m = map_cache(&path, meta, &file, Check::Own, false).ok_or_else(|| io::Error::other("a cache file just written does not read back"))?;
+                return Ok((path, m));
+            }
+            Err(e) => failed = Some(io::Error::new(e.kind(), format!("could not write cache file {}: {e}", path.display()))),
+        }
+        pgrx::check_for_interrupts();
+    }
+    Err(failed.unwrap_or_else(|| io::Error::other("no root")))
+}
+
+/// Publishes a cache made from the table (`crate::rebuild`) at `tmp` as the cache `id` names, in
+/// `root`, and removes the build's other files.
+pub(crate) fn publish_rebuilt(index: pg_sys::Relation, meta: &Meta, tmp: TempFile, root: &Path) -> io::Result<PathBuf> {
+    let path = meta_path(root, index, meta);
+    tmp.publish(&path)?;
+    remove_others(&path);
+    Ok(path)
+}
+
+/// A temporary file for a cache of `meta` in `root` (removed when dropped unless published).
+pub(crate) fn temp_for(index: pg_sys::Relation, meta: &Meta, root: &Path, what: &str) -> TempFile {
+    TempFile::new(&meta_path(root, index, meta), what)
+}
+
+/// Maps a cache file this backend wrote (at `path`).
+pub(crate) fn map_own(path: &Path, meta: &Meta) -> io::Result<Rc<Mapped>> {
+    let file = File::open(path)?;
+    map_cache(path, meta, &file, Check::Own, false).ok_or_else(|| io::Error::other("a cache file just written does not read back"))
+}
+
+/// Writes the fold of `from` (rows whose `keep` bit is set, then the encoded `records` not marked
+/// gone) to `to`, as the cache `meta` names.
+pub(crate) fn write_cache(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], to: &Path) -> io::Result<(u64, usize)> {
+    write_fold(meta, from, keep, records, |_| false, to, Some(meta.cache_id(0)))
+}
+
+/// Seals a cache written whole at `tmp` (`len` bytes: a segment and its columns) as the cache
+/// `meta` names, of `rows` rows.
+pub(crate) fn seal_as(tmp: &Path, len: usize, meta: &Meta, rows: usize) -> io::Result<()> {
+    seal(tmp, len, Some(&meta.cache_id(rows)))
+}
