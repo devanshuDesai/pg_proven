@@ -305,6 +305,7 @@ unsafe fn fold_forward(index: pg_sys::Relation, meta: &Meta, from: &Mapped, id: 
     let mut alive: Vec<u64> = ids.iter().enumerate().filter(|&(p, _)| dead[p / 8] >> (p % 8) & 1 == 0).map(|(_, &id)| id).collect();
     alive.extend(records[..id.folded as usize].chunks_exact(size).map(|r| word(r, 0)).filter(|&c| c != GONE));
     alive.sort_unstable();
+    let _through = from.read_through(); // (the ids, then the whole cache)
     let keep: Vec<u64> = from.seg.ids().chunks(64).map(|c| c.iter().enumerate().fold(0u64, |w, (i, id)| w | (alive.binary_search(id).is_ok() as u64) << i)).collect();
     let added = &records[id.folded as usize..];
     let mut failed = None;
