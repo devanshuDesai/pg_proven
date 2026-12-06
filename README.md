@@ -259,9 +259,16 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
 - **Deletes.** Vacuum marks dead rows (a bit per built row, a tombstone per delta record) and folds,
   so no cache holds a row whose ctid may since belong to another: it writes a new cache whenever
   any row of the current one is dead, including rows a fold cut short by a crash had marked.
-- **Smaller codes.** A row keeps int8 codes for the leading coordinates of the index's PCA basis
-  that hold all but 0.6% of the rows' variance (512 of Cohere's 768: 608 bytes a row in all, of
-  which 512 are codes), and one norm for the rest. `WITH (coded_dims = n)` keeps codes for only the
+- **Smaller codes.** A row keeps codes for the leading coordinates of the index's PCA basis that
+  hold all but 0.6% of the rows' variance (512 of Cohere's 768), and one norm for the rest. In
+  format 5 the last block of them keeps 4-bit codes, two a byte (`four_bit_levels`, on by default):
+  on Cohere's 768 dimensions, levels of 128, 192 and 192 coordinates at 8, 8 and 4 bits, 512 bytes
+  a row in all against 608 with every level int8. A 4-bit code is off by more, and the row's stored
+  error norm charges it, so the bounds are wider and still bounds: on Cohere 1M (proven's lab, k =
+  10) recall is the same at every number of lists searched, the time the same within the noise,
+  and the executor checks about 6% more rows (8% more for an exact search). `WITH
+  (four_bit_levels = false)` keeps every level int8; format 4 (`codes_in_pages`) always does, so
+  that the 0.2.0 library can read it. `WITH (coded_dims = n)` keeps codes for only the
   first n (rounded down to 16): the rest's part of a distance is bounded by its norm instead, so
   the bounds are wider and the executor checks more rows, but a search stays exact. On Cohere 1M
   (halfvec), 384 made the index 21% smaller (481 MB against 610) and had the executor check 23 rows

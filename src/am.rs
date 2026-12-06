@@ -929,6 +929,12 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     o.lists = unsafe { options(index).lists }.max(0) as usize;
     // SAFETY: as above.
     o.levels = levels_for(rows.dim(), unsafe { options(index).coded_dims }.max(0) as usize);
+    // 4-bit codes for the last block of coordinates, in format 5 (on Cohere's 768 dimensions, a
+    // row of 512 bytes against 608); format 4 keeps 0.2.0's layout, byte for byte, which 0.2.0
+    // can read.
+    // SAFETY: as above.
+    let opts = unsafe { options(index) };
+    o.four_bit_tail = opts.four_bit_levels && !opts.codes_in_pages;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     (o.metric, o.cancel) = (metric, Some(stop.clone()));
     let words = n.div_ceil(64);
@@ -1406,6 +1412,9 @@ struct Options {
     /// Keep the segment's codes in the index's pages too (format 4, as 0.2.0 does), so that a node
     /// without the cache makes it from the pages rather than the table.
     codes_in_pages: bool,
+    /// Keep the last block of coordinates at 4-bit codes (format 5 only): a smaller index whose
+    /// searches hand the executor a few more rows to check.
+    four_bit_levels: bool,
 }
 
 /// The index's options, or the defaults.
@@ -1413,7 +1422,7 @@ unsafe fn options(index: pg_sys::Relation) -> Options {
     // SAFETY: an open index; rd_options is NULL or what amoptions made.
     unsafe {
         let o = (*index).rd_options.cast::<Options>();
-        if o.is_null() { Options { vl_len_: 0, build_threads: 0, norm_headroom: NORM_HEADROOM, lists: 0, coded_dims: 0, codes_in_pages: false } } else { o.read() }
+        if o.is_null() { Options { vl_len_: 0, build_threads: 0, norm_headroom: NORM_HEADROOM, lists: 0, coded_dims: 0, codes_in_pages: false, four_bit_levels: true } } else { o.read() }
     }
 }
 
@@ -1480,6 +1489,7 @@ unsafe extern "C-unwind" fn amoptions(reloptions: pg_sys::Datum, validate: bool)
         option(c"lists", pg_sys::relopt_type::RELOPT_TYPE_INT, std::mem::offset_of!(Options, lists)),
         option(c"coded_dims", pg_sys::relopt_type::RELOPT_TYPE_INT, std::mem::offset_of!(Options, coded_dims)),
         option(c"codes_in_pages", pg_sys::relopt_type::RELOPT_TYPE_BOOL, std::mem::offset_of!(Options, codes_in_pages)),
+        option(c"four_bit_levels", pg_sys::relopt_type::RELOPT_TYPE_BOOL, std::mem::offset_of!(Options, four_bit_levels)),
     ];
     // SAFETY: Postgres's arguments passed on, with our options' layout.
     unsafe { pg_sys::build_reloptions(reloptions, validate, crate::relopt_kind(), size_of::<Options>(), table.as_ptr(), table.len() as i32).cast() }

@@ -13,7 +13,7 @@
 DROP SCHEMA IF EXISTS proven_damage CASCADE;
 CREATE SCHEMA proven_damage;
 CREATE FUNCTION proven_damage.vec(i int) RETURNS vector LANGUAGE sql VOLATILE AS
-  $$ SELECT array_agg((random() - 0.5) / (1 + j * 0.1) + (i % 17) * 0.05 * (j % 3))::vector(64) FROM generate_series(1, 64) j $$;
+  $$ SELECT array_agg((random() - 0.5) / (1 + j * 0.1) + (i % 17) * 0.05 * (j % 3))::vector(128) FROM generate_series(1, 128) j $$;
 CREATE TABLE proven_damage.t AS SELECT i AS id, proven_damage.vec(i) AS embedding FROM generate_series(1, 20000) i;
 CREATE INDEX t_l2 ON proven_damage.t USING proven (embedding vector_l2_ops) WITH (codes_in_pages = :codes);
 -- (the length of the cache file's trailer: format 4's, 16 bytes; format 5's, 56)
@@ -54,6 +54,10 @@ BEGIN
 END $$;
 CREATE FUNCTION proven_damage.check(ok bool, what text) RETURNS text LANGUAGE plpgsql AS $$
 BEGIN IF NOT ok THEN RAISE EXCEPTION 'failed: %', what; END IF; RETURN what; END $$;
+-- (128 dimensions: format 5 keeps the last block of coordinates at 4 bits, four_bit_levels, so the
+-- cache made again from the table is one of 4-bit levels; format 4 keeps 0.2.0's int8 layout)
+SELECT proven_damage.check(encode(substr(pg_read_binary_file(proven_damage.path()), 1, 8), 'escape') = CASE WHEN :codes THEN 'PROVEN04' ELSE 'PROVEN05' END,
+  'the cache''s segment is ' || encode(substr(pg_read_binary_file(proven_damage.path()), 1, 8), 'escape')) AS damage;
 -- Each case: the sound file is saved, damaged as `how` says (of the file's bytes, $1), and
 -- the next backend must answer as a sequential scan does, from a cache made again (as its build
 -- made it: the index has not been folded) and not from the damaged bytes.
@@ -119,7 +123,7 @@ SELECT proven_damage.damage(8) AS damage;
 SELECT proven_damage.after(8) AS damage;
 -- A fold writes a new file, which it notes; damaged, it is made again too (not byte for byte as
 -- the fold wrote it: the rows are the same).
-INSERT INTO proven_damage.t SELECT 100000 + i, (SELECT array_agg((random() - 0.5) * 0.3 + (i - i) + j * 0) FROM generate_series(1, 64) j)::vector(64) FROM generate_series(1, 300) i;
+INSERT INTO proven_damage.t SELECT 100000 + i, (SELECT array_agg((random() - 0.5) * 0.3 + (i - i) + j * 0) FROM generate_series(1, 128) j)::vector(128) FROM generate_series(1, 300) i;
 SELECT proven_fold('proven_damage.t_l2'::regclass) AS folded;
 SELECT proven_damage.damage(1) AS damage;
 \c
