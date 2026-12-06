@@ -175,15 +175,21 @@ fn damaged(path: &Path, stat: &fs::Metadata) {
 }
 
 /// The files that may hold a cache of the index's build `generation`, in every root: (path, fold,
-/// nonce) by their names.
+/// nonce) by their names. Those of the index's earlier file too (its tablespace and file number
+/// before an `ALTER INDEX ... SET TABLESPACE`, which copies the pages as they are, build and fold
+/// history with them, until the sweep removes them): a build's number is drawn at random, so a file
+/// of the same index and build is a cache of these pages' build whatever file it was made for.
 pub(crate) fn files_of(index: pg_sys::Relation, generation: u64) -> Vec<(PathBuf, u64, u64)> {
-    let ((oid, spc, number), db) = (ident(index), rel(index).0);
-    let prefix = format!("{oid}-{spc}-{number}-{generation:016x}-");
+    let ((oid, ..), db) = (ident(index), rel(index).0);
+    let (oid, build) = (oid.to_string(), format!("{generation:016x}-"));
     let mut out = Vec::new();
     for dir in db_dirs(db) {
         for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(rest) = name.strip_prefix(&prefix).and_then(|r| r.strip_suffix(".seg")) else { continue };
+            // (<oid>-<tablespace>-<file number>-<build>-<fold>[.<nonce>].seg)
+            let mut parts = name.splitn(4, '-');
+            let ours = parts.next() == Some(&oid) && parts.next().is_some_and(|t| t.parse::<u32>().is_ok()) && parts.next().is_some_and(|n| n.parse::<u32>().is_ok());
+            let Some(rest) = parts.next().filter(|_| ours).and_then(|r| r.strip_prefix(&build)).and_then(|r| r.strip_suffix(".seg")) else { continue };
             let (fold, nonce) = match rest.split_once('.') {
                 Some((f, n)) => (f.parse().ok(), u64::from_str_radix(n, 16).ok()),
                 None => (rest.parse().ok(), Some(0)),
@@ -194,6 +200,12 @@ pub(crate) fn files_of(index: pg_sys::Relation, generation: u64) -> Vec<(PathBuf
         }
     }
     out
+}
+
+/// Is the cache file at `path` named for the index's own file (its tablespace and file number now)?
+fn is_own(index: pg_sys::Relation, path: &Path) -> bool {
+    let (oid, spc, number) = ident(index);
+    path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("{oid}-{spc}-{number}-")))
 }
 
 /// Does this node have a file that may give the index the cache `meta` names without reading the
@@ -218,7 +230,7 @@ pub(crate) unsafe fn find(index: pg_sys::Relation, meta: &mut Meta, how: Find) -
     }
     let remember = |m: Rc<Mapped>, meta: &Meta| {
         MAPPED.with(|ms| ms.borrow_mut().insert(rel, ((meta.generation, meta.fold), ident(index), m.clone())));
-        crate::rebuild::have(index, meta.generation);
+        crate::rebuild::have(index, meta);
         m
     };
     if let Some(m) = roots().iter().find_map(|root| open_named(&meta_path(root, index, meta), meta)) {
@@ -250,11 +262,11 @@ unsafe fn forward(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>
     }
     let mut candidates: Vec<(PathBuf, u64, u64)> = files_of(index, meta.generation).into_iter().filter(|&(_, f, n)| meta.in_history(f, n).is_some()).collect();
     candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
-    for (path, fold, nonce) in candidates {
-        let Ok(file) = File::open(&path) else { continue };
+    for (from_path, fold, nonce) in candidates {
+        let Ok(file) = File::open(&from_path) else { continue };
         let Ok(stat) = file.metadata() else { continue };
-        let Some(from) = map_cache(&path, meta, &file, Check::Sum(stat.clone()), false) else {
-            damaged(&path, &stat);
+        let Some(from) = map_cache(&from_path, meta, &file, Check::Sum(stat.clone()), false) else {
+            damaged(&from_path, &stat);
             continue;
         };
         let Some(id) = from.id.filter(|id| id.generation == meta.generation && (id.fold, id.nonce) == (fold, nonce) && meta.in_history(fold, nonce) == Some(id.folded) && id.folded <= meta.folded) else { continue };
@@ -268,6 +280,10 @@ unsafe fn forward(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>
                 }
                 durable();
                 remove_others(&path);
+                if !is_own(index, &from_path) {
+                    // (a cache of the index's file before a SET TABLESPACE, which is this one's now)
+                    let _ = fs::remove_file(&from_path);
+                }
                 return Some(m);
             }
             Err(e) => warning!("proven: could not fold the cache forward: {e}"),

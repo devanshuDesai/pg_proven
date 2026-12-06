@@ -1671,16 +1671,26 @@ fn superseded(stem: &str, id: Ident, current: &[(Ident, u64)]) -> bool {
 }
 
 /// In this database's directory `dir`, removes the cache files of indexes `oids` that no longer
-/// belong to them, and those that `current` supersedes.
-fn remove_dead(dir: &Path, oids: &std::collections::HashSet<u32>, current: &[(Ident, u64)]) {
+/// belong to them, and those that `current` supersedes. A file of an index that is still there,
+/// was not built by this transaction and has another file now stays: its pages were copied to that
+/// file as they are (`ALTER INDEX ... SET TABLESPACE`), so the cache is still theirs, and the
+/// index's first scan folds it over to the new file's name (`once::find`; the sweep removes it if
+/// none comes before).
+fn remove_dead(dir: &Path, oids: &std::collections::HashSet<u32>, current: &[(Ident, u64)], built: &std::collections::HashSet<u32>) {
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(stem) = name.strip_suffix(".seg") else { continue };
         let Some(id) = ident_of(stem) else { continue };
-        if superseded(stem, id, current) || (oids.contains(&id.0) && !alive(id)) {
+        if superseded(stem, id, current) || (oids.contains(&id.0) && !alive(id) && (built.contains(&id.0) || !exists(id.0))) {
             let _ = fs::remove_file(entry.path());
         }
     }
+}
+
+/// Is relation `oid` in the catalog, as this transaction sees it?
+fn exists(oid: u32) -> bool {
+    // SAFETY: a catalog lookup by oid.
+    unsafe { pg_sys::SearchSysCacheExists(pg_sys::SysCacheIdentifier::RELOID as i32, pg_sys::Oid::from(oid).into(), 0.into(), 0.into(), 0.into()) }
 }
 
 /// As the transaction is about to commit (or prepare), with the catalog as it will commit it.
@@ -1703,6 +1713,7 @@ fn at_commit() {
         sweep(db, None);
     }
     // The generation each index this transaction built has as it commits, if it still has that file.
+    let built: std::collections::HashSet<u32> = generations.iter().map(|g| g.0 .0).collect();
     let mut current: Vec<(Ident, u64)> = Vec::new();
     for (id, generation, _) in generations.into_iter().rev() {
         if !current.iter().any(|c| c.0 == id) {
@@ -1717,7 +1728,7 @@ fn at_commit() {
         held.extend(LIVE.with(|m| m.borrow().values().map(|(_, id, _)| *id).collect::<Vec<_>>()));
         let gone: Vec<Ident> = held.into_iter().filter(|id| oids.contains(&id.0) && !alive(*id)).collect();
         forget(|key, id| gone.contains(id) || current.iter().any(|&(c, generation)| c == *id && key.0 != generation));
-        db_dirs(db).iter().for_each(|dir| remove_dead(dir, &oids, &current));
+        db_dirs(db).iter().for_each(|dir| remove_dead(dir, &oids, &current, &built));
     }
     for db in databases {
         // SAFETY: a catalog lookup by oid.

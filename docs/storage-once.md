@@ -512,6 +512,7 @@ A node tries these in order:
 | Standby, folds on the primary | copies all pages again, then folds (about 1 min each at 10M) | fold-forward from its previous cache; no table reads | F1 |
 | Failover to a warm standby | ready | ready: its cache was folded forward as WAL arrived (on first use, or by `preload`) | F1, S1 |
 | Failover to a standby that never made this build's cache | about 1 min copy | 3 to 7 min of seq scans (6.1 s each) while it rebuilds | R1, Q1 |
+| `ALTER INDEX ... SET TABLESPACE` (primary or standby) | copies pages; cache made from them | the pages, build and fold history are copied as they are: the old file is kept at the commit and the first scan folds it over to the new file's name | check.sql, X4 |
 | Crash between a fold's new file and its WAL flush | old file may be gone; copy from pages | old file kept until the flush; folds forward or maps it | F3 |
 | Crash or ERROR during a table rebuild | n/a | temp file removed (or swept); next attempt starts over | R8 |
 | Cache file damaged, truncated or deleted | checksum fails; copy from pages | checksum fails; fold-forward from another file, else table rebuild | R1 |

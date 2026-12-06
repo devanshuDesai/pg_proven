@@ -1352,6 +1352,72 @@ def t_x2_preload_search_path():
     n.destroy()
 
 
+def t_x3_note_past_history():
+    """X3: a standby that used its cache (so the planner noted it) while the primary folds more than the metapage's
+    history holds (128 folds) can no longer fold that cache forward. The planner must see that and take a sequential
+    scan while the cache is made again, as with no cache at all; a query must not fail with 'being made again'."""
+    p = Node("pri", 28976).init().start()
+    extensions(p)
+    load(p, n=5_000, d=32)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    s = Node("sby", 28977).standby_of(p, cache=True).start()
+    s.caught_up(p)
+    bad0, plans0 = exact(s, d=32, nq=3)
+    with p.connect() as c:
+        for k in range(130):
+            c.execute("INSERT INTO items SELECT 5000 + %s, embedding, cat FROM items WHERE id = %s", (k, k))
+            c.execute("SELECT proven_fold('items_ix'::regclass)")
+    s.caught_up(p)
+    fold = info(s, "items_ix")["fold"]
+    q = HalfVector(queries(1, 32)[0])
+    try:
+        s.sql("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10", q)
+        failed = None
+    except psycopg.Error as e:
+        failed = str(e).splitlines()[0]
+    waited = wait_rebuilt(s, "items_ix", timeout=120)
+    bad, plans = exact(s, d=32, nq=20)
+    check("X3: a noted cache past the fold history: no failed query, a sequential scan while it is made again, then exact",
+          bad0 == 0 and plans0 == {"index"} and fold > 128 and failed is None and waited is not None and bad == 0 and plans == {"index"},
+          f"fold {fold}; first query: {failed or 'answered'}; rebuilt in {waited and round(waited, 1)} s; {bad0} + {bad} differ; plans {plans0} -> {plans}")
+    s.destroy()
+    p.destroy()
+
+
+def t_x4_standby_set_tablespace():
+    """X4: ALTER INDEX ... SET TABLESPACE on the primary copies the index's pages as they are (build, fold history).
+    A standby that has the cache keeps it: its next query plans the index, takes the cache over under the new
+    file's name without reading the table or failing, and is exact."""
+    p = Node("pri", 28976).init(conf="allow_in_place_tablespaces = on").start()
+    extensions(p)
+    load(p, n=5_000, d=32)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    p.sql("CREATE TABLESPACE moved LOCATION ''")
+    s = Node("sby", 28977).standby_of(p, conf="allow_in_place_tablespaces = on", cache=True).start()
+    s.caught_up(p)
+    bad0, plans0 = exact(s, d=32, nq=3)
+    log0 = len(s.log())
+    p.sql("ALTER INDEX items_ix SET TABLESPACE moved")
+    s.caught_up(p)
+    q = HalfVector(queries(1, 32)[0])
+    try:
+        s.sql("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10", q)
+        failed = None
+    except psycopg.Error as e:
+        failed = str(e).splitlines()[0]
+    bad, plans = exact(s, d=32, nq=20)
+    files = sorted(f.name for f in s.cache_files("items_ix"))
+    named = info(s, "items_ix")["cache_file"]
+    read = "again from the table" in s.log()[log0:]
+    check("X4: a standby keeps its cache through SET TABLESPACE on the primary: no failed query, no table read, one file, exact",
+          bad0 == 0 and plans0 == {"index"} and failed is None and not read and files == [named] and bad == 0 and plans == {"index"},
+          f"first query: {failed or 'answered'}; table read {read}; files {files} (named {named}); {bad0} + {bad} differ; plans {plans0} -> {plans}")
+    s.destroy()
+    p.destroy()
+
+
 def wait_rebuilt(node, index, timeout=300, db="postgres"):
     """Waits until the cache the index's metapage names is on the node; seconds waited (None: timed out)."""
     t0 = time.time()

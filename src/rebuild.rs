@@ -33,7 +33,7 @@ pub(crate) static REBUILD_WAIT: GucSetting<i32> = GucSetting::<i32>::new(0);
 
 const SLOTS: usize = 64;
 const HAVE: usize = 1024;
-const NAME: &std::ffi::CStr = c"pg_proven rebuilds 1";
+const NAME: &std::ffi::CStr = c"pg_proven rebuilds 2";
 
 // A slot's states.
 const FREE: u32 = 0;
@@ -60,11 +60,16 @@ struct Slot {
     retry_at: AtomicI64,
 }
 
+/// A cache this node has: of the index's file `number` (its relfilenode), build `generation`, at
+/// (`fold`, `nonce`).
 #[repr(C)]
 struct Have {
     db: AtomicU32,
     index: AtomicU32,
+    number: AtomicU32,
     generation: AtomicU64,
+    fold: AtomicU64,
+    nonce: AtomicU64,
 }
 
 #[repr(C)]
@@ -127,16 +132,24 @@ fn oid_of(index: pg_sys::Relation) -> u32 {
     unsafe { (*index).rd_id }.into()
 }
 
-/// Notes that this node has a cache of `index`'s build `generation` (a backend mapped or made it).
-pub(crate) fn have(index: pg_sys::Relation, generation: u64) {
+fn number_of(index: pg_sys::Relation) -> u32 {
+    // SAFETY: an open relation's locator.
+    unsafe { (*index).rd_locator.relNumber }.to_u32()
+}
+
+/// Notes that this node has the cache `meta` names of `index` (a backend mapped or made it).
+pub(crate) fn have(index: pg_sys::Relation, meta: &Meta) {
     let Some(t) = shared() else { return };
-    let (db, oid) = (my_db(), oid_of(index));
+    let (db, oid, number) = (my_db(), oid_of(index), number_of(index));
     locked(t, || {
         let at = t.have.iter().position(|h| h.db.load(Relaxed) == db && h.index.load(Relaxed) == oid).unwrap_or_else(|| t.next_have.fetch_add(1, Relaxed) as usize % HAVE);
         let h = &t.have[at];
         h.db.store(db, Relaxed);
         h.index.store(oid, Relaxed);
-        h.generation.store(generation, Relaxed);
+        h.number.store(number, Relaxed);
+        h.generation.store(meta.generation, Relaxed);
+        h.fold.store(meta.fold(), Relaxed);
+        h.nonce.store(meta.fold_nonce(), Relaxed);
     });
 }
 
@@ -157,7 +170,7 @@ fn forget(index: pg_sys::Relation) {
 pub(crate) unsafe fn cache_ready(index: pg_sys::Relation) -> bool {
     // SAFETY: an open index of ours.
     let meta = unsafe { store::read_meta(index) };
-    if !meta.v5() || meta.bytes == 0 || noted(index, meta.generation) || once::has_cache_file(index, &meta) {
+    if !meta.v5() || meta.bytes == 0 || noted(index, &meta) || once::has_cache_file(index, &meta) {
         return true;
     }
     // SAFETY: as above.
@@ -165,11 +178,23 @@ pub(crate) unsafe fn cache_ready(index: pg_sys::Relation) -> bool {
     false
 }
 
-/// Has this node noted a cache of `index`'s build `generation` (`have`)? (A miss means: look.)
-pub(crate) fn noted(index: pg_sys::Relation, generation: u64) -> bool {
+/// Has this node noted a cache of `index` (`have`) that gives the cache `meta` names without
+/// reading the table: of the same file and build, at `meta`'s fold or one in its history? (A miss
+/// means: look. A note of a fold the history no longer holds, after more folds than it keeps, or
+/// of the file the index had before a SET TABLESPACE, is not one: the planner would take the index
+/// for a scan that cannot have its cache.)
+pub(crate) fn noted(index: pg_sys::Relation, meta: &Meta) -> bool {
     let Some(t) = shared() else { return false };
-    let (db, oid) = (my_db(), oid_of(index));
-    locked(t, || t.have.iter().any(|h| h.db.load(Relaxed) == db && h.index.load(Relaxed) == oid && h.generation.load(Relaxed) == generation))
+    let (db, oid, number) = (my_db(), oid_of(index), number_of(index));
+    let note = locked(t, || {
+        t.have
+            .iter()
+            .find(|h| h.db.load(Relaxed) == db && h.index.load(Relaxed) == oid)
+            .map(|h| (h.number.load(Relaxed), h.generation.load(Relaxed), h.fold.load(Relaxed), h.nonce.load(Relaxed)))
+    });
+    note.is_some_and(|(n, generation, fold, nonce)| {
+        n == number && generation == meta.generation && ((fold, nonce) == (meta.fold(), meta.fold_nonce()) || meta.in_history(fold, nonce).is_some())
+    })
 }
 
 /// A rebuild's progress: (state, phase, rows done, rows in all, failures).
@@ -837,7 +862,7 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
                 };
                 match published {
                     Ok(path) => {
-                        have(index, now.generation);
+                        have(index, &now);
                         log!("proven: published {} (fold {})", path.display(), now.fold());
                         Ok(kept)
                     }

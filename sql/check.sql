@@ -1042,6 +1042,31 @@ SELECT pg_temp.check(to_regclass('proven_drop_a') IS NOT NULL AND cardinality(pg
 SELECT proven_rebuild(:a) IS NOT NULL AS rebuilt;
 SELECT pg_temp.differing('after a failed commit of DROP INDEX', '<->', 'proven_drop', 'vector', ARRAY['']);
 SELECT pg_temp.check(cardinality(pg_temp.files(:a)) = 1, 'which a rebuild from the table makes again') AS drop;
+-- ALTER INDEX ... SET TABLESPACE copies the pages as they are, build and fold history with them:
+-- the cache stays theirs. The next query plans the index, and its scan takes the cache over under
+-- the new file's name, without reading the table, failing, or leaving the old file. Moved back
+-- inside a transaction rolled back, and moved again, the same.
+SET allow_in_place_tablespaces = on;
+CREATE TABLESPACE proven_moved LOCATION '';
+RESET allow_in_place_tablespaces;
+SELECT coalesce((SELECT started::text FROM proven_rebuilds WHERE index_oid = :a), '') AS a_started \gset
+INSERT INTO proven_drop SELECT i, (SELECT array_agg(cos(i * 0.21 + j * 0.7) + (i % 7) * 0.3 * sin(j) ORDER BY j) FROM generate_series(1, 16) j)::vector(16) FROM generate_series(4001, 4100) i;
+SELECT proven_fold(:a) > 0 AS folded;
+SELECT pg_temp.differing('folded, before SET TABLESPACE', '<->', 'proven_drop', 'vector', ARRAY['']);
+ALTER INDEX proven_drop_a SET TABLESPACE proven_moved;
+SELECT pg_temp.differing('after SET TABLESPACE', '<->', 'proven_drop', 'vector', ARRAY['']);
+SELECT pg_temp.check(pg_temp.files(:a) = ARRAY[(SELECT proven_rebuild(:a, false))], 'after SET TABLESPACE, one file, named for the new one') AS moved;
+BEGIN;
+ALTER INDEX proven_drop_a SET TABLESPACE pg_default;
+SELECT pg_temp.differing('moved back, in a transaction', '<->', 'proven_drop', 'vector', ARRAY['']);
+ROLLBACK;
+SELECT pg_temp.differing('after the move back rolled back', '<->', 'proven_drop', 'vector', ARRAY['']);
+ALTER INDEX proven_drop_a SET TABLESPACE pg_default;
+SELECT pg_temp.differing('moved back', '<->', 'proven_drop', 'vector', ARRAY['']);
+SELECT pg_temp.check(pg_temp.files(:a) = ARRAY[(SELECT proven_rebuild(:a, false))], 'moved back, one file, named for it') AS moved;
+SELECT pg_temp.check(coalesce((SELECT started::text FROM proven_rebuilds WHERE index_oid = :a), '') = :'a_started', 'no move read the table') AS moved;
+DROP TABLESPACE proven_moved;
+DELETE FROM proven_drop WHERE id > 4000;
 -- REINDEX: the old file goes at the commit; rolled back, the new one goes and the old one stays.
 SELECT pg_temp.files(:a) AS a_files \gset
 REINDEX INDEX proven_drop_a;
