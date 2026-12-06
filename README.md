@@ -116,6 +116,16 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   while a rebuild publishes. A rebuild needs disk for the cache once, or twice when rows were
   left out or the index was folded since the build (the rows read, then the cache made from them
   and the rows inserted since): in `proven.cache_dir` first, else in `$PGDATA/pg_proven`.
+- **`proven.preload`** (off by default; on is recommended for standbys; needs pg_proven in
+  `shared_preload_libraries`, and takes effect at server start) starts a launcher that has missing
+  caches made before a query needs them. Replay runs no extension code, so it watches: once a
+  second it reads the modification time of each database's directory under `base/` (which a
+  replayed build or REINDEX changes), and checks a database whose directory changed then and a
+  few times over the next 30 s, and every database at startup and every five minutes. A check is a
+  worker connected to the database for milliseconds that starts the rebuild of each proven index
+  with no cache on this node (template0 and template1 are not checked). On a standby of 100,000
+  rows, the cache of an index REINDEXed on the primary was there 1.6 s after the REINDEX returned,
+  with no query; the rebuild itself took 1.6 s.
 - **Backups.** A base backup (`pg_basebackup`) copies `$PGDATA/pg_proven` with the rest, so a
   node restored from it has each index's cache of the backup's time and folds it forward over the
   WAL replayed since, without reading the table (a restore to the end of the archive two folds

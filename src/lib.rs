@@ -13,6 +13,7 @@ use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
 use pgrx::prelude::*;
 
 mod am;
+mod preload;
 mod rebuild;
 mod store;
 mod verified;
@@ -152,6 +153,22 @@ pub extern "C-unwind" fn _PG_init() {
         GucContext::Suset,
         GucFlags::NO_SHOW_ALL,
     );
+    // (A postmaster setting can only be made while the postmaster loads shared_preload_libraries:
+    // a backend that loads the library later leaves proven.preload to its placeholder.)
+    // SAFETY: set by the postmaster while it loads shared_preload_libraries, and only then.
+    if unsafe { pg_sys::process_shared_preload_libraries_in_progress } {
+        GucRegistry::define_bool_guc(
+            c"proven.preload",
+            c"Whether a background worker has format 5 indexes' missing caches made as soon as it finds them (on for standbys).",
+            c"With pg_proven in shared_preload_libraries, a launcher checks each database's proven indexes at startup, after a build or REINDEX is replayed (it watches the databases' directories), and every five minutes, and starts the rebuild of any cache this node lacks, from the table, before a query needs it. Off, a cache is made when the first query that needs it is planned. Takes effect at server start.",
+            &preload::PRELOAD,
+            GucContext::Postmaster,
+            GucFlags::default(),
+        );
+        if preload::PRELOAD.get() {
+            preload::register();
+        }
+    }
     // SAFETY: _PG_init runs once per backend; the option is registered for our kind alone.
     unsafe {
         RELOPT_KIND = pg_sys::add_reloption_kind();

@@ -1281,6 +1281,45 @@ def t_b3_pg_upgrade():
     old.destroy()
 
 
+# ---------------------------------------------------------------------------------------------
+# Phase 7: proven.preload
+
+
+def t_s1_preload():
+    """S1: a standby with proven.preload = on has the cache of an index REINDEXed on the primary without any query:
+    within the rebuild's own time of the REINDEX, give or take the launcher's look (once a second) and replay."""
+    p = Node("pri", 28976).init().start()
+    extensions(p)
+    load(p, n=100_000)
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    s = Node("sby", 28977).standby_of(p, conf="shared_preload_libraries = 'pg_proven'\nproven.preload = on", cache=True).start()
+    s.caught_up(p)
+    launched = s.wait_log("preload launcher started", timeout=30)
+    log0 = len(s.log())
+    t0 = time.time()
+    p.sql("REINDEX INDEX items_ix")
+    reindexed = time.time() - t0
+    name = info(p, "items_ix")["cache_file"]
+    target = s.dir / "pg_proven" / "5" / name
+    while not target.exists() and time.time() - t0 < 60:
+        time.sleep(0.05)
+    ready = time.time() - t0
+    if not target.exists():
+        print("\n".join(l for l in s.log()[log0:].splitlines() if "proven" in l or "ERROR" in l or "FATAL" in l)[-3000:], flush=True)
+        print(sorted(f.name for f in (s.dir / "pg_proven" / "5").iterdir()), name, flush=True)
+    line = made(s, log0)
+    took = re.findall(r"again from the table in ([\d.]+) s", line)
+    log = s.log()[log0:]
+    queried = "proven: preload:" in log
+    bad, plans = exact(s, plan="index", nq=40)
+    rebuild = float(took[0]) if took else None
+    check("S1: with preload, a standby makes the cache of a REINDEXed index without a query, within the rebuild's time (+ 3 s)",
+          launched and target.exists() and rebuild is not None and ready - reindexed <= rebuild + 3 and queried and bad == 0 and plans == {"index"},
+          f"REINDEX {reindexed:.1f} s; cache on the standby {ready:.1f} s after the REINDEX began; its rebuild took {rebuild} s; {bad} differ")
+    s.destroy()
+    p.destroy()
+
+
 def wait_rebuilt(node, index, timeout=300, db="postgres"):
     """Waits until the cache the index's metapage names is on the node; seconds waited (None: timed out)."""
     t0 = time.time()

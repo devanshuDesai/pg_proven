@@ -745,3 +745,11 @@ Phases 1 to 7 of the work plan; the tests are `tests/model.rs` in `proven` (K), 
   and summed by member, never written (disk budget). "The backup minus the table" is taken as the
   index's own members (its relation files and its cache files): a fresh cluster's catalogs alone are
   some 30 MB, more than a tenth of the cache at this size.
+- **Phase 7. How the launcher learns of a replayed build.** It polls, once a second, the
+  modification times of the databases' directories under `base/` (a build creates a relation file
+  there), and checks a changed database at once and again over 30 s (the catalog's update naming
+  the new file is replayed after the file is made), plus every database at startup and every five
+  minutes. A check is a short-lived worker per database rather than a resident one, so that no
+  connection keeps `DROP DATABASE` or `CREATE DATABASE` waiting; template0 and template1 are
+  never checked. `proven.preload` is defined only when the library is in
+  `shared_preload_libraries` (a postmaster setting cannot be defined later).
