@@ -123,11 +123,15 @@ pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM);
     // SAFETY: a worker connects once, to the database it was started for (as the bootstrap
     // superuser: it reads the catalog and the indexes' metapages only).
-    unsafe { pg_sys::BackgroundWorkerInitializeConnectionByOid(pg_sys::Oid::from(db), pg_sys::InvalidOid, 0) };
+    unsafe {
+        pg_sys::BackgroundWorkerInitializeConnectionByOid(pg_sys::Oid::from(db), pg_sys::InvalidOid, 0);
+        crate::rebuild::catalog_search_path();
+    }
     let started = BackgroundWorker::transaction(|| {
-        // (a read-only query: a standby assigns no transaction id)
+        // (a read-only query: a standby assigns no transaction id; every name in pg_catalog, so
+        // that nothing of the database's owner's is run as the superuser this worker is)
         let oids: Vec<i64> = Spi::connect(|c| {
-            c.select("SELECT array_agg(c.oid::int8) FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE a.amname = 'proven' AND c.relkind = 'i'", None, &[])
+            c.select("SELECT pg_catalog.array_agg(c.oid::pg_catalog.int8) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_am a ON a.oid OPERATOR(pg_catalog.=) c.relam WHERE a.amname OPERATOR(pg_catalog.=) 'proven'::pg_catalog.name AND c.relkind OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\"", None, &[])
                 .and_then(|t| t.first().get_one::<Vec<i64>>())
         })
         .ok()

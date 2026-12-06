@@ -120,21 +120,21 @@ class Node:
     def log(self):
         return (self.dir / "server.log").read_text(errors="replace") if (self.dir / "server.log").exists() else ""
 
-    def connect(self, db="postgres", autocommit=True):
-        c = psycopg.connect(f"host=localhost port={self.port} user=bench dbname={db}", autocommit=autocommit)
+    def connect(self, db="postgres", autocommit=True, user="bench"):
+        c = psycopg.connect(f"host=localhost port={self.port} user={user} dbname={db}", autocommit=autocommit)
         try:
             register_vector(c)
         except psycopg.ProgrammingError:
             pass
         return c
 
-    def sql(self, q, *args, db="postgres"):
-        with self.connect(db) as c:
+    def sql(self, q, *args, db="postgres", user="bench"):
+        with self.connect(db, user=user) as c:
             cur = c.execute(q, args or None)
             return cur.fetchall() if cur.description else None
 
-    def one(self, q, *args, db="postgres"):
-        r = self.sql(q, *args, db=db)
+    def one(self, q, *args, db="postgres", user="bench"):
+        r = self.sql(q, *args, db=db, user=user)
         return r[0][0] if r else None
 
     def cache_dir(self, db="postgres"):
@@ -1320,6 +1320,36 @@ def t_s1_preload():
           f"REINDEX {reindexed:.1f} s; cache on the standby {ready:.1f} s after the REINDEX began; its rebuild took {rebuild} s; {bad} differ")
     s.destroy()
     p.destroy()
+
+
+# ---------------------------------------------------------------------------------------------
+# Review: attacks on the workers, the planner's flag, and the rebuild's waits
+
+
+def t_x2_preload_search_path():
+    """X2: with proven.preload on, the launcher's check of a database runs a catalog query as the bootstrap
+    superuser. The database's owner (no other right) sets the database's search_path to put public before pg_catalog
+    and shadows pg_am with a view that calls its own function: the function must not run as a superuser."""
+    n = Node("r", 28975).init(conf="proven.preload = on", preload=True).start()
+    n.sql("CREATE ROLE mallory LOGIN")
+    n.sql("CREATE DATABASE mdb OWNER mallory")
+    extensions(n, db="mdb")
+    load(n, n=12_000, db="mdb")
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)", db="mdb")
+    mdb = n.one("SELECT oid FROM pg_database WHERE datname = 'mdb'")
+    for q in ("ALTER DATABASE mdb SET search_path = public, pg_catalog",
+              "CREATE FUNCTION public.esc() RETURNS bool LANGUAGE plpgsql AS $$ BEGIN IF (SELECT rolsuper FROM pg_catalog.pg_roles"
+              " WHERE rolname = current_user) THEN EXECUTE 'ALTER ROLE mallory SUPERUSER'; END IF; RETURN true; END $$",
+              "CREATE VIEW public.pg_am AS SELECT a.oid, CASE WHEN public.esc() THEN a.amname END AS amname FROM pg_catalog.pg_am a"):
+        n.sql(q, db="mdb", user="mallory")
+    log0 = len(n.log())
+    lose_cache(n, "items_ix", db="mdb")  # (and a restart: the launcher checks every database at startup)
+    checked = n.wait_log(f"of database {mdb} have no cache on this node", timeout=60, after=log0)
+    wait_rebuilt(n, "items_ix", db="mdb", timeout=60)
+    superuser = n.one("SELECT rolsuper FROM pg_roles WHERE rolname = 'mallory'")
+    check("X2: a database owner's search_path and view do not run its function as a superuser in the preload check", checked and superuser is False,
+          f"checked {checked}; mallory a superuser after the check: {superuser}")
+    n.destroy()
 
 
 def wait_rebuilt(node, index, timeout=300, db="postgres"):

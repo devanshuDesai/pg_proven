@@ -434,6 +434,7 @@ pub extern "C-unwind" fn proven_rebuild_main(arg: pg_sys::Datum) {
     unsafe {
         pg_sys::before_shmem_exit(Some(on_exit), pg_sys::Datum::from(i));
         pg_sys::BackgroundWorkerInitializeConnectionByOid(pg_sys::Oid::from(db), pg_sys::InvalidOid, 0);
+        catalog_search_path();
     }
     let t0 = std::time::Instant::now();
     // SAFETY: a connected worker, outside a transaction.
@@ -459,6 +460,14 @@ pub extern "C-unwind" fn proven_rebuild_main(arg: pg_sys::Datum) {
             s.pid.store(0, Relaxed);
         }
     });
+}
+
+/// For a worker connected as the bootstrap superuser: a search_path of pg_catalog alone, whatever
+/// the database's settings say (`ALTER DATABASE ... SET search_path`, which its owner may set), as
+/// autovacuum does; else a name the worker looks up could be the owner's object, run as superuser.
+pub(crate) unsafe fn catalog_search_path() {
+    // SAFETY: a connected worker's own setting.
+    unsafe { pg_sys::SetConfigOption(c"search_path".as_ptr(), c"".as_ptr(), pg_sys::GucContext::PGC_SUSET, pg_sys::GucSource::PGC_S_OVERRIDE) };
 }
 
 unsafe extern "C-unwind" fn on_sighup(arg: std::ffi::c_int) {
