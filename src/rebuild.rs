@@ -138,12 +138,18 @@ fn number_of(index: pg_sys::Relation) -> u32 {
     unsafe { (*index).rd_locator.relNumber }.to_u32()
 }
 
-/// Notes that this node has the cache `meta` names of `index` (a backend mapped or made it).
+/// Notes that this node has the cache `meta` names of `index` (a backend mapped or made it). A
+/// note of a build the node had none of, while its rebuild was asked for (the planner priced the
+/// index out, or a scan found no cache), makes the node's backends plan the table's statements
+/// again (`replan`): plans made meanwhile took a sequential scan, and would keep it.
 pub(crate) fn have(index: pg_sys::Relation, meta: &Meta) {
     let Some(t) = shared() else { return };
     let (db, oid, number) = (my_db(), oid_of(index), number_of(index));
-    locked(t, || {
-        let at = t.have.iter().position(|h| h.db.load(Relaxed) == db && h.index.load(Relaxed) == oid).unwrap_or_else(|| t.next_have.fetch_add(1, Relaxed) as usize % HAVE);
+    let new = locked(t, || {
+        let found = t.have.iter().position(|h| h.db.load(Relaxed) == db && h.index.load(Relaxed) == oid);
+        let new = found.is_none_or(|at| t.have[at].number.load(Relaxed) != number || t.have[at].generation.load(Relaxed) != meta.generation)
+            && t.slots.iter().any(|s| s.db.load(Relaxed) == db && s.index.load(Relaxed) == oid && matches!(s.state.load(Relaxed), STARTING | RUNNING | FAILED));
+        let at = found.unwrap_or_else(|| t.next_have.fetch_add(1, Relaxed) as usize % HAVE);
         let h = &t.have[at];
         h.db.store(db, Relaxed);
         h.index.store(oid, Relaxed);
@@ -151,18 +157,45 @@ pub(crate) fn have(index: pg_sys::Relation, meta: &Meta) {
         h.generation.store(meta.generation, Relaxed);
         h.fold.store(meta.fold(), Relaxed);
         h.nonce.store(meta.fold_nonce(), Relaxed);
+        new
     });
+    if new {
+        replan(index);
+    }
 }
 
-/// Forgets a note of `have` (a scan found no cache after all: the file was lost since).
+/// Forgets a note of `have` (a scan found no cache after all: the file was lost since). The
+/// node's backends then plan the table's statements again (`replan`): the planner prices the
+/// index out until the cache is made again, and a plan made before would read the table at each
+/// execution, which is slower than the planner's parallel sequential scan.
 fn forget(index: pg_sys::Relation) {
     let Some(t) = shared() else { return };
     let (db, oid) = (my_db(), oid_of(index));
-    locked(t, || {
+    let had = locked(t, || {
+        let mut had = false;
         for h in t.have.iter().filter(|h| h.db.load(Relaxed) == db && h.index.load(Relaxed) == oid) {
             h.index.store(0, Relaxed);
+            had = true;
         }
+        had
     });
+    if had {
+        replan(index);
+    }
+}
+
+/// Makes this node's backends plan again the statements that read `index`'s table (their cached
+/// plans, a prepared statement's generic plan or a PL/pgSQL function's among them), as an ANALYZE
+/// of it does: a relcache invalidation of the table, sent now. Each node sends its own (the
+/// message is not WAL-logged): what changed is that node's cache.
+fn replan(index: pg_sys::Relation) {
+    // SAFETY: an open index (its pg_index row read with it); the message goes to this node's
+    // invalidation queue, which every backend of the database reads at its next transaction or lock.
+    unsafe {
+        let mut msg = pg_sys::SharedInvalidationMessage::default();
+        msg.rc = pg_sys::SharedInvalRelcacheMsg { id: pg_sys::SHAREDINVALRELCACHE_ID as i8, dbId: pg_sys::MyDatabaseId, relId: (*(*index).rd_index).indrelid };
+        pg_sys::SendSharedInvalidMessages(&msg, 1);
+    }
 }
 
 /// For the planner: can a scan of `index` have its cache on this node without reading the table

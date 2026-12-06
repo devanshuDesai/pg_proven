@@ -113,7 +113,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   otherwise run as the owner. It returns the rows the index would, at the cost of a sequential
   scan; the first pass prepares for 1,000 rows, and each rescan (a nested loop's inner side)
   waits for the cache only once. That is for
-  plans made before (a prepared statement's generic plan): while a node has no cache of
+  plans made before (a prepared statement's generic plan). The first scan that finds the cache
+  gone makes the node's backends plan the table's statements again (a relcache invalidation, as
+  ANALYZE sends), so such a plan reads the table once, and its next execution takes the
+  planner's parallel sequential scan. When the cache is made again, the backends plan again once
+  more, and the saved plans take the index; without that, a plan made during the rebuild would
+  keep its sequential scan. While a node has no cache of
   the index's build (nor a file to fold forward from), the planner prices the index out (as a
   disabled path, which loses even to a sequential scan that `enable_seqscan = off` disables) and
   starts the worker, so new queries take the exact sequential scan until the cache is made (on

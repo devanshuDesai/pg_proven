@@ -480,6 +480,16 @@ A node tries these in order:
   is a historic one, of logical decoding) still raises the ERROR
   "the index's cache is being made again from the table (N% done)". The wait honours
   cancellation and `statement_timeout`.
+- **Saved plans follow the cache** (Q5). A pass over the table runs in one process; the planner's
+  sequential scan runs in parallel (9.0 s against 22 to 24 s at 10M). So the first scan that finds
+  the cache gone, as it clears the node's note, sends a relcache invalidation of the table to the
+  node's backends, as ANALYZE does: each plans the table's statements again at its next
+  transaction or lock, and they take the sequential scan. When the node notes a cache of a build
+  it had none of while a rebuild was asked for (the worker publishes it, or a backend folds an
+  older one forward), it sends another, and the saved plans take the index again. Without that
+  second one, a plan made during the rebuild (a connection pool's prepared statement) would keep
+  its sequential scan until something else invalidated it. The messages are not WAL-logged: each
+  node sends its own, about its own cache.
 - **Inserts** encode with the model, read from the pages once per backend per generation, or taken
   from the cache when it is mapped. They append to the delta and never wait for a rebuild.
 - **Vacuum on a primary with no cache.** ambulkdelete writes its verdict to the pages and moves the
@@ -541,7 +551,7 @@ A node tries these in order:
 | Recovery conflicts on a standby (truncation lock, buffer pins) | n/a | locks per chunk, pins per row; a cancelled chunk is retried | R9 |
 | Inserts during a rebuild | wait for the copy (seconds) | encode from the model in pages; never wait | P5 |
 | Vacuum during a rebuild (primary) | n/a | writes its verdict without a cache; the rebuild rechecks and folds forward | R5, F4 |
-| Queries during a rebuild | wait for the copy | new plans use a seq scan; already-planned scans wait up to `rebuild_wait`, then read the table | Q1–Q4 |
+| Queries during a rebuild | wait for the copy | new plans use a seq scan; already-planned scans wait up to `rebuild_wait`, then read the table once and are planned again | Q1–Q5 |
 | Cache on tmpfs, machine reboots | copy from pages (about 1 min) | table rebuild (3 to 7 min per 10M rows) | R1 |
 | Disk full while writing a cache | ERROR; temp file removed | same; seq scan plans remain; the worker retries with backoff | R8 |
 | Hash collision | n/a | a wrong member is taken only if a different vector in the same chain has the same keyed 64-bit hash: 2^-64 per comparison | K3 |
@@ -643,6 +653,10 @@ view.
   memory stays flat (it grew 236 MB over 6 passes before). A pass over 60,000 tied rows takes
   19 ms (3.2 s before). 100 passes ended by an index expression's ERROR leave memory flat (62 MB
   before). Each check fails on the build before the fix.
+- **Q5, saved plans follow the cache (found by test).** A generic plan made before the loss reads
+  the table once, then takes the sequential scan; one made during the rebuild takes the
+  sequential scan; once the cache is made, both take the index. Before the fix, the plan made
+  during the rebuild kept its sequential scan after the rebuild.
 
 **Phase 6: backups and upgrade.**
 
@@ -762,8 +776,8 @@ Phases 1 to 7 of the work plan; the tests are `tests/model.rs` in `proven` (K), 
   than 128 folds; X4 and check.sql: SET TABLESPACE). A noted cache can be lost since (deleted,
   damaged): the scan that finds none clears the note, and a file that fails its checksum is removed
   as it is found, so plans made after that take the sequential scan while the worker runs. A plan
-  made before (a prepared statement's generic plan, a PL/pgSQL function's) still takes the index,
-  which reads the table until the rebuild ends.
+  made before (a prepared statement's generic plan, a PL/pgSQL function's) is made again: the scan
+  that clears the note sends the invalidation (see "Saved plans follow the cache").
   `proven.preload` starts rebuilds, and its checks (at start, after a replayed change to a
   database's directory, every five minutes) map each cache the node has, as a first scan does: the
   file is read and noted at start, and a standby's older cache is folded forward (S2). A standby

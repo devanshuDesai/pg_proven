@@ -1143,16 +1143,20 @@ def t_q2_planned_scans_wait():
     hot = n.one("SELECT n_tup_hot_upd FROM pg_stat_user_tables WHERE relname = 'items'") - hot0
     want = seq()
     got, took, errors = {}, {}, []
+    # (one transaction: the first pass makes the node's backends plan the table's statements again, which they
+    # do at their next transaction; within this one each cached index plan runs)
+    a.execute("BEGIN")
     for k, run in runs.items():
         t0 = time.time()
         try:
             got[k] = a.execute(run).fetchall()
         except psycopg.Error as e:
             errors.append(str(e).strip().splitlines()[0])
+            break
         took[k] = round(time.time() - t0, 2)
     state = n.one("SELECT state FROM proven_rebuilds WHERE index = 'items_ix'::regclass")
     # (the plans that ran are still the index scans: none was made again, which would take a sequential scan)
-    after = {k: "\n".join(r[0] for r in a.execute("EXPLAIN " + run).fetchall()) for k, run in runs.items()}
+    after = {k: "\n".join(r[0] for r in a.execute("EXPLAIN " + run).fetchall()) for k, run in runs.items()} if not errors else {k: "" for k in runs}
     same = not errors and all([r[0] for r in got[k]] == [r[0] for r in want[k]] and [r[1] for r in got[k]] == [r[1] for r in want[k]] for k in runs)
     for k in runs:
         if k in got and got[k] != want[k]:
@@ -1160,14 +1164,23 @@ def t_q2_planned_scans_wait():
     check("Q2: planned index scans during the rebuild answer at once from the table, as a sequential scan does (HOT-updated rows and a filter qual too)",
           all("Index Scan using items_ix" in p for p in [*plans.values(), *after.values()]) and [len(v) for v in first.values()] == [10, 10, 25] and hot >= 10 and state == "running" and same,
           f"rebuild {state}; {hot} HOT updates; {took} s; {errors[:1] or 'no error'}; same rows: {same}; plans {[p.splitlines()[1].strip()[:40] for p in plans.values()]} -> {[p.splitlines()[1].strip()[:40] for p in after.values()]}")
-    a.execute("SET proven.rebuild_wait = '600s'")
-    t0 = time.time()
-    got = a.execute(runs["near"]).fetchall()
-    took = time.time() - t0
+    got, took = [], 0.0
+    if not errors:
+        a.execute("SET LOCAL proven.rebuild_wait = '600s'")
+        t0 = time.time()
+        got = a.execute(runs["near"]).fetchall()
+        took = time.time() - t0
+        a.execute("COMMIT")
+    else:
+        a.execute("ROLLBACK")
     n.flag("proven_slow_chunks", False)
     want = seq()
-    a.close()
     check("Q2: with rebuild_wait = 600s it returns the right rows after the rebuild", [r[1] for r in got] == [r[1] for r in want["near"]], f"waited {took:.1f} s")
+    # (the cache made, the node's backends plan again: the saved plans take the index)
+    replanned = {k: "\n".join(r[0] for r in a.execute("EXPLAIN " + run).fetchall()) for k, run in runs.items()}
+    a.close()
+    check("Q2: once the cache is made again, the saved plans take the index", all("Index Scan using items_ix" in p for p in replanned.values()),
+          f"{[p.splitlines()[1].strip()[:40] for p in replanned.values()]}")
     n.destroy()
 
 
@@ -1175,7 +1188,9 @@ def t_q2_planned_scans_wait():
 def t_q3_planned_set_scans():
     """Q3: Q2 for an index of sets of vectors, with the rebuild held after its first read: generic plans made while
     the cache was there (a ==> query as an index scan and as a bitmap scan, and the sets nearest a vector by their
-    nearest member) run once the cache is gone, and answer from the table as a sequential scan does."""
+    nearest member) run once the cache is gone, and answer from the table as a sequential scan does. Each runs in
+    its own session, which keeps the settings its plan was made under; once the rebuild ends, each takes its index
+    plan again."""
     n = Node("r", 28975).init().start()
     extensions(n)
     n.sql("CREATE TABLE people AS SELECT 'p' || p AS name, (SELECT array_agg(sin(p * 37 + j * j) + cos(p * j))::vector(24) FROM generate_series(1, 24) j) AS embedding FROM generate_series(0, 39) p")
@@ -1186,21 +1201,26 @@ def t_q3_planned_set_scans():
     n.sql("CREATE INDEX photos_ix ON photos USING proven (faces vector_set_cosine_ops)")
     n.sql("ANALYZE photos")
     q = n.one("SELECT face(5, 999)::text")
-    a = n.connect()
-    a.execute("SET plan_cache_mode = force_generic_plan")
-    # (simple protocol; each plan made at its first EXECUTE, under the settings then)
-    a.pgconn.exec_(b"PREPARE match_ix(text) AS SELECT array_agg(id ORDER BY id) FROM photos WHERE faces ==> vquery($1, 'people', 0.02)")
-    a.pgconn.exec_(b"PREPARE match_bm(text) AS SELECT array_agg(id ORDER BY id) FROM photos WHERE faces ==> vquery($1, 'people', 0.02)")
-    a.pgconn.exec_(b"PREPARE near(vector) AS SELECT id, faces <=> $1 AS d FROM photos ORDER BY faces <=> $1 LIMIT 25")
-    runs = {"match_ix": "EXECUTE match_ix('p3 OR (p5 AND NOT p9)')", "match_bm": "EXECUTE match_bm('p3 OR (p5 AND NOT p9)')", "near": f"EXECUTE near('{q}')"}
+    prepare = {"match_ix": b"PREPARE s(text) AS SELECT array_agg(id ORDER BY id) FROM photos WHERE faces ==> vquery($1, 'people', 0.02)",
+               "match_bm": b"PREPARE s(text) AS SELECT array_agg(id ORDER BY id) FROM photos WHERE faces ==> vquery($1, 'people', 0.02)",
+               "near": b"PREPARE s(vector) AS SELECT id, faces <=> $1 AS d FROM photos ORDER BY faces <=> $1 LIMIT 25"}
+    runs = {"match_ix": "EXECUTE s('p3 OR (p5 AND NOT p9)')", "match_bm": "EXECUTE s('p3 OR (p5 AND NOT p9)')", "near": f"EXECUTE s('{q}')"}
     settings = {"match_ix": ("off", "on", "off"), "match_bm": ("off", "off", "on"), "near": ("off", "on", "off")}
-    first = {}
+    kinds = {k: ("Bitmap Index Scan on photos_ix" if k == "match_bm" else "Index Scan using photos_ix") for k in runs}
+    conns, first, said = {}, {}, {k: [] for k in runs}
     for k, run in runs.items():
+        c = conns[k] = n.connect()
+        c.add_notice_handler(lambda d, k=k: said[k].append(d.message_primary))
         seqscan, indexscan, bitmapscan = settings[k]
-        a.execute(f"SET enable_seqscan = {seqscan}; SET enable_indexscan = {indexscan}; SET enable_bitmapscan = {bitmapscan}")
-        first[k] = a.execute(run).fetchall()
-    a.execute("RESET enable_seqscan; RESET enable_indexscan; RESET enable_bitmapscan")
-    plans = {k: "\n".join(r[0] for r in a.execute("EXPLAIN " + run).fetchall()) for k, run in runs.items()}
+        # (kept: a plan made again is made as this one was)
+        c.execute(f"SET plan_cache_mode = force_generic_plan; SET enable_seqscan = {seqscan}; SET enable_indexscan = {indexscan}; SET enable_bitmapscan = {bitmapscan}")
+        c.pgconn.exec_(prepare[k])
+        first[k] = c.execute(run).fetchall()
+
+    def plans():
+        return {k: "\n".join(r[0] for r in conns[k].execute("EXPLAIN " + run).fetchall()) for k, run in runs.items()}
+
+    before = plans()
 
     def seq():
         with n.connect() as c:
@@ -1210,6 +1230,12 @@ def t_q3_planned_set_scans():
                     "match_bm": c.execute("SELECT array_agg(id ORDER BY id) FROM photos WHERE faces ==> vquery('p3 OR (p5 AND NOT p9)', 'people', 0.02)").fetchall(),
                     "near": c.execute("SELECT id, proven_set_cosine_distance(faces, %s::vector) AS d FROM photos ORDER BY 2, 1 LIMIT 25", (q,)).fetchall()}
 
+    # Each session in a transaction that holds its plan's locks: the first pass makes the node's backends plan the
+    # table's statements again, and a session reads that at its next lock or transaction; here, once its own cached
+    # plan runs. (Postgres reads invalidations whenever a table is opened by name, as vquery's lookup does.)
+    for k, c in conns.items():
+        c.execute("BEGIN")
+        c.execute("EXPLAIN " + runs[k]).fetchall()
     # Sets added, some updated twice (the second time HOT); then the cache goes, and the rebuild holds after its first read.
     n.sql("INSERT INTO photos SELECT 10000 + i, ARRAY[face(i % 40, i), face((i + 3) % 40, i + 1)] FROM generate_series(1, 300) i")
     n.sql("SELECT proven_fold('photos_ix'::regclass)")
@@ -1220,22 +1246,31 @@ def t_q3_planned_set_scans():
         n.sql("UPDATE photos SET id = id WHERE id % 50 = 0 OR id > 10000")
     want = seq()
     got, errors = {}, []
-    for k, run in runs.items():
+    for k, c in conns.items():
         try:
-            got[k] = a.execute(run).fetchall()
+            c.execute("SET LOCAL client_min_messages = debug1")
+            got[k] = c.execute(runs[k]).fetchall()
+            c.execute("COMMIT")
         except psycopg.Error as e:
             errors.append(str(e).strip().splitlines()[0])
+            c.execute("ROLLBACK")
     state = n.one("SELECT state FROM proven_rebuilds WHERE index = 'photos_ix'::regclass")
-    after = {k: "\n".join(r[0] for r in a.execute("EXPLAIN " + run).fetchall()) for k, run in runs.items()}
+    read = {k: any("the scan reads the table" in m for m in said[k]) for k in runs}
     n.flag("proven_pause_after_read", False)
-    a.close()
-    kinds = {k: ("Bitmap Index Scan on photos_ix" if k == "match_bm" else "Index Scan using photos_ix") for k in runs}
-    used = all(kinds[k] in plans[k] and kinds[k] in after[k] for k in runs)
+    t0 = time.time()
+    while n.one("SELECT state FROM proven_rebuilds WHERE index = 'photos_ix'::regclass") != "done" and time.time() - t0 < 120:
+        time.sleep(0.2)
+    after = plans()
+    for c in conns.values():
+        c.close()
+    used = all(kinds[k] in before[k] and kinds[k] in after[k] for k in runs)
     same = not errors and all(got[k] == want[k] for k in runs)
     matched = len(want["match_ix"][0][0] or [])
     check("Q3: planned scans of a set index (==> as index and bitmap scans, nearest by member) answer from the table, as a sequential scan does",
-          used and state == "running" and same and matched >= 50 and len(first["near"]) == 25,
-          f"rebuild {state}; plans used {used}; {matched} rows matched; {errors[:1] or 'no error'}; same: {same}")
+          all(read.values()) and state == "running" and same and matched >= 50 and len(first["near"]) == 25,
+          f"rebuild {state}; read the table {read}; {matched} rows matched; {errors[:1] or 'no error'}; same: {same}")
+    check("Q3: once the cache is made again, each session's saved plan takes the index as it was made to",
+          used, f"{[(k, kinds[k] in before[k], kinds[k] in after[k]) for k in runs]}")
     n.destroy()
 
 
@@ -1380,6 +1415,78 @@ def t_q4_table_pass_limits():
     check("Q4: passes ended by an ERROR free what they held",
           "Index Scan using t5_ix" in plan5 and said and "pfail met the last row" in said[-1] and grew5 < 15,
           f"{said[-1:] or 'no notice'}; anonymous memory grew {grew5:.1f} MB over 100 errors")
+    n.destroy()
+
+
+def t_q5_saved_plans_follow_the_cache():
+    """Q5: saved plans follow the node's cache. A generic plan made before the cache was lost takes the index; its
+    first execution after the loss reads the table and answers, and the node's backends then plan the table's
+    statements again, so its next execution takes the planner's sequential scan (faster than a pass in one
+    process). A generic plan made while the cache is being made takes the sequential scan. Once the cache is made,
+    both take the index again: a plan made during the rebuild does not keep its sequential scan."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=100_000)
+    n.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    n.sql("ANALYZE items")
+    q = HalfVector(queries(1)[0])
+    lit = n.one("SELECT %s::text", q)
+    sql = "SELECT id, embedding <=> $1 AS d FROM items ORDER BY embedding <=> $1 LIMIT 10"
+    a, b = n.connect(), n.connect()
+    for c in (a, b):
+        c.execute("SET plan_cache_mode = force_generic_plan")
+    a.pgconn.exec_(f"PREPARE near(halfvec) AS {sql}".encode())
+    run = f"EXECUTE near('{lit}')"
+
+    def plan(c):
+        return "\n".join(r[0] for r in c.execute("EXPLAIN " + run).fetchall())
+
+    def kind(p):
+        return "index" if "Index Scan using items_ix" in p else "seq scan" if "Seq Scan on items" in p else p.splitlines()[0][:40]
+
+    def seq():
+        with n.connect() as c:
+            c.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+            return c.execute(sql.replace("$1", "%s"), (q, q)).fetchall()
+
+    a.execute(run).fetchall()
+    kinds = {"a, with the cache": kind(plan(a))}
+    # The cache goes (a row of its own, a fold, the files lost; no ANALYZE), and the rebuild holds after its first read.
+    n.sql("INSERT INTO items SELECT 200000, a.embedding + b.embedding FROM items a JOIN items b ON b.id = a.id + 1000 WHERE a.id = 5")
+    n.sql("SELECT proven_fold('items_ix'::regclass)")
+    for f in n.cache_files("items_ix"):
+        f.unlink()
+    n.flag("proven_pause_after_read")
+    want = seq()
+    said = []
+    a.add_notice_handler(lambda d: said.append(d.message_primary))
+    a.execute("SET client_min_messages = debug1")
+    first = a.execute(run).fetchall()
+    a.execute("RESET client_min_messages")
+    read = any("the scan reads the table" in m for m in said)
+    kinds["a, after its first execution"] = kind(plan(a))
+    t0 = time.time()
+    second = a.execute(run).fetchall()
+    took = time.time() - t0
+    b.pgconn.exec_(f"PREPARE near(halfvec) AS {sql}".encode())
+    kinds["b, made during the rebuild"] = kind(plan(b))
+    during = b.execute(run).fetchall()
+    n.flag("proven_pause_after_read", False)
+    t0 = time.time()
+    while n.one("SELECT state FROM proven_rebuilds WHERE index = 'items_ix'::regclass") != "done" and time.time() - t0 < 120:
+        time.sleep(0.2)
+    rebuilt = time.time() - t0
+    kinds["a, after the rebuild"] = kind(plan(a))
+    kinds["b, after the rebuild"] = kind(plan(b))
+    again = [c.execute(run).fetchall() for c in (a, b)]
+    a.close()
+    b.close()
+    same = all(rows == want for rows in (first, second, during, *again))
+    check("Q5: saved plans follow the cache: index, then (after one pass over the table) the sequential scan, then the index again",
+          read and same and kinds == {"a, with the cache": "index", "a, after its first execution": "seq scan", "b, made during the rebuild": "seq scan",
+                                      "a, after the rebuild": "index", "b, after the rebuild": "index"},
+          f"{kinds}; first execution read the table: {read}; same rows: {same}; second execution {took * 1000:.0f} ms; rebuilt {rebuilt:.1f} s after it was let go")
     n.destroy()
 
 
