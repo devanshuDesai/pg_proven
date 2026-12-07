@@ -407,19 +407,42 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   363k rows (its lists then made from 400k) and answered 0.979 in 0.79 ms and 0.9993 in 1.02 ms,
   against 0.972 in 0.68 ms and 0.997 in 0.89 ms for a build after the load. The load took 108 s
   instead of 51, as the rebuilds shared its 4 cores, and the last rebuild ended 36 s after it.
-  One such worker runs at a time on a server. It holds the table's `ShareUpdateExclusiveLock`, as
-  any `REINDEX CONCURRENTLY` does, and gives way as autovacuum does: a session that waits
-  `deadlock_timeout` for that lock (an `ALTER TABLE`, a manual `VACUUM` or `ANALYZE`, a `CREATE
-  INDEX`) cancels it. The worker then drops the invalid index the REINDEX left (named after the
-  index with `_ccnew` or `_ccold`), and tries again 1, 2 and 4 minutes later (a load that ends
-  with a manual `VACUUM` or `ANALYZE` cancels the rebuild under way). After a fourth failure, the
-  index waits an hour for a fold to try it again. It passes over
-  indexes of temporary tables and indexes whose `lists` the user named, and does not start unless
-  the disk has room for a second cache. The rebuilt index keeps its name but has a new OID, as
-  after any `REINDEX CONCURRENTLY`; standbys replay it as they replay any REINDEX, and make its
-  cache from their own copy of the table. A server that stops during a rebuild leaves the invalid
-  index until that index's next fold, when the worker drops it before it starts again. `REINDEX`
-  by hand is still for data that has drifted from what the basis was made on.
+  Queries go on during the rebuild: on Cohere 800k built on 200k rows, with 4 clients querying
+  without pause (`lab/vec/rebuild_impact.py`), queries a second did not drop; p99 went from 3.55
+  to 4.64 ms during the automatic rebuild and from 3.37 to 4.42 during the same `REINDEX
+  CONCURRENTLY` by hand. With `max_parallel_maintenance_workers = 0` the build used one core, took
+  154 s instead of 140, and p99 did not move (3.24 to 3.26 ms). Each rebuild, automatic or by
+  hand, had one query of 0.5 to 0.7 s at the swap.
+
+  The worker starts when the transaction that folded commits, so it never waits for that
+  transaction. One runs at a time on a server. It takes the table's and the index's
+  `ShareUpdateExclusiveLock`, as any `REINDEX CONCURRENTLY` does, but only when both are free:
+  it asks each second for up to 10 minutes and never stands in a lock's queue. It gives way as
+  autovacuum does: a session that waits `deadlock_timeout` for its lock (an `ALTER TABLE`, a
+  manual `VACUUM` or `ANALYZE`, a `CREATE INDEX`) cancels it. A session that waits for it while
+  it waits for that session (a transaction that inserted a row, then runs `ANALYZE` on the table
+  while the REINDEX waits for it to end) would close a cycle that Postgres ends by failing one of
+  the two; the worker checks for deadlocks 1 ms into each of its lock waits and every 100 ms
+  after, so it is the one that fails (test A4: the user's statements took 0.21 s, then
+  committed). Settings of the database or role (`statement_timeout`, `transaction_timeout`,
+  `lock_timeout`, `default_transaction_read_only`, `synchronous_commit` past `local`) do not reach
+  it, as they do not reach autovacuum; it waits at most an hour for any one lock. It runs its
+  `REINDEX` and `DROP INDEX` as a client's statements run, through a portal, so event triggers
+  and utility hooks (pgaudit's) see them; `log_statement` does not, as it does not see
+  autovacuum's, but the worker logs each rebuild, stop and drop. While it holds the table,
+  autovacuum passes over that table, as it does during a `REINDEX` by hand; one run to prevent
+  wraparound waits and cancels it.
+
+  After a stop, the worker drops the invalid index the REINDEX left (named after the index with
+  `_ccnew` or `_ccold`), and tries again 1, 2 and 4 minutes later (a load that ends with a manual
+  `VACUUM` or `ANALYZE` cancels the rebuild under way). After a fourth failure, the index waits
+  an hour for a fold to try it again. It passes over indexes of temporary tables and indexes
+  whose `lists` the user named, and does not start unless the disk has room for a second cache.
+  The rebuilt index keeps its name but has a new OID, as after any `REINDEX CONCURRENTLY`;
+  standbys replay it as they replay any REINDEX, and make its cache from their own copy of the
+  table. A server that stops during a rebuild leaves the invalid index until that index's next
+  fold, when the worker drops it before it starts again. `REINDEX` by hand is still for data that
+  has drifted from what the basis was made on.
 - **Deletes.** Vacuum marks dead rows (a bit per built row, a tombstone per delta record) and folds,
   so no cache holds a row whose ctid may since belong to another: it writes a new cache whenever
   any row of the current one is dead, including rows a fold cut short by a crash had marked.
