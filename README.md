@@ -331,8 +331,17 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   that queries between inserts lays out only the newest rows again; a scan reads them list by
   list beside the segment's, under the same proof. A *fold* writes a new cache: each list's rows
   followed by the rows added to it, with sketches. Vacuum folds (in its cleanup, and whenever it
-  removes rows); an insert folds when the unfolded rows pass both 10,000 and a sixteenth of the
-  folded ones (that insert waits for it); `SELECT proven_fold('idx'::regclass)` folds now. The
+  removes rows); `SELECT proven_fold('idx'::regclass)` folds now; and when the unfolded rows pass
+  both 10,000 and a sixteenth of the folded ones, the insert that finds them there starts a
+  background worker that folds them, and goes on (`proven.background_fold`, on by default).
+  Inserts and queries go on meanwhile; the rows added during the fold stay unfolded until the
+  next. The insert folds them itself, and waits, when the setting is off, when the table is
+  temporary, when no worker can start (`max_worker_processes`) or the index's last worker failed
+  in the last minute, and when the unfolded rows reach four times the line. On Cohere at 800k
+  rows grown to 1M by three clients, one row a transaction, with a query running all the while
+  (`lab/vec/writes.py`, x86, 4 cores, fsync and synchronous commit on): 3,006 rows a second, the
+  slowest insert 622 ms and none over 1 s, against 1,304 ms and 3 over 1 s with the insert
+  folding; queries 0.90 ms in median, p99 1.7 ms, during the inserts. The
   lists stay the build's: on Cohere, an index built on 200k rows and grown to 400k this way was 7
   to 8% slower at equal recall than the same rows indexed afresh, and its exact search faster.
   `REINDEX` is for when that matters, or the data has drifted from what the basis was made on.
@@ -471,9 +480,10 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
   and `sparsevec` (densified), so 20,000 rows of `halfvec(768)` take 30.7 MB of it and 10 million
   15.4 GB (`temp_file_limit` applies). Inner product adds nothing: the kernel lifts each row as it
   reads it.
-- Folding in the background: the insert that crosses the line folds (about 0.1 s at 50k rows,
-  more as the index grows: a fold writes the whole cache). Concurrent inserts take turns on the
-  metapage (eight clients: 10,000 to 15,000 rows a second).
+- Concurrent inserts take turns on the metapage (eight clients: 10,000 to 15,000 rows a second
+  on 100k rows). At 1M rows, three clients inserted 3,006 rows a second against VectorChord's
+  4,072, and 40 in 200,000 inserts took over 100 ms (VectorChord: 3), half of them while a fold
+  wrote its cache.
 - A node that makes a folded cache again reads every folded record into memory at once.
 - An index built on an empty table (or truncated) keeps the rows added to it as vectors, scored
   one by one, until it has 10,000 of them; then it is given a segment made from them (see
