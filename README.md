@@ -469,12 +469,17 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   (`SELECT * FROM proven_filtered_recall('idx'::regclass)`), and a scan under quals that keep a
   share s of the rows reads p (1/s)^a lists, where p and P are the counts that reached the
   target with no filter and under the build's, and a = log(P/p) / log(100). On Cohere 1M
-  (15,625 lists), targets 0.8, 0.9, 0.95 and 0.99 found at least 0.855, 0.926, 0.9695 and 0.995
-  of the kept 10 under every filter from one row in 10 to one in 10,000, in 0.7 to 1.6 ms;
+  (15,625 lists), targets 0.8, 0.9, 0.95 and 0.99 found at least 0.855, 0.938, 0.9695 and 0.995
+  of the kept 10 under every filter from one row in 10 to one in 10,000, in 0.46 to 2.0 ms;
   without the second table a target of 0.95 read 256 lists and found 0.43 at one row in 1,000.
   (An index of fewer than 10,000 rows, or one built before 0.3.0 measured this, has no second
   table and reads p/s lists.) A search of some lists that finds fewer rows than its LIMIT, as a
-  narrow filter can leave it, reads four times as many lists, and so on, until it has them. The table is
+  narrow filter can leave it, reads four times as many lists, and so on, until it has them. Under
+  quals that keep fewer than one row in 8, the kernel scores the kept rows one at a time, and a
+  search of every list ranks only the lists that hold them, while a search of some lists ranks
+  every list's centre to find the nearest. So once the lists a search would skip hold no more
+  than one kept row for every 8 lists, it reads every list instead, and the answer is exact: on
+  Cohere 1M at one row in 1,000, every target is answered exactly, in 0.65 ms. The table is
   always measured at `proven.tail` 0.5 and `proven.hedge` 0.4 (their defaults), whatever the
   session that builds the index, or grows one built empty, has set; and a scan whose list count
   `proven.recall` chose searches at 0.5 and 0.4 too, ignoring the session's `proven.tail` and
