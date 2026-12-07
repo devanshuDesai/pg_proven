@@ -7,36 +7,54 @@
 //! the same rows indexed after the load (open-search-bench `lab/vec/grow.py`).
 //!
 //! So after a fold, an index that holds `proven.reindex_growth` times the rows its build had (4 by
-//! default; 0 never) has a background worker run `REINDEX INDEX CONCURRENTLY` on it: Postgres's
-//! own, which builds a new index beside the old one while inserts and queries go on, adds the rows
-//! inserted meanwhile, swaps the two and drops the old one. Standbys replay it as they replay any
-//! REINDEX. A load from empty to N rows so rebuilds the index at a quarter of N or later, and the
-//! builds on the way cost at most a third of the last.
+//! default; 0 never) is rebuilt by a background worker with `REINDEX INDEX CONCURRENTLY`:
+//! Postgres's own, which builds a new index beside the old one while inserts and queries go on,
+//! adds the rows inserted meanwhile, swaps the two and drops the old one. Standbys replay it as they
+//! replay any REINDEX. A load from empty to N rows so rebuilds the index at a quarter of N or later,
+//! and the builds on the way cost at most a third of the last.
 //!
-//! One such worker runs at a time on a server, connected as the bootstrap superuser; the REINDEX
-//! evaluates the index's expressions and predicate as the table's owner, as any REINDEX does. It
-//! holds what a REINDEX CONCURRENTLY holds, ShareUpdateExclusiveLock on the table, which a DDL
-//! statement would wait for. So it is marked as autovacuum's workers are: a session that waits
-//! `deadlock_timeout` for a lock it holds cancels it, as it would cancel autovacuum. The worker then
-//! drops what the REINDEX left (an invalid index named after the index with `_ccnew` or `_ccold`)
-//! with DROP INDEX CONCURRENTLY, and tries again 1, 2 and 4 minutes later (a manual VACUUM or
-//! ANALYZE at the end of a load cancels a rebuild under way). After a fourth failure, the index
-//! waits an hour for a fold to try it again. Before it starts, it
-//! drops such leftovers of an earlier try, and checks that the file system holds room for a second
-//! cache. It passes over indexes of temporary tables, indexes whose `lists` the user named, and
-//! standbys.
+//! The worker starts when the transaction that folded commits (not at all if it rolls back), so it
+//! never waits for that transaction. One such worker runs at a time on a server, connected as the
+//! bootstrap superuser; the REINDEX evaluates the index's expressions and predicate as the table's
+//! owner, as any REINDEX does. It runs the REINDEX as a statement at the top level, so event
+//! triggers and utility hooks (pgaudit's among them) see it as they see a user's; `log_statement`
+//! does not, as it does not see autovacuum's, but the worker logs what it does. Settings of the
+//! database or role (`statement_timeout`, `transaction_timeout`, `lock_timeout`,
+//! `default_transaction_read_only`, `synchronous_commit` past `local`) do not reach it, as they do
+//! not reach autovacuum; it waits at most an hour for any one lock.
+//!
+//! It never makes a user's transaction wait long or fail:
+//! - It takes ShareUpdateExclusiveLock on the table and on the index for its session only when
+//!   both are free (it asks again each second, for up to 10 minutes), never in the lock's queue.
+//! - It is marked as autovacuum's workers are: a session that waits `deadlock_timeout` for a lock
+//!   it holds cancels it, as it would cancel autovacuum.
+//! - A session that waits for it while it waits for that session (a transaction that inserted a
+//!   row, then runs ANALYZE or DDL on the table while the REINDEX waits for it to end) closes a
+//!   cycle that the session's own deadlock check would end by failing the session. So the worker
+//!   checks for deadlocks 1 ms into each of its own lock waits and every 100 ms after, and so finds
+//!   any such cycle first, and is the one that gives way.
+//!
+//! A REINDEX that stops leaves an invalid index named after the index with `_ccnew` or `_ccold`.
+//! The worker drops it with DROP INDEX CONCURRENTLY, and tries again 1, 2 and 4 minutes later.
+//! After a fourth failure, the index waits an hour for a fold to try it again. Before each try,
+//! it drops such leftovers of an earlier try, and checks that the file system holds room for a
+//! second cache. While it holds the table, autovacuum passes over that table, as it passes over a
+//! table under a REINDEX by hand; an autovacuum to prevent wraparound waits for it and cancels it.
+//! It passes over indexes of temporary tables, indexes whose `lists` the user named, and standbys.
 
 use crate::rebuild::catalog_search_path;
 use crate::store;
 use pgrx::guc::GucSetting;
 use pgrx::prelude::*;
+use std::cell::{Cell, RefCell};
+use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, Ordering::Relaxed};
 
 /// The growth at which an index is rebuilt: its rows over the rows its build had (0: never).
 pub(crate) static REINDEX_GROWTH: GucSetting<f64> = GucSetting::<f64>::new(4.0);
 
 const SLOTS: usize = 16;
-const NAME: &std::ffi::CStr = c"pg_proven reindexes 1";
+const NAME: &CStr = c"pg_proven reindexes 1";
 
 // A slot's states.
 const FREE: u32 = 0;
@@ -50,6 +68,10 @@ const START_WAIT: i64 = 30_000_000;
 const AGAIN: [u64; 3] = [1, 2, 4];
 /// After a worker's last try fails, the index waits this long for another worker.
 const RETRY: i64 = 3_600_000_000;
+/// The seconds a try asks for the table and the index before it gives up.
+const HOLD_WAIT: u64 = 600;
+/// The milliseconds between the worker's deadlock checks while it waits on a lock.
+const RECHECK_MS: i32 = 100;
 
 #[repr(C)]
 struct Slot {
@@ -75,7 +97,7 @@ unsafe extern "C-unwind" fn init(ptr: *mut std::ffi::c_void) {
 /// The shared table, attached once in each backend; `None` outside a server's backends.
 fn shared() -> Option<&'static Shared> {
     thread_local! {
-        static TABLE: std::cell::Cell<Option<&'static Shared>> = const { std::cell::Cell::new(None) };
+        static TABLE: Cell<Option<&'static Shared>> = const { Cell::new(None) };
     }
     if let Some(t) = TABLE.get() {
         return Some(t);
@@ -149,17 +171,59 @@ unsafe fn outgrown(index: pg_sys::Relation, meta: &store::Meta) -> bool {
     }
 }
 
-/// After a fold of `index` (its fold lock held or not): asks for a worker to rebuild it if it has
-/// outgrown its lists, unless one runs already or its last try failed within its wait.
+thread_local! {
+    /// The indexes (database, index) this backend's transaction found outgrown.
+    static PENDING: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+    static CALLBACK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// After a fold of `index` (its fold lock held or not): if it has outgrown its lists, asks for a
+/// worker to rebuild it when the transaction commits. The worker so never waits for the
+/// transaction that grew the index, however long it runs on, or for a lock it takes later.
 pub(crate) unsafe fn after_fold(index: pg_sys::Relation) {
     // SAFETY: an open index of ours.
     let meta = unsafe { store::read_meta(index) };
-    if !unsafe { outgrown(index, &meta) } {
+    if !unsafe { outgrown(index, &meta) } || shared().is_none() {
         return;
     }
-    let Some(t) = shared() else { return };
     // SAFETY: an open index; the backend's database.
     let (db, oid) = unsafe { (u32::from(pg_sys::MyDatabaseId), u32::from((*index).rd_id)) };
+    if !CALLBACK.get() {
+        // SAFETY: a function of ours that lives as long as the backend.
+        unsafe { pg_sys::RegisterXactCallback(Some(at_end), std::ptr::null_mut()) };
+        CALLBACK.set(true);
+    }
+    PENDING.with_borrow_mut(|p| {
+        if !p.contains(&(db, oid)) {
+            p.push((db, oid));
+        }
+    });
+}
+
+/// At the end of a transaction: starts the workers it asked for if it committed. (A transaction
+/// that prepares for two-phase commit drops them: it holds its locks until COMMIT PREPARED, and a
+/// later fold asks again.)
+#[pg_guard]
+unsafe extern "C-unwind" fn at_end(event: pg_sys::XactEvent::Type, _arg: *mut std::ffi::c_void) {
+    use pg_sys::XactEvent::*;
+    let commit = event == XACT_EVENT_COMMIT || event == XACT_EVENT_PARALLEL_COMMIT;
+    if !(commit || event == XACT_EVENT_ABORT || event == XACT_EVENT_PARALLEL_ABORT || event == XACT_EVENT_PREPARE) {
+        return;
+    }
+    let pending = PENDING.with_borrow_mut(std::mem::take);
+    if commit {
+        for (db, oid) in pending {
+            // SAFETY: a committed transaction's end, in a backend of the server.
+            unsafe { start(db, oid) };
+        }
+    }
+}
+
+/// Starts a worker to rebuild index `oid` of database `db`, unless one runs already or the index's
+/// last try failed within its wait. (No Postgres call here can raise an error: a transaction
+/// that has committed must not.)
+unsafe fn start(db: u32, oid: u32) {
+    let Some(t) = shared() else { return };
     let at = now();
     let claimed = locked(t, || {
         let busy = t.slots.iter().any(|s| match s.state.load(Relaxed) {
@@ -186,18 +250,32 @@ pub(crate) unsafe fn after_fold(index: pg_sys::Relation) {
         Some(i)
     });
     let Some(i) = claimed else { return };
-    let worker = pgrx::bgworkers::BackgroundWorkerBuilder::new(&format!("proven reindex of index {oid}"))
-        .set_type("proven reindex")
-        .set_library("pg_proven")
-        .set_function("proven_reindex_main")
-        .set_argument(Some(pg_sys::Datum::from(i)))
-        .enable_spi_access()
-        .set_start_time(pgrx::bgworkers::BgWorkerStartTime::ConsistentState)
-        .set_restart_time(None)
-        .load_dynamic();
-    if worker.is_err() {
+    fn put(to: &mut [std::ffi::c_char], s: &[u8]) {
+        let n = s.len().min(to.len() - 1);
+        for (d, &b) in to.iter_mut().zip(&s[..n]) {
+            *d = b as std::ffi::c_char;
+        }
+        to[n] = 0;
+    }
+    // SAFETY: all zeros is an empty worker description, filled in below.
+    let mut w: pg_sys::BackgroundWorker = unsafe { std::mem::zeroed() };
+    put(&mut w.bgw_name, format!("proven reindex of index {oid}").as_bytes());
+    put(&mut w.bgw_type, b"proven reindex");
+    put(&mut w.bgw_library_name, b"pg_proven");
+    put(&mut w.bgw_function_name, b"proven_reindex_main");
+    w.bgw_flags = (pg_sys::BGWORKER_SHMEM_ACCESS | pg_sys::BGWORKER_BACKEND_DATABASE_CONNECTION) as std::ffi::c_int;
+    w.bgw_start_time = pg_sys::BgWorkerStartTime::BgWorkerStart_ConsistentState;
+    w.bgw_restart_time = pg_sys::BGW_NEVER_RESTART;
+    w.bgw_main_arg = pg_sys::Datum::from(i);
+    // SAFETY: a complete description; no handle is asked for, so nothing is allocated.
+    if !unsafe { pg_sys::RegisterDynamicBackgroundWorker(&mut w, std::ptr::null_mut()) } {
         locked(t, || t.slots[i].state.store(FREE, Relaxed));
     }
+}
+
+thread_local! {
+    /// The worker's timeout that repeats its deadlock check while it waits on a lock.
+    static RECHECK: Cell<Option<pg_sys::TimeoutId::Type>> = const { Cell::new(None) };
 }
 
 /// The worker's entry point: `arg` is its slot.
@@ -217,35 +295,49 @@ pub extern "C-unwind" fn proven_reindex_main(arg: pg_sys::Datum) {
     let me = unsafe { pg_sys::MyProcPid };
     let claimed = locked(t, || {
         let s = &t.slots[i];
-        (s.state.load(Relaxed) == STARTING).then(|| {
-            s.state.store(RUNNING, Relaxed);
-            s.pid.store(me, Relaxed);
-            s.since.store(now(), Relaxed);
-            (s.db.load(Relaxed), s.index.load(Relaxed))
-        })
+        if s.state.load(Relaxed) != STARTING {
+            return None;
+        }
+        // (one at a time: a worker that started late, beside one that runs, gives way)
+        if t.slots.iter().any(|o| o.state.load(Relaxed) == RUNNING) {
+            s.state.store(FREE, Relaxed);
+            return None;
+        }
+        s.state.store(RUNNING, Relaxed);
+        s.pid.store(me, Relaxed);
+        s.since.store(now(), Relaxed);
+        Some((s.db.load(Relaxed), s.index.load(Relaxed)))
     });
     let Some((db, oid)) = claimed else { return };
-    // SAFETY: once, in a worker that asked for a database connection.
+    // SAFETY: once, in a worker that asked for a database connection: the settings before the
+    // connection, so that the database's and role's settings do not replace them.
     unsafe {
+        settings();
         pg_sys::BackgroundWorkerInitializeConnectionByOid(pg_sys::Oid::from(db), pg_sys::InvalidOid, 0);
         catalog_search_path();
         yield_as_autovacuum();
+        RECHECK.set(Some(pg_sys::RegisterTimeout(pg_sys::TimeoutId::USER_TIMEOUT, Some(recheck))));
+        // A cancel acts only inside a statement (`top_level`): one that comes between them is
+        // for the next, or, if the worker holds nothing, for none.
+        pg_sys::QueryCancelHoldoffCount = 1;
     }
+    let oid = pg_sys::Oid::from(oid);
+    let mut last = None;
     // SAFETY: a connected worker, outside a transaction.
-    let mut done = unsafe { reindex(pg_sys::Oid::from(oid)) };
+    let mut done = unsafe { attempt(oid, &mut last) };
     for minutes in AGAIN {
         if done {
             break;
         }
-        log!("proven: the REINDEX of index {oid} is tried again in {minutes} min");
+        log!("proven: the REINDEX of index {} is tried again in {minutes} min", u32::from(oid));
         // SAFETY: a connected worker, outside a transaction.
         unsafe {
             pause(minutes * 60_000);
-            done = reindex(pg_sys::Oid::from(oid));
+            done = attempt(oid, &mut last);
         }
     }
     if !done {
-        log!("proven: index {oid} was not rebuilt; a fold an hour or more from now tries it again");
+        log!("proven: index {} was not rebuilt; a fold an hour or more from now tries it again", u32::from(oid));
     }
     locked(t, || {
         let s = &t.slots[i];
@@ -255,6 +347,38 @@ pub extern "C-unwind" fn proven_reindex_main(arg: pg_sys::Datum) {
             s.pid.store(0, Relaxed);
         }
     });
+}
+
+/// The settings autovacuum's workers override, overridden here too, so that what a database or
+/// role sets for its users' sessions does not stop or stall maintenance: no statement,
+/// transaction or idle timeout; a lock wait of an hour at most; read committed, read-write; and
+/// commits that do not wait for a synchronous standby. Its own deadlock check comes 1 ms into a
+/// lock wait (see the module's comment), and its lock waits are not logged (that check would log
+/// each wait every 100 ms).
+unsafe fn settings() {
+    let set = |name: &CStr, value: &CStr| {
+        // SAFETY: the worker's own settings, before its connection.
+        unsafe { pg_sys::SetConfigOption(name.as_ptr(), value.as_ptr(), pg_sys::GucContext::PGC_SUSET, pg_sys::GucSource::PGC_S_OVERRIDE) }
+    };
+    set(c"zero_damaged_pages", c"off");
+    set(c"statement_timeout", c"0");
+    set(c"transaction_timeout", c"0");
+    set(c"idle_in_transaction_session_timeout", c"0");
+    set(c"lock_timeout", c"1h");
+    set(c"default_transaction_isolation", c"read committed");
+    set(c"default_transaction_read_only", c"off");
+    set(c"deadlock_timeout", c"1ms");
+    set(c"log_lock_waits", c"off");
+    // SAFETY: a plain read of a setting.
+    if unsafe { pg_sys::synchronous_commit } > pg_sys::SyncCommitLevel::SYNCHRONOUS_COMMIT_LOCAL_FLUSH as std::ffi::c_int {
+        set(c"synchronous_commit", c"local");
+    }
+}
+
+/// The worker's repeating timeout: has the lock wait under way (if any) check for a deadlock again.
+unsafe extern "C-unwind" fn recheck() {
+    // SAFETY: Postgres's own handler for its deadlock timeout, which sets a flag and the latch.
+    unsafe { pg_sys::CheckDeadLockAlert() }
 }
 
 /// Waits `ms` milliseconds; SIGTERM ends the worker, and SIGHUP rereads the configuration (so
@@ -302,8 +426,10 @@ unsafe extern "C-unwind" fn on_exit(_code: std::ffi::c_int, arg: pg_sys::Datum) 
 }
 
 /// Marks this process as autovacuum's workers are marked: a backend that waits `deadlock_timeout`
-/// for a lock it holds sends it a cancel (Postgres's ProcSleep), DROP DATABASE ends it, and a
-/// CREATE INDEX CONCURRENTLY elsewhere does not wait for its snapshots (it changes no table's rows).
+/// for a lock it holds sends it a cancel (Postgres's ProcSleep), and DROP DATABASE ends it. Like
+/// autovacuum's, its snapshots are not waited for by a CREATE INDEX CONCURRENTLY elsewhere: it
+/// changes no table's rows, and the index expressions it evaluates are ones autovacuum's ANALYZE
+/// evaluates too.
 unsafe fn yield_as_autovacuum() {
     // SAFETY: as vacuum sets PROC_IN_VACUUM: under ProcArrayLock, in both copies of the flags.
     unsafe {
@@ -315,10 +441,12 @@ unsafe fn yield_as_autovacuum() {
     }
 }
 
-/// What the worker needs of the index, read in a transaction of its own.
+/// What the worker needs of the index, read in a transaction of its own. Names are kept as the
+/// catalog's bytes, which need not be UTF-8.
 struct Target {
-    schema: String,
-    name: String,
+    schema: CString,
+    name: CString,
+    namespace: pg_sys::Oid,
     table: pg_sys::Oid,
     rows: usize,
     built: usize,
@@ -326,50 +454,147 @@ struct Target {
     cache: u64,
 }
 
-/// Rebuilds index `oid` with REINDEX CONCURRENTLY if it is still a valid proven index that has
-/// outgrown its lists. Whether there is nothing to try again (done, or no longer needed).
-unsafe fn reindex(oid: pg_sys::Oid) -> bool {
+impl Target {
+    /// The index's name, schema-qualified, for the log.
+    fn shown(&self) -> String {
+        format!("{}.{}", self.schema.to_string_lossy(), self.name.to_string_lossy())
+    }
+}
+
+/// One try: rebuilds index `oid` with REINDEX CONCURRENTLY if it is still a valid proven index
+/// that has outgrown its lists, and drops what a REINDEX that stopped left. Whether there is
+/// nothing to try again (done, or no longer needed). `last` is the index as an earlier try found
+/// it: if that try's REINDEX swapped the new index in and then stopped, `oid` is now the old index
+/// (invalid), and only the leftovers remain to drop.
+unsafe fn attempt(oid: pg_sys::Oid, last: &mut Option<Target>) -> bool {
     // SAFETY: a connected worker, outside a transaction.
     unsafe {
-        let mut target = None;
-        let looked = top_level("a REINDEX's look at its index", || target = look(oid));
-        let Some(target) = target else { return looked };
-        drop_leftovers(&target);
-        let need = target.cache + target.cache / 4;
-        if target.free < need {
-            log!(
-                "proven: index \"{}.{}\" holds {} rows, {:.1} times the {} its lists were made from, but the disk has {} MB free, not the {} MB a REINDEX would need: not rebuilt",
-                target.schema, target.name, target.rows, target.rows as f64 / target.built as f64, target.built, target.free >> 20, need >> 20
-            );
+        // (a cancel that came while the worker held nothing was for a statement no longer running)
+        pg_sys::QueryCancelPending = 0;
+        let mut found = None;
+        if !top_level("a REINDEX's look at its index", true, || found = look(oid)) {
             return false;
         }
-        let t0 = std::time::Instant::now();
-        let done = top_level("an automatic REINDEX", || {
-            let stmt = pg_sys::palloc0(size_of::<pg_sys::ReindexStmt>()).cast::<pg_sys::ReindexStmt>();
-            (*stmt).type_ = pg_sys::NodeTag::T_ReindexStmt;
-            (*stmt).kind = pg_sys::ReindexObjectType::REINDEX_OBJECT_INDEX;
-            (*stmt).relation = pg_sys::makeRangeVar(pstr(&target.schema), pstr(&target.name), -1);
-            let on = pg_sys::makeDefElem(pstr("concurrently"), pg_sys::makeBoolean(true).cast(), -1);
-            (*stmt).params = pg_sys::lappend(std::ptr::null_mut(), on.cast());
-            pg_sys::ExecReindex(std::ptr::null_mut(), stmt, true);
-        });
-        if done {
-            log!(
-                "proven: index \"{}.{}\" held {} rows, {:.1} times the {} its lists were made from: rebuilt it with REINDEX CONCURRENTLY in {:.1} s",
-                target.schema, target.name, target.rows, target.rows as f64 / target.built as f64, target.built, t0.elapsed().as_secs_f64()
-            );
-        } else {
-            drop_leftovers(&target);
+        let Some(target) = found else {
+            let Some(earlier) = last.take() else { return true };
+            let table = [earlier.table];
+            let clean = hold(&table, &earlier) && drop_leftovers(&earlier);
+            release(&table);
+            if !clean {
+                *last = Some(earlier);
+            }
+            return clean;
+        };
+        let rels = [target.table, oid];
+        let done = hold(&rels, &target) && drop_leftovers(&target) && holding(&rels) && room(&target) && rebuild(&target, oid);
+        release(&rels);
+        if !done {
+            let table = [target.table];
+            let _ = hold(&table, &target) && drop_leftovers(&target);
+            release(&table);
+            *last = Some(target);
         }
         done
     }
 }
 
-/// A copy of `s` in the current memory context, for a node.
-unsafe fn pstr(s: &str) -> *mut std::ffi::c_char {
-    let c = std::ffi::CString::new(s).unwrap_or_default();
-    // SAFETY: a NUL-terminated string of ours.
-    unsafe { pg_sys::pstrdup(c.as_ptr()) }
+/// Whether the file system holds room for a second cache of the index.
+fn room(target: &Target) -> bool {
+    let need = target.cache + target.cache / 4;
+    if target.free < need {
+        log!(
+            "proven: index \"{}\" holds {} rows, {:.1} times the {} its lists were made from, but the disk has {} MB free, not the {} MB a REINDEX would need: not rebuilt",
+            target.shown(),
+            target.rows,
+            target.rows as f64 / target.built as f64,
+            target.built,
+            target.free >> 20,
+            need >> 20
+        );
+    }
+    target.free >= need
+}
+
+/// The REINDEX itself, of the index the target names if that is still `oid`.
+unsafe fn rebuild(target: &Target, oid: pg_sys::Oid) -> bool {
+    let t0 = std::time::Instant::now();
+    // SAFETY: a connected worker, outside a transaction, holding the table and the index.
+    let done = unsafe {
+        top_level("an automatic REINDEX", false, || {
+            // (the worker's lock on the index keeps its name; one on its schema's name it has not)
+            if named(&target.schema, &target.name) != oid {
+                error!("index {} is no longer named \"{}\"", u32::from(oid), target.shown());
+            }
+            run(&command_on(c"REINDEX INDEX CONCURRENTLY ", &target.schema, &target.name));
+        })
+    };
+    if done {
+        log!(
+            "proven: index \"{}\" held {} rows, {:.1} times the {} its lists were made from: rebuilt it with REINDEX CONCURRENTLY in {:.1} s",
+            target.shown(),
+            target.rows,
+            target.rows as f64 / target.built as f64,
+            target.built,
+            t0.elapsed().as_secs_f64()
+        );
+    }
+    done
+}
+
+/// The relation `schema.name` names now (InvalidOid: none).
+unsafe fn named(schema: &CStr, name: &CStr) -> pg_sys::Oid {
+    // SAFETY: in a transaction; copies of our strings for the node.
+    unsafe {
+        let rv = pg_sys::makeRangeVar(pg_sys::pstrdup(schema.as_ptr()), pg_sys::pstrdup(name.as_ptr()), -1);
+        pg_sys::RangeVarGetRelidExtended(rv, pg_sys::NoLock as pg_sys::LOCKMODE, pg_sys::RVROption::RVR_MISSING_OK, None, std::ptr::null_mut())
+    }
+}
+
+/// `command` and the relation's name, quoted as SQL needs.
+unsafe fn command_on(command: &CStr, schema: &CStr, name: &CStr) -> CString {
+    // SAFETY: in a transaction; our strings.
+    let quoted = unsafe { CStr::from_ptr(pg_sys::quote_qualified_identifier(schema.as_ptr(), name.as_ptr())) };
+    let mut sql = command.to_bytes().to_vec();
+    sql.extend_from_slice(quoted.to_bytes());
+    CString::new(sql).unwrap_or_default()
+}
+
+/// Runs `sql`, one utility statement, as a client's simple query runs it: in a portal, through
+/// ProcessUtility at the top level, so that event triggers and utility hooks (pgaudit's,
+/// pg_stat_statements') see it, with pg_stat_activity showing it while it runs. The portal takes
+/// the statement's snapshot, so the caller's transaction has none (`top_level`, `snapshot` false).
+unsafe fn run(sql: &CStr) {
+    // SAFETY: in a statement's memory context and transaction (`top_level`).
+    unsafe {
+        let parsed = pg_sys::raw_parser(sql.as_ptr(), pg_sys::RawParseMode::RAW_PARSE_DEFAULT);
+        if parsed.is_null() || (*parsed).length != 1 {
+            error!("not one statement: {}", sql.to_string_lossy());
+        }
+        let raw = (*(*parsed).elements).ptr_value.cast::<pg_sys::RawStmt>();
+        let planned = pg_sys::palloc0(size_of::<pg_sys::PlannedStmt>()).cast::<pg_sys::PlannedStmt>();
+        (*planned).type_ = pg_sys::NodeTag::T_PlannedStmt;
+        (*planned).commandType = pg_sys::CmdType::CMD_UTILITY;
+        (*planned).canSetTag = true;
+        (*planned).utilityStmt = (*raw).stmt;
+        (*planned).stmt_location = (*raw).stmt_location;
+        (*planned).stmt_len = (*raw).stmt_len;
+        pg_sys::debug_query_string = sql.as_ptr();
+        pg_sys::pgstat_report_activity(pg_sys::BackendState::STATE_RUNNING, sql.as_ptr());
+        let portal = pg_sys::CreatePortal(c"".as_ptr(), true, true);
+        (*portal).visible = false;
+        pg_sys::PortalDefineQuery(
+            portal,
+            std::ptr::null(),
+            sql.as_ptr(),
+            pg_sys::CreateCommandTag((*raw).stmt),
+            pg_sys::lappend(std::ptr::null_mut(), planned.cast()),
+            std::ptr::null_mut(),
+        );
+        pg_sys::PortalStart(portal, std::ptr::null_mut(), 0, std::ptr::null_mut());
+        let mut qc: pg_sys::QueryCompletion = std::mem::zeroed();
+        pg_sys::PortalRun(portal, pg_sys::FETCH_ALL as std::ffi::c_long, true, pg_sys::None_Receiver, pg_sys::None_Receiver, &mut qc);
+        pg_sys::PortalDrop(portal, false);
+    }
 }
 
 /// The index `oid`, if it is a valid proven index of this node that has outgrown its lists.
@@ -384,12 +609,15 @@ unsafe fn look(oid: pg_sys::Oid) -> Option<Target> {
             && (*(*rel).rd_rel).relam == pg_sys::get_index_am_oid(c"proven".as_ptr(), true);
         let target = if ours {
             let meta = store::read_meta(rel);
-            outgrown(rel, &meta).then(|| {
+            let namespace = (*(*rel).rd_rel).relnamespace;
+            let schema = pg_sys::get_namespace_name(namespace);
+            (outgrown(rel, &meta) && !schema.is_null()).then(|| {
                 let (rows, built) = rows_of(&meta);
                 let (free, cache) = store::build_room(&meta);
                 Target {
-                    schema: std::ffi::CStr::from_ptr(pg_sys::get_namespace_name((*(*rel).rd_rel).relnamespace)).to_string_lossy().into_owned(),
-                    name: std::ffi::CStr::from_ptr((*(*rel).rd_rel).relname.data.as_ptr()).to_string_lossy().into_owned(),
+                    schema: CStr::from_ptr(schema).to_owned(),
+                    name: CStr::from_ptr((*(*rel).rd_rel).relname.data.as_ptr()).to_owned(),
+                    namespace,
                     table: (*(*rel).rd_index).indrelid,
                     rows,
                     built,
@@ -405,36 +633,100 @@ unsafe fn look(oid: pg_sys::Oid) -> Option<Target> {
     }
 }
 
+/// The lock tag of relation `oid` of this database.
+fn tag(oid: pg_sys::Oid) -> pg_sys::LOCKTAG {
+    pg_sys::LOCKTAG {
+        // SAFETY: the connected worker's database.
+        locktag_field1: u32::from(unsafe { pg_sys::MyDatabaseId }),
+        locktag_field2: u32::from(oid),
+        locktag_field3: 0,
+        locktag_field4: 0,
+        locktag_type: pg_sys::LockTagType::LOCKTAG_RELATION as u8,
+        locktag_lockmethodid: pg_sys::DEFAULT_LOCKMETHOD as u8,
+    }
+}
+
+const HOLD: pg_sys::LOCKMODE = pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE;
+
+/// Takes ShareUpdateExclusiveLock on each of `rels` for the session (it lasts across the
+/// REINDEX's own transactions, until `release` or an error's rollback), only when all are free:
+/// it asks each second, for up to HOLD_WAIT, and never waits in a lock's queue, where it would
+/// stand in front of sessions that come after it, or behind an autovacuum it would cancel. With
+/// the locks held, no REINDEX or CREATE INDEX CONCURRENTLY can be under way on the table, and the
+/// REINDEX's own requests for them are granted at once.
+unsafe fn hold(rels: &[pg_sys::Oid], target: &Target) -> bool {
+    let t0 = std::time::Instant::now();
+    let mut got = false;
+    // SAFETY: a connected worker, outside a transaction.
+    let asked = unsafe {
+        top_level("a wait for the table and the index", false, || loop {
+            let tags: Vec<_> = rels.iter().map(|&r| tag(r)).collect();
+            let n = tags.iter().take_while(|t| pg_sys::LockAcquire(*t, HOLD, true, true) != pg_sys::LockAcquireResult::LOCKACQUIRE_NOT_AVAIL).count();
+            if n == tags.len() {
+                got = true;
+                return;
+            }
+            for t in &tags[..n] {
+                pg_sys::LockRelease(t, HOLD, true);
+            }
+            if t0.elapsed().as_secs() >= HOLD_WAIT {
+                return;
+            }
+            pg_sys::WaitLatch(pg_sys::MyLatch, (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH) as i32, 1000, pg_sys::PG_WAIT_EXTENSION);
+            pg_sys::ResetLatch(pg_sys::MyLatch);
+            pgrx::check_for_interrupts();
+        })
+    };
+    if asked && !got {
+        log!("proven: index \"{}\": its table was not free for {} min: not rebuilt now", target.shown(), HOLD_WAIT / 60);
+    }
+    asked && got
+}
+
+/// Whether the session still holds each of `rels` (an error's rollback lets go of them).
+unsafe fn holding(rels: &[pg_sys::Oid]) -> bool {
+    // SAFETY: the backend's own lock table.
+    rels.iter().all(|&r| unsafe { pg_sys::LockHeldByMe(&tag(r), HOLD, false) })
+}
+
+/// Lets go of what `hold` took and the session still holds. Outside a transaction, where every
+/// lock held is the session's.
+unsafe fn release(rels: &[pg_sys::Oid]) {
+    for &r in rels {
+        let t = tag(r);
+        // SAFETY: the backend's own lock table.
+        unsafe {
+            while pg_sys::LockHeldByMe(&t, HOLD, false) && pg_sys::LockRelease(&t, HOLD, true) {}
+        }
+    }
+}
+
+/// Whether `name` is a leftover of a REINDEX CONCURRENTLY of the index named `index`: the
+/// index's name (cut short to fit), `_ccnew` or `_ccold`, and maybe a number.
+fn leftover_of(name: &[u8], index: &[u8]) -> bool {
+    let mut stem = name;
+    while let [rest @ .., b'0'..=b'9'] = stem {
+        stem = rest;
+    }
+    let stem = stem.strip_suffix(b"_ccnew").or_else(|| stem.strip_suffix(b"_ccold")).unwrap_or(b"");
+    !stem.is_empty() && index.starts_with(stem)
+}
+
 /// Drops what an interrupted REINDEX CONCURRENTLY of the index left on its table: invalid proven
-/// indexes named after it with `_ccnew` or `_ccold` (and maybe a number). It first takes
-/// ShareUpdateExclusiveLock on the table (and lets it go), so that no REINDEX or CREATE INDEX
-/// CONCURRENTLY is under way there that could own one, and so that the REINDEX after it finds the
-/// table free of autovacuum; each is then dropped with DROP INDEX CONCURRENTLY.
-unsafe fn drop_leftovers(target: &Target) {
+/// indexes in its schema named after it. The caller holds the table (`hold`), so no REINDEX or
+/// CREATE INDEX CONCURRENTLY is under way there that could own one; each is dropped with DROP
+/// INDEX CONCURRENTLY. Whether none is left.
+unsafe fn drop_leftovers(target: &Target) -> bool {
     // SAFETY: a connected worker, outside a transaction.
     unsafe {
-        let mut leftovers: Vec<(String, String)> = Vec::new();
-        let listed = top_level("a look for an earlier REINDEX's leftovers", || {
-            // (tried for up to 10 minutes before waiting in the lock's queue: a wait there behind
-            // an autovacuum of the table cancels it after deadlock_timeout, as any DDL's does)
-            let lock = pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE;
-            let t0 = std::time::Instant::now();
-            while !pg_sys::ConditionalLockRelationOid(target.table, lock) {
-                if t0.elapsed().as_secs() >= 600 {
-                    pg_sys::LockRelationOid(target.table, lock);
-                    break;
-                }
-                pg_sys::WaitLatch(pg_sys::MyLatch, (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH) as i32, 1000, pg_sys::PG_WAIT_EXTENSION);
-                pg_sys::ResetLatch(pg_sys::MyLatch);
-                pgrx::check_for_interrupts();
-            }
-            leftovers = Spi::connect(|c| {
+        let mut leftovers: Vec<(pg_sys::Oid, CString)> = Vec::new();
+        let listed = top_level("a look for an earlier REINDEX's leftovers", true, || {
+            let oids = Spi::connect(|c| {
                 let rows = c.select(
                     // (every name in pg_catalog: nothing of a user's is run as the superuser this
                     // worker is)
-                    "SELECT n.nspname::pg_catalog.text, c.relname::pg_catalog.text FROM pg_catalog.pg_index i
+                    "SELECT i.indexrelid FROM pg_catalog.pg_index i
                      JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) i.indexrelid
-                     JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
                      JOIN pg_catalog.pg_am a ON a.oid OPERATOR(pg_catalog.=) c.relam
                      WHERE i.indrelid OPERATOR(pg_catalog.=) $1 AND NOT i.indisvalid AND a.amname OPERATOR(pg_catalog.=) 'proven'::pg_catalog.name",
                     None,
@@ -442,52 +734,58 @@ unsafe fn drop_leftovers(target: &Target) {
                 )?;
                 let mut out = Vec::new();
                 for r in rows {
-                    if let (Some(s), Some(n)) = (r.get::<String>(1)?, r.get::<String>(2)?) {
-                        out.push((s, n));
+                    if let Some(o) = r.get::<pg_sys::Oid>(1)? {
+                        out.push(o);
                     }
                 }
                 Ok::<_, pgrx::spi::SpiError>(out)
             })
             .unwrap_or_default();
-            // Named after this index: its name (cut short to fit), `_ccnew` or `_ccold`, maybe a number.
-            leftovers.retain(|(schema, n)| {
-                let stem = n.trim_end_matches(|c: char| c.is_ascii_digit());
-                let stem = stem.strip_suffix("_ccnew").or_else(|| stem.strip_suffix("_ccold")).unwrap_or("");
-                *schema == target.schema && !stem.is_empty() && target.name.starts_with(stem)
-            });
+            for o in oids {
+                let name = pg_sys::get_rel_name(o);
+                if !name.is_null() && pg_sys::get_rel_namespace(o) == target.namespace {
+                    let name = CStr::from_ptr(name).to_owned();
+                    if leftover_of(name.to_bytes(), target.name.to_bytes()) {
+                        leftovers.push((o, name));
+                    }
+                }
+            }
         });
         if !listed {
-            return;
+            return false;
         }
-        for (schema, name) in leftovers {
-            let what = format!("DROP INDEX CONCURRENTLY of \"{schema}.{name}\", left by an earlier REINDEX");
-            if top_level(&what, || {
-                let drop = pg_sys::palloc0(size_of::<pg_sys::DropStmt>()).cast::<pg_sys::DropStmt>();
-                (*drop).type_ = pg_sys::NodeTag::T_DropStmt;
-                (*drop).removeType = pg_sys::ObjectType::OBJECT_INDEX;
-                (*drop).behavior = pg_sys::DropBehavior::DROP_RESTRICT;
-                (*drop).missing_ok = true;
-                (*drop).concurrent = true;
-                let qualified = pg_sys::lappend(pg_sys::lappend(std::ptr::null_mut(), pg_sys::makeString(pstr(&schema)).cast()), pg_sys::makeString(pstr(&name)).cast());
-                (*drop).objects = pg_sys::lappend(std::ptr::null_mut(), qualified.cast());
-                pg_sys::RemoveRelations(drop);
-            }) {
-                log!("proven: dropped index \"{schema}.{name}\", left by an earlier REINDEX CONCURRENTLY");
+        let mut clean = true;
+        for (o, name) in leftovers {
+            let shown = format!("{}.{}", target.schema.to_string_lossy(), name.to_string_lossy());
+            let what = format!("DROP INDEX CONCURRENTLY of \"{shown}\", left by an earlier REINDEX");
+            let mut dropped = false;
+            clean &= top_level(&what, false, || {
+                // (still that index, and still invalid)
+                if named(&target.schema, &name) == o && !pg_sys::get_index_isvalid(o) {
+                    run(&command_on(c"DROP INDEX CONCURRENTLY IF EXISTS ", &target.schema, &name));
+                    dropped = true;
+                }
+            });
+            if dropped {
+                log!("proven: dropped index \"{shown}\", left by an earlier REINDEX CONCURRENTLY");
             }
         }
+        clean
     }
 }
 
-/// Runs `f` as a statement run at the top level, in a transaction with a snapshot: `f` may end
-/// that transaction and start others (REINDEX CONCURRENTLY and DROP INDEX CONCURRENTLY do), and
-/// whatever transaction is open when it returns is committed. An ERROR in it (a cancel among them)
-/// is logged, and the transaction it was in rolled back. Whether it returned.
+/// Runs `f` as a statement run at the top level, in a transaction (with a snapshot if `snapshot`):
+/// `f` may end that transaction and start others (REINDEX CONCURRENTLY and DROP INDEX
+/// CONCURRENTLY do), and whatever transaction is open when it returns is committed. An ERROR in it
+/// (a cancel or a deadlock among them) is logged, and the transaction it was in rolled back, which
+/// lets go of every lock the session holds. Whether it returned.
 ///
-/// As a portal does, `f` runs in a memory context of its own that is also `PortalContext`: a
-/// statement that commits keeps there what it needs after the commit (RemoveRelations its list of
-/// objects to drop, ReindexRelationConcurrently its own context), which a commit would free from
-/// the transaction's memory.
-unsafe fn top_level(what: &str, f: impl FnOnce()) -> bool {
+/// Cancels act inside `f` alone; and while `f` runs, the worker checks for a deadlock every
+/// RECHECK_MS while it waits on a lock. As a portal does, `f` runs in a memory context of its own
+/// that is also `PortalContext`: a statement that commits keeps there what it needs after the
+/// commit (RemoveRelations its list of objects to drop, ReindexRelationConcurrently its own
+/// context), which a commit would free from the transaction's memory.
+unsafe fn top_level(what: &str, snapshot: bool, f: impl FnOnce()) -> bool {
     // SAFETY: a connected worker, outside a transaction.
     unsafe {
         let statement = pg_sys::AllocSetContextCreateInternal(
@@ -502,32 +800,66 @@ unsafe fn top_level(what: &str, f: impl FnOnce()) -> bool {
         pg_sys::PortalContext = statement;
         pg_sys::SetCurrentStatementStartTimestamp();
         pg_sys::StartTransactionCommand(); // (a commit in `f` returns to `statement`)
-        pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot());
+        if snapshot {
+            pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot());
+        }
         pg_sys::MemoryContextSwitchTo(statement);
-        let ok = pg_sys::PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
+        let timer = RECHECK.get();
+        if let Some(id) = timer {
+            pg_sys::enable_timeout_every(id, pg_sys::GetCurrentTimestamp() + i64::from(RECHECK_MS) * 1000, RECHECK_MS);
+        }
+        pg_sys::QueryCancelHoldoffCount = 0;
+        let failed = pg_sys::PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
+            pgrx::check_for_interrupts();
             f();
-            true
+            None
         }))
         .catch_others(|e| {
-            let message = match &e {
+            // (first: the error reset the count, and a second cancel must not end the worker)
+            pg_sys::QueryCancelHoldoffCount = 1;
+            Some(match &e {
                 pg_sys::panic::CaughtError::PostgresError(r) | pg_sys::panic::CaughtError::ErrorReport(r) => r.message().to_owned(),
                 _ => "an error".to_owned(),
-            };
-            log!("proven: {what} stopped ({message})");
-            false
+            })
         })
         .execute();
-        if ok {
+        pg_sys::QueryCancelHoldoffCount = 1;
+        if let Some(id) = timer {
+            pg_sys::disable_timeout(id, false);
+        }
+        pg_sys::debug_query_string = std::ptr::null();
+        if failed.is_none() {
             if pg_sys::ActiveSnapshotSet() {
                 pg_sys::PopActiveSnapshot();
             }
             pg_sys::CommitTransactionCommand();
         } else {
             pg_sys::AbortCurrentTransaction();
+            // (the rollback let go of what the cancel asked for)
+            pg_sys::QueryCancelPending = 0;
         }
+        pg_sys::pgstat_report_activity(pg_sys::BackendState::STATE_IDLE, std::ptr::null());
         pg_sys::MemoryContextSwitchTo(outer);
         pg_sys::PortalContext = outer_portal;
         pg_sys::MemoryContextDelete(statement);
-        ok
+        if let Some(message) = &failed {
+            log!("proven: {what} stopped ({message})");
+        }
+        failed.is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::leftover_of;
+
+    #[test]
+    fn leftovers() {
+        assert!(leftover_of(b"items_ix_ccnew", b"items_ix"));
+        assert!(leftover_of(b"items_ix_ccold12", b"items_ix"));
+        assert!(leftover_of(b"items_i_ccnew", b"items_ix")); // cut short to fit
+        assert!(!leftover_of(b"items_ix", b"items_ix"));
+        assert!(!leftover_of(b"_ccnew", b"items_ix"));
+        assert!(!leftover_of(b"other_ccnew", b"items_ix"));
     }
 }

@@ -2598,6 +2598,143 @@ def t_a3_not_rebuilt():
           ok, f"plain rebuilt {rebuilt_plain}; named {named}; temporary {temp} ({temp_rows} rows); rebuilds before and after setting 0: {n0}, {n1}")
     p.destroy()
 
+
+def worker_waits(node, timeout=60):
+    """Whether the rebuild worker comes to wait on a heavyweight lock within `timeout` seconds."""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        r = node.sql("SELECT wait_event_type FROM pg_stat_activity WHERE backend_type = 'proven reindex'")
+        if r and r[0][0] == "Lock":
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def t_a4_no_deadlock_victim():
+    """A4: a rebuild never ends a user's transaction with "deadlock detected" (deadlock_timeout as shipped, 1 s).
+    (1) One transaction loads rows past the growth line, folds, waits 1.5 s, then runs ANALYZE and ALTER TABLE on
+    the table before it commits: a worker started at the fold would wait for it holding the table's lock, and the
+    ANALYZE would close a cycle. (2) Session B inserts a row and stays open; a fold in another session starts a
+    rebuild, which waits for B as REINDEX CONCURRENTLY does; B then runs ANALYZE and ALTER TABLE, closing the cycle,
+    and commits. Both transactions must commit; the worker gives way, drops what its REINDEX left, and rebuilds
+    the index later. No server log line may show a deadlock error outside the worker."""
+    p = Node("pri", 28986).init(conf="proven.reindex_growth = 0").start()
+    extensions(p)
+    load(p, n=20_000)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    vec = cohere(80_000)
+
+    def growth(g):
+        p.sql(f"ALTER SYSTEM SET proven.reindex_growth = {g}")
+        p.sql("SELECT pg_reload_conf()")
+        time.sleep(1)
+
+    growth(2)
+    log_start = len(p.log())
+    err1 = ""
+    try:
+        with p.connect(autocommit=False) as c:
+            register_vector(c)
+            with c.cursor().copy("COPY items (id, embedding, cat) FROM STDIN WITH (FORMAT BINARY)") as cp:
+                cp.set_types(["int4", "halfvec", "int4"])
+                for i in range(20_000, 40_000):
+                    cp.write_row((i, HalfVector(vec[i]), i % 10))
+            c.execute("SELECT proven_fold('items_ix'::regclass)")
+            time.sleep(1.5)
+            c.execute("ANALYZE items")
+            c.execute("ALTER TABLE items SET (autovacuum_vacuum_threshold = 1000)")
+            c.commit()
+    except Exception as e:
+        err1 = str(e)[:200]
+    rebuilt1 = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=120, after=log_start)
+    built1 = info(p, "items_ix")["built_rows"]
+    # (2) Grown again with rebuilds off, then a rebuild that waits for B.
+    growth(0)
+    load(p, n=40_000, start_id=40_000, create=False, vectors=vec[40_000:])
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    growth(2)
+    log2 = len(p.log())
+    b = p.connect(autocommit=False)
+    b.execute("INSERT INTO items (id, embedding, cat) VALUES (-1, %s, 0)", (HalfVector(vec[0]),))
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    waiting = worker_waits(p)
+    err2, t1 = "", time.time()
+    try:
+        b.execute("ANALYZE items")
+        b.execute("ALTER TABLE items SET (autovacuum_vacuum_threshold = 2000)")
+        b.commit()
+    except Exception as e:
+        err2 = str(e)[:200]
+    b_s = time.time() - t1
+    b.close()
+    rebuilt2 = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=180, after=log2)
+    log = p.log()[log_start:]
+    lines = log.splitlines()
+    gave_way = [l.split("proven: ")[-1][:120] for l in lines if "automatic REINDEX stopped" in l]
+    victims = [l[:160] for l in lines if "ERROR:  deadlock detected" in l]
+    built2 = info(p, "items_ix")["built_rows"]
+    left = leftovers(p)
+    bad, plans = exact(p, plan="index", nq=40)
+    ok = (not err1 and rebuilt1 and built1 >= 40_000 and waiting and not err2 and b_s < 5 and gave_way and not victims
+          and rebuilt2 and built2 >= 80_000 and not left and bad == 0 and not crashed(log))
+    check("A4: no user transaction is a deadlock victim of a rebuild; the worker gives way and rebuilds later",
+          ok, f"(1) error {err1!r}, rebuilt {rebuilt1}, built rows {built1}; (2) worker waited {waiting}, B's error {err2!r}, "
+              f"B's ANALYZE, ALTER and COMMIT took {b_s:.2f} s, worker gave way {gave_way[:2]}, rebuilt {rebuilt2}, built rows {built2}; "
+              f"deadlock errors outside the worker {victims[:2]}; leftovers {left}; {bad} of 40 differ")
+    p.destroy()
+
+
+def t_a5_database_settings():
+    """A5: settings of the database (ALTER DATABASE ... SET) reach every session that connects to it, the worker
+    too; none of them stops a rebuild: transaction_timeout 300 ms, lock_timeout 50 ms, statement_timeout 100 ms and
+    default_transaction_read_only on, with a transaction that holds the rebuild up for 2 s. An event trigger on
+    ddl_command_end sees the worker's REINDEX, as it sees a user's."""
+    p = Node("pri", 28988).init(conf="proven.reindex_growth = 0").start()
+    extensions(p)
+    load(p, n=40_000)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    load(p, n=40_000, start_id=40_000, create=False, vectors=cohere(80_000)[40_000:])
+    p.sql("CREATE TABLE public.ddl_log (tag text, at timestamptz DEFAULT now())")
+    p.sql("CREATE FUNCTION public.log_ddl() RETURNS event_trigger LANGUAGE plpgsql AS "
+          "$$ BEGIN INSERT INTO public.ddl_log (tag) VALUES (TG_TAG); END $$")
+    p.sql("CREATE EVENT TRIGGER log_ddl ON ddl_command_end EXECUTE FUNCTION public.log_ddl()")
+    p.sql("ALTER SYSTEM SET proven.reindex_growth = 2")
+    p.sql("SELECT pg_reload_conf()")
+    for s in ("transaction_timeout = '300ms'", "lock_timeout = '50ms'", "statement_timeout = '100ms'",
+              "default_transaction_read_only = on"):
+        p.sql(f"ALTER DATABASE postgres SET {s}")
+    time.sleep(1)
+    plain = "SET transaction_timeout = 0; SET lock_timeout = 0; SET statement_timeout = 0; SET default_transaction_read_only = off"
+    log_start = len(p.log())
+    b = p.connect(autocommit=True)
+    b.execute(plain)
+    b.execute("BEGIN")
+    b.execute("INSERT INTO items (id, embedding, cat) VALUES (-1, %s, 0)", (HalfVector(cohere(1)[0]),))
+    with p.connect() as c:
+        c.execute(plain)
+        c.execute("SELECT proven_fold('items_ix'::regclass)")
+    waiting = worker_waits(p, timeout=30)
+    time.sleep(2)
+    b.execute("COMMIT")
+    b.close()
+    rebuilt = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=120, after=log_start)
+    with p.connect() as c:
+        c.execute(plain)
+        c.execute("ALTER DATABASE postgres RESET ALL")
+    log = p.log()[log_start:]
+    stopped = [l.split("proven: ")[-1][:120] for l in log.splitlines() if "stopped" in l or "FATAL" in l]
+    tags = [r[0] for r in p.sql("SELECT tag FROM public.ddl_log ORDER BY at")]
+    built = info(p, "items_ix")["built_rows"]
+    left = leftovers(p)
+    bad, _ = exact(p, plan="index", nq=40)
+    ok = waiting and rebuilt and not stopped and "REINDEX" in tags and built >= 80_000 and not left and bad == 0
+    check("A5: database settings (timeouts, read only) do not stop a rebuild; an event trigger sees its REINDEX",
+          ok, f"worker waited {waiting}; rebuilt {rebuilt}; stops {stopped[:3]}; event trigger saw {tags}; built rows {built}; "
+              f"leftovers {left}; {bad} of 40 differ")
+    p.destroy()
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":
