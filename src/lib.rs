@@ -80,7 +80,7 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_int_guc(
         c"proven.probes",
         c"Lists a proven index scan searches, nearest first; 0 searches all of them.",
-        c"With 0 the rows returned are exactly the nearest ones. A positive number searches only that many lists: faster, and rows in the other lists are missed. A search of that many lists that finds fewer rows than the LIMIT (as under filter quals that keep few rows) searches four times as many, and so on, until it has them or has searched every list.",
+        c"With 0 the rows returned are exactly the nearest ones. A positive number searches only that many lists: faster, and rows in the other lists are missed. A search of that many lists that finds fewer rows than the LIMIT (as under filter quals that keep few rows) searches four times as many, and so on, until it has them or has searched every list. Under quals that keep so few rows that the lists it would skip hold no more than one kept row for every 8 lists, it searches every list: that costs less than finding the nearest lists, and the answer is exact.",
         &PROBES,
         0,
         i32::MAX,

@@ -1873,6 +1873,20 @@ impl Qual {
     }
 }
 
+/// The lists a search of `probes` lists (0: every list) reads under quals that keep `kept` of the
+/// segment's `rows`: every list, which proves the answer, where that costs less. Under a filter
+/// that keeps fewer than one row in 8 the kernel scores the kept rows one at a time; a search of
+/// every list then ranks only the lists that hold them, while a search of some lists ranks every
+/// list's centre to find the nearest. On Cohere 1M (15,625 lists) that ranking cost about 0.6 ms
+/// more than an exact search's, and a kept row about 0.2 us: at one row in 1,000 the exact search
+/// took 0.60 ms and one of about 4,000 lists 1.06 ms. So a search reads every list once the kept
+/// rows in the lists it would skip are no more than one for every 8 lists (about half the break-even
+/// measured there, as rows cost more at more dimensions).
+fn every_list_if_cheaper(probes: usize, kept: usize, rows: usize, lists: usize) -> usize {
+    let skipped = kept as f64 * (1.0 - probes as f64 / lists.max(1) as f64);
+    if probes > 0 && kept * 8 < rows && skipped * 8.0 <= lists as f64 { 0 } else { probes }
+}
+
 /// The build's filtered measurement keeps one row in this many (`measure_recall`).
 pub(crate) const FILTERED_KEEP: u64 = 100;
 
@@ -2803,10 +2817,11 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         st.size = meta.record_len();
         if let Some(mapped) = mapped.as_deref().filter(|_| !st.quals.is_empty()) {
             let bits = kept(&st.quals, mapped);
+            let (kept, rows, lists) = (bits.iter().map(|w| w.count_ones() as usize).sum::<usize>(), mapped.seg.rows(), mapped.seg.lists());
             if st.measured {
-                let kept = bits.iter().map(|w| w.count_ones() as usize).sum();
-                st.probes = widened(st.probes, kept, mapped.seg.rows(), mapped.seg.lists(), crate::RECALL.get() as f32, &meta.recall, &meta.filtered);
+                st.probes = widened(st.probes, kept, rows, lists, crate::RECALL.get() as f32, &meta.recall, &meta.filtered);
             }
+            st.probes = every_list_if_cheaper(st.probes, kept, rows, lists);
             st.include = Some(bits);
         }
         // The encoded delta rows a search may return: not those a qual drops (nor any vacuum
