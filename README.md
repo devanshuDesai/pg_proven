@@ -396,7 +396,7 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
 - **Rebuilds when an index outgrows its lists.** A fold keeps the build's lists: one for every 64
   rows the table had then. On Cohere 800k, an index built on 400k or 200k rows and then loaded to
   800k was as fast at equal recall as the same rows indexed afresh (0.972 in 0.71 ms against 0.72
-  from 200k; `proven.recall = 0.95` chose more probes than it needed there, 0.87 ms). One created
+  from 200k). One created
   on an empty table (156 lists, made from its first 10,000) was 1.75 to 2.3 times as slow. So after
   a fold, an index that holds `proven.reindex_growth` times the rows its build had (4 by default;
   0 never; at least 2) is rebuilt by a background worker with Postgres's own `REINDEX INDEX
@@ -519,9 +519,18 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   eigendecomposition is the one step it does not divide: some 0.1 s at 768 dimensions, growing
   with the cube of the dimension.
 - **Recall.** At build, up to 200 indexed rows are used as queries to measure what share of the
-  true 10 nearest each number of lists finds; `proven.recall` picks from that table
-  (`SELECT * FROM proven_recall('idx'::regclass)` shows it). It is a measurement on the index's own
-  rows, not a guarantee: queries unlike the rows, and rows added later, can do worse. The table is
+  true 10 nearest 1, 2, 4, ... lists find; `proven.recall` searches the first count that reached
+  the target (`SELECT * FROM proven_recall('idx'::regclass)` shows the table). It is a
+  measurement on the index's own rows, not a guarantee: queries unlike the rows, and rows added
+  later, can do worse. Cohere's queries are such: at 10M rows (12,649 lists), 128 lists found
+  0.900 of their true 10 where the table says 0.9405, and 256 found 0.955 where it says 0.969; at
+  800k, 0.773 at 16 lists where it says 0.814, and within 0.004 of it from 128 lists. The count
+  that first reached the target is up to twice the one that reaches it in the table, and that
+  margin kept Cohere's queries at or above targets from 0.95 (0.95, 0.97 and 0.99 found 0.955,
+  0.982 and 0.997 at 10M), but not below (0.93 found 0.900). A count read between the two, which
+  reaches the target in the table, missed it on every target at 10M (0.95 found 0.911), so
+  `proven.recall` does not do that. To check a target on your own queries, compare its answers
+  with those of `proven.recall = 1` (the default), which are exact. The table is
   of the top 10: with `LIMIT 100` the same list count finds a smaller share of the 100 nearest
   (OpenAI's 500k rows of 1,536 dimensions: targets 0.9, 0.95 and 0.99 found 0.84, 0.90 and 0.978
   of the top 100). For a larger LIMIT set a higher target or `proven.probes`. Under filter quals
