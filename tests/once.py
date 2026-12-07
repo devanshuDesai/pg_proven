@@ -2116,6 +2116,90 @@ def wait_rebuilt(node, index, timeout=300, db="postgres"):
     return None
 
 
+def t_w1_background_folds():
+    """W1: inserts that cross the fold line several times, from three writers, one row a transaction: background
+    workers do every fold (proven.background_fold), no insert fails, the primary answers exactly while they run and
+    after, and a streaming standby folds forward and answers exactly. An index of a temporary table, which no other
+    process can read, folds in the insert itself, with no worker."""
+    p = Node("pri", 28976).init(conf="log_min_messages = debug1").start()
+    extensions(p)
+    load(p, n=100_000)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    s = Node("sby", 28977).standby_of(p, cache=True).start()
+    s.caught_up(p)
+    fold0 = info(p, "items_ix")["fold"]
+    base = cohere(100_000)
+    lat, errors, stop = [], [], threading.Event()
+
+    def writer(w):
+        try:
+            with p.connect() as c:
+                for i in range(w, 35_000, 3):
+                    v = HalfVector(np.asarray(base[(i * 7) % 100_000] + 0.01 * base[(i * 13) % 100_000], dtype=np.float32))
+                    t = time.time()
+                    c.execute("INSERT INTO items (id, embedding, cat) VALUES (%s, %s, %s)", (200_000 + i, v, i % 10))
+                    lat.append(time.time() - t)
+        except Exception as e:
+            errors.append(str(e)[:200])
+
+    during = []
+
+    def reader():
+        while not stop.is_set():
+            during.append(exact(p, plan="index", nq=5)[0])
+
+    ws = [threading.Thread(target=writer, args=(w,)) for w in range(3)]
+    rd = threading.Thread(target=reader)
+    rd.start()
+    for t in ws:
+        t.start()
+    for t in ws:
+        t.join()
+    stop.set()
+    rd.join()
+    # (the last worker may still be at it)
+    t0 = time.time()
+    while time.time() - t0 < 60 and any("proven fold" in (r[0] or "") for r in p.sql("SELECT backend_type FROM pg_stat_activity")):
+        time.sleep(0.2)
+    fold = info(p, "items_ix")["fold"]
+    log = p.log()
+    by_worker = log.count("a background worker folded")
+    failed = sum(1 for line in log.splitlines() if "proven fold" in line and "exit code" in line and "exit code 0" not in line)
+    bad, plans = exact(p, plan="index", nq=40)
+    s.caught_up(p)
+    bad_s, plans_s = exact(s, plan="index", nq=40)
+    lat_ms = np.array(lat) * 1e3
+    ok = not errors and fold - fold0 >= 3 and by_worker == fold - fold0 and failed == 0 and sum(during) == 0 and bad == 0 and bad_s == 0 and plans == plans_s == {"index"}
+    check("W1: three writers cross the fold line; background workers fold; exact on the primary during and after, and on the standby",
+          ok, f"folds {fold - fold0}, by a worker {by_worker}, failed workers {failed}; {len(lat)} inserts, errors {errors[:2]}; insert ms p50 {np.median(lat_ms):.2f}, "
+              f"p99 {np.percentile(lat_ms, 99):.1f}, max {lat_ms.max():.0f}; {len(during)} checks during, {sum(during)} differ; after {bad} + {bad_s} (standby) differ")
+    # A temporary table: the insert folds itself.
+    with p.connect() as c:
+        c.execute("CREATE TEMP TABLE t AS SELECT * FROM items WHERE id < 20000")
+        c.execute("CREATE INDEX t_ix ON t USING proven (embedding halfvec_cosine_ops)")
+        f0 = c.execute("SELECT fold FROM proven_index_info('t_ix'::regclass)").fetchone()[0]
+        log0 = len(p.log())
+        c.execute("INSERT INTO t SELECT id + 100000, embedding, cat FROM items WHERE id >= 20000 AND id < 32000")
+        f1 = c.execute("SELECT fold FROM proven_index_info('t_ix'::regclass)").fetchone()[0]
+        same = 0
+        for q in queries(10, 768):
+            sql = "SELECT id FROM t ORDER BY embedding <=> %s LIMIT 10"
+            c.execute("SET enable_seqscan = off")
+            a = [r[0] for r in c.execute(sql, (HalfVector(q),)).fetchall()]
+            c.execute("SET enable_seqscan = on")
+            c.execute("SET enable_indexscan = off")
+            b = [r[0] for r in c.execute(sql, (HalfVector(q),)).fetchall()]
+            c.execute("RESET enable_indexscan")
+            same += a == b
+        time.sleep(1)
+        tlog = p.log()[log0:]
+    check("W1: an index of a temporary table folds in the insert itself, with no worker",
+          f1 == f0 + 1 and "proven fold" not in tlog and same == 10, f"fold {f0} -> {f1} at the insert's end; worker lines {tlog.count('proven fold')}; {same} of 10 the same as a sequential scan")
+    s.destroy()
+    p.destroy()
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":

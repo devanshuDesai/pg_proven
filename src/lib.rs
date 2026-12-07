@@ -13,6 +13,7 @@ use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
 use pgrx::prelude::*;
 
 mod am;
+mod fold;
 mod preload;
 mod rebuild;
 mod store;
@@ -176,6 +177,14 @@ pub extern "C-unwind" fn _PG_init() {
         i32::MAX,
         GucContext::Userset,
         GucFlags::UNIT_MS,
+    );
+    GucRegistry::define_bool_guc(
+        c"proven.background_fold",
+        c"Whether the insert that brings an index's unfolded rows to the fold line has a background worker fold them, instead of folding them itself.",
+        c"A fold writes the whole cache (at Cohere's 10M rows, 7.2 GB: seconds), and an insert that folds waits for it. On (the default), a dynamic background worker does it, one per index at a time, and inserts go on meanwhile. The insert folds itself when this is off, when no worker can start (max_worker_processes), when the last worker for the index failed in the last minute, and when the rows unfolded reach four times the line (it then waits for a fold under way).",
+        &fold::BACKGROUND_FOLD,
+        GucContext::Userset,
+        GucFlags::default(),
     );
     GucRegistry::define_string_guc(
         c"proven.inject_fault",

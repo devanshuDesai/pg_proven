@@ -813,7 +813,29 @@ fn write_mapped(to: &Path, len: usize, id: Option<&CacheId>, fill: impl FnOnce(&
     reserve(&file, len + tlen)?;
     // SAFETY: our own new file, mapped by nothing else.
     let mut map = unsafe { MmapMut::map_mut(&file)? };
-    fill(&mut map[..len]);
+    // While the map fills, a thread asks the system every 50 ms to start writing out what is
+    // dirty (as Postgres's backend_flush_after does), so the sync below does not send the whole
+    // file to the disk at once: the server's commits, whose WAL syncs queue behind it, would stall.
+    let done = std::sync::atomic::AtomicBool::new(false);
+    struct Done<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                // SAFETY: an open file of ours; the call only starts writeback of its dirty pages.
+                unsafe { libc::sync_file_range(fd, 0, 0, libc::SYNC_FILE_RANGE_WRITE) };
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        });
+        // (set on the way out, an ERROR's unwinding included, so the scope can end)
+        let _done = Done(&done);
+        fill(&mut map[..len]);
+    });
     let sum = checksum(&map[..len]);
     map[len..].copy_from_slice(&trailer(sum, id));
     map.flush()?;

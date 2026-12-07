@@ -1312,13 +1312,20 @@ unsafe extern "C-unwind" fn aminsert(
                 (mapped, model) = encoders(&mut meta);
             }
         });
-        // Too many rows unfolded, and no fold under way: fold them now (as an insert into a GIN
-        // index flushes its pending list).
-        // ponytail: the insert that crosses the line waits for the fold (0.1 s at 50k rows, and it
-        // grows with the index: a fold writes the whole cache); a background worker if that tail
-        // matters more than the simplicity.
+        // Too many rows unfolded: a background worker folds them (`fold::request`), so the insert
+        // does not wait for the fold, which writes the whole cache. If none can, and no fold is
+        // under way, the insert folds them itself (as an insert into a GIN index flushes its
+        // pending list). At four times the line (a worker that cannot keep up, or one waiting for
+        // a lock this transaction holds), the insert waits for the fold lock and folds what is left.
         if let Some(m) = &mapped {
-            if now.unfolded() >= FOLD_ROWS.max(m.seg.rows() / 16) && pg_sys::ConditionalLockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) {
+            let (line, n) = (fold_line(m.seg.rows()), now.unfolded());
+            if n >= 4 * line {
+                pg_sys::LockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+                if store::read_meta(index).unfolded() >= line {
+                    store::fold(index, None);
+                }
+                pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+            } else if n >= line && !crate::fold::request(index) && pg_sys::ConditionalLockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) {
                 store::fold(index, None);
                 pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
             }
@@ -1558,6 +1565,11 @@ unsafe extern "C-unwind" fn amvalidate(_opclass: pg_sys::Oid) -> bool {
 
 /// Unfolded rows at which an insert folds them, if they are also a sixteenth of the folded ones.
 const FOLD_ROWS: usize = 10_000;
+
+/// The unfolded rows at which an insert has them folded, for a cache of `rows` rows.
+pub(crate) fn fold_line(rows: usize) -> usize {
+    FOLD_ROWS.max(rows / 16)
+}
 
 /// Rows (not removed by vacuum) at which an index built empty, or truncated, is given a segment.
 const GROW_ROWS: usize = 10_000;

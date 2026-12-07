@@ -55,10 +55,28 @@ VACUUM proven_check;
 SELECT pg_temp.differing('after vacuum', op) FROM unnest(ARRAY['<->', '<=>']) op;
 INSERT INTO proven_check SELECT 200000 + i, pg_temp.vec(i) FROM generate_series(1, 3000) i;
 SELECT pg_temp.differing('after 3000 inserts into freed space', op) FROM unnest(ARRAY['<->', '<=>']) op;
--- Enough inserts that one of them folds the rest in.
+-- Enough inserts that one of them has the rest folded: by a background worker (proven.background_fold,
+-- on by default), so that insert does not wait for the fold. Queries while it may run, then after.
+CREATE FUNCTION pg_temp.wait_fold(ix regclass, after bigint) RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN
+  FOR i IN 1..600 LOOP
+    IF (SELECT fold FROM proven_index_info(ix)) > after THEN RETURN true; END IF;
+    PERFORM pg_sleep(0.05);
+  END LOOP;
+  RAISE EXCEPTION 'no fold of % within 30 s of the insert that reached the fold line', ix;
+END $$;
+SELECT fold AS fold_l2, (SELECT fold FROM proven_index_info('proven_check_cos'::regclass)) AS fold_cos FROM proven_index_info('proven_check_l2'::regclass) \gset
 INSERT INTO proven_check SELECT 300000 + i, pg_temp.vec(i) FROM generate_series(1, 12000) i;
+SELECT pg_temp.differing('after 12000 more, while a background worker folds them', op) FROM unnest(ARRAY['<->', '<=>']) op;
+SELECT pg_temp.wait_fold('proven_check_l2'::regclass, :fold_l2) AND pg_temp.wait_fold('proven_check_cos'::regclass, :fold_cos) AS a_worker_folded;
+SELECT pg_temp.differing('after 12000 more, folded by a background worker', op) FROM unnest(ARRAY['<->', '<=>']) op;
+SELECT proven_fold('proven_check_l2'::regclass) < 12000 AS the_worker_folded;
+-- The same with the insert folding itself.
+SET proven.background_fold = off;
+INSERT INTO proven_check SELECT 320000 + i, pg_temp.vec(i) FROM generate_series(1, 12000) i;
 SELECT pg_temp.differing('after 12000 more, folded by an insert', op) FROM unnest(ARRAY['<->', '<=>']) op;
 SELECT proven_fold('proven_check_l2'::regclass) < 12000 AS an_insert_folded;
+RESET proven.background_fold;
 DELETE FROM proven_check WHERE id > 200000 AND id % 2 = 0;
 VACUUM proven_check;
 SELECT pg_temp.differing('after deleting and vacuuming added rows', op) FROM unnest(ARRAY['<->', '<=>']) op;
