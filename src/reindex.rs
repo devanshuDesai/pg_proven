@@ -291,8 +291,8 @@ pub extern "C-unwind" fn proven_reindex_main(arg: pg_sys::Datum) {
     // SAFETY: a background worker's start, as the fold worker's.
     unsafe {
         pg_sys::before_shmem_exit(Some(on_exit), pg_sys::Datum::from(i));
-        pg_sys::pqsignal_be(pg_sys::SIGTERM as i32, Some(crate::fold::on_sigterm));
-        pg_sys::pqsignal_be(pg_sys::SIGHUP as i32, Some(on_sighup));
+        crate::set_signal(pg_sys::SIGTERM, Some(crate::fold::on_sigterm));
+        crate::set_signal(pg_sys::SIGHUP, Some(on_sighup));
         pg_sys::BackgroundWorkerUnblockSignals();
     }
     // SAFETY: our own process id.
@@ -599,7 +599,10 @@ unsafe fn run(sql: &CStr) {
         );
         pg_sys::PortalStart(portal, std::ptr::null_mut(), 0, std::ptr::null_mut());
         let mut qc: pg_sys::QueryCompletion = std::mem::zeroed();
+        #[cfg(not(feature = "pg17"))]
         pg_sys::PortalRun(portal, pg_sys::FETCH_ALL as std::ffi::c_long, true, pg_sys::None_Receiver, pg_sys::None_Receiver, &mut qc);
+        #[cfg(feature = "pg17")] // (Postgres 17's PortalRun has run_once, which 18 removed)
+        pg_sys::PortalRun(portal, pg_sys::FETCH_ALL as std::ffi::c_long, true, true, pg_sys::None_Receiver, pg_sys::None_Receiver, &mut qc);
         pg_sys::PortalDrop(portal, false);
     }
 }

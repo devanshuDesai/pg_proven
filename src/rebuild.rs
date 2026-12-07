@@ -483,8 +483,8 @@ pub extern "C-unwind" fn proven_rebuild_main(arg: pg_sys::Datum) {
     // its next check for interrupts (`fold::on_sigterm`); SIGHUP rereads the configuration.
     unsafe {
         pg_sys::before_shmem_exit(Some(on_exit), pg_sys::Datum::from(i));
-        pg_sys::pqsignal_be(pg_sys::SIGTERM as i32, Some(crate::fold::on_sigterm));
-        pg_sys::pqsignal_be(pg_sys::SIGHUP as i32, Some(on_sighup));
+        crate::set_signal(pg_sys::SIGTERM, Some(crate::fold::on_sigterm));
+        crate::set_signal(pg_sys::SIGHUP, Some(on_sighup));
         pg_sys::BackgroundWorkerUnblockSignals();
     }
     // SAFETY: our own process id.

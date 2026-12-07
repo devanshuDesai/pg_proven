@@ -218,7 +218,7 @@ pub extern "C-unwind" fn proven_fold_main(arg: pg_sys::Datum) {
     // shutdown). Then its signals: SIGTERM ends it at its next check for interrupts, SIGINT cancels.
     unsafe {
         pg_sys::before_shmem_exit(Some(on_exit), pg_sys::Datum::from(i));
-        pg_sys::pqsignal_be(pg_sys::SIGTERM as i32, Some(on_sigterm));
+        crate::set_signal(pg_sys::SIGTERM, Some(on_sigterm));
         pg_sys::BackgroundWorkerUnblockSignals();
     }
     // SAFETY: our own process id.

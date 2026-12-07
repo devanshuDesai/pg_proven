@@ -28,6 +28,21 @@ mod vquery;
 /// finds what the table says. (They are proven.tail's and proven.hedge's defaults.)
 pub(crate) const MEASURED: proven::Tail = proven::Tail { share: 0.5, hedge: 0.4, half_basis: true };
 
+/// Sets a background worker's handler for `signo`: Postgres 18 calls the backend's function
+/// `pqsignal_be`, Postgres 17 `pqsignal`.
+///
+/// # Safety
+/// As for the Postgres functions: call it in a background worker before it unblocks its signals.
+pub(crate) unsafe fn set_signal(signo: u32, handler: pg_sys::pqsigfunc) {
+    // SAFETY: as the caller's.
+    unsafe {
+        #[cfg(not(feature = "pg17"))]
+        pg_sys::pqsignal_be(signo as i32, handler);
+        #[cfg(feature = "pg17")]
+        pg_sys::pqsignal(signo as i32, handler);
+    }
+}
+
 /// Lists a search scans, nearest first; 0 scans them all, which makes the result exact.
 pub(crate) static PROBES: GucSetting<i32> = GucSetting::<i32>::new(0);
 /// The share of the true nearest rows a scan should find; 1 means all of them, exactly.
