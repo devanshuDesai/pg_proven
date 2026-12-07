@@ -10,6 +10,11 @@ CREATE FUNCTION proven_index_info("index" oid) RETURNS TABLE (
     model_bytes bigint, delta_bytes bigint, folded bigint, cache_file text)
     STRICT STABLE PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_index_info_wrapper';
 
+-- What an index measured at build under a filter that keeps one row in 100: per list count, the
+-- share of the true 10 nearest kept rows found (proven.recall widens its count under quals by it).
+CREATE FUNCTION proven_filtered_recall("index" oid) RETURNS TABLE (lists int, recall real)
+    STRICT STABLE PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_filtered_recall_wrapper';
+
 -- Has this node's cache of an index made (folded forward, or made again from the table) if it has
 -- none; with wait, waits for it. Returns the name of the cache file the metapage names.
 CREATE FUNCTION proven_rebuild("index" oid, "wait" bool DEFAULT true) RETURNS text

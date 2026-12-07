@@ -43,6 +43,20 @@ CREATE INDEX proven_check_l2 ON proven_check USING proven (embedding vector_l2_o
 CREATE INDEX proven_check_cos ON proven_check USING proven (embedding vector_cosine_ops, (id % 100), id) WITH (build_threads = 1);
 ANALYZE proven_check;
 SELECT pg_temp.differing('after build', op) FROM unnest(ARRAY['<->', '<=>']) op;
+-- A search of a few lists under a filter that keeps few rows still returns its LIMIT: 2 of the
+-- index's lists hold about 2 of the 200 rows that `id % 100 = 7` keeps, so the search reads more
+-- lists until it has 10. The same with the lists that proven.recall picks.
+BEGIN;
+SET LOCAL enable_seqscan = off;
+SET LOCAL proven.probes = 2;
+SELECT count(*) = 10 AS a_filtered_search_of_two_lists_fills_its_limit FROM (SELECT id FROM proven_check WHERE id % 100 = 7 ORDER BY embedding <-> (SELECT embedding FROM proven_check WHERE id = 3) LIMIT 10) s;
+SET LOCAL proven.probes = 0;
+SET LOCAL proven.recall = 0.5;
+SELECT count(*) = 10 AS a_filtered_search_at_a_recall_target_fills_its_limit FROM (SELECT id FROM proven_check WHERE id % 100 = 7 ORDER BY embedding <=> (SELECT embedding FROM proven_check WHERE id = 3) LIMIT 10) s;
+COMMIT;
+-- The build measured recall under a filter of its own as well (one row in 100 of 20,000), and
+-- it is a share.
+SELECT count(*) > 0 AND bool_and(recall BETWEEN 0 AND 1) AS the_build_measured_recall_under_a_filter FROM proven_filtered_recall('proven_check_l2'::regclass);
 INSERT INTO proven_check SELECT 100000 + i, pg_temp.vec(i) FROM generate_series(1, 700) i;
 SELECT pg_temp.differing('after 700 inserts', op) FROM unnest(ARRAY['<->', '<=>']) op;
 -- Folding them into the indexes' caches (vacuum, and inserts past a line, do it themselves).

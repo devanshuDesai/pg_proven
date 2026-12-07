@@ -127,6 +127,11 @@ pub(crate) struct Meta {
     /// (fold, nonce, folded) of the last `HISTORY` folds, the fold f at f % HISTORY: the caches a
     /// node may fold forward from (`once::find`).
     pub(crate) history: [[u64; 3]; HISTORY],
+    /// Measured at build with `recall`, under a filter that keeps one row in `FILTERED_KEEP`
+    /// (picked at random): at each of its list counts, the share of the true 10 nearest kept rows
+    /// found. All zeros where nothing was measured (too few rows, sets, a metapage written before
+    /// this field).
+    pub(crate) filtered: [f32; 16],
 }
 
 /// The fields a format 4 metapage holds (the rest read as zeros).
@@ -403,7 +408,7 @@ unsafe fn put_meta(page: *mut u8, meta: &Meta) {
 /// ctids, the hashes and the filter columns (`v5_bytes`); `None` for format 4, whose are the
 /// segment and the filter columns. `cache_bytes` is the length of the build's cache.
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber::Type, bytes: &[u8], segment_bytes: u64, cache_bytes: u64, filter_columns: usize, rows: usize, dim: usize, shape: (usize, usize, usize), metric: Metric, recall: [(u32, f32); 16], generation: u64, norm_bound: f64, v5: Option<(u64, u64)>) -> Meta {
+pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber::Type, bytes: &[u8], segment_bytes: u64, cache_bytes: u64, filter_columns: usize, rows: usize, dim: usize, shape: (usize, usize, usize), metric: Metric, recall: [(u32, f32); 16], filtered: [f32; 16], generation: u64, norm_bound: f64, v5: Option<(u64, u64)>) -> Meta {
     let (data_pages, dead_pages) = (bytes.len().div_ceil(CAPACITY), rows.div_ceil(8).div_ceil(CAPACITY));
     // SAFETY: the index is being created by this backend, so the bulk writer owns its pages.
     unsafe {
@@ -432,6 +437,7 @@ pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber
             model_bytes: v5.map_or(0, |v| v.0),
             hash_key: v5.map_or(0, |v| v.1),
             history: [[0; 3]; HISTORY], // (fold 0: nonce 0, nothing folded)
+            filtered,
         };
         let state = pg_sys::smgr_bulk_start_rel(index, fork);
         let put = |block: usize, data: &[u8]| {
@@ -1652,6 +1658,7 @@ pub(crate) struct Made<'a> {
     pub rows: usize,
     pub shape: (usize, usize, usize),
     pub recall: [(u32, f32); 16],
+    pub filtered: [f32; 16],
     pub generation: u64,
     pub norm_bound: f64,
     /// Format 5: the model's bytes at the start of `bytes` (padded to 8); and the cache's length.
@@ -1697,6 +1704,7 @@ pub(crate) unsafe fn adopt(index: pg_sys::Relation, meta: &Meta, made: &Made, mu
             coded: coded as u32,
             sketch: sketch as u32,
             recall: made.recall,
+            filtered: made.filtered,
             seg_start,
             norm_bound: made.norm_bound,
             fold_nonce: 0,

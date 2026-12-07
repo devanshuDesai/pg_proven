@@ -80,7 +80,7 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_int_guc(
         c"proven.probes",
         c"Lists a proven index scan searches, nearest first; 0 searches all of them.",
-        c"With 0 the rows returned are exactly the nearest ones. A positive number searches only that many lists: faster, and rows in the other lists are missed.",
+        c"With 0 the rows returned are exactly the nearest ones. A positive number searches only that many lists: faster, and rows in the other lists are missed. A search of that many lists that finds fewer rows than the LIMIT (as under filter quals that keep few rows) searches four times as many, and so on, until it has them or has searched every list.",
         &PROBES,
         0,
         i32::MAX,
@@ -90,7 +90,7 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_float_guc(
         c"proven.recall",
         c"The share of the true nearest rows a proven index scan should find; 1 finds them all.",
-        c"Below 1, a scan searches the fewest lists that found this share of the true 10 nearest when the index was built (measured on its own rows). It was measured at proven.tail 0.5 and proven.hedge 0.4, whatever the session building the index had set, and such a scan searches those lists with the same 0.5 and 0.4, ignoring the session's proven.tail and proven.hedge. An index built before proven.hedge's default became 0.4 keeps the table it measured at 0.25 until it is rebuilt (its scans run at 0.4, which finds at least as much as a rule). Rows added since, and queries unlike the rows, can do worse. proven.probes, if set, takes precedence (and then proven.tail and proven.hedge apply).",
+        c"Below 1, a scan searches the fewest lists that found this share of the true 10 nearest when the index was built (measured on its own rows). It was measured at proven.tail 0.5 and proven.hedge 0.4, whatever the session building the index had set, and such a scan searches those lists with the same 0.5 and 0.4, ignoring the session's proven.tail and proven.hedge. An index built before proven.hedge's default became 0.4 keeps the table it measured at 0.25 until it is rebuilt (its scans run at 0.4, which finds at least as much as a rule). Under filter quals it searches more lists, since the nearest rows the quals keep are farther out: as many more as the build measured it took to reach the same share under a filter of its own that keeps one row in 100 (proven_filtered_recall), scaled to the share of rows the quals keep. Rows added since, and queries unlike the rows, can do worse. proven.probes, if set, takes precedence (and then proven.tail and proven.hedge apply).",
         &RECALL,
         0.0,
         1.0,
