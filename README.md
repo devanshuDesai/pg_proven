@@ -339,9 +339,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   temporary, when no worker can start (`max_worker_processes`) or the index's last worker failed
   in the last minute, and when the unfolded rows reach four times the line. On Cohere at 800k
   rows grown to 1M by three clients, one row a transaction, with a query running all the while
-  (`lab/vec/writes.py`, x86, 4 cores, fsync and synchronous commit on): 3,006 rows a second, the
-  slowest insert 622 ms and none over 1 s, against 1,304 ms and 3 over 1 s with the insert
-  folding; queries 0.90 ms in median, p99 1.7 ms, during the inserts. The
+  (`lab/vec/writes.py`, x86, 4 cores, fsync and synchronous commit on; two runs): 2,679 to 3,006
+  rows a second, the slowest insert 478 to 622 ms and none over 1 s, against 1,304 to 1,514 ms and
+  3 over 1 s with the insert folding; queries 0.90 to 1.11 ms in median, p99 1.7 to 2.2 ms,
+  during the inserts. A fold writes its cache file to the disk 8 MB at a time as it fills it, each
+  piece before the next, so that commits' WAL flushes do not queue behind the whole file. The
   lists stay the build's: on Cohere, an index built on 200k rows and grown to 400k this way was 7
   to 8% slower at equal recall than the same rows indexed afresh, and its exact search faster.
   `REINDEX` is for when that matters, or the data has drifted from what the basis was made on.
@@ -481,9 +483,13 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
   15.4 GB (`temp_file_limit` applies). Inner product adds nothing: the kernel lifts each row as it
   reads it.
 - Concurrent inserts take turns on the metapage (eight clients: 10,000 to 15,000 rows a second
-  on 100k rows). At 1M rows, three clients inserted 3,006 rows a second against VectorChord's
-  4,072, and 40 in 200,000 inserts took over 100 ms (VectorChord: 3), half of them while a fold
-  wrote its cache.
+  on 100k rows). At 1M rows, three clients inserted 2,679 to 3,006 rows a second against
+  VectorChord's 3,710 to 4,210 (two runs). The difference is CPU: an insert takes 0.41 ms to
+  VectorChord's 0.18 (one client, `synchronous_commit` off), a fifth of it in ranking the
+  centres to choose the row's list and a sixth in rotating the row. 23 to 40 of 200,000 inserts
+  took over 100 ms (VectorChord: 3 to 6). Each was waiting for the WAL's fsync: within a second
+  of a fold, while its cache file went to the disk, or when the kernel wrote out what was dirtied
+  30 s before, as VectorChord's and HNSW's slow inserts did.
 - A node that makes a folded cache again reads every folded record into memory at once.
 - An index built on an empty table (or truncated) keeps the rows added to it as vectors, scored
   one by one, until it has 10,000 of them; then it is given a segment made from them (see
