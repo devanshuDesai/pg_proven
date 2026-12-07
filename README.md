@@ -341,8 +341,10 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   `proven.max_fold_workers` (default 2) fold workers run at once on a server, since they share
   `max_worker_processes` with parallel query and replication; an index that finds them busy waits
   for a later insert. Neither a worker nor an insert waits in the fold lock's queue: one behind
-  an autovacuum (whose cleanup folds) would cancel it. A worker ends at its next check for
-  interrupts on SIGTERM (a shutdown, `pg_terminate_backend`). On Cohere at 800k
+  an autovacuum (whose cleanup folds) would cancel it. A fold looks for interrupts every 8,192
+  rows it writes, so a worker ends soon after SIGTERM (a shutdown, `pg_terminate_backend`), and a
+  fold by hand, an insert's or vacuum's soon after a cancel or `statement_timeout`. A fold stopped
+  while it writes changes nothing and removes its file. On Cohere at 800k
   rows grown to 1M by three clients, one row a transaction, with a query running all the while
   (`lab/vec/writes.py`, x86, 4 cores, fsync and synchronous commit on; two runs): 2,679 to 3,006
   rows a second, the slowest insert 478 to 622 ms and none over 1 s, against 1,304 to 1,514 ms and

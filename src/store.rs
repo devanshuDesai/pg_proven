@@ -1448,10 +1448,15 @@ fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], 
     let (seg_bytes, words) = (fold.len().next_multiple_of(8), n.div_ceil(64));
     let len = seg_bytes + columns * 8 * (n + words);
     let id = id.map(|i| CacheId { rows: n as u64, ..i });
+    // A fold writes the whole cache (7 GB at 10M rows): it answers a cancel or a termination every
+    // 8,192 rows, not only at its end (an ERROR unwinds through the writing and removes the file).
     write_mapped(to, len, id.as_ref(), |out| {
-        fold.write(&mut out[..fold.len()]);
+        fold.write_with(&mut out[..fold.len()], || pgrx::check_for_interrupts());
         let (values, nulls) = out[seg_bytes..].split_at_mut(columns * 8 * n);
         for i in 0..n {
+            if columns > 0 && i % 8192 == 8191 {
+                pgrx::check_for_interrupts();
+            }
             for c in 0..columns {
                 let (value, null) = match fold.source(i) {
                     Source::Built(r) => (from.columns[c].0[r], from.columns[c].1[r / 64] >> (r % 64) & 1 == 1),

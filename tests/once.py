@@ -2216,8 +2216,10 @@ def t_w2_worker_faults():
     fault): the fold raises the error, the index keeps its cache and answers exactly, nothing is left behind, and
     the next fold works. (d) proven.max_fold_workers = 1, four tables crossing the line at once: one fold worker at
     a time, and every table exact. (a) pg_terminate_backend on each fold worker at a random point of its fold,
-    eight tables crossing the line: no PANIC or crash restart, each worker gone within 10 s, every table folds (an
-    index whose worker failed folds in its inserts) and answers exactly. (b) Autovacuum every second,
+    six tables of 100k rows crossing the line: each stops in its fold (a fold checks for interrupts every 8,192
+    rows it writes) and is gone within 2 s, no PANIC or crash restart, every table folds (an index whose worker
+    failed folds in its inserts) and answers exactly. (e) A fold by hand under statement_timeout at half an equal
+    fold's time: it stops within 0.2 s of the timeout, moves nothing on and leaves no file. (b) Autovacuum every second,
     deadlock_timeout 100 ms, three writers crossing the line: no autovacuum cancelled (a worker or an insert queued
     for the fold lock behind autovacuum's fold would cancel it)."""
     import random
@@ -2250,9 +2252,11 @@ def t_w2_worker_faults():
         while time.time() - t0 < 30 and workers(p):
             time.sleep(0.2)
 
-    def tables(names):
+    def tables(names, rows=25_000):
         for t in names:
-            p.sql(f"CREATE TABLE {t} AS SELECT * FROM items WHERE id < 25000")
+            # (rows past 100k are the same vectors again, under other ids)
+            p.sql(f"CREATE TABLE {t} AS SELECT id + c * 1000000 AS id, embedding, cat FROM items, generate_series(0, %s) c WHERE id < %s",
+                  (rows - 1) // 100_000, min(rows, 100_000))
             p.sql(f"ALTER TABLE {t} SET (autovacuum_enabled = false)")
             p.sql(f"CREATE INDEX {t}_ix ON {t} USING proven (embedding halfvec_cosine_ops)")
         return [info(p, f"{t}_ix")["fold"] for t in names]
@@ -2304,11 +2308,12 @@ def t_w2_worker_faults():
           most[0] == 1 and sum(f > f0 for f, f0 in zip(folds, folds0)) >= 2 and not errors and sum(bads) == 0,
           f"most fold workers at once {most[0]}; folds {folds0} -> {folds}; insert errors {errors[:2]}; differ {bads}")
 
-    # (a) each fold worker terminated at a random point of its fold
-    names = [f"k{k}" for k in range(8)]
-    folds0 = tables(names)
+    # (a) each fold worker terminated at a random point of its fold: tables of 100k rows, whose folds
+    # write about 116k rows (long enough for the termination to land in them)
+    names = [f"k{k}" for k in range(6)]
+    folds0 = tables(names, rows=100_000)
     log0 = len(p.log())
-    errors, kills, slow, stop = [], [], [], threading.Event()
+    errors, kills, gone_in, stop = [], [], [], threading.Event()
 
     def killer():
         seen = set()
@@ -2317,14 +2322,13 @@ def t_w2_worker_faults():
                 if pid in seen:
                     continue
                 seen.add(pid)
-                time.sleep(random.uniform(0, 0.04))
+                time.sleep(random.uniform(0.01, 0.06))
+                t0 = time.time()
                 if p.sql("SELECT pg_terminate_backend(%s)", pid)[0][0]:
                     kills.append(pid)
-                    t0 = time.time()
                     while time.time() - t0 < 10 and pid in workers(p):
-                        time.sleep(0.02)
-                    if pid in workers(p):
-                        slow.append(pid)
+                        time.sleep(0.01)
+                    gone_in.append(time.time() - t0)
             time.sleep(0.003)
 
     ws = [t for n in names for t in writers(n, 500_000, 16_000, errors, k=1)]
@@ -2338,11 +2342,42 @@ def t_w2_worker_faults():
     stop.set()
     ks.join()
     log = p.log()[log0:]
+    stopped = log.count('terminating background worker "proven fold" due to administrator command')
     folds = [info(p, f"{n}_ix")["fold"] for n in names]
     bads = [exact(p, table=n, plan="index", nq=10)[0] for n in names]
-    check("W2: fold workers terminated at random points of their folds: no PANIC or crash restart, each gone within 10 s, every table folds and is exact",
-          len(kills) >= 4 and not slow and not crashed(log) and not workers(p) and not errors and all(f > f0 for f, f0 in zip(folds, folds0)) and sum(bads) == 0,
-          f"{len(kills)} terminated, {len(slow)} still there after 10 s; crash lines {crashed(log)[:2]}; folds {folds0} -> {folds}; insert errors {errors[:2]}; differ {bads}")
+    check("W2: fold workers terminated at random points of their folds: each stops in its fold and is gone within 2 s, no PANIC or crash restart, every table folds and is exact",
+          len(kills) >= 4 and stopped >= 3 and max(gone_in, default=9) < 2 and not crashed(log) and not workers(p) and not errors
+          and all(f > f0 for f, f0 in zip(folds, folds0)) and sum(bads) == 0,
+          f"{len(kills)} terminated, {stopped} stopped in their folds, gone in {[round(g, 2) for g in gone_in]} s; crash lines {crashed(log)[:2]}; "
+          f"folds {folds0} -> {folds}; insert errors {errors[:2]}; differ {bads}")
+
+    # (e) a fold made by hand, under statement_timeout at half the time an equal fold took: it stops
+    # within 0.2 s of the timeout (the next 8,192 rows, and the writeback thread's piece of 8 MB as the
+    # error unwinds), moves nothing on, leaves no file, and the next fold works
+    tables(["e0", "e1"], rows=200_000)
+    for t in ("e0", "e1"):
+        p.sql(f"INSERT INTO {t} SELECT id + 5000000, embedding, cat FROM {t} WHERE id < 9000")
+    t0 = time.time()
+    p.sql("SELECT proven_fold('e0_ix'::regclass)")
+    took = time.time() - t0
+    before, files0 = info(p, "e1_ix"), sorted(f.name for f in p.cache_dir().iterdir())
+    err, t0 = "", time.time()
+    with p.connect() as c:
+        c.execute(f"SET statement_timeout = {max(1, int(took * 500))}")
+        try:
+            c.execute("SELECT proven_fold('e1_ix'::regclass)")
+        except psycopg.Error as e:
+            err = str(e).splitlines()[0][:120]
+    stopped_in = time.time() - t0
+    after, files1 = info(p, "e1_ix"), sorted(f.name for f in p.cache_dir().iterdir())
+    bad, plans = exact(p, table="e1", plan="index", nq=20)
+    p.sql("SELECT proven_fold('e1_ix'::regclass)")
+    bad2, _ = exact(p, table="e1", plan="index", nq=20)
+    check("W2: a fold by hand under statement_timeout stops soon after it, moves nothing on and leaves no file; the next fold works",
+          "statement timeout" in err and stopped_in < took / 2 + 0.2 and after["fold"] == before["fold"] and files1 == files0
+          and bad == 0 and plans == {"index"} and info(p, "e1_ix")["fold"] == before["fold"] + 1 and bad2 == 0,
+          f"an equal fold took {took:.2f} s; timeout at {took / 2:.2f} s, error {err!r} after {stopped_in:.2f} s; "
+          f"fold {before['fold']} -> {after['fold']} -> {info(p, 'e1_ix')['fold']}; files the same: {files1 == files0}; {bad} then {bad2} of 20 differ")
 
     # (b) autovacuum with writers crossing the line: none cancelled
     p.sql("ALTER TABLE items SET (autovacuum_enabled = true, autovacuum_vacuum_insert_threshold = 8000, autovacuum_vacuum_insert_scale_factor = 0, "
@@ -2355,16 +2390,20 @@ def t_w2_worker_faults():
     for t in ws:
         t.join()
     settle()
-    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
     time.sleep(2)
+    # (read before the ALTER TABLE below, which waits for a running autovacuum and cancels it as any
+    # DDL does)
     log = p.log()[log0:]
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
     cancelled = log.count("canceling autovacuum task")
+    lines = log.splitlines()
+    why = [lines[i + 1].split("DETAIL:")[-1].strip()[:160] for i, l in enumerate(lines[:-1]) if "sending cancel to blocking autovacuum" in l]
     vacuums = sum(1 for l in log.splitlines() if "automatic vacuum of table" in l and "items" in l)
     bad, plans = exact(p, plan="index", nq=40)
     fold = info(p, "items_ix")["fold"]
     check("W2: autovacuum every second while writers cross the fold line: no autovacuum cancelled, exact after",
           cancelled == 0 and vacuums >= 3 and fold > fold0 and not errors and bad == 0,
-          f"{vacuums} autovacuums of items, {cancelled} cancelled; folds {fold0} -> {fold}; insert errors {errors[:2]}; {bad} of 40 differ")
+          f"{vacuums} autovacuums of items, {cancelled} cancelled {why[:2]}; folds {fold0} -> {fold}; insert errors {errors[:2]}; {bad} of 40 differ")
     check("W2: no PANIC or crash restart in the whole test", not crashed(p.log()[log_start:]), f"{crashed(p.log()[log_start:])[:3]}")
     p.destroy()
 
