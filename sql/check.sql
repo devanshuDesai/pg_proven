@@ -55,6 +55,31 @@ VACUUM proven_check;
 SELECT pg_temp.differing('after vacuum', op) FROM unnest(ARRAY['<->', '<=>']) op;
 INSERT INTO proven_check SELECT 200000 + i, pg_temp.vec(i) FROM generate_series(1, 3000) i;
 SELECT pg_temp.differing('after 3000 inserts into freed space', op) FROM unnest(ARRAY['<->', '<=>']) op;
+-- A backend adds the rows new to each query to its copy of the delta in place, unless a scan it
+-- still has open holds the copy as it was: a cursor opened before inserts and queries in turn
+-- must return its own snapshot's rows, and the queries theirs.
+CREATE FUNCTION pg_temp.cursor_kept() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE held refcursor; want int[]; got int[] := '{}'; r int; q vector := (SELECT embedding FROM proven_check WHERE id = 3);
+BEGIN
+  PERFORM set_config('enable_indexscan', 'off', true);
+  SELECT array_agg(id) INTO want FROM (SELECT id FROM proven_check ORDER BY embedding <-> q LIMIT 50) s;
+  PERFORM set_config('enable_indexscan', 'on', true);
+  OPEN held FOR SELECT id FROM proven_check ORDER BY embedding <-> q LIMIT 50;
+  FOR i IN 1..5 LOOP FETCH held INTO r; got := got || r; END LOOP;
+  FOR i IN 1..30 LOOP
+    INSERT INTO proven_check VALUES (250000 + i, pg_temp.vec(i));
+    PERFORM id FROM proven_check ORDER BY embedding <-> pg_temp.vec(i) LIMIT 10;
+  END LOOP;
+  LOOP FETCH held INTO r; EXIT WHEN NOT FOUND; got := got || r; END LOOP;
+  CLOSE held;
+  IF got IS DISTINCT FROM want THEN RAISE EXCEPTION 'a cursor open across inserts returned % against %', got, want; END IF;
+  RETURN 'a cursor open across inserts and queries returned its snapshot''s rows';
+END $$;
+BEGIN;
+SELECT pg_temp.cursor_kept();
+SELECT pg_temp.differing('in the same transaction, after it', op) FROM unnest(ARRAY['<->', '<=>']) op;
+COMMIT;
+SELECT pg_temp.differing('after it committed', op) FROM unnest(ARRAY['<->', '<=>']) op;
 -- Enough inserts that one of them has the rest folded: by a background worker (proven.background_fold,
 -- on by default), so that insert does not wait for the fold. Queries while it may run, then after.
 CREATE FUNCTION pg_temp.wait_fold(ix regclass, after bigint) RETURNS boolean LANGUAGE plpgsql AS $$

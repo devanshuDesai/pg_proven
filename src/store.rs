@@ -546,7 +546,12 @@ fn ident(index: pg_sys::Relation) -> Ident {
 /// read yet. `mapped` is the index's cache, if it has one (its segment encodes the records).
 pub(crate) unsafe fn live(index: pg_sys::Relation, meta: &Meta, mapped: Option<&Mapped>) -> Rc<Live> {
     let (rel, key) = (rel(index), (meta.generation, meta.fold));
-    let mut live = LIVE.with(|m| m.borrow().get(&rel).filter(|(k, ..)| *k == key).map(|(.., l)| l.clone())).unwrap_or_default();
+    // Taken out of the map (and put back below), so that `make_mut` adds the new records in place:
+    // left in, the map's reference made it copy the whole delta for every query that found a new
+    // row (Cohere, 800k rows built and 48,000 unfolded, a query after each insert: 18.9 ms in
+    // median, against 1.0 now and with no inserts). It copies still when a scan open in this
+    // backend holds the delta as it was.
+    let mut live = LIVE.with(|m| m.borrow_mut().remove(&rel)).filter(|(k, ..)| *k == key).map(|(.., l)| l).unwrap_or_default();
     let want = (meta.delta_bytes - meta.folded) as usize;
     if live.delta.len() != want {
         let l = Rc::make_mut(&mut live);

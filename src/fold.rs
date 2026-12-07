@@ -129,7 +129,15 @@ pub(crate) unsafe fn request(index: pg_sys::Relation) -> bool {
             s.since.store(at, Relaxed);
             return Some(Some(i));
         }
-        let i = t.slots.iter().position(|s| s.state.load(Relaxed) == FREE)?;
+        // A free slot, or one another index left: failed long enough ago, or a worker that never
+        // started (an index dropped since keeps its slot until then).
+        let stale = |s: &Slot| match s.state.load(Relaxed) {
+            FREE => true,
+            FAILED => at - s.since.load(Relaxed) >= RETRY,
+            STARTING => at - s.since.load(Relaxed) >= START_WAIT,
+            _ => false,
+        };
+        let i = t.slots.iter().position(stale)?;
         let s = &t.slots[i];
         s.state.store(STARTING, Relaxed);
         s.db.store(db, Relaxed);
