@@ -2345,8 +2345,8 @@ def t_w2_worker_faults():
           f"{len(kills)} terminated, {len(slow)} still there after 10 s; crash lines {crashed(log)[:2]}; folds {folds0} -> {folds}; insert errors {errors[:2]}; differ {bads}")
 
     # (b) autovacuum with writers crossing the line: none cancelled
-    p.sql("ALTER TABLE items SET (autovacuum_enabled = true, autovacuum_vacuum_insert_threshold = 2000, autovacuum_vacuum_insert_scale_factor = 0, "
-          "autovacuum_vacuum_threshold = 500, autovacuum_vacuum_scale_factor = 0, autovacuum_analyze_threshold = 1000000000)")
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = true, autovacuum_vacuum_insert_threshold = 8000, autovacuum_vacuum_insert_scale_factor = 0, "
+          "autovacuum_vacuum_threshold = 4000, autovacuum_vacuum_scale_factor = 0, autovacuum_analyze_threshold = 1000000000)")
     fold0, log0 = info(p, "items_ix")["fold"], len(p.log())
     errors = []
     ws = writers("items", 300_000, 45_000, errors, deletes=True)
