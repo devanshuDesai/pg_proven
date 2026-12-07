@@ -69,8 +69,10 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   a keyed 64-bit hash of its vector, the filter columns, the dead-row bits, and the rows inserted
   since the build. That is 16 bytes a built row against some 600 in the cache: on 300,000 Cohere
   rows (halfvec), 7 MB of pages and of build WAL for a 175 MB cache. The codes are stored once, in
-  the cache file. Inserts encode with the model in the pages, and never wait for a cache. A node
-  with no cache of the index's current fold folds an older cache of the same build forward, if it
+  the cache file, except after a fold: the disk then holds the cache twice for
+  `proven.replaced_cache_keep` (an hour by default; see Backups). Inserts encode with the model
+  in the pages, and never wait for a cache. A node with no cache of the index's current fold
+  folds an older cache of the same build forward, if it
   has one (a standby, or a restored backup, after folds on the primary): it keeps the older
   cache's rows whose ctids the pages still count alive, adds the rows inserted since, and writes
   the result, reading the pages' ctids, dead-row bits and delta but not the table (on a standby of
@@ -142,8 +144,10 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   rows, the cache of an index REINDEXed on the primary was there 1.6 s after the REINDEX returned,
   with no query; the rebuild itself took 1.6 s. A check also maps each cache the node has, as a
   query's first scan would: at server start it reads and notes the file, so a new connection's
-  first query does not read it whole (at Cohere 10M, 1.75 s for the first query after a restart
-  otherwise), and on a standby it folds an older cache forward to the current fold.
+  first query does not read it whole (at Cohere 10M, otherwise the first query after a restart
+  took 1.9 to 2.1 s with the 7.1 GB cache on c2d7438, and 1.75 to 1.98 s with a 6.3 GB
+  `four_bit_levels` cache on the build before; with `proven.preload` on c2d7438, 0.36 s), and on a
+  standby it folds an older cache forward to the current fold.
 - **When the cache is not all in memory.** The cache file is mapped, so the system keeps in memory
   the pages that searches read, and reads the others from disk when a search needs them. A search
   reads the sketches of the lists it probes in runs, and the system reads those ahead. Past the
@@ -177,9 +181,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   second on the disk measured). With 256-bit sketches its p95 is 1.5 to 2.4 times PRISM's; with
   384-bit sketches it is within 18% of PRISM's, and proven reads less from disk a query than PRISM
   does (1.1 to 4.5 MiB against 2.3 to 16.6). With all memory, 384 bits raise the median 20% to 65%,
-  lower the p95 6% to 38%, and give the same or more queries a second with 4 clients up to 0.996
-  recall. So where the cache will not stay in memory, build with `sketch_dims = 384`, and for recall
-  above 0.998 set `proven.tail = 0.6` (at 0.5, 384 bits stop near 0.9987).
+  lower the p95 6% to 38%, and give the same or more queries a second with 4 clients up to 0.993
+  recall (at 0.995, 571 to 604 against 607 to 621 for 256 bits at 0.996). With all memory and
+  against PRISM's row of closest recall, proven is 1.7 to 2.9 times faster in median up to 0.996
+  recall with 256 bits, and 1.3 to 2.1 times up to 0.995 with 384 bits. So where the cache will
+  not stay in memory, build with `sketch_dims = 384`, and for recall above 0.998 set
+  `proven.tail = 0.6` (at 0.5, 384 bits stop near 0.9987).
   (Measurements before December 2026 gave budgets about 1.65 GiB too high: the memory holder did not
   see the cgroup's limit. They also timed the queries they warmed with.)
 
@@ -386,8 +393,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   in memory, or the p95 and the throughput of several clients matter more than one client's
   median, 384 is (see "When the cache is not all in memory"): at Cohere 10M with all memory, 20% to
   65% more in median, 6% to 38% less at p95, and the same or more queries a second with 4 clients
-  up to 0.996 recall. With 384 bits, the default `proven.tail` (0.5) stops near 0.9987 recall;
-  0.6 reaches 0.9997.
+  up to 0.993 recall (at 0.995, 571 to 604 against 607 to 621 for 256 bits at 0.996). With 384
+  bits, the default `proven.tail` (0.5) stops near 0.9987 recall; 0.6 reaches 0.9997.
 - **Build.** The segment is built by `max_parallel_maintenance_workers + 1` threads (as many as
   a parallel `CREATE INDEX` of Postgres's would use), or `WITH (build_threads = n)`. `WITH (lists = n)`
   sets the segment's list count (default: one list per 64 rows); fewer, larger lists rank fewer
