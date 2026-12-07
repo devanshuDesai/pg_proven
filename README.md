@@ -415,23 +415,29 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   hand, had one query of 0.5 to 0.7 s at the swap.
 
   The worker starts when the transaction that folded commits, so it never waits for that
-  transaction. One runs at a time on a server. It takes the table's and the index's
-  `ShareUpdateExclusiveLock`, as any `REINDEX CONCURRENTLY` does, but only when both are free:
-  it asks each second for up to 10 minutes and never stands in a lock's queue. It gives way as
-  autovacuum does: a session that waits `deadlock_timeout` for its lock (an `ALTER TABLE`, a
-  manual `VACUUM` or `ANALYZE`, a `CREATE INDEX`) cancels it. A session that waits for it while
-  it waits for that session (a transaction that inserted a row, then runs `ANALYZE` on the table
-  while the REINDEX waits for it to end) would close a cycle that Postgres ends by failing one of
-  the two; the worker checks for deadlocks 1 ms into each of its lock waits and every 100 ms
-  after, so it is the one that fails (test A4: the user's statements took 0.21 s, then
-  committed). Settings of the database or role (`statement_timeout`, `transaction_timeout`,
-  `lock_timeout`, `default_transaction_read_only`, `synchronous_commit` past `local`) do not reach
-  it, as they do not reach autovacuum; it waits at most an hour for any one lock. It runs its
-  `REINDEX` and `DROP INDEX` as a client's statements run, through a portal, so event triggers
-  and utility hooks (pgaudit's) see them; `log_statement` does not, as it does not see
-  autovacuum's, but the worker logs each rebuild, stop and drop. While it holds the table,
-  autovacuum passes over that table, as it does during a `REINDEX` by hand; one run to prevent
-  wraparound waits and cancels it.
+  transaction. One runs at a time on a server, connected as the table's owner (a role that cannot
+  log in too), as if the owner ran the `REINDEX`: event triggers run as the owner, and the owner
+  or a member of `pg_signal_backend` can cancel or end it. It takes `ShareUpdateExclusiveLock` on
+  the table and on each index it rebuilds or drops, as any `REINDEX CONCURRENTLY` does, but only
+  when the lock is free: it asks each second for up to 10 minutes and never stands in a lock's
+  queue, where later sessions would wait behind it. It gives way as autovacuum does: a session
+  that waits `deadlock_timeout` for its lock (an `ALTER TABLE`, a manual `VACUUM` or `ANALYZE`, a
+  `CREATE INDEX`) cancels it. As with autovacuum, a session that does not wait that long (`NOWAIT`,
+  or a `lock_timeout` below `deadlock_timeout`) fails instead; such a session fails against a
+  `REINDEX` by hand too. A session that waits for the worker while the worker waits for it (a
+  transaction that inserted a row, then runs `ANALYZE` on the table while the REINDEX waits for it
+  to end) closes a cycle that Postgres ends by failing one of the two. The worker checks for
+  deadlocks 1 ms into each of its lock waits and again every half of the server's
+  `deadlock_timeout`, so it finds the cycle first and is the one that fails (test A4: the user's
+  statements took 0.59 s with `deadlock_timeout` at 1 s, then committed). Settings of the database
+  or role (`statement_timeout`, `transaction_timeout`, `lock_timeout`,
+  `default_transaction_read_only`, `synchronous_commit`) do not reach it, as they do not reach
+  autovacuum; it waits at most an hour for any one lock, and its commits do not wait for a
+  synchronous standby. It runs its `REINDEX` and `DROP INDEX` as a client's statements run,
+  through a portal, so event triggers and utility hooks (pgaudit's) see them; `log_statement`
+  does not, as it does not see autovacuum's, but the worker logs each rebuild, stop and drop.
+  While it holds the table, autovacuum passes over that table, as it does during a `REINDEX` by
+  hand; one run to prevent wraparound waits and cancels it.
 
   After a stop, the worker drops the invalid index the REINDEX left (named after the index with
   `_ccnew` or `_ccold`), and tries again 1, 2 and 4 minutes later (a load that ends with a manual

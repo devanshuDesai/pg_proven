@@ -15,24 +15,27 @@
 //!
 //! The worker starts when the transaction that folded commits (not at all if it rolls back), so it
 //! never waits for that transaction. One such worker runs at a time on a server, connected as the
-//! bootstrap superuser; the REINDEX evaluates the index's expressions and predicate as the table's
-//! owner, as any REINDEX does. It runs the REINDEX as a statement at the top level, so event
-//! triggers and utility hooks (pgaudit's among them) see it as they see a user's; `log_statement`
-//! does not, as it does not see autovacuum's, but the worker logs what it does. Settings of the
-//! database or role (`statement_timeout`, `transaction_timeout`, `lock_timeout`,
-//! `default_transaction_read_only`, `synchronous_commit` past `local`) do not reach it, as they do
-//! not reach autovacuum; it waits at most an hour for any one lock.
+//! table's owner (a role that cannot log in too), as if the owner ran the REINDEX: event triggers
+//! run as the owner, and the owner, or a member of `pg_signal_backend`, can cancel or end it. It
+//! runs the REINDEX as a client's statement runs, in a portal, so event triggers and utility hooks
+//! (pgaudit's among them) see it; `log_statement` does not, as it does not see autovacuum's, but
+//! the worker logs what it does. Settings of the database or role (`statement_timeout`,
+//! `transaction_timeout`, `lock_timeout`, `default_transaction_read_only`, `synchronous_commit`)
+//! do not reach it, as they do not reach autovacuum; it waits at most an hour for any one lock,
+//! and its commits do not wait for a synchronous standby.
 //!
-//! It never makes a user's transaction wait long or fail:
-//! - It takes ShareUpdateExclusiveLock on the table and on the index for its session only when
-//!   both are free (it asks again each second, for up to 10 minutes), never in the lock's queue.
+//! How it keeps out of users' way:
+//! - It takes ShareUpdateExclusiveLock on the table and on each index it drops or rebuilds, for its
+//!   session, only when the lock is free (it asks again each second, for up to 10 minutes), never
+//!   in the lock's queue, where later sessions would wait behind it.
 //! - It is marked as autovacuum's workers are: a session that waits `deadlock_timeout` for a lock
-//!   it holds cancels it, as it would cancel autovacuum.
+//!   it holds cancels it, as it would cancel autovacuum. As with autovacuum, a session that does not
+//!   wait that long (NOWAIT, or a `lock_timeout` below `deadlock_timeout`) fails instead.
 //! - A session that waits for it while it waits for that session (a transaction that inserted a
 //!   row, then runs ANALYZE or DDL on the table while the REINDEX waits for it to end) closes a
 //!   cycle that the session's own deadlock check would end by failing the session. So the worker
-//!   checks for deadlocks 1 ms into each of its own lock waits and every 100 ms after, and so finds
-//!   any such cycle first, and is the one that gives way.
+//!   checks for deadlocks 1 ms into each of its own lock waits, and again every half of the
+//!   server's `deadlock_timeout`, and so finds any such cycle first, and is the one that fails.
 //!
 //! A REINDEX that stops leaves an invalid index named after the index with `_ccnew` or `_ccold`.
 //! The worker drops it with DROP INDEX CONCURRENTLY, and tries again 1, 2 and 4 minutes later.
@@ -70,14 +73,13 @@ const AGAIN: [u64; 3] = [1, 2, 4];
 const RETRY: i64 = 3_600_000_000;
 /// The seconds a try asks for the table and the index before it gives up.
 const HOLD_WAIT: u64 = 600;
-/// The milliseconds between the worker's deadlock checks while it waits on a lock.
-const RECHECK_MS: i32 = 100;
 
 #[repr(C)]
 struct Slot {
     state: AtomicU32,
     db: AtomicU32,
     index: AtomicU32,
+    owner: AtomicU32,
     pid: AtomicI32,
     since: AtomicI64,
 }
@@ -172,8 +174,8 @@ unsafe fn outgrown(index: pg_sys::Relation, meta: &store::Meta) -> bool {
 }
 
 thread_local! {
-    /// The indexes (database, index) this backend's transaction found outgrown.
-    static PENDING: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+    /// The indexes (database, index, owner) this backend's transaction found outgrown.
+    static PENDING: RefCell<Vec<(u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
     static CALLBACK: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -186,16 +188,16 @@ pub(crate) unsafe fn after_fold(index: pg_sys::Relation) {
     if !unsafe { outgrown(index, &meta) } || shared().is_none() {
         return;
     }
-    // SAFETY: an open index; the backend's database.
-    let (db, oid) = unsafe { (u32::from(pg_sys::MyDatabaseId), u32::from((*index).rd_id)) };
+    // SAFETY: an open index (whose owner is its table's); the backend's database.
+    let (db, oid, owner) = unsafe { (u32::from(pg_sys::MyDatabaseId), u32::from((*index).rd_id), u32::from((*(*index).rd_rel).relowner)) };
     if !CALLBACK.get() {
         // SAFETY: a function of ours that lives as long as the backend.
         unsafe { pg_sys::RegisterXactCallback(Some(at_end), std::ptr::null_mut()) };
         CALLBACK.set(true);
     }
     PENDING.with_borrow_mut(|p| {
-        if !p.contains(&(db, oid)) {
-            p.push((db, oid));
+        if !p.contains(&(db, oid, owner)) {
+            p.push((db, oid, owner));
         }
     });
 }
@@ -212,17 +214,17 @@ unsafe extern "C-unwind" fn at_end(event: pg_sys::XactEvent::Type, _arg: *mut st
     }
     let pending = PENDING.with_borrow_mut(std::mem::take);
     if commit {
-        for (db, oid) in pending {
+        for (db, oid, owner) in pending {
             // SAFETY: a committed transaction's end, in a backend of the server.
-            unsafe { start(db, oid) };
+            unsafe { start(db, oid, owner) };
         }
     }
 }
 
-/// Starts a worker to rebuild index `oid` of database `db`, unless one runs already or the index's
-/// last try failed within its wait. (No Postgres call here can raise an error: a transaction
-/// that has committed must not.)
-unsafe fn start(db: u32, oid: u32) {
+/// Starts a worker to rebuild index `oid` of database `db` as its `owner`, unless one runs already
+/// or the index's last try failed within its wait. (No Postgres call here can raise an error: a
+/// transaction that has committed must not.)
+unsafe fn start(db: u32, oid: u32, owner: u32) {
     let Some(t) = shared() else { return };
     let at = now();
     let claimed = locked(t, || {
@@ -245,6 +247,7 @@ unsafe fn start(db: u32, oid: u32) {
         s.state.store(STARTING, Relaxed);
         s.db.store(db, Relaxed);
         s.index.store(oid, Relaxed);
+        s.owner.store(owner, Relaxed);
         s.pid.store(0, Relaxed);
         s.since.store(at, Relaxed);
         Some(i)
@@ -274,8 +277,9 @@ unsafe fn start(db: u32, oid: u32) {
 }
 
 thread_local! {
-    /// The worker's timeout that repeats its deadlock check while it waits on a lock.
-    static RECHECK: Cell<Option<pg_sys::TimeoutId::Type>> = const { Cell::new(None) };
+    /// The worker's timeout that repeats its deadlock check while it waits on a lock, and its
+    /// period in milliseconds.
+    static RECHECK: Cell<Option<(pg_sys::TimeoutId::Type, i32)>> = const { Cell::new(None) };
 }
 
 /// The worker's entry point: `arg` is its slot.
@@ -306,17 +310,20 @@ pub extern "C-unwind" fn proven_reindex_main(arg: pg_sys::Datum) {
         s.state.store(RUNNING, Relaxed);
         s.pid.store(me, Relaxed);
         s.since.store(now(), Relaxed);
-        Some((s.db.load(Relaxed), s.index.load(Relaxed)))
+        Some((s.db.load(Relaxed), s.index.load(Relaxed), s.owner.load(Relaxed)))
     });
-    let Some((db, oid)) = claimed else { return };
+    let Some((db, oid, owner)) = claimed else { return };
     // SAFETY: once, in a worker that asked for a database connection: the settings before the
     // connection, so that the database's and role's settings do not replace them.
     unsafe {
+        // (half the server's deadlock_timeout, read before the worker's own replaces it: a user's
+        // check comes deadlock_timeout into its wait, the worker's before)
+        let period = (pg_sys::DeadlockTimeout / 2).clamp(5, 1000);
         settings();
-        pg_sys::BackgroundWorkerInitializeConnectionByOid(pg_sys::Oid::from(db), pg_sys::InvalidOid, 0);
+        pg_sys::BackgroundWorkerInitializeConnectionByOid(pg_sys::Oid::from(db), pg_sys::Oid::from(owner), pg_sys::BGWORKER_BYPASS_ROLELOGINCHECK);
         catalog_search_path();
         yield_as_autovacuum();
-        RECHECK.set(Some(pg_sys::RegisterTimeout(pg_sys::TimeoutId::USER_TIMEOUT, Some(recheck))));
+        RECHECK.set(Some((pg_sys::RegisterTimeout(pg_sys::TimeoutId::USER_TIMEOUT, Some(recheck)), period)));
         // A cancel acts only inside a statement (`top_level`): one that comes between them is
         // for the next, or, if the worker holds nothing, for none.
         pg_sys::QueryCancelHoldoffCount = 1;
@@ -352,9 +359,10 @@ pub extern "C-unwind" fn proven_reindex_main(arg: pg_sys::Datum) {
 /// The settings autovacuum's workers override, overridden here too, so that what a database or
 /// role sets for its users' sessions does not stop or stall maintenance: no statement,
 /// transaction or idle timeout; a lock wait of an hour at most; read committed, read-write; and
-/// commits that do not wait for a synchronous standby. Its own deadlock check comes 1 ms into a
-/// lock wait (see the module's comment), and its lock waits are not logged (that check would log
-/// each wait every 100 ms).
+/// commits that do not wait for a synchronous standby (a wait there, with the table held, would
+/// take the cancel of a session that waits for it as a warning). Its own deadlock check comes 1 ms
+/// into a lock wait (see the module's comment), and its lock waits are not logged (that check
+/// would log each wait again and again).
 unsafe fn settings() {
     let set = |name: &CStr, value: &CStr| {
         // SAFETY: the worker's own settings, before its connection.
@@ -369,10 +377,9 @@ unsafe fn settings() {
     set(c"default_transaction_read_only", c"off");
     set(c"deadlock_timeout", c"1ms");
     set(c"log_lock_waits", c"off");
-    // SAFETY: a plain read of a setting.
-    if unsafe { pg_sys::synchronous_commit } > pg_sys::SyncCommitLevel::SYNCHRONOUS_COMMIT_LOCAL_FLUSH as std::ffi::c_int {
-        set(c"synchronous_commit", c"local");
-    }
+    // SAFETY: a plain read of the server's setting.
+    let off = unsafe { pg_sys::synchronous_commit } <= pg_sys::SyncCommitLevel::SYNCHRONOUS_COMMIT_OFF as std::ffi::c_int;
+    set(c"synchronous_commit", if off { c"off" } else { c"local" });
 }
 
 /// The worker's repeating timeout: has the lock wait under way (if any) check for a deadlock again.
@@ -609,6 +616,12 @@ unsafe fn look(oid: pg_sys::Oid) -> Option<Target> {
             && (*(*rel).rd_rel).relam == pg_sys::get_index_am_oid(c"proven".as_ptr(), true);
         let target = if ours {
             let meta = store::read_meta(rel);
+            if (*(*rel).rd_rel).relowner != pg_sys::GetUserId() {
+                // (a new owner: the next fold starts a worker as that role)
+                log!("proven: index {} has a new owner since its fold: not rebuilt by this worker", u32::from(oid));
+                pg_sys::relation_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+                return None;
+            }
             let namespace = (*(*rel).rd_rel).relnamespace;
             let schema = pg_sys::get_namespace_name(namespace);
             (outgrown(rel, &meta) && !schema.is_null()).then(|| {
@@ -754,23 +767,31 @@ unsafe fn drop_leftovers(target: &Target) -> bool {
         if !listed {
             return false;
         }
-        let mut clean = true;
         for (o, name) in leftovers {
+            // (a drop that stopped let go of the table: none after it, which would wait in the
+            // table's lock queue; and the leftover itself only if it is free)
+            if !holding(&[target.table]) || pg_sys::LockAcquire(&tag(o), HOLD, true, true) == pg_sys::LockAcquireResult::LOCKACQUIRE_NOT_AVAIL {
+                return false;
+            }
             let shown = format!("{}.{}", target.schema.to_string_lossy(), name.to_string_lossy());
             let what = format!("DROP INDEX CONCURRENTLY of \"{shown}\", left by an earlier REINDEX");
             let mut dropped = false;
-            clean &= top_level(&what, false, || {
+            let done = top_level(&what, false, || {
                 // (still that index, and still invalid)
                 if named(&target.schema, &name) == o && !pg_sys::get_index_isvalid(o) {
                     run(&command_on(c"DROP INDEX CONCURRENTLY IF EXISTS ", &target.schema, &name));
                     dropped = true;
                 }
             });
+            release(&[o]);
             if dropped {
                 log!("proven: dropped index \"{shown}\", left by an earlier REINDEX CONCURRENTLY");
             }
+            if !done {
+                return false;
+            }
         }
-        clean
+        true
     }
 }
 
@@ -780,8 +801,8 @@ unsafe fn drop_leftovers(target: &Target) -> bool {
 /// (a cancel or a deadlock among them) is logged, and the transaction it was in rolled back, which
 /// lets go of every lock the session holds. Whether it returned.
 ///
-/// Cancels act inside `f` alone; and while `f` runs, the worker checks for a deadlock every
-/// RECHECK_MS while it waits on a lock. As a portal does, `f` runs in a memory context of its own
+/// Cancels act inside `f` alone; and while `f` runs, the worker checks for a deadlock every half
+/// of the server's `deadlock_timeout` while it waits on a lock. As a portal does, `f` runs in a memory context of its own
 /// that is also `PortalContext`: a statement that commits keeps there what it needs after the
 /// commit (RemoveRelations its list of objects to drop, ReindexRelationConcurrently its own
 /// context), which a commit would free from the transaction's memory.
@@ -805,8 +826,8 @@ unsafe fn top_level(what: &str, snapshot: bool, f: impl FnOnce()) -> bool {
         }
         pg_sys::MemoryContextSwitchTo(statement);
         let timer = RECHECK.get();
-        if let Some(id) = timer {
-            pg_sys::enable_timeout_every(id, pg_sys::GetCurrentTimestamp() + i64::from(RECHECK_MS) * 1000, RECHECK_MS);
+        if let Some((id, ms)) = timer {
+            pg_sys::enable_timeout_every(id, pg_sys::GetCurrentTimestamp() + i64::from(ms) * 1000, ms);
         }
         pg_sys::QueryCancelHoldoffCount = 0;
         let failed = pg_sys::PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
@@ -824,7 +845,7 @@ unsafe fn top_level(what: &str, snapshot: bool, f: impl FnOnce()) -> bool {
         })
         .execute();
         pg_sys::QueryCancelHoldoffCount = 1;
-        if let Some(id) = timer {
+        if let Some((id, _)) = timer {
             pg_sys::disable_timeout(id, false);
         }
         pg_sys::debug_query_string = std::ptr::null();

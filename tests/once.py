@@ -2735,6 +2735,56 @@ def t_a5_database_settings():
               f"leftovers {left}; {bad} of 40 differ")
     p.destroy()
 
+
+def t_a6_runs_as_owner():
+    """A6: the worker runs as the table's owner, here a role that cannot log in, as if the owner ran the REINDEX: an
+    event trigger sees that role as current_user, and a role that is no superuser but a member of
+    pg_signal_backend can cancel the worker. The worker then drops its leftover and rebuilds the index on its
+    retry a minute later."""
+    p = Node("pri", 28990).init(conf="proven.reindex_growth = 0").start()
+    extensions(p)
+    p.sql("CREATE ROLE app_owner NOLOGIN")
+    p.sql("CREATE ROLE ops LOGIN IN ROLE pg_signal_backend")
+    load(p, n=40_000)
+    p.sql("ALTER TABLE items OWNER TO app_owner")
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    load(p, n=40_000, start_id=40_000, create=False, vectors=cohere(80_000)[40_000:])
+    p.sql("CREATE TABLE public.ddl_log (tag text, who text, at timestamptz DEFAULT now())")
+    p.sql("GRANT INSERT ON public.ddl_log TO app_owner")
+    p.sql("CREATE FUNCTION public.log_ddl() RETURNS event_trigger LANGUAGE plpgsql AS "
+          "$$ BEGIN INSERT INTO public.ddl_log (tag, who) VALUES (TG_TAG, current_user); END $$")
+    p.sql("CREATE EVENT TRIGGER log_ddl ON ddl_command_end EXECUTE FUNCTION public.log_ddl()")
+    p.sql("ALTER SYSTEM SET proven.reindex_growth = 2")
+    p.sql("SELECT pg_reload_conf()")
+    time.sleep(1)
+    log_start = len(p.log())
+    blocker = p.connect(autocommit=False)
+    blocker.execute("INSERT INTO items (id, embedding, cat) VALUES (-1, %s, 0)", (HalfVector(cohere(1)[0]),))
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    waiting = worker_waits(p, timeout=30)
+    r = p.sql("SELECT pid, usename FROM pg_stat_activity WHERE backend_type = 'proven reindex'")
+    who = r[0][1] if r else None
+    cancel_error, cancelled = "", None
+    try:
+        cancelled = p.one("SELECT pg_cancel_backend(%s)", r[0][0] if r else 0, user="ops")
+    except Exception as e:
+        cancel_error = str(e)[:200]
+    stopped = p.wait_log("an automatic REINDEX stopped", timeout=30, after=log_start)
+    blocker.commit()
+    blocker.close()
+    rebuilt = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=150, after=log_start)
+    rows = p.sql("SELECT tag, who FROM public.ddl_log ORDER BY at")
+    built = info(p, "items_ix")["built_rows"]
+    left = leftovers(p)
+    bad, _ = exact(p, plan="index", nq=40)
+    ok = (waiting and who == "app_owner" and cancelled is True and not cancel_error and stopped and rebuilt
+          and ("REINDEX", "app_owner") in rows and built >= 80_000 and not left and bad == 0)
+    check("A6: the worker runs as the table's owner (NOLOGIN); a pg_signal_backend member cancels it; rebuilt later",
+          ok, f"worker waited {waiting} as {who}; cancel by ops {cancelled} {cancel_error}; stopped {stopped}; rebuilt {rebuilt}; "
+              f"event trigger saw {rows}; built rows {built}; leftovers {left}; {bad} of 40 differ")
+    p.destroy()
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":
