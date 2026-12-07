@@ -16,6 +16,7 @@ mod am;
 mod fold;
 mod preload;
 mod rebuild;
+mod reindex;
 mod store;
 mod verified;
 mod vquery;
@@ -204,6 +205,16 @@ pub extern "C-unwind" fn _PG_init() {
         &fold::MAX_FOLD_WORKERS,
         1,
         64,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_float_guc(
+        c"proven.reindex_growth",
+        c"The growth at which a background worker rebuilds a proven index with REINDEX CONCURRENTLY: its rows over the rows its build made its lists from (0: never).",
+        c"A build makes one list for every 64 of the rows the table has then; rows added later go to those lists, which grow longer, and a search reads more rows for the same recall. After a fold, an index that holds this many times the rows its build had (at least 2) is rebuilt in the background by Postgres's REINDEX CONCURRENTLY, one index at a time on a server, unless it belongs to a temporary table or the user named its lists. The worker gives way, as autovacuum does, to a session that waits deadlock_timeout for a lock it holds, then drops what the REINDEX left, and tries again 1, 2 and 4 minutes later; after a fourth failure, the index waits an hour for a fold to try it again. It does not start without room on the disk for a second cache.",
+        &reindex::REINDEX_GROWTH,
+        0.0,
+        1_000_000.0,
         GucContext::Sighup,
         GucFlags::default(),
     );

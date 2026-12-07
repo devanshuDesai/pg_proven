@@ -381,14 +381,7 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   rows a second, the slowest insert 478 to 622 ms and none over 1 s, against 1,304 to 1,514 ms and
   3 over 1 s with the insert folding; queries 0.90 to 1.11 ms in median, p99 1.7 to 2.2 ms,
   during the inserts. A fold writes its cache file to the disk 8 MB at a time as it fills it, each
-  piece before the next, so that commits' WAL flushes do not queue behind the whole file. The
-  lists stay the build's: on Cohere, an index built on 200k rows and grown to 400k this way was 7
-  to 8% slower at equal recall than the same rows indexed afresh, and its exact search faster.
-  `REINDEX` is for when that matters, or the data has drifted from what the basis was made on.
-  An index that grows far past its build is slower still: on a logical subscriber whose index was
-  built from the first 10,000 rows of the initial copy (Cohere 100k), searches took 1.7 times as
-  long until a REINDEX. Create the index after the copy, or `REINDEX CONCURRENTLY` once the table
-  is loaded.
+  piece before the next, so that commits' WAL flushes do not queue behind the whole file.
   An index built on an empty table, or truncated, has no basis to encode rows with: it keeps their
   vectors and scores them exactly, until it has 10,000. The insert that brings it there (or vacuum,
   or `proven_fold`, if rows were removed meanwhile) builds a segment from them as `CREATE INDEX`
@@ -400,6 +393,28 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   too, which says so in a NOTICE; the insert or vacuum that finds them so leaves the index as it
   is, without an error (the server log says why), and that backend tries again once the index has
   twice the rows.
+- **Rebuilds when an index outgrows its lists.** A fold keeps the build's lists: one for every 64
+  rows the table had then. On Cohere, an index built on 200k rows and grown to 400k was 7 to 8%
+  slower at equal recall than the same rows indexed afresh, and one created on an empty table and
+  loaded to 800k rows (156 lists, made from its first 10,000) 1.75 to 2.3 times as slow. So after
+  a fold, an index that holds `proven.reindex_growth` times the rows its build had (4 by default;
+  0 never; at least 2) is rebuilt by a background worker with Postgres's own `REINDEX INDEX
+  CONCURRENTLY`, which builds the new index beside the old while inserts and queries go on, adds
+  the rows inserted meanwhile, and swaps the two. A load from empty to N rows so ends with lists
+  made from a quarter of N or more, and the builds on the way cost at most a third of the last.
+  One such worker runs at a time on a server. It holds the table's `ShareUpdateExclusiveLock`, as
+  any `REINDEX CONCURRENTLY` does, and gives way as autovacuum does: a session that waits
+  `deadlock_timeout` for that lock (an `ALTER TABLE`, a manual `VACUUM` or `ANALYZE`, a `CREATE
+  INDEX`) cancels it. The worker then drops the invalid index the REINDEX left (named after the
+  index with `_ccnew` or `_ccold`), and tries again 1, 2 and 4 minutes later (a load that ends
+  with a manual `VACUUM` or `ANALYZE` cancels the rebuild under way). After a fourth failure, the
+  index waits an hour for a fold to try it again. It passes over
+  indexes of temporary tables and indexes whose `lists` the user named, and does not start unless
+  the disk has room for a second cache. The rebuilt index keeps its name but has a new OID, as
+  after any `REINDEX CONCURRENTLY`; standbys replay it as they replay any REINDEX, and make its
+  cache from their own copy of the table. A server that stops during a rebuild leaves the invalid
+  index until that index's next fold, when the worker drops it before it starts again. `REINDEX`
+  by hand is still for data that has drifted from what the basis was made on.
 - **Deletes.** Vacuum marks dead rows (a bit per built row, a tombstone per delta record) and folds,
   so no cache holds a row whose ctid may since belong to another: it writes a new cache whenever
   any row of the current one is dead, including rows a fold cut short by a crash had marked.
@@ -565,7 +580,11 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
   if its fold takes longer (at 10M rows, a fold takes several seconds). `WITH (FORCE)` ends it.
 - An index built on an empty table (or truncated) keeps the rows added to it as vectors, scored
   one by one, until it has 10,000 of them; then it is given a segment made from them (see
-  Inserts), and the delta those vectors filled stays in the index's file, unused, until a `REINDEX`.
+  Inserts), and the delta those vectors filled stays in the index's file, unused, until a `REINDEX`
+  (the automatic rebuild runs one once the index has 40,000 rows).
+- The automatic rebuild is Postgres's `REINDEX CONCURRENTLY`: while it runs, the disk holds two
+  caches, and a build's CPU (`max_parallel_maintenance_workers` + 1 threads) competes with
+  queries. It has no cost limit of its own, as autovacuum has.
 - Filter columns of other types (numeric, `char(n)`: anything that neither orders as an int8 nor
   is uuid or text), and ranges or `<>` on uuid and text filter columns, which a hash cannot answer.
 - For `==>`: a selectivity estimate (the planner assumes few rows match); narrowing an ORDER BY

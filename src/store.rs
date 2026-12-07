@@ -600,6 +600,25 @@ pub(crate) fn roots() -> Vec<PathBuf> {
     roots
 }
 
+/// Bytes free on the file system where a new build of `index` would write its cache, and the
+/// length of the cache `meta` names: whether a REINDEX has room for a second cache beside it.
+pub(crate) fn build_room(meta: &Meta) -> (u64, u64) {
+    let mut dir = roots().remove(0);
+    if dir.is_relative() {
+        // SAFETY: set by the postmaster before any backend starts.
+        dir = Path::new(&unsafe { std::ffi::CStr::from_ptr(pg_sys::DataDir) }.to_string_lossy().into_owned()).join(dir);
+    }
+    // (the root may not exist yet: its nearest ancestor that does is on the same file system or
+    // one that holds it)
+    while !dir.exists() && dir.pop() {}
+    let free = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok().and_then(|c| {
+        let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: a path and a statvfs of ours.
+        (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+    });
+    (free.unwrap_or(u64::MAX), meta.cache_bytes)
+}
+
 /// This cluster's directory under `proven.cache_dir`: its system identifier and a hash of its data
 /// directory's path, so that two clusters on one machine (a primary and its standby, which share the
 /// identifier) never share a file, whatever their indexes are called.

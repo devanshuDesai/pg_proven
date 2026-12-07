@@ -104,7 +104,8 @@ class Node:
 
     def start(self):
         try:
-            self.pg("pg_ctl", "-D", self.dir, "-l", self.dir / "server.log", "-w", "-t", "120", "start")
+            cores = ["-c"] if os.environ.get("ONCE_KEEP_LOGS") else []  # core files, kept with the logs
+            self.pg("pg_ctl", "-D", self.dir, "-l", self.dir / "server.log", *cores, "-w", "-t", "120", "start")
         except RuntimeError as e:
             raise RuntimeError(f"{self.dir.name} did not start: " + " | ".join(self.log().splitlines()[-6:])) from e
         return self
@@ -115,6 +116,12 @@ class Node:
     def destroy(self):
         if self.dir.exists():
             self.stop("immediate")
+            keep = os.environ.get("ONCE_KEEP_LOGS")  # a directory: each node's server log is copied there first
+            if keep and (self.dir / "server.log").exists():
+                Path(keep).mkdir(parents=True, exist_ok=True)
+                shutil.copy(self.dir / "server.log", Path(keep) / f"{self.dir.name}-{self.port}-{int(time.time())}.log")
+                for core in self.dir.glob("core*"):
+                    shutil.copy(core, Path(keep) / f"{self.dir.name}-{self.port}-{core.name}")
             shutil.rmtree(self.dir)
 
     def log(self):
@@ -2405,6 +2412,188 @@ def t_w2_worker_faults():
           cancelled == 0 and vacuums >= 3 and fold > fold0 and not errors and bad == 0,
           f"{vacuums} autovacuums of items, {cancelled} cancelled {why[:2]}; folds {fold0} -> {fold}; insert errors {errors[:2]}; {bad} of 40 differ")
     check("W2: no PANIC or crash restart in the whole test", not crashed(p.log()[log_start:]), f"{crashed(p.log()[log_start:])[:3]}")
+    p.destroy()
+
+# ---------------------------------------------------------------------------------------------
+# Indexes rebuilt when they outgrow their lists (proven.reindex_growth)
+
+def leftovers(node, table="items"):
+    """Invalid indexes on `table` (a REINDEX CONCURRENTLY's leftovers, _ccnew or _ccold)."""
+    return [r[0] for r in node.sql("SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+                                     "WHERE i.indrelid = %s::regclass AND NOT i.indisvalid", table)]
+
+
+def lists_of(node, index):
+    return node.one("SELECT max(lists) FROM proven_recall(%s::regclass)", index)
+
+
+def t_a1_load_from_empty():
+    """A1: an index created on an empty table, then loaded by three writers (1,000 rows a statement) to 100,000 rows
+    while a reader checks it: it is given a segment at 10,000 rows, and once it holds four times those a background
+    worker rebuilds it with REINDEX CONCURRENTLY. No insert fails, every check during and after on the primary
+    and on a streaming standby gives the sequential scan's rows, the index keeps its name and is valid, its lists
+    are made from 40,000 rows or more, and nothing is left behind."""
+    p = Node("pri", 28980).init(conf="deadlock_timeout = 200ms").start()
+    extensions(p)
+    p.sql("CREATE TABLE items (id int, embedding halfvec(768), cat int)")
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    s = Node("sby", 28981).standby_of(p, cache=True).start()
+    oid0 = p.one("SELECT 'items_ix'::regclass::oid")
+    base = cohere(100_000)
+    errors, stop, during = [], threading.Event(), []
+    log_start = len(p.log())
+
+    def writer(w):
+        try:
+            with p.connect() as c:
+                for lo in range(w * 1000, 100_000, 3000):
+                    rows = [(i, HalfVector(base[i]), i % 10) for i in range(lo, min(lo + 1000, 100_000))]
+                    with c.cursor() as cur:
+                        cur.executemany("INSERT INTO items (id, embedding, cat) VALUES (%s, %s, %s)", rows)
+        except Exception as e:
+            errors.append(str(e)[:200])
+
+    def reader():
+        while not stop.is_set():
+            if p.one("SELECT count(*) FROM items") >= 1000:
+                during.append(exact(p, plan="index", nq=5)[0])
+            time.sleep(0.2)
+
+    ws = [threading.Thread(target=writer, args=(w,)) for w in range(3)]
+    rd = threading.Thread(target=reader)
+    rd.start()
+    for t in ws:
+        t.start()
+    for t in ws:
+        t.join()
+    rebuilt = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=300, after=log_start)
+    stop.set()
+    rd.join()
+    oid1 = p.one("SELECT 'items_ix'::regclass::oid")
+    valid = p.one("SELECT indisvalid FROM pg_index WHERE indexrelid = 'items_ix'::regclass")
+    built = info(p, "items_ix")["built_rows"]
+    lists = lists_of(p, "items_ix")
+    left = leftovers(p)
+    bad, plans = exact(p, plan="index", nq=40)
+    s.caught_up(p)
+    bad_s, _ = exact(s, plan="index", nq=40)
+    line = [l for l in p.log()[log_start:].splitlines() if "rebuilt it with REINDEX" in l]
+    ok = (rebuilt and not errors and oid1 != oid0 and valid and built >= 40_000 and not left and sum(during) == 0
+          and bad == 0 and bad_s == 0 and plans == {"index"} and not crashed(p.log()[log_start:]))
+    check("A1: created empty, loaded to 100k by three writers: rebuilt by a worker, exact throughout, on the standby too",
+          ok, f"rebuilt {rebuilt} ({line[-1].split('proven: ')[-1][:160] if line else ''}); built rows {built}, lists in the recall table "
+              f"up to {lists}; valid {valid}; leftovers {left}; insert errors {errors[:2]}; {len(during)} checks during, {sum(during)} differ; "
+              f"after {bad} + {bad_s} (standby) differ")
+    p.destroy()
+    s.destroy()
+
+
+def t_a2_gives_way():
+    """A2: a rebuild that holds the table's ShareUpdateExclusiveLock (here waiting, as REINDEX CONCURRENTLY does,
+    for a transaction that inserted a row) gives way to a session that needs the lock: the session's ALTER TABLE
+    ends within a few deadlock_timeouts, as it would with autovacuum in its way, not when the transaction ends.
+    The worker then drops the index its REINDEX left (_ccnew) with DROP INDEX CONCURRENTLY (whose commits
+    once freed the list it was dropping from: a segfault), the index stays valid and exact, a fold at once
+    does not start a second worker, and the worker itself tries again a minute later, and rebuilds it."""
+    p = Node("pri", 28982).init(conf="deadlock_timeout = 200ms\nproven.reindex_growth = 0").start()
+    extensions(p)
+    load(p, n=40_000)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    load(p, n=40_000, start_id=40_000, create=False, vectors=cohere(80_000)[40_000:])
+    # (on only now, so that no rebuild starts before the transaction below holds it up)
+    p.sql("ALTER SYSTEM SET proven.reindex_growth = 2")
+    p.sql("SELECT pg_reload_conf()")
+    time.sleep(1)
+    log_start = len(p.log())
+    blocker = p.connect(autocommit=False)
+    blocker.execute("INSERT INTO items (id, embedding, cat) VALUES (-1, %s, 0)", (HalfVector(cohere(1)[0]),))
+    p.sql("SELECT proven_fold('items_ix'::regclass)")  # folds: the index holds twice its build's rows
+    t0 = time.time()
+    waiting = False
+    while time.time() - t0 < 60:
+        r = p.sql("SELECT wait_event_type, wait_event FROM pg_stat_activity WHERE backend_type = 'proven reindex'")
+        if r and r[0][0] == "Lock":
+            waiting = True
+            break
+        time.sleep(0.1)
+    t1 = time.time()
+    alter_error = ""
+    try:
+        p.sql("ALTER TABLE items SET (autovacuum_vacuum_threshold = 1000)")
+    except Exception as e:
+        alter_error = str(e)[:200]
+    alter_s = time.time() - t1
+    blocker.commit()
+    blocker.close()
+    stopped = p.wait_log("an automatic REINDEX stopped", timeout=30, after=log_start)
+    t2 = time.time()
+    while time.time() - t2 < 60 and leftovers(p):
+        time.sleep(0.2)
+    left = leftovers(p)
+    dropped = "left by an earlier REINDEX CONCURRENTLY" in p.log()[log_start:]
+    # A fold at once: no second worker, no second try yet.
+    load(p, n=10_000, start_id=80_000, create=False, vectors=cohere(90_000)[80_000:])
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    time.sleep(2)
+    log = p.log()[log_start:]
+    again = log.count("an automatic REINDEX stopped") + log.count("rebuilt it with REINDEX")
+    workers = p.sql("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'proven reindex'")[0][0]
+    bad, plans = exact(p, plan="index", nq=40)
+    built = info(p, "items_ix")["built_rows"]
+    # The worker's own second try, a minute after the first.
+    rebuilt = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=150, after=log_start)
+    built_after = info(p, "items_ix")["built_rows"]
+    bad_after, _ = exact(p, plan="index", nq=40)
+    ok = (waiting and not alter_error and alter_s < 3 and stopped and not left and dropped and again == 1 and workers == 1
+          and bad == 0 and built == 40_000 and rebuilt and built_after >= 90_000 and bad_after == 0)
+    check("A2: a rebuild waiting with the table's lock gives way to ALTER TABLE; its leftover dropped; tried again a minute later",
+          ok, f"worker waited on a lock {waiting}; ALTER TABLE took {alter_s:.2f} s {alter_error}; REINDEX stopped {stopped}; "
+              f"leftovers {left}, dropped {dropped}; tries at once {again}, workers {workers}; built rows {built}; {bad} of 40 differ; "
+              f"then rebuilt {rebuilt}, built rows {built_after}, {bad_after} of 40 differ")
+    p.destroy()
+
+
+def t_a3_not_rebuilt():
+    """A3: no rebuild for an index whose lists the user named (WITH (lists = 50)), for an index of a temporary table,
+    or with proven.reindex_growth = 0; an index with neither, beside them, is rebuilt at proven.reindex_growth = 2."""
+    p = Node("pri", 28984).init(conf="proven.reindex_growth = 0").start()
+    extensions(p)
+    for table, opts in (("named", " WITH (lists = 50)"), ("plain", "")):
+        load(p, table=table, n=20_000)
+        p.sql(f"CREATE INDEX {table}_ix ON {table} USING proven (embedding halfvec_cosine_ops){opts}")
+        load(p, table=table, n=30_000, start_id=20_000, create=False, vectors=cohere(50_000)[20_000:])
+    # (on only now: each load ends with ANALYZE, which would cancel a rebuild under way)
+    p.sql("ALTER SYSTEM SET proven.reindex_growth = 2")
+    p.sql("SELECT pg_reload_conf()")
+    time.sleep(1)
+    log_start = len(p.log())
+    for table in ("named", "plain"):
+        p.sql(f"SELECT proven_fold('{table}_ix'::regclass)")
+    rebuilt_plain = p.wait_log('"public.plain_ix" held', timeout=120, after=log_start)
+    with p.connect() as c:
+        c.execute("CREATE TEMP TABLE t AS SELECT * FROM named WHERE id < 20000")
+        c.execute("CREATE INDEX t_ix ON t USING proven (embedding halfvec_cosine_ops)")
+        c.execute("INSERT INTO t SELECT id + 100000, embedding, cat FROM named WHERE id >= 20000")
+        c.execute("SELECT proven_fold('t_ix'::regclass)")
+        temp_rows = c.execute("SELECT count(*) FROM t").fetchone()[0]
+    time.sleep(3)
+    log = p.log()[log_start:]
+    named = '"public.named_ix" held' in log
+    temp = '.t_ix" held' in log
+    # Off: the plain index grown past twice again, no second rebuild.
+    p.sql("ALTER SYSTEM SET proven.reindex_growth = 0")
+    p.sql("SELECT pg_reload_conf()")
+    time.sleep(1)
+    n0 = log.count("rebuilt it with REINDEX")
+    load(p, table="plain", n=50_000, start_id=50_000, create=False, vectors=cohere(100_000)[50_000:])
+    p.sql("SELECT proven_fold('plain_ix'::regclass)")
+    time.sleep(3)
+    n1 = p.log()[log_start:].count("rebuilt it with REINDEX")
+    ok = rebuilt_plain and not named and not temp and temp_rows == 50_000 and n1 == n0 == 1
+    check("A3: not for user-named lists, a temporary table, or proven.reindex_growth = 0; a plain index beside them is",
+          ok, f"plain rebuilt {rebuilt_plain}; named {named}; temporary {temp} ({temp_rows} rows); rebuilds before and after setting 0: {n0}, {n1}")
     p.destroy()
 
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}

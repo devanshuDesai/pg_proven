@@ -261,6 +261,9 @@ pub extern "C-unwind" fn proven_fold_main(arg: pg_sys::Datum) {
                         folded = Some(unfolded);
                     }
                     pg_sys::UnlockPage(rel, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+                    if folded.is_some() {
+                        crate::reindex::after_fold(rel);
+                    }
                 }
             }
             pg_sys::relation_close(rel, lock);

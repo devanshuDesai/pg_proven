@@ -1672,9 +1672,11 @@ unsafe fn file(index: pg_sys::Relation, mut taken: Filing) {
                     store::fold(index, None);
                 }
                 pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+                crate::reindex::after_fold(index);
             } else if n >= line && !crate::fold::request(index) && pg_sys::ConditionalLockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) {
                 store::fold(index, None);
                 pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+                crate::reindex::after_fold(index);
             }
         } else if now.levels == 0 {
             // An index built empty: the insert that brings it to GROW_ROWS rows (or to each 1,024
@@ -1771,6 +1773,7 @@ unsafe extern "C-unwind" fn ambulkdelete(
         pg_sys::LockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
         let (removed, left) = store::fold(index, Some(&mut |id| callback(&mut unpack(id), state)));
         pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+        crate::reindex::after_fold(index);
         let stats = if stats.is_null() { pg_sys::palloc0(size_of::<pg_sys::IndexBulkDeleteResult>()).cast::<pg_sys::IndexBulkDeleteResult>() } else { stats };
         (*stats).tuples_removed += removed;
         (*stats).num_index_tuples = left;
@@ -1791,6 +1794,7 @@ unsafe extern "C-unwind" fn amvacuumcleanup(info: *mut pg_sys::IndexVacuumInfo, 
         let (_, left) = store::fold(index, None);
         grow(index); // an index built empty, if it has rows enough
         pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+        crate::reindex::after_fold(index);
         let stats = if stats.is_null() { pg_sys::palloc0(size_of::<pg_sys::IndexBulkDeleteResult>()).cast::<pg_sys::IndexBulkDeleteResult>() } else { stats };
         (*stats).num_index_tuples = left;
         stats
@@ -1925,6 +1929,12 @@ fn levels_for(dim: usize, coded_dims: usize) -> Vec<usize> {
         covered += w;
     }
     levels
+}
+
+/// The `lists` the index was created with (0: chosen by the build, one for every 64 rows).
+pub(crate) unsafe fn lists_option(index: pg_sys::Relation) -> i32 {
+    // SAFETY: an open index of ours.
+    unsafe { options(index).lists }
 }
 
 /// Threads a build of this index may use: its `build_threads`, or as many as a parallel CREATE INDEX
@@ -3327,6 +3337,7 @@ fn proven_fold(index: pg_sys::Oid) -> i64 {
             grow(rel); // an index built empty, if it has rows enough
             pg_sys::UnlockPage(rel, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
         }
+        crate::reindex::after_fold(rel); // (with nothing to fold too: the index may have outgrown its lists)
         pg_sys::index_close(rel, pg_sys::RowExclusiveLock as pg_sys::LOCKMODE);
         unfolded
     }
