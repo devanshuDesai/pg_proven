@@ -445,7 +445,18 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   rows, not a guarantee: queries unlike the rows, and rows added later, can do worse. The table is
   of the top 10: with `LIMIT 100` the same list count finds a smaller share of the 100 nearest
   (OpenAI's 500k rows of 1,536 dimensions: targets 0.9, 0.95 and 0.99 found 0.84, 0.90 and 0.978
-  of the top 100). For a larger LIMIT set a higher target or `proven.probes`. The table is
+  of the top 100). For a larger LIMIT set a higher target or `proven.probes`. Under filter quals
+  the nearest rows they keep are farther out, among more lists, so the build measures the table
+  a second time under a filter of its own that keeps one row in 100
+  (`SELECT * FROM proven_filtered_recall('idx'::regclass)`), and a scan under quals that keep a
+  share s of the rows reads p (1/s)^a lists, where p and P are the counts that reached the
+  target with no filter and under the build's, and a = log(P/p) / log(100). On Cohere 1M
+  (15,625 lists), targets 0.8, 0.9, 0.95 and 0.99 found at least 0.855, 0.926, 0.9695 and 0.995
+  of the kept 10 under every filter from one row in 10 to one in 10,000, in 0.7 to 1.6 ms;
+  without the second table a target of 0.95 read 256 lists and found 0.43 at one row in 1,000.
+  (An index of fewer than 10,000 rows, or one built before 0.3.0 measured this, has no second
+  table and reads p/s lists.) A search of some lists that finds fewer rows than its LIMIT, as a
+  narrow filter can leave it, reads four times as many lists, and so on, until it has them. The table is
   always measured at `proven.tail` 0.5 and `proven.hedge` 0.4 (their defaults), whatever the
   session that builds the index, or grows one built empty, has set; and a scan whose list count
   `proven.recall` chose searches at 0.5 and 0.4 too, ignoring the session's `proven.tail` and
