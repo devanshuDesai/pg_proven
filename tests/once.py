@@ -104,7 +104,9 @@ class Node:
 
     def start(self):
         try:
-            cores = ["-c"] if os.environ.get("ONCE_KEEP_LOGS") else []  # core files, kept with the logs
+            cores = ["-c"] if os.environ.get("ONCE_CORES") else []  # core files, kept with ONCE_KEEP_LOGS's logs
+            # (a core takes a PANIC's backend a few tenths of a second to write: F3's reconnect can then race the
+            # restart)
             self.pg("pg_ctl", "-D", self.dir, "-l", self.dir / "server.log", *cores, "-w", "-t", "120", "start")
         except RuntimeError as e:
             raise RuntimeError(f"{self.dir.name} did not start: " + " | ".join(self.log().splitlines()[-6:])) from e
