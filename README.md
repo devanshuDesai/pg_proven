@@ -18,7 +18,7 @@ SELECT id FROM items WHERE tenant_id = 7 ORDER BY embedding <=> $1 LIMIT 10; -- 
 SET proven.recall = 0.95;   -- about 95% of the true nearest, faster
 SET proven.probes = 128;    -- or name the number of lists to search (there is one for every 64 rows)
 SET proven.hedge = 0.5;     -- with proven.probes: the executor checks a few more rows and fewer neighbours are missed (default 0.4)
-SET proven.tail = 0.35;     -- with proven.probes: drops more rows a list, so search more of them; a shorter tail below 0.98 recall (default 0.5)
+SET proven.tail = 0.35;     -- with proven.probes: drops more rows a list, so search more of them; a shorter tail below 0.98 recall (default 0.5; 1 for the top recall)
 SET proven.half_basis = off; -- searches of some lists rotate with the stored basis, not a 16-bit copy in each backend (default on)
 SET proven.k = 100;         -- rows a scan prepares for (default 0: the query's LIMIT, or 10 if the planner saw none)
 
@@ -529,7 +529,14 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   margin kept Cohere's queries at or above targets from 0.95 (0.95, 0.97 and 0.99 found 0.955,
   0.982 and 0.997 at 10M), but not below (0.93 found 0.900). A count read between the two, which
   reaches the target in the table, missed it on every target at 10M (0.95 found 0.911), so
-  `proven.recall` does not do that. To check a target on your own queries, compare its answers
+  `proven.recall` does not do that. On two older sets the margin missed by a little near the
+  top: GloVe 1M (200 dimensions, cosine) 0.99 found 0.9886 (0.9 and 0.95 found 0.914 and 0.955),
+  and SIFT 500k (128 dimensions, L2) 0.995 found 0.9930 (0.9, 0.95 and 0.99 found 0.930, 0.974
+  and 0.992). On SIFT the default `proven.tail` (0.5) stops near 0.994 at any list count, where
+  the table, on the index's own rows, goes on to 0.9985; `proven.probes = 1024` with
+  `proven.tail = 1` found 0.9986, the exact search's own share there (SIFT has tied distances),
+  in 2.9 ms against 8.9 for the exact search. A target that no measured count reached searches
+  every list, which is exact. To check a target on your own queries, compare its answers
   with those of `proven.recall = 1` (the default), which are exact. The table is
   of the top 10: with `LIMIT 100` the same list count finds a smaller share of the 100 nearest
   (OpenAI's 500k rows of 1,536 dimensions: targets 0.9, 0.95 and 0.99 found 0.84, 0.90 and 0.978
