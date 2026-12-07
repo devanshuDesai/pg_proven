@@ -430,6 +430,9 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   true 10 nearest each number of lists finds; `proven.recall` picks from that table
   (`SELECT * FROM proven_recall('idx'::regclass)` shows it). It is a measurement on the index's own
   rows, not a guarantee: queries unlike the rows, and rows added later, can do worse. The table is
+  of the top 10: with `LIMIT 100` the same list count finds a smaller share of the 100 nearest
+  (OpenAI's 500k rows of 1,536 dimensions: targets 0.9, 0.95 and 0.99 found 0.84, 0.90 and 0.978
+  of the top 100). For a larger LIMIT set a higher target or `proven.probes`. The table is
   always measured at `proven.tail` 0.5 and `proven.hedge` 0.4 (their defaults), whatever the
   session that builds the index, or grows one built empty, has set; and a scan whose list count
   `proven.recall` chose searches at 0.5 and 0.4 too, ignoring the session's `proven.tail` and
