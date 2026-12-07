@@ -368,6 +368,124 @@ VACUUM proven_filt;
 SELECT pg_temp.differing('filters after deletes and vacuum', '<->', 'proven_filt', 'vector', pg_temp.filters());
 DROP TABLE proven_filt;
 
+-- Filter columns of uuid and text (and varchar, under text's class), as multi-tenant tables key
+-- their tenants: each value is kept as a 64-bit hash, by the type's own hash function under the
+-- column's collation, so = (and IN lists, = ANY(array)) is answered in the index, and <> and
+-- ranges by the executor. For L2 and cosine, through a row's life.
+DROP TABLE IF EXISTS proven_tenants;
+CREATE TABLE proven_tenants AS SELECT i AS id, pg_temp.vec(i) AS embedding,
+  CASE WHEN i % 41 = 0 THEN NULL ELSE md5('tenant ' || i % 50)::uuid END AS tenant,
+  CASE WHEN i % 43 = 0 THEN NULL ELSE 'org ' || i % 40 END AS org, ('team ' || i % 30)::varchar(20) AS team
+  FROM generate_series(1, 12000) i;
+CREATE INDEX proven_tenants_l2 ON proven_tenants USING proven (embedding vector_l2_ops, tenant, org, team);
+CREATE INDEX proven_tenants_cos ON proven_tenants USING proven (embedding vector_cosine_ops, tenant, org, team);
+ANALYZE proven_tenants;
+CREATE FUNCTION pg_temp.tenant_filters() RETURNS text[] LANGUAGE sql AS $$ SELECT ARRAY[
+  'WHERE tenant = md5(''tenant 7'')::uuid ', 'WHERE tenant IN (md5(''tenant 3'')::uuid, md5(''tenant 9'')::uuid) ',
+  'WHERE tenant = ANY(ARRAY[md5(''tenant 1'')::uuid, NULL, md5(''tenant 49'')::uuid]) ', 'WHERE tenant = ANY(''{}''::uuid[]) ',
+  'WHERE tenant = ''00000000-0000-0000-0000-000000000000'' ', 'WHERE tenant = (SELECT tenant FROM proven_tenants WHERE id = 77) ',
+  'WHERE org = ''org 7'' ', 'WHERE org IN (''org 1'', ''org 2'', ''no such org'') ', 'WHERE org = ANY(ARRAY[''org 3'', ''org 39'']) ',
+  'WHERE org = ''org 7'' AND tenant = md5(''tenant 7'')::uuid ', 'WHERE org = ''org 12'' AND id % 2 = 0 ',
+  'WHERE team = ''team 3'' ', 'WHERE team IN (''team 1'', ''team 2'') ', 'WHERE team = ANY(ARRAY[''team 4'', ''team 5'']::varchar[]) ',
+  'WHERE tenant <> md5(''tenant 7'')::uuid ', 'WHERE org <> ''org 7'' AND team = ''team 7'' ', 'WHERE org > ''org 35'' '] $$;
+-- The index condition of a filtered query's scan ('' if none).
+CREATE FUNCTION pg_temp.tenant_cond(w text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE plan text;
+BEGIN
+  EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM proven_tenants %s ORDER BY embedding <-> (SELECT embedding FROM proven_tenants WHERE id = 3) LIMIT 10', w) INTO plan;
+  IF plan NOT LIKE '%"Index Name": "proven_tenants_l2"%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
+  RETURN coalesce(substring(plan from '"Index Cond": "([^"]*)"'), '');
+END $$;
+SELECT bool_and((pg_temp.tenant_cond(w) <> '') = (w ~ '(tenant|org|team) (=|IN)') AND pg_temp.tenant_cond(w) !~ '<>|>')
+  AS uuid_and_text_equalities_are_index_conds_and_nothing_else FROM unnest(pg_temp.tenant_filters()) w;
+SELECT pg_temp.differing('uuid and text filters after build', op, 'proven_tenants', 'vector', pg_temp.tenant_filters()) FROM unnest(ARRAY['<->', '<=>']) op;
+INSERT INTO proven_tenants SELECT 100000 + i, pg_temp.vec(i + 5), CASE WHEN i % 37 = 0 THEN NULL ELSE md5('tenant ' || i % 60)::uuid END,
+  'org ' || i % 45, ('team ' || i % 35)::varchar(20) FROM generate_series(1, 2000) i;
+SELECT pg_temp.differing('uuid and text filters after 2000 inserts', op, 'proven_tenants', 'vector', pg_temp.tenant_filters()) FROM unnest(ARRAY['<->', '<=>']) op;
+SELECT proven_fold('proven_tenants_l2'::regclass) AS folded_l2, proven_fold('proven_tenants_cos'::regclass) AS folded_cos;
+SELECT pg_temp.differing('uuid and text filters after folding them', op, 'proven_tenants', 'vector', pg_temp.tenant_filters()) FROM unnest(ARRAY['<->', '<=>']) op;
+UPDATE proven_tenants SET tenant = md5('tenant 7')::uuid, org = 'org 7', team = 'team 7' WHERE id % 50 = 11;
+DELETE FROM proven_tenants WHERE id % 7 = 2;
+VACUUM proven_tenants;
+SELECT pg_temp.differing('uuid and text filters after updates, deletes and vacuum', op, 'proven_tenants', 'vector', pg_temp.tenant_filters()) FROM unnest(ARRAY['<->', '<=>']) op;
+-- A prepared statement's generic plan: the tenant is a parameter, read as the scan starts.
+SET plan_cache_mode = force_generic_plan;
+PREPARE proven_tenant_near(uuid, vector) AS SELECT array_agg(id) FROM (SELECT id FROM proven_tenants WHERE tenant = $1 ORDER BY embedding <-> $2 LIMIT 10) s;
+CREATE FUNCTION pg_temp.tenant_parameter() RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE t uuid; q vector; plan text; a int[]; b int[];
+BEGIN
+  FOR t, q IN SELECT md5('tenant ' || k)::uuid, (SELECT embedding FROM proven_tenants WHERE id = 1001 + k) FROM generate_series(0, 49, 7) k LOOP
+    EXECUTE format('EXPLAIN (FORMAT JSON) EXECUTE proven_tenant_near(%L, %L)', t, q) INTO plan;
+    IF plan NOT LIKE '%"Index Cond": "(tenant = $1)"%' THEN RAISE EXCEPTION 'the parameter is not the index''s condition: %', plan; END IF;
+    EXECUTE format('EXECUTE proven_tenant_near(%L, %L)', t, q) INTO a;
+    b := ARRAY(SELECT id FROM proven_tenants WHERE tenant = t ORDER BY (embedding <-> q) + 0, id LIMIT 10);
+    IF a IS DISTINCT FROM b OR cardinality(a) <> 10 THEN RAISE EXCEPTION 'tenant %: % against %', t, a, b; END IF;
+  END LOOP;
+  RETURN true;
+END $$;
+SELECT pg_temp.tenant_parameter() AS a_tenant_given_as_a_parameter_is_answered_in_the_index;
+DEALLOCATE proven_tenant_near;
+RESET plan_cache_mode;
+-- Made again from the table (a failed commit of DROP INDEX loses the caches): the filter columns'
+-- hashes are read from the index's pages, as the build and the inserts made them.
+SELECT 'proven_tenants_l2'::regclass::oid AS tenants_l2, 'proven_tenants_cos'::regclass::oid AS tenants_cos \gset
+BEGIN;
+DROP INDEX proven_tenants_l2, proven_tenants_cos;
+CREATE TEMP TABLE proven_tenants_pk (id int PRIMARY KEY) ON COMMIT DELETE ROWS;
+CREATE TEMP TABLE proven_tenants_fk (id int REFERENCES proven_tenants_pk);
+\set ON_ERROR_STOP 0
+\echo 'an ERROR "unsupported ON COMMIT and foreign key combination" is expected next:'
+COMMIT;
+\set ON_ERROR_STOP 1
+SELECT proven_rebuild(:tenants_l2) IS NOT NULL AND proven_rebuild(:tenants_cos) IS NOT NULL AS rebuilt;
+SELECT pg_temp.differing('uuid and text filters, the caches made again from the table', op, 'proven_tenants', 'vector', pg_temp.tenant_filters()) FROM unnest(ARRAY['<->', '<=>']) op;
+DROP TABLE proven_tenants;
+-- Two tenants whose values hash alike: 64-bit collisions under the index's seed, found by a search
+-- for one (Pollard's rho), of uuid_hash_extended and of hashtextextended (under any deterministic
+-- collation, which hashes the bytes). The index keeps one hash for both tenants, so its search for
+-- one returns the other's rows too, and the executor's check of each heap row drops them. Here
+-- the other tenant's rows are all nearer, so the scan hands out every one of them, to be dropped,
+-- and searches on until it has its LIMIT of the asked tenant's rows; before and after inserts.
+SELECT uuid_hash_extended('74eb7ba0-a894-6e9d-0000-000000000000', 123636798612846) = uuid_hash_extended('75ad6c83-9df7-906e-0000-000000000000', 123636798612846)
+   AND hashtextextended('10b2dc350bb65fb3', 123636798612846) = hashtextextended('55c3c3ae8ad808c6', 123636798612846) AS collide \gset
+\if :collide
+-- (row i: of the first tenant if i is even, far from the query; else of the second, near it)
+CREATE FUNCTION pg_temp.collide_rows(first int, last int) RETURNS TABLE (id int, embedding vector, tenant uuid, org text) LANGUAGE sql AS $$
+  SELECT i, (SELECT array_agg(CASE WHEN j = 8 THEN 1 ELSE (CASE WHEN i % 2 = 0 THEN 1 ELSE 0.01 END) * sin(i * (0.3 + j * 0.7)) END ORDER BY j) FROM generate_series(1, 8) j)::vector(8),
+    (CASE WHEN i % 2 = 0 THEN '74eb7ba0-a894-6e9d-0000-000000000000' ELSE '75ad6c83-9df7-906e-0000-000000000000' END)::uuid,
+    CASE WHEN i % 2 = 0 THEN '10b2dc350bb65fb3' ELSE '55c3c3ae8ad808c6' END FROM generate_series(first, last) i $$;
+CREATE TABLE proven_collide AS SELECT * FROM pg_temp.collide_rows(1, 6000);
+CREATE INDEX proven_collide_l2 ON proven_collide USING proven (embedding vector_l2_ops, tenant, org);
+ANALYZE proven_collide;
+-- The rows removed by the executor's check in a scan for the 10 nearest rows `w` keeps, which must
+-- be the 10 a sequential scan returns.
+CREATE FUNCTION pg_temp.collided(w text) RETURNS numeric LANGUAGE plpgsql AS $$
+DECLARE sql text := format('SELECT id, embedding <-> %L::vector AS d FROM proven_collide WHERE %s ORDER BY embedding <-> %L::vector LIMIT 10', '[0,0,0,0,0,0,0,1]', w, '[0,0,0,0,0,0,0,1]');
+  plan jsonb; a text[]; b text[];
+BEGIN
+  PERFORM set_config('enable_seqscan', 'off', true);
+  EXECUTE 'EXPLAIN (ANALYZE, FORMAT JSON) ' || sql INTO plan;
+  IF plan::text NOT LIKE '%"Index Name": "proven_collide_l2"%' OR plan::text NOT LIKE '%"Index Cond"%' THEN RAISE EXCEPTION 'not answered in the index: %', plan; END IF;
+  EXECUTE format('SELECT array_agg(id || '':'' || d) FROM (%s) s', sql) INTO a;
+  PERFORM set_config('enable_seqscan', 'on', true);
+  PERFORM set_config('enable_indexscan', 'off', true);
+  EXECUTE format('SELECT array_agg(id || '':'' || d) FROM (%s) s', sql) INTO b;
+  PERFORM set_config('enable_indexscan', 'on', true);
+  IF a IS DISTINCT FROM b OR cardinality(a) <> 10 THEN RAISE EXCEPTION '%: % against %', w, a, b; END IF;
+  RETURN jsonb_path_query_first(plan, 'strict $.**."Rows Removed by Index Recheck"');
+END $$;
+SELECT pg_temp.collided('tenant = ''74eb7ba0-a894-6e9d-0000-000000000000''') = 3000 AS colliding_uuid_rows_dropped_on_the_heap_and_the_limit_filled,
+       pg_temp.collided('org = ''10b2dc350bb65fb3''') = 3000 AS colliding_text_rows_dropped_on_the_heap_and_the_limit_filled,
+       pg_temp.collided('tenant = ''75ad6c83-9df7-906e-0000-000000000000'' AND org = ''55c3c3ae8ad808c6''') < 3000 AS the_nearer_tenant_gets_its_rows;
+INSERT INTO proven_collide SELECT * FROM pg_temp.collide_rows(6001, 7000);
+SELECT pg_temp.collided('tenant = ''74eb7ba0-a894-6e9d-0000-000000000000''') = 3500 AS after_inserts_colliding_uuid_rows_dropped_on_the_heap,
+       pg_temp.collided('org = ''10b2dc350bb65fb3'' AND tenant IN (''74eb7ba0-a894-6e9d-0000-000000000000'', ''00000000-0000-0000-0000-000000000000'')') = 3500
+         AS after_inserts_colliding_text_rows_dropped_on_the_heap;
+DROP TABLE proven_collide;
+\else
+\echo 'skipped (the collisions were found for a little-endian machine): a collision of the hashes'
+\endif
+
 -- Sets of vectors and TIN-like queries (==>): photos holding the faces of some of 40 people.
 -- Every line should again say 0 differ; the index's answer is compared with the heap's.
 RESET enable_seqscan;
@@ -1497,5 +1615,62 @@ DROP ROLE proven_mallory;
 \ir check_damage.sql
 \set codes true
 \ir check_damage.sql
+-- A text filter column under a nondeterministic collation (case-insensitive ICU, if the server has
+-- ICU): text's hash function hashes the collation's sort key, so values equal under it hash alike,
+-- and 'ABC' finds the rows stored as 'abc', 'Abc' and 'aBC'. (In a UTF8 database of its own, which
+-- ICU needs; the connection to it drops pg_temp's helpers, so this comes last.)
+SELECT count(*) > 0 AS have_icu FROM pg_collation WHERE collprovider = 'i' \gset
+\if :have_icu
+\set origin :DBNAME
+DROP DATABASE IF EXISTS proven_ci_check;
+CREATE DATABASE proven_ci_check ENCODING 'UTF8' LOCALE 'C' TEMPLATE template0;
+\c proven_ci_check
+CREATE EXTENSION vector;
+CREATE EXTENSION pg_proven;
+CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+SELECT setseed(0.42);
+CREATE FUNCTION pg_temp.vec(i int) RETURNS vector LANGUAGE sql VOLATILE AS
+  $$ SELECT array_agg((random() - 0.5) / (1 + j * 0.1) + (i % 17) * 0.05 * (j % 3))::vector(64) FROM generate_series(1, 64) j $$;
+CREATE TABLE proven_ci (id int, embedding vector(64), tag text COLLATE ci);
+INSERT INTO proven_ci SELECT i, pg_temp.vec(i), (ARRAY['abc', 'ABC', 'Abc', 'aBC', 'xyz', 'XYZ', 'other'])[1 + i % 7] FROM generate_series(1, 7000) i;
+CREATE INDEX proven_ci_l2 ON proven_ci USING proven (embedding vector_l2_ops, tag);
+ANALYZE proven_ci;
+-- The queries (each 500th row's vector) under each filter whose nearest 10 by the index differ
+-- from a sequential scan's; the index's condition must be the filter.
+CREATE FUNCTION pg_temp.ci_differing(step text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE q text; w text; plan text; sql text; a text[]; b text[]; bad int := 0; n int := 0;
+BEGIN
+  FOR q IN SELECT embedding::text FROM proven_ci WHERE id % 500 = 3 ORDER BY id LOOP
+    FOREACH w IN ARRAY ARRAY['tag = ''ABC''', 'tag IN (''aBc'', ''XYZ'')', 'tag = ANY(ARRAY[''OTHER'', ''nothing''])'] LOOP
+      sql := format('SELECT id, embedding <-> %L::vector AS d FROM proven_ci WHERE %s ORDER BY embedding <-> %L::vector LIMIT 10', q, w, q);
+      PERFORM set_config('enable_seqscan', 'off', true);
+      EXECUTE 'EXPLAIN (FORMAT JSON) ' || sql INTO plan;
+      IF plan NOT LIKE '%"Index Name": "proven_ci_l2"%' OR plan NOT LIKE '%"Index Cond": "(tag = %' THEN RAISE EXCEPTION 'not answered in the index: %', plan; END IF;
+      EXECUTE format('SELECT array_agg(id || '':'' || d) FROM (%s) s', sql) INTO a;
+      PERFORM set_config('enable_seqscan', 'on', true);
+      PERFORM set_config('enable_indexscan', 'off', true);
+      EXECUTE format('SELECT array_agg(id || '':'' || d) FROM (%s) s', sql) INTO b;
+      PERFORM set_config('enable_indexscan', 'on', true);
+      n := n + 1;
+      IF a IS DISTINCT FROM b OR cardinality(a) <> 10 THEN bad := bad + 1; END IF;
+    END LOOP;
+  END LOOP;
+  IF bad > 0 THEN RAISE EXCEPTION '%: % of % queries differ from the sequential scan', step, bad, n; END IF;
+  RETURN format('%s: %s of %s queries differ from the sequential scan', step, bad, n);
+END $$;
+SET enable_seqscan = off;
+SELECT count(*) = 100 AND array_agg(DISTINCT tag::text COLLATE "C") = ARRAY['ABC', 'Abc', 'aBC', 'abc'] COLLATE "C" AS a_case_insensitive_tag_finds_rows_stored_in_any_case
+  FROM (SELECT tag FROM proven_ci WHERE tag = 'ABC' ORDER BY embedding <-> (SELECT embedding FROM proven_ci WHERE id = 5) LIMIT 100) s;
+RESET enable_seqscan;
+SELECT pg_temp.ci_differing('a case-insensitive text filter after build');
+INSERT INTO proven_ci SELECT 10000 + i, pg_temp.vec(i + 3), (ARRAY['ABC', 'xYz', 'Other', 'abC'])[1 + i % 4] FROM generate_series(1, 1500) i;
+SELECT pg_temp.ci_differing('a case-insensitive text filter after 1500 inserts');
+SELECT proven_fold('proven_ci_l2'::regclass) AS folded;
+SELECT pg_temp.ci_differing('a case-insensitive text filter after folding them');
+\c :origin
+DROP DATABASE proven_ci_check;
+\else
+\echo 'skipped (no ICU): a text filter column under a nondeterministic collation'
+\endif
 ALTER SYSTEM RESET proven.replaced_cache_keep;
 SELECT pg_reload_conf() AS reloaded;

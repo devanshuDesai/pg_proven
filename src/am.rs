@@ -150,7 +150,8 @@ CREATE OPERATOR CLASS sparsevec_ip_ops FOR TYPE sparsevec USING proven AS
 CREATE OPERATOR CLASS bit_hamming_ops FOR TYPE bit USING proven AS
     OPERATOR 1 <~> (bit, bit) FOR ORDER BY float_ops;
 -- Columns after the vector are filter columns: their comparisons (and IN lists, = ANY(array) and
--- <>) are answered inside the index. Each type's values are kept as int8, in the same order.
+-- <>) are answered inside the index. Each type's values are kept as int8, in the same order (but
+-- uuid's and text's: see below).
 -- int2, int4 and int8 are one family, so a comparison across them (smallint_col = 3) is answered too.
 CREATE OPERATOR FAMILY integer_ops USING proven;
 CREATE OPERATOR CLASS int2_ops DEFAULT FOR TYPE int2 USING proven FAMILY integer_ops AS
@@ -179,6 +180,15 @@ CREATE OPERATOR CLASS timestamp_ops DEFAULT FOR TYPE timestamp USING proven AS
     OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
 CREATE OPERATOR CLASS timestamptz_ops DEFAULT FOR TYPE timestamptz USING proven AS
     OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
+-- uuid and text (and varchar, which takes text's class) are kept as a 64-bit hash of each value,
+-- by the type's own hash function under the column's collation: = only (with IN lists and
+-- = ANY(array)). Values that differ can hash alike; the executor checks every row the index returns
+-- and drops those. A hash does not order, and under <> a row that only collided would be dropped
+-- unseen, so the executor answers <> and ranges on these columns.
+CREATE OPERATOR CLASS uuid_ops DEFAULT FOR TYPE uuid USING proven AS
+    OPERATOR 3 =;
+CREATE OPERATOR CLASS text_ops DEFAULT FOR TYPE text USING proven AS
+    OPERATOR 3 =;
 ",
     name = "proven_opclasses",
     requires = [proven_handler]
@@ -402,24 +412,91 @@ fn int_of(ty: pg_sys::Oid, datum: pg_sys::Datum) -> i64 {
     }
 }
 
-/// A filter column's value as the i64 the index keeps. `column` counts from 0, the vector.
-unsafe fn filter_value(index: pg_sys::Relation, column: usize, datum: pg_sys::Datum) -> i64 {
-    // SAFETY: an open index; the operator classes above admit only the types int_of reads.
-    int_of(unsafe { *(*index).rd_opcintype.add(column) }, datum)
+/// The seed of the hash a uuid or text filter column's values are kept as (`Filter::Hashed`). It
+/// is part of the index's format: a value hashed with another seed is not found, so it never changes.
+const FILTER_HASH_SEED: i64 = 0x7072_6f76_656e; // "proven" in ASCII
+
+/// How the index keeps a filter column's values, as i64s.
+enum Filter {
+    /// As `int_of` reads a value of this type: in the type's order, so every comparison is answered.
+    Ordered(pg_sys::Oid),
+    /// uuid and text (and varchar, which takes text's class): as the value's 64-bit hash under the
+    /// type's own extended hash function (support function 2 of its default hash class:
+    /// uuid_hash_extended, hashtextextended), called with the index column's collation and
+    /// `FILTER_HASH_SEED`. Values equal under the collation hash alike, under a nondeterministic
+    /// collation too (text's function then hashes the collation's sort key), so `=` is answered
+    /// from the hashes. Values that differ may also hash alike: a row whose value only collided
+    /// with the one asked for is then one more row for the executor to check, and it checks every
+    /// heap row the scan returns under quals (`amgettuple` sets `xs_recheck`), so it drops the row
+    /// and asks the scan for the next. Only `=` is offered on these columns: a hash does not order,
+    /// and under `<>` a row that only collided would be dropped by the index, never seen by the check.
+    Hashed(pg_sys::FmgrInfo, pg_sys::Oid),
 }
 
-/// The values a scan key compares a filter column with: its argument, or the non-NULL elements of
-/// the array an IN list or `= ANY(array)` gives (SK_SEARCHARRAY), each in its own type.
-unsafe fn key_values(index: pg_sys::Relation, key: &pg_sys::ScanKeyData) -> Vec<i64> {
-    // SAFETY: a scan key on a filter column of an open index, not NULL.
-    unsafe {
-        if key.sk_flags & pg_sys::SK_SEARCHARRAY as i32 != 0 {
-            let array = pg_sys::pg_detoast_datum(key.sk_argument.cast_mut_ptr()).cast::<pg_sys::ArrayType>();
-            let ty = (*array).elemtype;
-            return crate::vquery::array_elements(key.sk_argument).into_iter().map(|d| int_of(ty, d)).collect();
+/// How the index keeps each of its filter columns' values (`Filter`): looked up once for a build,
+/// a statement's inserts, a scan or a pass over the table, and used for every value they read.
+struct Filters(Vec<Filter>);
+
+impl Filters {
+    /// The filter columns of `index`, an open index.
+    unsafe fn of(index: pg_sys::Relation) -> Filters {
+        // SAFETY: an open index: its key columns' operator class input types and collations.
+        unsafe {
+            let keys = (*(*index).rd_index).indnkeyatts as usize;
+            let filter = |c: usize| match *(*index).rd_opcintype.add(c) {
+                ty @ (pg_sys::UUIDOID | pg_sys::TEXTOID) => {
+                    let entry = pg_sys::lookup_type_cache(ty, pg_sys::TYPECACHE_HASH_EXTENDED_PROC as i32);
+                    if (*entry).hash_extended_proc == pg_sys::InvalidOid {
+                        error!("proven: type {} has no extended hash function", ty.to_u32());
+                    }
+                    let mut function = std::mem::zeroed::<pg_sys::FmgrInfo>();
+                    pg_sys::fmgr_info((*entry).hash_extended_proc, &mut function);
+                    Filter::Hashed(function, *(*index).rd_indcollation.add(c))
+                }
+                ty => Filter::Ordered(ty),
+            };
+            Filters((1..keys).map(filter).collect())
         }
-        let ty = if key.sk_subtype != pg_sys::InvalidOid { key.sk_subtype } else { *(*index).rd_opcintype.add(key.sk_attno as usize - 1) };
-        vec![int_of(ty, key.sk_argument)]
+    }
+
+    /// Filter column `c`'s value (`c` counts from 0, after the vector) as the i64 the index keeps.
+    unsafe fn value(&mut self, c: usize, datum: pg_sys::Datum) -> i64 {
+        match &mut self.0[c] {
+            Filter::Ordered(ty) => int_of(*ty, datum),
+            // SAFETY: a value of the column's type, or of one binary-coercible to it (varchar's to
+            // text), not NULL; the function the type's hash class has for it.
+            Filter::Hashed(function, collation) => unsafe { pg_sys::FunctionCall2Coll(function, *collation, datum, FILTER_HASH_SEED.into()) }.value() as i64,
+        }
+    }
+
+    /// The values a scan key compares filter column `c` with, as `value` keeps them: its argument,
+    /// or the non-NULL elements of the array an IN list or `= ANY(array)` gives (SK_SEARCHARRAY);
+    /// on an integer column each read in its own type, which may be another integer type.
+    unsafe fn key_values(&mut self, c: usize, key: &pg_sys::ScanKeyData) -> Vec<i64> {
+        // SAFETY: a scan key on filter column `c`, not NULL.
+        unsafe {
+            let array = key.sk_flags & pg_sys::SK_SEARCHARRAY as i32 != 0;
+            let datums = if array { crate::vquery::array_elements(key.sk_argument) } else { vec![key.sk_argument] };
+            match self.0[c] {
+                Filter::Hashed(..) => {
+                    // (the operator classes give these columns no other comparison)
+                    if key.sk_strategy != 3 {
+                        error!("proven: a uuid or text filter column answers only =, not comparison {}", key.sk_strategy);
+                    }
+                    datums.into_iter().map(|d| self.value(c, d)).collect()
+                }
+                Filter::Ordered(column) => {
+                    let ty = if array {
+                        (*pg_sys::pg_detoast_datum(key.sk_argument.cast_mut_ptr()).cast::<pg_sys::ArrayType>()).elemtype
+                    } else if key.sk_subtype != pg_sys::InvalidOid {
+                        key.sk_subtype
+                    } else {
+                        column
+                    };
+                    datums.into_iter().map(|d| int_of(ty, d)).collect()
+                }
+            }
+        }
     }
 }
 
@@ -703,7 +780,6 @@ impl proven::Rows for Kept<'_> {
 }
 
 struct BuildState {
-    index: pg_sys::Relation,
     is_set: bool,
     kind: Kind,
     order: Order,
@@ -713,6 +789,7 @@ struct BuildState {
     longest: f64, // the largest |x|^2 among them
     ids: Vec<u64>,
     filters: Vec<Vec<Option<i64>>>, // per filter column, per indexed row
+    kept_as: Filters,
     /// Format 5: each indexed row's vector's hash under `hash_key` (`store::once::vector_hash`).
     hash_key: Option<u64>,
     hashes: Vec<u64>,
@@ -748,7 +825,7 @@ unsafe extern "C-unwind" fn build_row(_index: pg_sys::Relation, tid: pg_sys::Ite
             }
             s.ids.push(pack(*tid));
             for (c, column) in s.filters.iter_mut().enumerate() {
-                column.push((!*isnull.add(c + 1)).then(|| filter_value(s.index, c + 1, *values.add(c + 1))));
+                column.push((!*isnull.add(c + 1)).then(|| s.kept_as.value(c, *values.add(c + 1))));
             }
         });
         pgrx::check_for_interrupts();
@@ -1134,7 +1211,7 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
         }
         let v5 = !options(index).codes_in_pages;
         let hash_key = v5.then(store::new_generation);
-        let mut state = BuildState { index, is_set: is_set(index), kind, order, d: 0, vectors: Spool::new(matches!(kind, Kind::Half | Kind::Bit)), longest: 0.0, ids: Vec::new(), filters: vec![Vec::new(); filter_columns], hash_key, hashes: Vec::new() };
+        let mut state = BuildState { is_set: is_set(index), kind, order, d: 0, vectors: Spool::new(matches!(kind, Kind::Half | Kind::Bit)), longest: 0.0, ids: Vec::new(), filters: vec![Vec::new(); filter_columns], kept_as: Filters::of(index), hash_key, hashes: Vec::new() };
         report_phase(2);
         let am = (*heap).rd_tableam;
         // (called through a pointer, which pgrx does not guard: an ERROR unwinds the Rust frames)
@@ -1247,14 +1324,30 @@ unsafe extern "C-unwind" fn aminsert(
     _heap: pg_sys::Relation,
     _unique: pg_sys::IndexUniqueCheck::Type,
     _index_unchanged: bool,
-    _info: *mut pg_sys::IndexInfo,
+    info: *mut pg_sys::IndexInfo,
 ) -> bool {
-    // SAFETY: the insert's arguments: one datum and NULL flag per key column.
+    // SAFETY: the insert's arguments: one datum and NULL flag per key column; the statement's
+    // IndexInfo, whose ii_AmCache is ours to fill, in its ii_Context.
     unsafe {
         if *isnull {
             return false; // NULL rows are not indexed
         }
         let (order, filter_columns) = (order_of(index), (*(*index).rd_index).indnkeyatts as usize - 1);
+        // The row's filter values as the build keeps them, read once for the row (not for each
+        // member of a set). How each column keeps them is looked up at the statement's first
+        // insert and kept for the rest in ii_AmCache.
+        let mut own = None;
+        let filters = if info.is_null() {
+            own.insert(Filters::of(index))
+        } else {
+            if (*info).ii_AmCache.is_null() {
+                let mut statement = PgMemoryContexts::For((*info).ii_Context);
+                let filters = statement.switch_to(|_| Filters::of(index));
+                (*info).ii_AmCache = statement.leak_and_drop_on_delete(filters).cast();
+            }
+            &mut *(*info).ii_AmCache.cast::<Filters>()
+        };
+        let filter_values: Vec<i64> = (0..filter_columns).map(|c| if *isnull.add(c + 1) { 0 } else { filters.value(c, *values.add(c + 1)) }).collect();
         // A built index encodes the row now, as the build would have, and files it under a list: a
         // scan then reads it as any other row. An index built empty has nothing to encode with and
         // keeps the vector.
@@ -1286,10 +1379,7 @@ unsafe extern "C-unwind" fn aminsert(
             record.extend_from_slice(&pack(*tid).to_le_bytes());
             let nulls = (0..filter_columns).fold(0u64, |m, c| m | (*isnull.add(c + 1) as u64) << c);
             record.extend_from_slice(&nulls.to_le_bytes());
-            for c in 0..filter_columns {
-                let v = if *isnull.add(c + 1) { 0 } else { filter_value(index, c + 1, *values.add(c + 1)) };
-                record.extend_from_slice(&v.to_le_bytes());
-            }
+            filter_values.iter().for_each(|v| record.extend_from_slice(&v.to_le_bytes()));
             let header = record.len();
             // (Made again if the index was given a segment since it was read: `grow`.)
             loop {
@@ -2105,8 +2195,8 @@ impl Nearest {
 
 /// What `each_table_row`'s callback works with.
 struct TableRows<'a> {
-    index: pg_sys::Relation,
     memory: pg_sys::MemoryContext, // what a row's reading allocates, freed after each row
+    filters: Filters,
     reader: RowReader,
     quals: &'a [Qual],
     dim: usize,
@@ -2132,7 +2222,7 @@ unsafe fn each_table_row(index: pg_sys::Relation, snapshot: pg_sys::Snapshot, qu
         (*info).ii_Concurrent = true;
         // (a child of the query's context, so an ERROR frees it with the query's)
         let memory = PgMemoryContexts::new("proven table pass");
-        let mut state = TableRows { index, memory: memory.value(), reader: RowReader::of(index, 0.0), quals, dim, cosine, f };
+        let mut state = TableRows { memory: memory.value(), filters: Filters::of(index), reader: RowReader::of(index, 0.0), quals, dim, cosine, f };
         let am = (*heap).rd_tableam;
         let flags = pg_sys::ScanOptions::SO_TYPE_SEQSCAN | pg_sys::ScanOptions::SO_ALLOW_STRAT | pg_sys::ScanOptions::SO_ALLOW_SYNC | pg_sys::ScanOptions::SO_ALLOW_PAGEMODE;
         // (the table AM's functions are called through pointers, which pgrx does not guard)
@@ -2164,10 +2254,10 @@ unsafe fn table_row_in(rows: &mut TableRows, tid: pg_sys::ItemPointer, values: *
         if *isnull {
             return; // NULL rows are not indexed
         }
-        let TableRows { index, reader, quals, dim, cosine, f, .. } = rows;
+        let TableRows { filters, reader, quals, dim, cosine, f, .. } = rows;
         for q in quals.iter() {
             let c = q.column + 1;
-            if *isnull.add(c) || !q.passes(filter_value(*index, c, *values.add(c))) {
+            if *isnull.add(c) || !q.passes(filters.value(q.column, *values.add(c))) {
                 return;
             }
         }
@@ -2261,6 +2351,7 @@ struct ScanState {
     ip_c: f64,
     ip_err: f64,
     filter_columns: usize,
+    filters: Filters, // how the index keeps the filter columns' values, as the quals' are read
     quals: Vec<Qual>,
     include: Option<std::rc::Rc<[u64]>>, // the segment rows a search may return: those the quals keep
     query: Vec<f32>,
@@ -2536,6 +2627,7 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             ip_c: 0.0,
             ip_err: 0.0,
             filter_columns: 0,
+            filters: Filters::of(index),
             quals: Vec::new(),
             include: None,
             query: Vec::new(),
@@ -2678,7 +2770,8 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
                 st.asked.push(any);
                 continue;
             }
-            let Some(qual) = Qual::new(key.sk_attno as usize - 2, key.sk_strategy, key_values(index, key)) else {
+            let column = key.sk_attno as usize - 2;
+            let Some(qual) = Qual::new(column, key.sk_strategy, st.filters.key_values(column, key)) else {
                 return; // = ANY of an array with no value but NULL keeps no row
             };
             st.quals.push(qual);

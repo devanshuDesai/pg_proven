@@ -1,7 +1,8 @@
 -- pg_proven 0.2.0 to 0.3.0: ALTER EXTENSION pg_proven UPDATE leaves the catalog as a fresh
 -- CREATE EXTENSION of 0.3.0 makes it. 0.3.0 stores an index's codes once, in its cache file
 -- (format 5); indexes built by 0.2.0 (format 4) go on answering as they did until REINDEX, and the
--- 0.3.0 library reads them before the update too. The update adds functions; it changes no index.
+-- 0.3.0 library reads them before the update too. The update adds functions and operator classes;
+-- it changes no index.
 \echo Use "ALTER EXTENSION pg_proven UPDATE TO '0.3.0'" to load this file. \quit
 
 -- What an index's pages hold and which cache file they name (format 4 or 5).
@@ -29,3 +30,13 @@ CREATE VIEW proven_rebuilds AS
 SELECT r.database, CASE WHEN r.database = d.oid THEN r.index::regclass END AS index, r.index AS index_oid, r.state, r.phase, r.pid,
        r.rows_done, r.rows_total, r.failures, r.started
 FROM proven_rebuilds_info() r, (SELECT oid FROM pg_database WHERE datname = current_database()) d;
+
+-- Filter columns of uuid and text (and varchar, which takes text's class), kept as a 64-bit hash
+-- of each value, by the type's own hash function under the column's collation: = only (with IN
+-- lists and = ANY(array)). Values that differ can hash alike; the executor checks every row the
+-- index returns and drops those. A hash does not order, and under <> a row that only collided
+-- would be dropped unseen, so the executor answers <> and ranges on these columns.
+CREATE OPERATOR CLASS uuid_ops DEFAULT FOR TYPE uuid USING proven AS
+    OPERATOR 3 =;
+CREATE OPERATOR CLASS text_ops DEFAULT FOR TYPE text USING proven AS
+    OPERATOR 3 =;

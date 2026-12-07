@@ -317,15 +317,33 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   rows of any length. More room costs speed: the query lies about M from the rows along the added
   coordinate, which widens every bound. On 20,000 Cohere rows scaled by 0.5 to 2, an exact scan
   checked 54 rows on the heap at 1.0, 73 at 1.1, 135 at 1.5 and 286 at 3.
-- **Filter columns.** Columns after the vector (`int2`, `int4`, `int8`, `bool`, `date`,
-  `timestamp`, `timestamptz`) are stored beside the codes, each as an int8 that orders as its
-  type does. Their comparisons in WHERE (`<`, `<=`, `=`, `>=`, `>`, `<>`, and `IN` lists or
-  `= ANY(array)`; across int2, int4 and int8 too) become a bitmap of rows, and the search only
-  considers those rows, so a filtered query is exact too and costs less the fewer rows pass.
+- **Filter columns.** Columns after the vector are stored beside the codes, as an int8 a row each.
+  `int2`, `int4`, `int8`, `bool`, `date`, `timestamp` and `timestamptz` are kept as an int8 that
+  orders as the type does, and their comparisons in WHERE (`<`, `<=`, `=`, `>=`, `>`, `<>`, and
+  `IN` lists or `= ANY(array)`; across int2, int4 and int8 too) are answered in the index. `uuid`
+  and `text` (and `varchar`, which takes text's class), as multi-tenant tables key their tenants,
+  are kept as a 64-bit hash of the value, made by the type's own hash function (its default hash
+  class's, as a hash index uses) under the column's collation, and `=`, `IN` lists and
+  `= ANY(array)` on them are answered in the index (`WHERE tenant_id = $1` too). Values equal
+  under the collation hash alike, under a nondeterministic one too: under a case-insensitive ICU
+  collation, `WHERE tag = 'ABC'` finds the rows stored as `'abc'`. The comparisons answered in
+  the index become a bitmap of rows, and the search only considers those rows, so a filtered
+  query is exact too and costs less the fewer rows pass.
   (A backend keeps the bitmaps of its last eight sets of filter values, so a filter it has seen
   does not read the columns, 8 bytes a row each, again.)
   (`NOT IN`, and a bare boolean column without `= true`, are left to the executor.) The executor
-  checks them again on each heap row it fetches (a comparison a row), as a safety net.
+  checks them again on each heap row it fetches (a comparison a row), as a safety net, and for
+  uuid and text as part of the answer: two different values can hash alike (among a million
+  tenants, some pair does with a chance of about 3 in 100 million), and a row whose value only
+  collided with the one asked for is then one more row for the executor to check and drop; the
+  scan reads on until it has its LIMIT, so the answer is still exact (`sql/check.sql` checks
+  this with a real collision). `<>` and ranges (`<`, `>`, ...) on uuid and text are left to the
+  executor: a hash does not order, and under `<>` the index would leave out a row whose value
+  only collided with the one compared, which the executor's check would then never see. So is a
+  comparison under another collation than the column's (`WHERE tag = 'x' COLLATE "C"`). A
+  nondeterministic ICU collation's sort keys can change with the ICU version, which changes their
+  hashes: as for any index on such a column, REINDEX when Postgres warns that the collation's
+  version changed.
 - **Inserts.** A row added after the build is encoded with the segment's basis, filed under its
   nearest list and appended to a delta in the index's pages (generic WAL). Each backend lays out
   the rows not yet folded in batches, each at most half the size of the one before, so a backend
@@ -531,7 +549,8 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
 - An index built on an empty table (or truncated) keeps the rows added to it as vectors, scored
   one by one, until it has 10,000 of them; then it is given a segment made from them (see
   Inserts), and the delta those vectors filled stays in the index's file, unused, until a `REINDEX`.
-- Filter columns of other types (text, uuid, numeric: anything that does not order as an int8).
+- Filter columns of other types (numeric, `char(n)`: anything that neither orders as an int8 nor
+  is uuid or text), and ranges or `<>` on uuid and text filter columns, which a hash cannot answer.
 - For `==>`: a selectivity estimate (the planner assumes few rows match); narrowing an ORDER BY
   scan to the rows that match (they are checked one by one on the heap); per-name radii.
 
