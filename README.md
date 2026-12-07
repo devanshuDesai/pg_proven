@@ -394,14 +394,19 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   is, without an error (the server log says why), and that backend tries again once the index has
   twice the rows.
 - **Rebuilds when an index outgrows its lists.** A fold keeps the build's lists: one for every 64
-  rows the table had then. On Cohere, an index built on 200k rows and grown to 400k was 7 to 8%
-  slower at equal recall than the same rows indexed afresh, and one created on an empty table and
-  loaded to 800k rows (156 lists, made from its first 10,000) 1.75 to 2.3 times as slow. So after
+  rows the table had then. On Cohere 800k, an index built on 400k or 200k rows and then loaded to
+  800k was as fast at equal recall as the same rows indexed afresh (0.972 in 0.71 ms against 0.72
+  from 200k; `proven.recall = 0.95` chose more probes than it needed there, 0.87 ms). One created
+  on an empty table (156 lists, made from its first 10,000) was 1.75 to 2.3 times as slow. So after
   a fold, an index that holds `proven.reindex_growth` times the rows its build had (4 by default;
   0 never; at least 2) is rebuilt by a background worker with Postgres's own `REINDEX INDEX
   CONCURRENTLY`, which builds the new index beside the old while inserts and queries go on, adds
   the rows inserted meanwhile, and swaps the two. A load from empty to N rows so ends with lists
   made from a quarter of N or more, and the builds on the way cost at most a third of the last.
+  Created empty and loaded to 800k rows 50,000 a transaction, the index was rebuilt at 43k and at
+  363k rows (its lists then made from 400k) and answered 0.979 in 0.79 ms and 0.9993 in 1.02 ms,
+  against 0.972 in 0.68 ms and 0.997 in 0.89 ms for a build after the load. The load took 108 s
+  instead of 51, as the rebuilds shared its 4 cores, and the last rebuild ended 36 s after it.
   One such worker runs at a time on a server. It holds the table's `ShareUpdateExclusiveLock`, as
   any `REINDEX CONCURRENTLY` does, and gives way as autovacuum does: a session that waits
   `deadlock_timeout` for that lock (an `ALTER TABLE`, a manual `VACUUM` or `ANALYZE`, a `CREATE
