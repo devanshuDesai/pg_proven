@@ -25,7 +25,7 @@ mod vquery;
 /// The tail and hedge the recall table is measured with, at build and whenever the index grows,
 /// whatever the session has set; a search whose lists `proven.recall` chose uses them too, so it
 /// finds what the table says. (They are proven.tail's and proven.hedge's defaults.)
-pub(crate) const MEASURED: proven::Tail = proven::Tail { share: 0.5, hedge: 0.4 };
+pub(crate) const MEASURED: proven::Tail = proven::Tail { share: 0.5, hedge: 0.4, half_basis: true };
 
 /// Lists a search scans, nearest first; 0 scans them all, which makes the result exact.
 pub(crate) static PROBES: GucSetting<i32> = GucSetting::<i32>::new(0);
@@ -37,6 +37,9 @@ pub(crate) static TAIL: GucSetting<f64> = GucSetting::<f64>::new(MEASURED.share)
 /// When only some lists are read, the least share of each row's bounds' half-width that counts as
 /// overlap with the k-th row's: more hands the executor more rows to check and misses fewer.
 pub(crate) static HEDGE: GucSetting<f64> = GucSetting::<f64>::new(MEASURED.hedge);
+/// When only some lists are read, whether the query is rotated with a 16-bit copy of the index's
+/// basis (`proven::Tail::half_basis`): half the bytes to read, and memory in each backend.
+pub(crate) static HALF_BASIS: GucSetting<bool> = GucSetting::<bool>::new(MEASURED.half_basis);
 /// Rows the first search of a scan aims for; 0 takes the query's LIMIT as the planner saw it.
 pub(crate) static K: GucSetting<i32> = GucSetting::<i32>::new(0);
 /// A directory for the indexes' cache files other than `$PGDATA/pg_proven` (see `store::roots`).
@@ -111,6 +114,14 @@ pub extern "C-unwind" fn _PG_init() {
         &HEDGE,
         0.0,
         1.0,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"proven.half_basis",
+        c"In a search of only some lists, rotate the query with a 16-bit copy of the index's basis: faster at high dimensions, and memory in each backend.",
+        c"Before it reads a row, a search rotates the query with the index's basis, a pass over about d x d numbers (33 MB at 3,072 dimensions, half of a search's time at 32 lists). A search of some lists, which already gives up rows, may use a copy rounded to 16 bits, half the bytes, and counts that rounding at six standard deviations in each row's bounds: on 3,072-dimension embeddings, 1.22 to 1.37 times faster at the same recall. Each backend makes the copy the first time it needs it (55 ms at 3,072 dimensions, 2.5 ms at 768) and keeps it while it keeps the index mapped: 17 MB of its own memory at 3,072 dimensions, 3.8 MB at 1,536, 0.8 MB at 768. Off, searches use the stored basis and backends make no copy. A search of every list always uses the stored basis. Only on x86 machines with AVX-512 or F16C; elsewhere it does nothing.",
+        &HALF_BASIS,
         GucContext::Userset,
         GucFlags::default(),
     );

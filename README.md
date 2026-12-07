@@ -19,6 +19,7 @@ SET proven.recall = 0.95;   -- about 95% of the true nearest, faster
 SET proven.probes = 128;    -- or name the number of lists to search (there is one for every 64 rows)
 SET proven.hedge = 0.5;     -- with proven.probes: the executor checks a few more rows and fewer neighbours are missed (default 0.4)
 SET proven.tail = 0.35;     -- with proven.probes: drops more rows a list, so search more of them; a shorter tail below 0.98 recall (default 0.5)
+SET proven.half_basis = off; -- searches of some lists rotate with the stored basis, not a 16-bit copy in each backend (default on)
 SET proven.k = 100;         -- rows a scan prepares for (default 0: the query's LIMIT, or 10 if the planner saw none)
 
 -- Rows that hold sets of vectors, and queries over named vectors in TIN's words:
@@ -413,6 +414,18 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   65% more in median, 6% to 38% less at p95, and the same or more queries a second with 4 clients
   up to 0.993 recall (at 0.995, 571 to 604 against 607 to 621 for 256 bits at 0.996). With 384
   bits, the default `proven.tail` (0.5) stops near 0.9987 recall; 0.6 reaches 0.9997.
+- **The basis in 16 bits (`proven.half_basis`, on by default).** A search first rotates the query
+  with the index's basis, a pass over about d x d floats: 33 MB at 3,072 dimensions, about half of
+  a search's time at 32 lists. A search of some lists, which already gives up rows, rotates with a
+  copy rounded to 16 bits instead (half the bytes), and widens each row's bounds by six standard
+  deviations of what that rounding can do. On OpenAI's embeddings lifted to 3,072 dimensions (200k
+  rows, x86 with AVX-512), the same index answered 1.22 to 1.37 times faster with it at 32 to 512
+  lists, with the same recall to four places. Each backend makes the copy the first time it needs
+  it (55 ms at 3,072 dimensions, 2.5 ms at 768) and keeps it while it has the index mapped: 17 MB
+  of its own memory at 3,072 dimensions, 3.8 MB at 1,536, 0.8 MB at 768. With many connections at
+  high dimensions, set it off to keep that memory. A search of every list always uses the stored
+  basis, so exact results do not change. It needs x86 with AVX-512 or F16C; elsewhere it does
+  nothing.
 - **Build.** The segment is built by `max_parallel_maintenance_workers + 1` threads (as many as
   a parallel `CREATE INDEX` of Postgres's would use), or `WITH (build_threads = n)`. `WITH (lists = n)`
   sets the segment's list count (default: one list per 64 rows); fewer, larger lists rank fewer

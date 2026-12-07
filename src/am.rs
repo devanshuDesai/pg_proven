@@ -2399,9 +2399,9 @@ impl ScanState {
                 let tail = if probes == 0 || probes >= m.seg.lists() {
                     1.0.into()
                 } else if self.measured {
-                    crate::MEASURED
+                    proven::Tail { half_basis: crate::HALF_BASIS.get(), ..crate::MEASURED }
                 } else {
-                    proven::Tail { share: crate::TAIL.get(), hedge: crate::HEDGE.get() }
+                    proven::Tail { share: crate::TAIL.get(), hedge: crate::HEDGE.get(), half_basis: crate::HALF_BASIS.get() }
                 };
                 self.guessed |= tail.share < 1.0;
                 // (rows added since the last fold, encoded: read beside the segment's own, list by list)
