@@ -818,9 +818,11 @@ fn write_mapped(to: &Path, len: usize, id: Option<&CacheId>, fill: impl FnOnce(&
     reserve(&file, len + tlen)?;
     // SAFETY: our own new file, mapped by nothing else.
     let mut map = unsafe { MmapMut::map_mut(&file)? };
-    // While the map fills, a thread asks the system every 50 ms to start writing out what is
-    // dirty (as Postgres's backend_flush_after does), so the sync below does not send the whole
-    // file to the disk at once: the server's commits, whose WAL syncs queue behind it, would stall.
+    // The file goes to the disk a few MB at a time, each piece written before the next starts:
+    // while the map fills, a thread sweeps it, and the rest goes after. A sync of the whole file
+    // at the end, or a request every 50 ms to start writing all that is dirty, puts hundreds of
+    // MB in the disk's queue at once, and every commit's WAL flush waits behind them (at 1M rows
+    // and three writers, inserts of up to 0.6 s, all waiting on the WAL, while a fold wrote 770 MB).
     let done = std::sync::atomic::AtomicBool::new(false);
     struct Done<'a>(&'a std::sync::atomic::AtomicBool);
     impl Drop for Done<'_> {
@@ -832,20 +834,34 @@ fn write_mapped(to: &Path, len: usize, id: Option<&CacheId>, fill: impl FnOnce(&
     std::thread::scope(|s| {
         s.spawn(|| {
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                // SAFETY: an open file of ours; the call only starts writeback of its dirty pages.
-                unsafe { libc::sync_file_range(fd, 0, 0, libc::SYNC_FILE_RANGE_WRITE) };
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                write_out(fd, len, &done);
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
         });
         // (set on the way out, an ERROR's unwinding included, so the scope can end)
         let _done = Done(&done);
         fill(&mut map[..len]);
     });
+    write_out(fd, len, &std::sync::atomic::AtomicBool::new(false));
     let sum = checksum(&map[..len]);
     map[len..].copy_from_slice(&trailer(sum, id));
     map.flush()?;
     drop(map);
     file.sync_all()
+}
+
+/// Writes the dirty pages of the file's first `len` bytes to the disk 8 MB at a time, waiting for
+/// each piece, until done or `stop` is set. (A failed write shows at the file's final sync.)
+fn write_out(fd: std::os::fd::RawFd, len: usize, stop: &std::sync::atomic::AtomicBool) {
+    const PIECE: usize = 8 << 20;
+    let flags = libc::SYNC_FILE_RANGE_WAIT_BEFORE | libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+    let mut at = 0;
+    while at < len && !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        let n = PIECE.min(len - at);
+        // SAFETY: an open file of ours; the call writes out its dirty pages in the range.
+        unsafe { libc::sync_file_range(fd, at as libc::off64_t, n as libc::off64_t, flags) };
+        at += n;
+    }
 }
 
 /// A new build's name for its cache files.
