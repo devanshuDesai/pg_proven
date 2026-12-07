@@ -823,7 +823,11 @@ fn write_mapped(to: &Path, len: usize, id: Option<&CacheId>, fill: impl FnOnce(&
     // at the end, or a request every 50 ms to start writing all that is dirty, puts hundreds of
     // MB in the disk's queue at once, and every commit's WAL flush waits behind them (at 1M rows
     // and three writers, inserts of up to 0.6 s, all waiting on the WAL, while a fold wrote 770 MB).
+    // A failed write is reported once, to the first call that waits on it: `sync_file_range`
+    // here, after which the file's final sync returns 0. So the first error stops the writing and
+    // fails the file.
     let done = std::sync::atomic::AtomicBool::new(false);
+    let failed = std::sync::atomic::AtomicI32::new(if crate::fault("cache_write_eio") { libc::EIO } else { 0 });
     struct Done<'a>(&'a std::sync::atomic::AtomicBool);
     impl Drop for Done<'_> {
         fn drop(&mut self) {
@@ -832,17 +836,24 @@ fn write_mapped(to: &Path, len: usize, id: Option<&CacheId>, fill: impl FnOnce(&
     }
     let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
     std::thread::scope(|s| {
-        s.spawn(|| {
-            while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                write_out(fd, len, &done);
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
+        // (no thread, say at a process's thread limit: it all goes after the fill)
+        let _ = quiet(|| {
+            std::thread::Builder::new().name("proven writeback".into()).spawn_scoped(s, || {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) && failed.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                    write_out(fd, len, &done, &failed);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            })
         });
         // (set on the way out, an ERROR's unwinding included, so the scope can end)
         let _done = Done(&done);
         fill(&mut map[..len]);
     });
-    write_out(fd, len, &std::sync::atomic::AtomicBool::new(false));
+    write_out(fd, len, &std::sync::atomic::AtomicBool::new(false), &failed);
+    match failed.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => {}
+        e => return Err(io::Error::from_raw_os_error(e)),
+    }
     let sum = checksum(&map[..len]);
     map[len..].copy_from_slice(&trailer(sum, id));
     map.flush()?;
@@ -850,16 +861,52 @@ fn write_mapped(to: &Path, len: usize, id: Option<&CacheId>, fill: impl FnOnce(&
     file.sync_all()
 }
 
+/// Runs `f`, which starts threads, with every signal blocked in this thread: the threads inherit
+/// the mask, so Postgres's signal handlers (which set the backend's flags and latch) run on the
+/// backend's own thread only. The mask is set back after, an ERROR's unwinding included.
+pub(crate) fn quiet<R>(f: impl FnOnce() -> R) -> R {
+    struct Back(libc::sigset_t, bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            if self.1 {
+                // SAFETY: this thread's own mask, as it was.
+                unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, std::ptr::null_mut()) };
+            }
+        }
+    }
+    // SAFETY: plain signal sets of ours, and this thread's own mask.
+    let back = unsafe {
+        let (mut all, mut before): (libc::sigset_t, libc::sigset_t) = (std::mem::zeroed(), std::mem::zeroed());
+        libc::sigfillset(&mut all);
+        let ok = libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut before) == 0;
+        Back(before, ok)
+    };
+    let r = f();
+    drop(back);
+    r
+}
+
 /// Writes the dirty pages of the file's first `len` bytes to the disk 8 MB at a time, waiting for
-/// each piece, until done or `stop` is set. (A failed write shows at the file's final sync.)
-fn write_out(fd: std::os::fd::RawFd, len: usize, stop: &std::sync::atomic::AtomicBool) {
+/// each piece, until done, `stop` is set or a write fails (its errno goes to `failed`). A file
+/// system that cannot do it (`EINVAL`, `ENOSYS`, `ESPIPE`) leaves the writing to the final sync.
+fn write_out(fd: std::os::fd::RawFd, len: usize, stop: &std::sync::atomic::AtomicBool, failed: &std::sync::atomic::AtomicI32) {
+    use std::sync::atomic::Ordering::Relaxed;
     const PIECE: usize = 8 << 20;
     let flags = libc::SYNC_FILE_RANGE_WAIT_BEFORE | libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
     let mut at = 0;
-    while at < len && !stop.load(std::sync::atomic::Ordering::Relaxed) {
+    while at < len && !stop.load(Relaxed) && failed.load(Relaxed) == 0 {
         let n = PIECE.min(len - at);
         // SAFETY: an open file of ours; the call writes out its dirty pages in the range.
-        unsafe { libc::sync_file_range(fd, at as libc::off64_t, n as libc::off64_t, flags) };
+        if unsafe { libc::sync_file_range(fd, at as libc::off64_t, n as libc::off64_t, flags) } != 0 {
+            match io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO) {
+                libc::EINTR => continue,
+                libc::EINVAL | libc::ENOSYS | libc::ESPIPE => return,
+                e => {
+                    let _ = failed.compare_exchange(0, e, Relaxed, Relaxed);
+                    return;
+                }
+            }
+        }
         at += n;
     }
 }

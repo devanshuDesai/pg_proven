@@ -476,10 +476,14 @@ struct Found {
 pub extern "C-unwind" fn proven_rebuild_main(arg: pg_sys::Datum) {
     let i = arg.value();
     let Some(t) = shared() else { return };
-    // SAFETY: a background worker's start: its signals (SIGINT cancels, SIGTERM ends it, SIGUSR1
-    // carries recovery conflicts, as Postgres sets them for a worker with a database connection;
-    // SIGHUP rereads the configuration) unblocked.
+    // SAFETY: a background worker's start. Registered once in this process, before the slot is
+    // claimed: marks it failed should the worker exit without finishing (an ERROR, a cancel,
+    // pg_terminate_backend). Then its signals: SIGINT cancels and SIGUSR1 carries recovery
+    // conflicts, as Postgres sets them for a worker with a database connection; SIGTERM ends it at
+    // its next check for interrupts (`fold::on_sigterm`); SIGHUP rereads the configuration.
     unsafe {
+        pg_sys::before_shmem_exit(Some(on_exit), pg_sys::Datum::from(i));
+        pg_sys::pqsignal_be(pg_sys::SIGTERM as i32, Some(crate::fold::on_sigterm));
         pg_sys::pqsignal_be(pg_sys::SIGHUP as i32, Some(on_sighup));
         pg_sys::BackgroundWorkerUnblockSignals();
     }
@@ -494,10 +498,8 @@ pub extern "C-unwind" fn proven_rebuild_main(arg: pg_sys::Datum) {
         })
     });
     let Some((db, oid, generation)) = claimed else { return };
-    // SAFETY: registered once in this process: marks the slot failed should the worker exit
-    // without finishing (an ERROR, a cancel, pg_terminate_backend). Then its database.
+    // SAFETY: once, in a worker that asked for a database connection.
     unsafe {
-        pg_sys::before_shmem_exit(Some(on_exit), pg_sys::Datum::from(i));
         pg_sys::BackgroundWorkerInitializeConnectionByOid(pg_sys::Oid::from(db), pg_sys::InvalidOid, 0);
         catalog_search_path();
     }
@@ -810,7 +812,7 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
         0 => (unsafe { pg_sys::max_parallel_maintenance_workers }) as usize + 1,
         k => k.max(1) as usize,
     };
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap_or_else(|e| error!("proven: could not start the rebuild's threads: {e}"));
+    let pool = store::quiet(|| rayon::ThreadPoolBuilder::new().num_threads(threads).build()).unwrap_or_else(|e| error!("proven: could not start the rebuild's threads: {e}"));
     let per_chunk = 65_536usize.min(((32usize << 20) / (4 * d.max(1))).max(1024));
     let mut found = Found::default();
     let mut stopped = false;
@@ -835,9 +837,11 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
                 let mut enc = idle.take().expect("the encoder");
                 let rows = Chunk { floats, d, reader: &reader };
                 let pool = &pool;
-                busy = Some(s.spawn(move || {
-                    let res = pool.install(|| enc.add(&places, &rows));
-                    (enc, res)
+                busy = Some(store::quiet(|| {
+                    s.spawn(move || {
+                        let res = pool.install(|| enc.add(&places, &rows));
+                        (enc, res)
+                    })
                 }));
                 done += group.len() as u64;
                 set_phase(t, i, 1, done);

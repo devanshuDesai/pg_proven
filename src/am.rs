@@ -911,9 +911,11 @@ fn wait_for<T: Send>(stop: &std::sync::Arc<std::sync::atomic::AtomicBool>, work:
     let _built = Built;
     std::thread::scope(|scope| {
         let done = &*done;
-        let worker = scope.spawn(move || {
-            let _done = SetOnDrop(done);
-            work()
+        let worker = store::quiet(|| {
+            scope.spawn(move || {
+                let _done = SetOnDrop(done);
+                work()
+            })
         });
         let on_error = SetOnDrop(stop);
         while !worker.is_finished() {
@@ -1000,7 +1002,7 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     // interrupts: a cancel stops the build (see `wait_for`).
     // SAFETY: an open index.
     let threads = unsafe { build_threads(index) };
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap_or_else(|e| error!("proven: could not start the build's threads: {e}"));
+    let pool = store::quiet(|| rayon::ThreadPoolBuilder::new().num_threads(threads).build()).unwrap_or_else(|e| error!("proven: could not start the build's threads: {e}"));
     let built = wait_for(&stop, || {
         pool.install(|| {
             if let Some(why) = kernel_refuses(rows, metric) {
@@ -1317,10 +1319,16 @@ unsafe extern "C-unwind" fn aminsert(
         // under way, the insert folds them itself (as an insert into a GIN index flushes its
         // pending list). At four times the line (a worker that cannot keep up, or one waiting for
         // a lock this transaction holds), the insert waits for the fold lock and folds what is left.
+        // It tries the lock every 10 ms rather than wait in its queue: a waiter there cancels an
+        // autovacuum that holds it (vacuum's cleanup folds) after deadlock_timeout.
         if let Some(m) = &mapped {
             let (line, n) = (fold_line(m.seg.rows()), now.unfolded());
             if n >= 4 * line {
-                pg_sys::LockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+                while !pg_sys::ConditionalLockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) {
+                    pg_sys::WaitLatch(pg_sys::MyLatch, (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH) as i32, 10, pg_sys::PG_WAIT_EXTENSION);
+                    pg_sys::ResetLatch(pg_sys::MyLatch);
+                    pgrx::check_for_interrupts();
+                }
                 if store::read_meta(index).unfolded() >= line {
                     store::fold(index, None);
                 }

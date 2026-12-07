@@ -337,7 +337,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   Inserts and queries go on meanwhile; the rows added during the fold stay unfolded until the
   next. The insert folds them itself, and waits, when the setting is off, when the table is
   temporary, when no worker can start (`max_worker_processes`) or the index's last worker failed
-  in the last minute, and when the unfolded rows reach four times the line. On Cohere at 800k
+  in the last minute, and when the unfolded rows reach four times the line. At most
+  `proven.max_fold_workers` (default 2) fold workers run at once on a server, since they share
+  `max_worker_processes` with parallel query and replication; an index that finds them busy waits
+  for a later insert. Neither a worker nor an insert waits in the fold lock's queue: one behind
+  an autovacuum (whose cleanup folds) would cancel it. A worker ends at its next check for
+  interrupts on SIGTERM (a shutdown, `pg_terminate_backend`). On Cohere at 800k
   rows grown to 1M by three clients, one row a transaction, with a query running all the while
   (`lab/vec/writes.py`, x86, 4 cores, fsync and synchronous commit on; two runs): 2,679 to 3,006
   rows a second, the slowest insert 478 to 622 ms and none over 1 s, against 1,304 to 1,514 ms and
@@ -491,6 +496,9 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
   of a fold, while its cache file went to the disk, or when the kernel wrote out what was dirtied
   30 s before, as VectorChord's and HNSW's slow inserts did.
 - A node that makes a folded cache again reads every folded record into memory at once.
+- A fold worker is connected to its index's database, so `DROP DATABASE`, `ALTER DATABASE ...
+  RENAME` and `CREATE DATABASE ... TEMPLATE` wait up to 5 s for it, as for any session, and fail
+  if its fold takes longer (at 10M rows, a fold takes several seconds). `WITH (FORCE)` ends it.
 - An index built on an empty table (or truncated) keeps the rows added to it as vectors, scored
   one by one, until it has 10,000 of them; then it is given a segment made from them (see
   Inserts), and the delta those vectors filled stays in the index's file, unused, until a `REINDEX`.

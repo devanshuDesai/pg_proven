@@ -15,7 +15,14 @@
 //! start (max_worker_processes), when the last worker for the index failed in the last minute
 //! (so its ERROR reaches a client), and when the rows unfolded reach four times the line (a worker
 //! that cannot keep up, or waits for a lock held by the inserting transaction): then it waits for
-//! the fold lock.
+//! the fold lock. At most `proven.max_fold_workers` folds run in workers at once (they share
+//! `max_worker_processes` with parallel query and replication); an index that finds them all busy
+//! waits for the next insert past the line, or for four times the line.
+//!
+//! Neither the worker nor the insert queues for the fold lock: the worker only tries it (whoever
+//! holds it is folding), and the insert at four times the line tries it again every few ms. A
+//! process that waits in the lock's queue behind an autovacuum (whose cleanup folds) has it
+//! cancelled after `deadlock_timeout`, and its freezing and statistics with it.
 
 use crate::rebuild::catalog_search_path;
 use crate::store;
@@ -25,6 +32,8 @@ use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, Ordering::Relaxed};
 
 /// Whether the insert that reaches the fold line hands the fold to a background worker.
 pub(crate) static BACKGROUND_FOLD: GucSetting<bool> = GucSetting::<bool>::new(true);
+/// Folds that may run in background workers at once, over every index of the node.
+pub(crate) static MAX_FOLD_WORKERS: GucSetting<i32> = GucSetting::<i32>::new(2);
 
 const SLOTS: usize = 64;
 const NAME: &std::ffi::CStr = c"pg_proven folds 1";
@@ -81,19 +90,39 @@ fn shared() -> Option<&'static Shared> {
     Some(t)
 }
 
-/// Runs `f` holding the table's lock: a spin lock, held only for a few loads and stores.
+/// Runs `f` holding the table's lock: a spin lock, held only for a few loads and stores (no
+/// Postgres call, no allocation, nothing that can raise an ERROR or exit inside it).
 fn locked<R>(t: &Shared, f: impl FnOnce() -> R) -> R {
+    let mut spins = 0u32;
     while t.lock.compare_exchange_weak(0, 1, std::sync::atomic::Ordering::Acquire, Relaxed).is_err() {
-        std::hint::spin_loop();
+        spins += 1;
+        if spins % 64 == 0 {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
     }
     let r = f();
     t.lock.store(0, std::sync::atomic::Ordering::Release);
     r
 }
 
+/// Microseconds on the system's monotonic clock, the same in every process (the wall clock can
+/// step back, which would keep a slot that never started looking new).
 fn now() -> i64 {
-    // SAFETY: reads the clock.
-    unsafe { pg_sys::GetCurrentTimestamp() }
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: a timespec of ours.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec * 1_000_000 + ts.tv_nsec / 1_000
+}
+
+/// A worker's SIGTERM: Postgres's `die`, which sets a flag the worker acts on at its next check
+/// for interrupts (never inside a critical section). The default handler for background workers
+/// exits inside the signal handler, wherever the worker is: in a critical section (a WAL insert
+/// or flush) that is a PANIC, and in the allocator or holding a lock, a worker that never exits.
+pub(crate) unsafe extern "C-unwind" fn on_sigterm(arg: std::ffi::c_int) {
+    // SAFETY: Postgres's own handler for a backend.
+    unsafe { pg_sys::die(arg) }
 }
 
 /// For the insert that found the index's unfolded rows at the fold line: has a background worker
@@ -128,6 +157,16 @@ pub(crate) unsafe fn request(index: pg_sys::Relation) -> bool {
             s.pid.store(0, Relaxed);
             s.since.store(at, Relaxed);
             return Some(Some(i));
+        }
+        // As many folds under way as may be: this index waits its turn (the next insert past the
+        // line asks again; at four times the line, the insert folds).
+        let busy = |s: &Slot| match s.state.load(Relaxed) {
+            RUNNING => true,
+            STARTING => at - s.since.load(Relaxed) < START_WAIT,
+            _ => false,
+        };
+        if t.slots.iter().filter(|s| busy(s)).count() >= MAX_FOLD_WORKERS.get().max(1) as usize {
+            return Some(None);
         }
         // A free slot, or one another index left: failed long enough ago, or a worker that never
         // started (an index dropped since keeps its slot until then).
@@ -174,8 +213,14 @@ pub(crate) unsafe fn request(index: pg_sys::Relation) -> bool {
 pub extern "C-unwind" fn proven_fold_main(arg: pg_sys::Datum) {
     let i = arg.value();
     let Some(t) = shared() else { return };
-    // SAFETY: a background worker's start, its signals unblocked (SIGTERM ends it, SIGINT cancels).
-    unsafe { pg_sys::BackgroundWorkerUnblockSignals() };
+    // SAFETY: a background worker's start. Registered once in this process, before the slot is
+    // claimed: marks it failed should the worker exit without finishing (an ERROR, a cancel, a
+    // shutdown). Then its signals: SIGTERM ends it at its next check for interrupts, SIGINT cancels.
+    unsafe {
+        pg_sys::before_shmem_exit(Some(on_exit), pg_sys::Datum::from(i));
+        pg_sys::pqsignal_be(pg_sys::SIGTERM as i32, Some(on_sigterm));
+        pg_sys::BackgroundWorkerUnblockSignals();
+    }
     // SAFETY: our own process id.
     let me = unsafe { pg_sys::MyProcPid };
     let claimed = locked(t, || {
@@ -188,10 +233,8 @@ pub extern "C-unwind" fn proven_fold_main(arg: pg_sys::Datum) {
         })
     });
     let Some((db, oid)) = claimed else { return };
-    // SAFETY: registered once in this process: marks the slot failed should the worker exit
-    // without finishing (an ERROR, a cancel, a shutdown). Then its database.
+    // SAFETY: once, in a worker that asked for a database connection.
     unsafe {
-        pg_sys::before_shmem_exit(Some(on_exit), pg_sys::Datum::from(i));
         pg_sys::BackgroundWorkerInitializeConnectionByOid(pg_sys::Oid::from(db), pg_sys::InvalidOid, 0);
         catalog_search_path();
     }
@@ -208,15 +251,17 @@ pub extern "C-unwind" fn proven_fold_main(arg: pg_sys::Datum) {
             if (*(*rel).rd_rel).relkind == pg_sys::RELKIND_INDEX as std::ffi::c_char
                 && (*(*rel).rd_rel).relam == pg_sys::get_index_am_oid(c"proven".as_ptr(), true)
             {
-                pg_sys::LockPage(rel, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
-                let mut meta = store::read_meta(rel);
-                let unfolded = meta.unfolded();
-                let line = store::mapped(rel, &mut meta).map(|m| crate::am::fold_line(m.seg.rows()));
-                if line.is_some_and(|line| meta.unfolded() >= line) {
-                    store::fold(rel, None);
-                    folded = Some(unfolded);
+                // (held: a vacuum, an insert or another worker is folding, and folds what is there)
+                if pg_sys::ConditionalLockPage(rel, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) {
+                    let mut meta = store::read_meta(rel);
+                    let unfolded = meta.unfolded();
+                    let line = store::mapped(rel, &mut meta).map(|m| crate::am::fold_line(m.seg.rows()));
+                    if line.is_some_and(|line| meta.unfolded() >= line) {
+                        store::fold(rel, None);
+                        folded = Some(unfolded);
+                    }
+                    pg_sys::UnlockPage(rel, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
                 }
-                pg_sys::UnlockPage(rel, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
             }
             pg_sys::relation_close(rel, lock);
         }

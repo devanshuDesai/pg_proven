@@ -181,15 +181,25 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_bool_guc(
         c"proven.background_fold",
         c"Whether the insert that brings an index's unfolded rows to the fold line has a background worker fold them, instead of folding them itself.",
-        c"A fold writes the whole cache (at Cohere's 10M rows, 7.2 GB: seconds), and an insert that folds waits for it. On (the default), a dynamic background worker does it, one per index at a time, and inserts go on meanwhile. The insert folds itself when this is off, when no worker can start (max_worker_processes), when the last worker for the index failed in the last minute, and when the rows unfolded reach four times the line (it then waits for a fold under way).",
+        c"A fold writes the whole cache (at Cohere's 10M rows, 7.2 GB: seconds), and an insert that folds waits for it. On (the default), a dynamic background worker does it, one per index at a time, and inserts go on meanwhile. The insert folds itself when this is off, when no worker can start (max_worker_processes), when the last worker for the index failed in the last minute, and when the rows unfolded reach four times the line (it then waits for a fold under way). proven.max_fold_workers limits the workers.",
         &fold::BACKGROUND_FOLD,
         GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"proven.max_fold_workers",
+        c"How many folds may run in background workers at once, over every proven index of the server.",
+        c"Fold workers share max_worker_processes with parallel query, logical replication and cache rebuilds. An index whose unfolded rows reach the fold line while this many folds run waits for the next insert past the line to ask again; at four times the line, the insert folds itself.",
+        &fold::MAX_FOLD_WORKERS,
+        1,
+        64,
+        GucContext::Sighup,
         GucFlags::default(),
     );
     GucRegistry::define_string_guc(
         c"proven.inject_fault",
         c"For tests: makes a proven operation fail at the named point.",
-        c"fold_before_metapage: a fold that removes rows raises an ERROR after writing vacuum's verdict to the index's pages and before moving the metapage on, which leaves the pages as a crash there would. fold_before_flush: a fold PANICs after publishing its file and logging the metapage, before the WAL is flushed and the older files removed. fold_forward_before_cleanup: a fold-forward leaves the older files in place.",
+        c"fold_before_metapage: a fold that removes rows raises an ERROR after writing vacuum's verdict to the index's pages and before moving the metapage on, which leaves the pages as a crash there would. fold_before_flush: a fold PANICs after publishing its file and logging the metapage, before the WAL is flushed and the older files removed. fold_forward_before_cleanup: a fold-forward leaves the older files in place. cache_write_eio: writing a new cache file out fails as a disk's EIO would.",
         &FAULT,
         GucContext::Suset,
         GucFlags::NO_SHOW_ALL,
