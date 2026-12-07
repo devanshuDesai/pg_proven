@@ -348,7 +348,19 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   nearest list and appended to a delta in the index's pages (generic WAL). Each backend lays out
   the rows not yet folded in batches, each at most half the size of the one before, so a backend
   that queries between inserts lays out only the newest rows again; a scan reads them list by
-  list beside the segment's, under the same proof. A *fold* writes a new cache: each list's rows
+  list beside the segment's, under the same proof. A statement that adds many rows (a `COPY`, an
+  `INSERT ... SELECT`, an `INSERT` of many `VALUES`) has them encoded 32 at a time, which reads
+  the basis and the centres once for the 32. The rows wait for that in the backend that inserts
+  them, never past a moment when anything could look for them: they are in the index when the
+  statement is done with it, before a query that names their table starts in that backend (a
+  trigger's, a function's), before any query that may start parallel workers, before a scan of the
+  index, and before the transaction commits or is prepared. No other session could see them
+  before then in any case. A row that cannot be encoded fails its statement, as it did before;
+  rows inserted in a savepoint that rolls back go with it. A statement that calls, for each row,
+  a function whose queries name the table has its rows encoded one at a time, as before.
+  `sql/check.sql` tests each of these: an `AFTER ROW` trigger's queries, a parallel worker's scan
+  through a function, a function an `INSERT ... SELECT` calls, failures in savepoints, `COPY`.
+  A *fold* writes a new cache: each list's rows
   followed by the rows added to it, with sketches. Vacuum folds (in its cleanup, and whenever it
   removes rows); `SELECT proven_fold('idx'::regclass)` folds now; and when the unfolded rows pass
   both 10,000 and a sixteenth of the folded ones, the insert that finds them there starts a

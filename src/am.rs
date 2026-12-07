@@ -34,6 +34,7 @@ pub(crate) fn proven_handler(_fcinfo: pg_sys::FunctionCallInfo) -> PgBox<pg_sys:
     am.ambuildempty = Some(ambuildempty);
     am.ambuildphasename = Some(ambuildphasename);
     am.aminsert = Some(aminsert);
+    am.aminsertcleanup = Some(aminsertcleanup);
     am.ambulkdelete = Some(ambulkdelete);
     am.amvacuumcleanup = Some(amvacuumcleanup);
     am.amcostestimate = Some(amcostestimate);
@@ -1314,7 +1315,9 @@ unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
     };
 }
 
-/// A row added after the build goes to the delta: its ctid, filter values and vector, as they are.
+/// A row added after the build goes to the delta: its ctid, filter values and vector, as they are
+/// in an index with no segment, encoded in one with a segment. An index with a segment has its rows
+/// wait a little first (`Waiting`) and encodes them together.
 #[pg_guard]
 unsafe extern "C-unwind" fn aminsert(
     index: pg_sys::Relation,
@@ -1347,10 +1350,226 @@ unsafe extern "C-unwind" fn aminsert(
             }
             &mut *(*info).ii_AmCache.cast::<Filters>()
         };
-        let filter_values: Vec<i64> = (0..filter_columns).map(|c| if *isnull.add(c + 1) { 0 } else { filters.value(c, *values.add(c + 1)) }).collect();
-        // A built index encodes the row now, as the build would have, and files it under a list: a
-        // scan then reads it as any other row. An index built empty has nothing to encode with and
-        // keeps the vector.
+        let mut header = Vec::with_capacity(16 + 8 * filter_columns);
+        header.extend_from_slice(&pack(*tid).to_le_bytes());
+        let nulls = (0..filter_columns).fold(0u64, |m, c| m | (*isnull.add(c + 1) as u64) << c);
+        header.extend_from_slice(&nulls.to_le_bytes());
+        (0..filter_columns).for_each(|c| header.extend_from_slice(&(if *isnull.add(c + 1) { 0 } else { filters.value(c, *values.add(c + 1)) }).to_le_bytes()));
+        let meta = store::read_meta(index);
+        let sub = pg_sys::GetCurrentSubTransactionId();
+        let mut rows = Vec::new();
+        crate::vquery::each_vector(*values, is_set(index), kind(index), |vector| {
+            if order == Order::Cosine {
+                if vector.iter().all(|&x| x == 0.0) {
+                    return; // nor are zero vectors under cosine distance
+                }
+                check_norm(vector);
+            }
+            if meta.levels > 0 {
+                // (what `file` checks again, here at the row that fails it)
+                check_encoded_dims(vector.len(), meta.dim as usize);
+                if order == Order::Ip && lifted(vector, meta.norm_bound * meta.norm_bound).is_none() {
+                    too_long(vector, meta.norm_bound);
+                }
+            }
+            rows.push(WaitingRow { sub, header: header.clone(), vector: vector.to_vec() });
+        });
+        if rows.is_empty() {
+            return false;
+        }
+        if meta.levels == 0 {
+            // An index with no segment keeps the vectors as they are: nothing to encode, nothing
+            // gained by waiting.
+            file_waiting(index);
+            file(index, Filing { waiting: Waiting { index: (*index).rd_id, table: (*(*index).rd_index).indrelid, file: (*index).rd_locator.relNumber, rows }, filed: 0 });
+        } else {
+            let id = (*index).rd_id;
+            let full = WAITING.with(|w| {
+                let mut w = w.borrow_mut();
+                let at = w.iter().position(|x| x.index == id).unwrap_or_else(|| {
+                    w.push(Waiting { index: id, table: (*(*index).rd_index).indrelid, file: (*index).rd_locator.relNumber, rows: Vec::new() });
+                    w.len() - 1
+                });
+                w[at].rows.extend(rows);
+                w[at].rows.len() >= BATCH
+            });
+            if full {
+                file_waiting(index);
+            }
+        }
+        false
+    }
+}
+
+/// Rows an insert has read but not yet filed, in this backend. Encoding a row reads the index's
+/// whole basis and the leading coordinates of its centres (3.6 MB at 768 dimensions and 15,627
+/// lists), and the kernel's `encode_many` reads them once for many rows, in about half the time a
+/// row. So an insert into an index with a segment keeps its rows here and files them (encodes them
+/// and appends them to the delta) together, in the order they came:
+/// - when the statement is done inserting into the index (`aminsertcleanup`), and whenever `BATCH`
+///   rows wait;
+/// - before a query starts in this backend that may read them (`executor_start`): a trigger's
+///   query, a function's, or a parallel worker's finds them; and before a scan of the index
+///   (`amrescan`) or a function that reads it (`with_index`);
+/// - before the transaction commits or is prepared.
+/// A transaction or subtransaction that aborts drops the rows it inserted, as it does their heap
+/// tuples. An error while filing rows (a row the kernel cannot encode) leaves those not yet filed
+/// waiting (`Filing`): should a subtransaction's handler catch it (the rows were filed for a query
+/// in the subtransaction, and are a statement's outside it), they are not lost, and the statement
+/// that inserted them fails as it files them itself, at the latest as it ends. (They are not filed
+/// as a subtransaction starts instead: an ERROR there ends the session.) No other backend could see
+/// a waiting row: it is a row of a transaction still under way, and is in the index before that
+/// commits.
+struct Waiting {
+    index: pg_sys::Oid,
+    table: pg_sys::Oid,
+    /// the index's file number when its first row came: one rebuilt or truncated since (in this
+    /// transaction) read these rows from the table, or lost them
+    file: pg_sys::RelFileNumber,
+    rows: Vec<WaitingRow>,
+}
+
+struct WaitingRow {
+    /// the subtransaction that inserted it
+    sub: pg_sys::SubTransactionId,
+    /// the record's start: ctid, null flags, filter values
+    header: Vec<u8>,
+    vector: Vec<f32>,
+}
+
+/// Rows that wait for an index at most (each a member of a set, for an index of sets). 8 at a time
+/// encode in 53 to 61 us a row, 32 in 45 to 58, one alone in 91 to 102 (Cohere's 768 dimensions,
+/// 15,627 lists).
+const BATCH: usize = 32;
+
+thread_local! {
+    static WAITING: std::cell::RefCell<Vec<Waiting>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Rows taken from `WAITING` to be filed, of which the first `filed` are: the rest go back to wait
+/// when it is dropped (by an error while filing them), ahead of any that came since.
+struct Filing {
+    waiting: Waiting,
+    filed: usize,
+}
+
+impl Filing {
+    /// Drops the rows, none of them filed.
+    fn discard(mut self) {
+        self.filed = self.waiting.rows.len();
+    }
+}
+
+impl Drop for Filing {
+    fn drop(&mut self) {
+        if self.filed >= self.waiting.rows.len() {
+            return;
+        }
+        let rest: Vec<WaitingRow> = self.waiting.rows.drain(self.filed..).collect();
+        let (index, table, file) = (self.waiting.index, self.waiting.table, self.waiting.file);
+        WAITING.with(|w| {
+            if let Ok(mut w) = w.try_borrow_mut() {
+                match w.iter_mut().find(|x| x.index == index) {
+                    Some(x) => {
+                        let later = std::mem::replace(&mut x.rows, rest);
+                        x.rows.extend(later);
+                    }
+                    None => w.push(Waiting { index, table, file, rows: rest }),
+                }
+            }
+        });
+    }
+}
+
+/// Takes the rows waiting for the index `id` (for any index, with `None`).
+fn take_waiting(id: Option<pg_sys::Oid>) -> Option<Filing> {
+    WAITING.with(|w| {
+        let mut w = w.try_borrow_mut().ok()?;
+        let at = match id {
+            Some(id) => w.iter().position(|x| x.index == id)?,
+            None => (!w.is_empty()).then_some(0)?,
+        };
+        Some(Filing { waiting: w.remove(at), filed: 0 })
+    })
+}
+
+/// Files the rows waiting for `index`, if any.
+unsafe fn file_waiting(index: pg_sys::Relation) {
+    // SAFETY: an open index of ours.
+    unsafe {
+        if let Some(rows) = take_waiting(Some((*index).rd_id)) {
+            file(index, rows);
+        }
+    }
+}
+
+/// Files every waiting row.
+fn file_all_waiting() {
+    while let Some(rows) = take_waiting(None) {
+        // SAFETY: the lock this transaction took to insert into the index, taken again; a relation
+        // that is gone opens as NULL.
+        unsafe {
+            let rel = pg_sys::try_relation_open(rows.waiting.index, pg_sys::RowExclusiveLock as pg_sys::LOCKMODE);
+            if rel.is_null() {
+                rows.discard(); // dropped, and its rows with it
+                continue;
+            }
+            if (*rel).rd_locator.relNumber == rows.waiting.file {
+                file(rel, rows);
+            } else {
+                rows.discard(); // rebuilt or truncated (`Waiting::file`)
+            }
+            pg_sys::relation_close(rel, pg_sys::RowExclusiveLock as pg_sys::LOCKMODE);
+        }
+    }
+}
+
+/// Could the query read an index that has rows waiting? A query reads an index only through a scan
+/// of its table, which is then in the query's range table (with every table its subqueries,
+/// views and partitions read); a function it calls runs queries of its own, which come here too;
+/// and a query that may start parallel workers could have them read anything, without the rows
+/// waiting in this backend. Others leave the rows waiting: an INSERT ... SELECT that calls a
+/// function running a query of its own for each row (a SQL function that is not inlined, say) still
+/// encodes them together.
+unsafe fn may_read_waiting(query: *mut pg_sys::QueryDesc) -> bool {
+    // SAFETY: the query about to start, planned.
+    unsafe {
+        let tables: Vec<pg_sys::Oid> = WAITING.with(|w| w.try_borrow().map(|w| w.iter().map(|x| x.table).collect()).unwrap_or_default());
+        if tables.is_empty() {
+            return false;
+        }
+        let stmt = (*query).plannedstmt;
+        if stmt.is_null() || (*stmt).parallelModeNeeded {
+            return true;
+        }
+        pgrx::PgList::<pg_sys::RangeTblEntry>::from_pg((*stmt).rtable).iter_ptr().any(|rte| (*rte).rtekind == pg_sys::RTEKind::RTE_RELATION && tables.contains(&(*rte).relid))
+    }
+}
+
+/// An error if a row of `dim` dimensions cannot be encoded by an index of `index_dim`.
+fn check_encoded_dims(dim: usize, index_dim: usize) {
+    if dim != index_dim {
+        error!("proven: the row has {dim} dimensions, the index {index_dim}");
+    }
+}
+
+/// The error for a row longer than an inner-product index admits.
+fn too_long(vector: &[f32], bound: f64) -> ! {
+    let length = vector.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt();
+    pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, format!("proven: an inner-product index admits rows up to {bound} long, and this one is {length}"), pgrx::function_name!())
+        .set_detail("The length an inner-product index admits is set when it is given its segment: the longest row it then holds, times its norm_headroom (at least 2 for an index given its segment by an insert or VACUUM).")
+        .set_hint("REINDEX it, which admits the rows it then holds; or create it WITH (norm_headroom = ...) for more room above them.")
+        .report(PgLogLevel::ERROR);
+    unreachable!();
+}
+
+/// Appends `rows` to the index's delta, in order: encoded, if it has a segment, as the build would
+/// have encoded them, so that a scan reads them as any other row; as they are, if not. Then has
+/// them folded if too many are unfolded, or gives an index built empty its segment.
+unsafe fn file(index: pg_sys::Relation, mut taken: Filing) {
+    // SAFETY: an open index of ours.
+    unsafe {
+        let (order, filter_columns) = (order_of(index), (*(*index).rd_index).indnkeyatts as usize - 1);
         // A format 5 index encodes with its cache if this node has it at hand, else with its model,
         // read from the pages: an insert never waits for a cache to be made.
         let encoders = |meta: &mut store::Meta| match meta.levels {
@@ -1365,74 +1584,75 @@ unsafe extern "C-unwind" fn aminsert(
         let mut meta = store::read_meta(index);
         let (mut mapped, mut model) = encoders(&mut meta);
         let (mut now, mut appended) = (meta, 0);
-        let mut lifted = Vec::new();
-        crate::vquery::each_vector(*values, is_set(index), kind(index), |vector| {
-            let raw = vector;
-            let dim = vector.len();
-            if order == Order::Cosine {
-                if vector.iter().all(|&x| x == 0.0) {
-                    return; // nor are zero vectors under cosine distance
-                }
-                check_norm(vector);
-            }
-            let mut record = Vec::new();
-            record.extend_from_slice(&pack(*tid).to_le_bytes());
-            let nulls = (0..filter_columns).fold(0u64, |m, c| m | (*isnull.add(c + 1) as u64) << c);
-            record.extend_from_slice(&nulls.to_le_bytes());
-            filter_values.iter().for_each(|v| record.extend_from_slice(&v.to_le_bytes()));
-            let header = record.len();
-            // (Made again if the index was given a segment since it was read: `grow`.)
-            loop {
-                record.truncate(header);
-                match mapped.as_ref().map(|m| m.seg.dims()).or(model.as_ref().map(|m| m.model.dims())) {
-                    Some(dims) => {
-                        if dims != dim + (order == Order::Ip) as usize {
-                            error!("proven: the row has {dim} dimensions, the index {}", meta.dim);
-                        }
-                        let vector = if order == Order::Ip {
-                            lifted.clear();
-                            if lift(vector, meta.norm_bound * meta.norm_bound, &mut lifted).is_none() {
-                                let length = vector.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt();
-                                pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, format!("proven: an inner-product index admits rows up to {} long, and this one is {length}", meta.norm_bound), pgrx::function_name!())
-                                    .set_detail("The length an inner-product index admits is set when it is given its segment: the longest row it then holds, times its norm_headroom (at least 2 for an index given its segment by an insert or VACUUM).")
-                                    .set_hint("REINDEX it, which admits the rows it then holds; or create it WITH (norm_headroom = ...) for more room above them.")
-                                    .report(PgLogLevel::ERROR);
-                                unreachable!();
-                            }
-                            &lifted[..]
-                        } else {
-                            vector
-                        };
-                        let row = match (&mapped, &model) {
-                            (Some(m), _) => m.seg.encode(vector),
-                            (None, Some(m)) => m.model.encode(vector),
-                            (None, None) => unreachable!("an encoder"),
-                        };
+        let Filing { waiting: Waiting { rows, .. }, filed: at } = &mut taken;
+        let rows: &Vec<WaitingRow> = rows;
+        while *at < rows.len() {
+            let rest = &rows[*at..];
+            let mut records: Vec<Vec<u8>> = rest.iter().map(|r| r.header.clone()).collect();
+            match mapped.as_ref().map(|m| m.seg.dims()).or(model.as_ref().map(|m| m.model.dims())) {
+                Some(dims) => {
+                    let m2 = meta.norm_bound * meta.norm_bound;
+                    let lifted: Vec<Vec<f32>> = if order == Order::Ip {
+                        rest.iter()
+                            .map(|r| {
+                                let mut out = Vec::with_capacity(r.vector.len() + 1);
+                                if lift(&r.vector, m2, &mut out).is_none() {
+                                    too_long(&r.vector, meta.norm_bound);
+                                }
+                                out
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let vectors: Vec<&[f32]> = if order == Order::Ip { lifted.iter().map(|v| &v[..]).collect() } else { rest.iter().map(|r| &r.vector[..]).collect() };
+                    if let Some(v) = rest.iter().find(|r| r.vector.len() + (order == Order::Ip) as usize != dims) {
+                        error!("proven: the row has {} dimensions, the index {}", v.vector.len(), meta.dim);
+                    }
+                    let encoded = match (&mapped, &model) {
+                        (Some(m), _) => m.seg.encode_many(&vectors),
+                        (None, Some(m)) => m.model.encode_many(&vectors),
+                        (None, None) => unreachable!("an encoder"),
+                    };
+                    for (record, row) in records.iter_mut().zip(&encoded) {
                         let Some(row) = row else {
                             ereport!(ERROR, PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "proven: cannot index a vector that is not finite or lies more than 1e12 from the others");
                         };
-                        store::encoded_record(&mut record, &row);
-                    }
-                    None => {
-                        check_raw_dims(dim, filter_columns, meta.v5());
-                        vector.iter().for_each(|x| record.extend_from_slice(&x.to_le_bytes()));
+                        store::encoded_record(record, row);
                     }
                 }
-                let shape = { let mut m = meta; m.dim = dim as u32; m };
+                None => {
+                    for (record, r) in records.iter_mut().zip(rest) {
+                        check_raw_dims(r.vector.len(), filter_columns, meta.v5());
+                        r.vector.iter().for_each(|x| record.extend_from_slice(&x.to_le_bytes()));
+                    }
+                }
+            }
+            for (record, r) in records.iter_mut().zip(rest) {
+                let shape = {
+                    let mut m = meta;
+                    m.dim = r.vector.len() as u32;
+                    m
+                };
                 record.resize(shape.record_len(), 0);
                 if meta.v5() {
                     // (the vector's hash, which a later rebase of the delta into the pages keeps)
                     let at = shape.hash_at();
-                    record[at..].copy_from_slice(&store::once::vector_hash(meta.hash_key, raw).to_le_bytes());
+                    record[at..].copy_from_slice(&store::once::vector_hash(meta.hash_key, &r.vector).to_le_bytes());
                 }
-                if let Some(m) = store::append(index, &record, dim, meta.generation) {
-                    (now, appended) = (m, appended + 1);
-                    break;
+            }
+            for (record, r) in records.iter().zip(rest) {
+                match store::append(index, record, r.vector.len(), meta.generation) {
+                    Some(m) => (now, appended, *at) = (m, appended + 1, *at + 1),
+                    None => break,
                 }
+            }
+            if *at < rows.len() {
+                // The index was given a segment since it was read (`grow`): the rest are made again.
                 meta = store::read_meta(index);
                 (mapped, model) = encoders(&mut meta);
             }
-        });
+        }
         // Too many rows unfolded: a background worker folds them (`fold::request`), so the insert
         // does not wait for the fold, which writes the whole cache. If none can, and no fold is
         // under way, the insert folds them itself (as an insert into a GIN index flushes its
@@ -1466,7 +1686,72 @@ unsafe extern "C-unwind" fn aminsert(
                 pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
             }
         }
-        false
+    }
+}
+
+/// The statement is done inserting into the index: its waiting rows are filed.
+#[pg_guard]
+unsafe extern "C-unwind" fn aminsertcleanup(index: pg_sys::Relation, _info: *mut pg_sys::IndexInfo) {
+    // SAFETY: an open index of ours.
+    unsafe { file_waiting(index) }
+}
+
+static mut PREV_EXECUTOR_START: pg_sys::ExecutorStart_hook_type = None;
+
+/// No query that may read waiting rows starts in this backend while they wait.
+#[pg_guard]
+unsafe extern "C-unwind" fn executor_start(query: *mut pg_sys::QueryDesc, eflags: std::ffi::c_int) {
+    // SAFETY: the query about to start.
+    if unsafe { may_read_waiting(query) } {
+        file_all_waiting();
+    }
+    // SAFETY: the hook that was installed before ours, or the executor's own, called as Postgres
+    // would call it.
+    unsafe {
+        match PREV_EXECUTOR_START {
+            Some(prev) => pg_sys::ffi::pg_guard_ffi_boundary(|| prev(query, eflags)),
+            None => pg_sys::standard_ExecutorStart(query, eflags),
+        }
+    }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn waiting_xact(event: pg_sys::XactEvent::Type, _arg: *mut std::ffi::c_void) {
+    match event {
+        pg_sys::XactEvent::XACT_EVENT_PRE_COMMIT | pg_sys::XactEvent::XACT_EVENT_PRE_PREPARE => file_all_waiting(),
+        pg_sys::XactEvent::XACT_EVENT_ABORT | pg_sys::XactEvent::XACT_EVENT_PARALLEL_ABORT => {
+            WAITING.with(|w| w.try_borrow_mut().map(|mut w| w.clear()).ok());
+        }
+        _ => {}
+    }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn waiting_subxact(event: pg_sys::SubXactEvent::Type, sub: pg_sys::SubTransactionId, _parent: pg_sys::SubTransactionId, _arg: *mut std::ffi::c_void) {
+    match event {
+        // (subtransactions are numbered in the order they start, so those after `sub` are its own)
+        pg_sys::SubXactEvent::SUBXACT_EVENT_ABORT_SUB => {
+            WAITING.with(|w| {
+                if let Ok(mut w) = w.try_borrow_mut() {
+                    w.iter_mut().for_each(|x| x.rows.retain(|r| r.sub < sub));
+                    w.retain(|x| !x.rows.is_empty());
+                }
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Installs the hook and callbacks above (from `_PG_init`, after `store::install`: Postgres calls
+/// the transaction callbacks last registered first, and the rows are filed before the store's
+/// own work at commit).
+pub(crate) fn install_waiting() {
+    // SAFETY: _PG_init runs once per process; the previous hook is kept and called.
+    unsafe {
+        PREV_EXECUTOR_START = pg_sys::ExecutorStart_hook;
+        pg_sys::ExecutorStart_hook = Some(executor_start);
+        pg_sys::RegisterXactCallback(Some(waiting_xact), std::ptr::null_mut());
+        pg_sys::RegisterSubXactCallback(Some(waiting_subxact), std::ptr::null_mut());
     }
 }
 
@@ -2677,6 +2962,7 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
 unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::ScanKey, nkeys: std::ffi::c_int, orderbys: pg_sys::ScanKey, norderbys: std::ffi::c_int) {
     // SAFETY: the scan we began; the keys are copied into the descriptor's own arrays as every AM does.
     unsafe {
+        file_waiting((*scan).indexRelation); // (rows this backend inserted and has not filed yet)
         if !keys.is_null() && nkeys > 0 {
             std::ptr::copy(keys, (*scan).keyData, nkeys as usize);
         }
@@ -2951,6 +3237,7 @@ fn with_index<R>(index: pg_sys::Oid, f: impl FnOnce(pg_sys::Relation) -> R) -> R
             let name = std::ffi::CStr::from_ptr((*(*rel).rd_rel).relname.data.as_ptr()).to_string_lossy().into_owned();
             ereport!(ERROR, PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE, format!("\"{name}\" is not a proven index"));
         }
+        file_waiting(rel);
         let out = f(rel);
         pg_sys::index_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
         out
@@ -3032,6 +3319,7 @@ fn proven_fold(index: pg_sys::Oid) -> i64 {
         if (*(*rel).rd_rel).relam != pg_sys::get_index_am_oid(c"proven".as_ptr(), false) {
             ereport!(ERROR, PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE, "proven_fold: not a proven index");
         }
+        file_waiting(rel);
         let unfolded = store::read_meta(rel).unfolded() as i64;
         if unfolded > 0 {
             pg_sys::LockPage(rel, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);

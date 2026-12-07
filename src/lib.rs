@@ -295,6 +295,7 @@ pub extern "C-unwind" fn _PG_init() {
         );
     }
     store::install();
+    am::install_waiting();
 }
 
 #[cfg(test)]

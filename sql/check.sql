@@ -1607,6 +1607,222 @@ DROP TABLE proven_owned;
 DROP FUNCTION public.proven_as_owner(vector), public.proven_escalate();
 REVOKE CREATE ON SCHEMA public FROM proven_mallory;
 DROP ROLE proven_mallory;
+-- An index with a segment encodes the rows a statement inserts a few at a time: up to 32 wait in
+-- the backend, and the kernel encodes them together. A waiting row is in the index before anything
+-- can look for it: an AFTER ROW trigger's query (which runs before the statement is done with the
+-- index), a query in a function an INSERT ... SELECT calls, a parallel worker's scan, a COPY's
+-- trigger. A row that fails goes with the transaction or savepoint that inserted it, and takes no
+-- other row with it.
+CREATE TABLE proven_wait AS SELECT i AS id, pg_temp.vec(i) AS embedding, 0 AS seen FROM generate_series(1, 3000) i;
+CREATE INDEX proven_wait_l2 ON proven_wait USING proven (embedding vector_l2_ops, (id % 100), id);
+ANALYZE proven_wait;
+SELECT pg_temp.check(built_rows = 3000, 'the index has a segment, so its new rows are encoded') AS waiting FROM proven_index_info('proven_wait_l2'::regclass);
+-- For each new row, a trigger asks the index how many rows past `TG_ARGV[0]` it holds (all of them,
+-- LIMIT 100000) and which row is nearest the new one (the row itself). With TG_ARGV[1] 'parallel',
+-- the first question is asked in a parallel worker (debug_parallel_query), by a function the
+-- query calls: a query that names no table, but may read the index through a worker; and the
+-- trigger keeps the count of workers.
+CREATE TABLE proven_wait_seen (n serial, id int, nearest int, found int, workers int);
+CREATE FUNCTION pg_temp.wait_found(tbl text, base int, v vector) RETURNS int PARALLEL SAFE LANGUAGE plpgsql AS $$
+DECLARE n int;
+BEGIN
+  -- (not a count over a LIMIT subquery, which no worker may run)
+  EXECUTE format('SELECT id FROM %I WHERE id > %s ORDER BY embedding <-> %L::vector LIMIT 100000', tbl, base, v);
+  GET DIAGNOSTICS n = ROW_COUNT;
+  RETURN n;
+END $$;
+CREATE FUNCTION pg_temp.wait_seen() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE q text; found int; nearest int; workers int := 0; plan json;
+BEGIN
+  PERFORM set_config('enable_seqscan', 'off', true);
+  IF TG_ARGV[1] = 'parallel' THEN
+    PERFORM set_config('debug_parallel_query', 'on', true);
+    q := format('SELECT pg_temp.wait_found(%L, %s, %L)', TG_TABLE_NAME, TG_ARGV[0], NEW.embedding);
+    EXECUTE q INTO found;
+    EXECUTE 'EXPLAIN (ANALYZE, FORMAT JSON) ' || q INTO plan;
+    workers := coalesce((plan->0->'Plan'->>'Workers Launched')::int, 0);
+    PERFORM set_config('debug_parallel_query', 'off', true);
+  ELSE
+    found := pg_temp.wait_found(TG_TABLE_NAME, TG_ARGV[0]::int, NEW.embedding);
+  END IF;
+  EXECUTE format('SELECT id FROM %I ORDER BY embedding <-> %L::vector LIMIT 1', TG_TABLE_NAME, NEW.embedding) INTO nearest;
+  PERFORM set_config('enable_seqscan', 'on', true);
+  INSERT INTO proven_wait_seen (id, nearest, found, workers) VALUES (NEW.id, nearest, found, workers);
+  RETURN NULL;
+END $$;
+-- 77 rows: two lots of 32 encoded as they came, 13 waiting as the triggers start.
+CREATE TRIGGER proven_wait_seen AFTER INSERT ON proven_wait FOR EACH ROW EXECUTE FUNCTION pg_temp.wait_seen('100000', 'serial');
+INSERT INTO proven_wait (id, embedding) SELECT 100000 + i, pg_temp.vec(100000 + i) FROM generate_series(1, 77) i;
+SELECT pg_temp.check(count(*) = 77 AND bool_and(found = 77) AND bool_and(nearest = id), 'an AFTER ROW trigger''s queries find every row of a 77-row INSERT') AS waiting FROM proven_wait_seen;
+DROP TRIGGER proven_wait_seen ON proven_wait;
+TRUNCATE proven_wait_seen;
+CREATE TRIGGER proven_wait_seen AFTER INSERT ON proven_wait FOR EACH ROW EXECUTE FUNCTION pg_temp.wait_seen('110000', 'parallel');
+INSERT INTO proven_wait (id, embedding) SELECT 110000 + i, pg_temp.vec(110000 + i) FROM generate_series(1, 77) i;
+SELECT pg_temp.check(count(*) = 77 AND bool_and(found = 77) AND bool_and(nearest = id) AND (array_agg(workers ORDER BY n))[1] > 0, 'a parallel worker''s scan, the first after the INSERT (by a function its query calls), finds every row of it') AS waiting FROM proven_wait_seen;
+DROP TRIGGER proven_wait_seen ON proven_wait;
+-- A function the INSERT ... SELECT calls for each row counts, by the index, the rows the INSERT
+-- added before it: 0, 1, 2, ...
+CREATE FUNCTION pg_temp.wait_count(base int) RETURNS int VOLATILE LANGUAGE plpgsql AS $$
+DECLARE n int;
+BEGIN
+  PERFORM set_config('enable_seqscan', 'off', true);
+  SELECT count(*) INTO n FROM (SELECT id FROM proven_wait ORDER BY embedding <-> (SELECT embedding FROM proven_wait WHERE id = 1) LIMIT 100000) s WHERE id > base;
+  PERFORM set_config('enable_seqscan', 'on', true);
+  RETURN n;
+END $$;
+INSERT INTO proven_wait SELECT 120000 + i, pg_temp.vec(120000 + i), pg_temp.wait_count(120000) FROM generate_series(1, 77) i;
+SELECT pg_temp.check(count(*) = 77 AND bool_and(seen = id - 120001), 'a query in a function an INSERT ... SELECT calls finds every row the INSERT added before') AS waiting FROM proven_wait WHERE id > 120000 AND id < 130000;
+-- An error in a savepoint's INSERT, with rows of it waiting, and another in the encoding of a waiting
+-- row (a vector 1e30 out, which the kernel refuses): each takes its own statement's rows, and no
+-- other. The function the INSERT calls for each row starts and ends a subtransaction of its own,
+-- some of them rolled back: the INSERT's rows stay.
+CREATE FUNCTION pg_temp.wait_guarded(i int) RETURNS int VOLATILE LANGUAGE plpgsql AS $$
+BEGIN
+  BEGIN
+    PERFORM 1 / (i % 7);
+  EXCEPTION WHEN division_by_zero THEN RETURN -1;
+  END;
+  RETURN i;
+END $$;
+SELECT delta_bytes AS wait_bytes FROM proven_index_info('proven_wait_l2'::regclass) \gset
+INSERT INTO proven_wait (id, embedding) VALUES (129999, pg_temp.vec(129999));
+SELECT delta_bytes - :wait_bytes AS wait_row, delta_bytes AS wait_bytes FROM proven_index_info('proven_wait_l2'::regclass) \gset
+DO $$
+BEGIN
+  INSERT INTO proven_wait (id, embedding) SELECT 130000 + i, pg_temp.vec(130000 + i) FROM generate_series(1, 20) i;
+  BEGIN
+    INSERT INTO proven_wait (id, embedding) SELECT 130100 + i, CASE WHEN i < 45 THEN pg_temp.vec(130100 + i) ELSE (1 / (i - 45))::text::vector END FROM generate_series(1, 50) i;
+  EXCEPTION WHEN division_by_zero THEN NULL;
+  END;
+  BEGIN
+    INSERT INTO proven_wait (id, embedding) SELECT 130200 + i, CASE WHEN i <> 40 THEN pg_temp.vec(130200 + i) ELSE array_fill(1e30::real, ARRAY[64])::vector END FROM generate_series(1, 50) i;
+  EXCEPTION WHEN numeric_value_out_of_range THEN NULL;
+  END;
+  INSERT INTO proven_wait SELECT 130300 + i, pg_temp.vec(130300 + i), pg_temp.wait_guarded(i) FROM generate_series(1, 77) i;
+END $$;
+SELECT pg_temp.check(count(*) = 97 AND count(*) FILTER (WHERE id > 130300 AND seen = -1) = 11, 'the rows of the statements that did not fail, and only those, are in the table') AS waiting FROM proven_wait WHERE id > 130000 AND id < 140000;
+SET enable_seqscan = off;
+SELECT pg_temp.check(count(*) = 97, 'the index finds those rows and no others') AS waiting
+  FROM (SELECT id FROM proven_wait ORDER BY embedding <-> (SELECT embedding FROM proven_wait WHERE id = 1) LIMIT 100000) s WHERE id > 130000 AND id < 140000;
+RESET enable_seqscan;
+-- Filed: those rows, and the first 32 of each failed statement (encoded before the failure, as
+-- each was before rows waited); not the failed statements' waiting rows.
+SELECT pg_temp.check(delta_bytes - :wait_bytes = (97 + 64) * :wait_row, format('the delta grew by %s rows', (delta_bytes - :wait_bytes) / :wait_row::numeric)) AS waiting FROM proven_index_info('proven_wait_l2'::regclass);
+-- A row that cannot be encoded, waiting when a subtransaction starts: the INSERT fails, as it
+-- would have with no rows waiting. (Filed inside the subtransaction, by its query, the error would
+-- be caught by the function's handler, which would roll back only the subtransaction, and the
+-- INSERT would go on with the rows it had taken to file missing from the index.)
+CREATE FUNCTION pg_temp.wait_probe(i int) RETURNS int VOLATILE LANGUAGE plpgsql AS $$
+DECLARE n int;
+BEGIN
+  BEGIN
+    SELECT count(*) INTO n FROM proven_wait WHERE id = i;
+  EXCEPTION WHEN numeric_value_out_of_range THEN RETURN -2;
+  END;
+  RETURN 0;
+END $$;
+\set ON_ERROR_STOP 0
+\echo 'an ERROR "proven: cannot index a vector that is not finite or lies more than 1e12 from the others" is expected next:'
+INSERT INTO proven_wait SELECT 160000 + i, CASE WHEN i <> 5 THEN pg_temp.vec(160000 + i) ELSE array_fill(1e30::real, ARRAY[64])::vector END, pg_temp.wait_probe(i) FROM generate_series(1, 10) i;
+\set ON_ERROR_STOP 1
+SELECT pg_temp.check(count(*) = 0, 'the INSERT added no rows') AS waiting FROM proven_wait WHERE id > 160000;
+UPDATE proven_wait SET embedding = pg_temp.vec(id + 7) WHERE id <= 77;
+\if :have_2pc
+BEGIN;
+INSERT INTO proven_wait (id, embedding) SELECT 140000 + i, pg_temp.vec(140000 + i) FROM generate_series(1, 77) i;
+PREPARE TRANSACTION 'proven_wait';
+COMMIT PREPARED 'proven_wait';
+\endif
+SELECT pg_temp.differing('after rows that waited', '<->', 'proven_wait');
+-- COPY, into an index of 8 dimensions, with the trigger.
+CREATE TABLE proven_wait8 AS SELECT i AS id, (SELECT array_agg((random() - 0.5) * 2 + (i % 5) * 0.3 * (j % 2) + i * 0) FROM generate_series(1, 8) j)::vector(8) AS embedding FROM generate_series(1, 3000) i;
+CREATE INDEX proven_wait8_l2 ON proven_wait8 USING proven (embedding vector_l2_ops, (id % 100), id);
+ANALYZE proven_wait8;
+SELECT pg_temp.check(built_rows = 3000, 'the index has a segment, so its new rows are encoded') AS waiting FROM proven_index_info('proven_wait8_l2'::regclass);
+TRUNCATE proven_wait_seen;
+CREATE TRIGGER proven_wait_seen AFTER INSERT ON proven_wait8 FOR EACH ROW EXECUTE FUNCTION pg_temp.wait_seen('150000', 'serial');
+COPY proven_wait8 (id, embedding) FROM STDIN;
+150001	[-0.352,-0.398,0.302,-0.555,0.072,0.031,-0.884,0.315]
+150002	[-0.925,0.467,-0.86,-0.219,-0.151,1.254,-0.752,0.046]
+150003	[0.255,1.795,0.154,0.693,0.953,-0.007,0.717,0.479]
+150004	[-0.711,0.436,-0.383,1.832,-0.639,1.363,0.278,0.945]
+150005	[0.095,-0.874,-0.881,-0.588,0.361,-0.145,-0.372,0.171]
+150006	[-0.094,-0.1,0.589,0.698,-0.512,0.449,0.05,1.05]
+150007	[0.459,0.176,0.96,-0.164,-0.164,1.114,-0.696,0.578]
+150008	[-0.922,1.236,0.529,1.046,0.751,0.527,0.391,1.089]
+150009	[0.16,1.112,0.68,2.089,-0.052,1.528,-0.879,1.603]
+150010	[0.294,0.986,0.644,-0.431,-0.228,0.337,-0.955,-0.077]
+150011	[-0.664,-0.466,-0.882,0.836,-0.741,-0.205,-0.218,1.043]
+150012	[-0.839,0.498,0.099,1.367,0.639,1.328,-0.443,0.431]
+150013	[-0.282,1.668,0.915,0.202,-0.648,0.364,-0.533,0.87]
+150014	[0.178,0.725,-0.992,1.038,-0.261,1.333,0.906,1.581]
+150015	[0.031,0.235,0.352,-0.892,0.799,0.56,0.749,0.596]
+150016	[-0.215,0.098,-0.793,0.569,-0.876,-0.565,-0.582,-0.375]
+150017	[-0.32,-0.295,-1.0,-0.097,-0.797,0.327,-0.949,1.349]
+150018	[0.228,0.197,-0.495,0.595,-0.272,0.146,0.698,1.886]
+150019	[-0.068,1.168,-0.828,0.404,-0.315,0.73,0.658,0.523]
+150020	[-0.954,0.902,0.057,-0.707,0.086,-0.946,0.056,0.957]
+150021	[0.727,0.692,-0.478,0.033,-0.666,0.844,0.065,0.858]
+150022	[-0.341,0.046,0.623,1.57,0.705,1.212,0.637,1.08]
+150023	[-0.547,0.935,-0.289,-0.042,-0.944,0.459,-0.482,1.285]
+150024	[0.913,1.094,0.874,2.176,0.91,0.929,-0.559,0.654]
+150025	[-0.607,-0.591,0.248,0.801,0.681,-0.041,0.306,0.599]
+150026	[-0.83,0.621,0.82,0.865,0.5,0.256,-0.643,0.878]
+150027	[-0.335,1.202,0.943,0.392,-0.197,1.494,0.45,-0.06]
+150028	[-0.746,0.202,0.81,1.513,-0.708,1.553,0.961,1.215]
+150029	[-0.299,1.297,-0.738,0.228,0.942,1.499,0.053,2.067]
+150030	[-0.132,0.743,0.652,-0.578,-0.496,-0.414,-0.519,0.173]
+150031	[-0.481,0.138,-0.738,1.12,-0.292,0.216,0.167,1.109]
+150032	[-0.159,1.435,0.003,0.664,0.047,-0.363,-0.12,-0.034]
+150033	[-0.992,1.498,-0.655,0.847,0.45,1.013,-0.348,0.937]
+150034	[0.111,1.769,-0.788,1.321,-0.503,0.754,0.545,1.215]
+150035	[0.123,0.52,0.825,-0.114,0.225,0.011,0.024,0.385]
+150036	[-0.095,0.367,-0.044,1.183,0.398,1.053,0.884,-0.181]
+150037	[0.119,1.487,0.68,-0.126,-0.757,0.484,-0.855,0.081]
+150038	[-0.854,1.239,0.568,1.694,-0.691,1.332,0.321,0.186]
+150039	[0.766,2.135,-0.561,2.105,-0.203,1.175,0.98,1.865]
+150040	[-0.677,-0.137,0.031,-0.322,-0.609,-0.363,0.444,-0.961]
+150041	[0.108,0.181,-0.964,-0.037,0.248,0.325,-0.871,1.27]
+150042	[0.577,1.543,-0.79,0.131,-0.921,1.158,-0.459,-0.141]
+150043	[-0.155,1.723,0.638,0.417,-0.701,1.738,0.141,1.301]
+150044	[-0.821,0.315,0.376,1.051,-0.855,2.077,0.269,1.803]
+150045	[-0.833,0.712,-0.867,0.726,-0.092,-0.322,0.106,0.853]
+150046	[-0.464,-0.442,0.054,-0.223,-0.781,-0.377,-0.899,-0.296]
+150047	[-0.376,0.21,0.519,0.18,0.0,-0.044,-0.306,-0.364]
+150048	[-0.499,-0.069,0.466,1.002,-0.621,0.85,0.869,0.113]
+150049	[0.638,1.064,-0.01,1.869,-0.214,1.213,0.375,2.165]
+150050	[-0.315,0.665,0.413,0.272,-0.191,-0.305,-0.891,-0.74]
+150051	[-0.859,0.782,-0.489,-0.374,-0.831,0.983,0.741,0.641]
+150052	[-0.436,0.084,-0.414,0.519,-0.685,0.492,-0.474,1.524]
+150053	[0.945,0.994,-0.511,1.831,-0.381,0.613,-0.998,0.663]
+150054	[-0.051,1.206,-0.598,1.209,-0.99,0.728,-0.82,0.999]
+150055	[-0.917,-0.955,-0.392,-0.534,0.171,0.058,0.501,0.315]
+150056	[0.432,1.058,-0.221,-0.048,0.969,-0.401,0.448,0.586]
+150057	[-0.912,1.271,0.784,0.855,0.468,1.224,-0.721,0.648]
+150058	[0.009,1.57,0.609,1.553,0.168,1.686,0.366,1.287]
+150059	[-0.54,0.262,-0.734,0.921,-0.79,1.872,0.117,1.456]
+150060	[0.252,0.361,-0.021,-0.993,0.595,0.497,0.006,0.07]
+150061	[0.319,-0.568,0.474,-0.196,-0.851,-0.169,0.459,-0.29]
+150062	[0.48,1.551,-0.012,0.365,-0.042,0.967,0.534,0.834]
+150063	[0.286,0.055,-0.705,0.408,0.486,0.509,0.136,-0.075]
+150064	[-0.879,0.738,0.344,1.584,0.351,0.782,0.033,1.129]
+150065	[-0.067,-0.763,0.787,-0.601,0.956,0.873,-0.965,-0.082]
+150066	[0.64,1.236,-0.101,-0.163,-0.58,1.191,-0.579,0.463]
+150067	[-0.717,0.648,0.905,-0.135,0.64,0.617,0.774,1.007]
+150068	[-0.537,1.695,-0.028,-0.05,-0.993,0.883,-0.098,0.504]
+150069	[-0.719,0.888,-0.368,1.88,-0.997,1.701,0.678,0.44]
+150070	[0.853,0.426,0.803,-0.42,-0.256,-0.214,0.998,0.178]
+150071	[-0.279,0.156,-0.45,-0.603,-0.797,0.969,-0.429,1.171]
+150072	[-0.501,0.131,0.022,-0.02,-0.253,1.512,0.769,1.224]
+150073	[0.262,1.727,0.881,0.998,0.439,-0.001,0.465,0.802]
+150074	[0.505,1.489,-0.428,0.298,0.854,0.455,-0.056,0.887]
+150075	[-0.404,0.478,0.953,-0.48,0.312,-0.398,0.115,-0.211]
+150076	[-0.665,-0.377,-0.584,1.112,-0.006,-0.26,0.813,1.293]
+150077	[-0.1,-0.121,-0.615,-0.219,-0.316,-0.218,-0.522,0.117]
+\.
+SELECT pg_temp.check(count(*) = 77 AND bool_and(found = 77) AND bool_and(nearest = id), 'an AFTER ROW trigger''s queries find every row of a 77-row COPY') AS waiting FROM proven_wait_seen;
+SELECT pg_temp.differing('after a COPY', '<->', 'proven_wait8');
+DROP TABLE proven_wait, proven_wait8, proven_wait_seen;
 -- How long the cache file a fold replaced stays: sql/check_keep.sql (it reconnects, which drops
 -- pg_temp's helpers: so after every check that uses them).
 \ir check_keep.sql
