@@ -619,6 +619,13 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
 - The automatic rebuild is Postgres's `REINDEX CONCURRENTLY`: while it runs, the disk holds two
   caches, and a build's CPU (`max_parallel_maintenance_workers` + 1 threads) competes with
   queries. It has no cost limit of its own, as autovacuum has.
+- pg_proven keeps four small tables in named dynamic shared memory (Postgres's DSM registry, so
+  `shared_preload_libraries` is not needed). The first use of each in a server's run makes its
+  segment: the first map of a cache file, the first fold, the first cache made from the table, and
+  the first fold that outgrows its lists. If every dynamic shared memory slot is taken at that
+  moment (64, plus 5 for each allowed backend; parallel queries take them), that statement fails
+  with "too many dynamic shared memory segments" and rolls back. Later uses attach to the segment
+  and take no slot.
 - Filter columns of other types (numeric, `char(n)`: anything that neither orders as an int8 nor
   is uuid or text), and ranges or `<>` on uuid and text filter columns, which a hash cannot answer.
 - For `==>`: a selectivity estimate (the planner assumes few rows match); narrowing an ORDER BY
