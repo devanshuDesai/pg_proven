@@ -14,6 +14,7 @@ use pgrx::prelude::*;
 
 mod am;
 mod fold;
+mod policy;
 mod preload;
 mod rebuild;
 mod reindex;
@@ -220,6 +221,14 @@ pub extern "C-unwind" fn _PG_init() {
         GucFlags::default(),
     );
     GucRegistry::define_bool_guc(
+        c"proven.rewrite_policies",
+        c"Rewrite row-level security policies of the form col IN (SELECT ...) or EXISTS (SELECT ... WHERE inner = col ...) so that a proven index holding col answers them.",
+        c"Postgres keeps such a policy as a filter above the index scan and takes it to keep half the rows: the index never sees the tenants, and a scan for one tenant's nearest rows hands out rows of all of them. On (the default), before a query is planned, a policy of either form on a column that a proven index holds as a filter column is rewritten as col = ANY (ARRAY(SELECT ...)): the subquery runs once, before the scan, and the index searches only the rows of the values it returns. The forms are equal for every row. A subquery that refers to the row other than in that one equality, or calls volatile functions, is left as it is. Takes effect for plans made after it is set.",
+        &policy::REWRITE_POLICIES,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
         c"proven.cache_in_backups",
         c"Whether base backups (pg_basebackup) and pg_rewind copy the cache files under $PGDATA.",
         c"On (the default), a backup holds each index twice in format 4 (its pages and its cache) and its cache besides its small pages in format 5, and a node restored from it maps or folds forward that cache at once. Off puts new cache files in $PGDATA/pg_proven/pgsql_tmp, a directory both tools skip: backups are smaller by the caches' size, and a node restored from one makes each cache again, from the table (format 5) or the pages (format 4). Files already written stay where they are, and are used, until a fold or rebuild replaces them.",
@@ -374,6 +383,7 @@ pub extern "C-unwind" fn _PG_init() {
     }
     store::install();
     am::install_waiting();
+    policy::install();
 }
 
 #[cfg(test)]
