@@ -246,7 +246,9 @@ pub(crate) struct Mapped {
     /// The rows that the filter quals of recent scans kept, a bit a row, newest first (`am::kept`):
     /// the columns never change under a map, so a scan with the same quals as one before reads
     /// its bits instead of the columns again.
-    pub(crate) kept: RefCell<Vec<(QualsKey, Rc<[u64]>)>>,
+    pub(crate) kept: RefCell<Vec<(QualsKey, Rc<[u64]>, f64)>>,
+    /// For each array filter column a scan's quals have read, its `Signatures` (made once a map).
+    pub(crate) signatures: RefCell<Vec<(usize, Rc<Signatures>)>>,
     /// What the cache is, as its file's trailer says (format 5; `None` for format 4).
     pub(crate) id: Option<CacheId>,
     /// Guards from `read_through` alive: while there is one, the whole map is read ahead in order.
@@ -277,6 +279,14 @@ impl CacheId {
     pub(crate) fn names(&self, other: &CacheId) -> bool {
         (self.generation, self.fold, self.nonce) == (other.generation, other.fold, other.nonce)
     }
+}
+
+/// Of an array filter column's non-NULL rows (each an array's signature: `am::true_share`): how
+/// many there are, how many have each count of bits set, and how many have each bit set.
+pub(crate) struct Signatures {
+    pub(crate) rows: u64,
+    pub(crate) set: [u64; 65],
+    pub(crate) bits: [u64; 64],
 }
 
 /// A scan's filter quals as `Mapped::kept` knows them: (column, strategy, values) each.
@@ -1197,7 +1207,7 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
             (std::slice::from_raw_parts(base.add(c * 8 * n).cast::<i64>(), n), std::slice::from_raw_parts(base.add(columns * 8 * n + c * 8 * words).cast::<u64>(), words))
         })
         .collect();
-    Some(Rc::new(Mapped { seg, columns, bytes, private, kept: RefCell::new(Vec::new()), id, through: Cell::new(0), advising: Cell::new(0), first_by_row: Cell::new(false), _map: map }))
+    Some(Rc::new(Mapped { seg, columns, bytes, private, kept: RefCell::new(Vec::new()), signatures: RefCell::new(Vec::new()), id, through: Cell::new(0), advising: Cell::new(0), first_by_row: Cell::new(false), _map: map }))
 }
 
 /// Tells the system that the sections a search reads a row at a time (each level past the first, and

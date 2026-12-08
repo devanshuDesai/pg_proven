@@ -570,6 +570,76 @@ SELECT proven_rebuild(:tags_l2) IS NOT NULL AND proven_rebuild(:tags_cos) IS NOT
 SELECT pg_temp.differing('array filters, the caches made again from the table', op, 'proven_tags', 'vector', pg_temp.tag_filters()) FROM unnest(ARRAY['<->', '<=>']) op;
 DROP TABLE proven_tags;
 DROP FUNCTION proven_check_jtags(jsonb);
+-- Rows of many tags set about half of a signature's 64 bits, so about 1 row in 3 passes a rare
+-- tag's two bits by chance, and the executor's check drops it. A search of some lists (at a
+-- proven.recall target) widens by the rows estimated to truly pass, not by the rows the signature
+-- keeps, and returns enough rows that its LIMIT is met after the check: recall holds at the target
+-- (it was 0.15 at 0.9 when the search counted every kept row).
+CREATE TABLE proven_crowd AS SELECT i AS id, pg_temp.vec(i) AS embedding,
+  ARRAY(SELECT (i * 31 + j * 977) % 5000 FROM generate_series(1, 24) j)
+    || CASE WHEN i % 100 = 7 THEN ARRAY[9999] WHEN i % 100 = 8 THEN ARRAY[9998] ELSE '{}' END AS tags
+  FROM generate_series(1, 20000) i;
+CREATE INDEX proven_crowd_l2 ON proven_crowd USING proven (embedding vector_l2_ops, tags);
+ANALYZE proven_crowd;
+CREATE FUNCTION pg_temp.crowd_recall(w text, target text, tbl text DEFAULT 'proven_crowd') RETURNS real LANGUAGE plpgsql AS $$
+DECLARE q text; a int[]; b int[]; got int := 0; want int := 0; plan text; sql text;
+BEGIN
+  FOR q IN EXECUTE format('SELECT embedding::text FROM %I WHERE id %% 997 = 5 ORDER BY id LIMIT 20', tbl) LOOP
+    sql := format('SELECT id FROM %I %s ORDER BY embedding <-> %L::vector LIMIT 10', tbl, w, q);
+    PERFORM set_config('proven.recall', target, true), set_config('enable_seqscan', 'off', true);
+    EXECUTE 'EXPLAIN (FORMAT JSON) ' || sql INTO plan;
+    IF plan NOT LIKE '%"Index Name": "' || tbl || '_l2"%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
+    EXECUTE format('SELECT array_agg(id) FROM (%s) s', sql) INTO a;
+    PERFORM set_config('proven.recall', '1', true), set_config('enable_seqscan', 'on', true);
+    PERFORM set_config('enable_indexscan', 'off', true), set_config('enable_bitmapscan', 'off', true);
+    EXECUTE format('SELECT array_agg(id) FROM (%s) s', sql) INTO b;
+    PERFORM set_config('enable_indexscan', 'on', true), set_config('enable_bitmapscan', 'on', true);
+    IF cardinality(a) IS DISTINCT FROM 10 THEN RAISE EXCEPTION '% rows, not 10, for %', cardinality(a), sql; END IF;
+    got := got + cardinality(ARRAY(SELECT unnest(a) INTERSECT SELECT unnest(b)));
+    want := want + cardinality(b);
+  END LOOP;
+  IF got::real / want < target::real - 0.05 THEN RAISE EXCEPTION 'recall % at a target of % for % on %', got::real / want, target, w, tbl; END IF;
+  RETURN got::real / want;
+END $$;
+SELECT bool_and(pg_temp.crowd_recall(w, target) >= target::real - 0.05) AS rare_tags_among_colliding_rows_meet_the_recall_target
+  FROM unnest(ARRAY['WHERE tags @> ARRAY[9999] ', 'WHERE tags && ARRAY[9999, 9998] ']) w, unnest(ARRAY['0.9', '0.99']) target;
+-- The same where tags come in groups that rows share (2 to 4 of 400 groups of 6 tags, the first
+-- groups commonest), so that a rare tag's bits are set together more often than their counts say:
+-- in a like table of 40,000 rows the estimate of the rows that only collide was up to a tenth low,
+-- and one rare tag's recall at 0.9 was 0.37 before the estimate had a margin.
+CREATE TABLE proven_grouped AS SELECT i AS id, pg_temp.vec(i) AS embedding,
+  ARRAY(SELECT DISTINCT grp * 10 + e FROM (SELECT floor(400 * power(random(), 2))::int AS grp FROM generate_series(1, 2 + i % 3)) gs, generate_series(0, 5) e)
+    || CASE WHEN i % 100 < 6 THEN ARRAY[9000 + i % 100] ELSE '{}' END AS tags
+  FROM generate_series(1, 30000) i;
+CREATE INDEX proven_grouped_l2 ON proven_grouped USING proven (embedding vector_l2_ops, tags);
+ANALYZE proven_grouped;
+SELECT bool_and(pg_temp.crowd_recall(format('WHERE tags @> ARRAY[%s] ', t), '0.9', 'proven_grouped') >= 0.85) AS rare_tags_among_grouped_tags_meet_the_recall_target
+  FROM generate_series(9000, 9005) t;
+-- The executor's check drops the rows that only collide (so that answers are right whatever the
+-- signature keeps).
+CREATE FUNCTION pg_temp.rechecked(sql text) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE plan jsonb; BEGIN
+  PERFORM set_config('enable_seqscan', 'off', true);
+  EXECUTE 'EXPLAIN (ANALYZE, FORMAT JSON) ' || sql INTO plan;
+  PERFORM set_config('enable_seqscan', 'on', true);
+  RETURN jsonb_path_query_first(plan, 'strict $.**."Rows Removed by Index Recheck"')::int;
+END $$;
+SELECT pg_temp.rechecked('SELECT id FROM proven_crowd WHERE tags @> ARRAY[9999] ORDER BY embedding <-> (SELECT embedding FROM proven_crowd WHERE id = 5) LIMIT 10') > 0
+  AS the_executor_drops_rows_that_only_collide;
+-- A domain over an array is a filter column as the array is.
+CREATE DOMAIN proven_check_tagset AS int[] CHECK (cardinality(VALUE) <= 64);
+CREATE TABLE proven_domain AS SELECT id, embedding, tags::proven_check_tagset AS tags FROM proven_crowd WHERE id <= 6000;
+CREATE INDEX proven_domain_l2 ON proven_domain USING proven (embedding vector_l2_ops, tags);
+ANALYZE proven_domain;
+SELECT pg_temp.differing('a domain over int4[]', '<->', 'proven_domain', 'vector', ARRAY['WHERE tags @> ARRAY[9999] ', 'WHERE tags && ARRAY[9998, 17] ', 'WHERE tags @> ARRAY[17, 994] ']);
+CREATE FUNCTION pg_temp.domain_cond() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE plan text; BEGIN
+  EXECUTE 'EXPLAIN (FORMAT JSON) SELECT id FROM proven_domain WHERE tags @> ARRAY[9999] ORDER BY embedding <-> (SELECT embedding FROM proven_domain WHERE id = 3) LIMIT 10' INTO plan;
+  RETURN coalesce(substring(plan from '"Index Cond": "([^"]*)"'), '');
+END $$;
+SELECT pg_temp.domain_cond() LIKE '%@>%' AS contains_on_a_domain_is_an_index_cond;
+DROP TABLE proven_crowd, proven_grouped, proven_domain;
+DROP DOMAIN proven_check_tagset;
 -- An array of tags in the first column, where the vector goes, is refused with an error.
 CREATE TABLE pg_temp.proven_tags_first AS SELECT pg_temp.vec(1) AS embedding, ARRAY[1, 2] AS tags;
 DO $$ BEGIN

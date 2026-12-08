@@ -506,7 +506,7 @@ impl Filters {
                 pg_sys::ANYARRAYOID => {
                     // (the column's own type: the operator class is polymorphic)
                     let column = PgTupleDesc::from_pg_unchecked((*index).rd_att).get(c).map_or(pg_sys::InvalidOid, |a| a.atttypid);
-                    let element = pg_sys::get_element_type(column);
+                    let element = pg_sys::get_base_element_type(column); // (a domain over an array too)
                     if element == pg_sys::InvalidOid || (*pg_sys::lookup_type_cache(element, pg_sys::TYPECACHE_HASH_EXTENDED_PROC as i32)).hash_extended_proc == pg_sys::InvalidOid {
                         error!("proven: a filter column of type {} needs an element type with an extended hash function", column.to_u32());
                     }
@@ -2302,17 +2302,17 @@ fn widened(probes: usize, kept: usize, rows: usize, lists: usize, target: f32, r
 /// quals: a column is 8 bytes a row, and reading all of it costs more than a filtered search of
 /// a few lists does (1M rows on a 2.3 GHz Xeon: 0.7 ms a qual, 0.35 with AVX2, against 0.5 ms
 /// for the search of 1,024 lists at one row in ten).
-fn kept(quals: &[Qual], mapped: &store::Mapped) -> std::rc::Rc<[u64]> {
+fn kept(quals: &[Qual], mapped: &store::Mapped) -> (std::rc::Rc<[u64]>, f64) {
     /// Sets of quals kept a map, and bytes of bits (the newest is kept whatever its size).
     const SETS: usize = 8;
     const BYTES: usize = 64 << 20;
     let key: store::QualsKey = quals.iter().map(|q| (q.column, q.strategy, q.values.clone())).collect();
     let mut cache = mapped.kept.borrow_mut();
-    if let Some(at) = cache.iter().position(|(k, _)| *k == key) {
+    if let Some(at) = cache.iter().position(|(k, _, _)| *k == key) {
         let hit = cache.remove(at);
-        let bits = hit.1.clone();
+        let (bits, share) = (hit.1.clone(), hit.2);
         cache.insert(0, hit);
-        return bits;
+        return (bits, share);
     }
     let words = mapped.seg.rows().div_ceil(64);
     #[cfg(target_arch = "x86_64")]
@@ -2321,15 +2321,101 @@ fn kept(quals: &[Qual], mapped: &store::Mapped) -> std::rc::Rc<[u64]> {
     #[cfg(not(target_arch = "x86_64"))]
     let bits = kept_bits(quals, &mapped.columns, words);
     let bits: std::rc::Rc<[u64]> = bits.into();
-    cache.insert(0, (key, bits.clone()));
+    let share = true_share(quals, mapped, bits.iter().map(|w| w.count_ones() as usize).sum());
+    cache.insert(0, (key, bits.clone(), share));
     let mut total = 0;
-    let keep = cache.iter().take(SETS).take_while(|(_, b)| {
+    let keep = cache.iter().take(SETS).take_while(|(_, b, _)| {
         total += 8 * b.len();
         total <= BYTES
     });
     let keep = keep.count().max(1);
     cache.truncate(keep);
-    bits
+    (bits, share)
+}
+
+/// Of the segment rows `quals` keep (`kept` of them), the share that truly pass them, as
+/// estimated low: 1 unless a qual is on an array's signature (`Filter::Signature`, comparisons 7
+/// and 8). There a row also passes when its own elements happen to set the asked bits, and the
+/// executor's check drops it: where such rows are many, the count of kept rows overstates the
+/// rows that match, and a search that sizes itself by it (`widened`, and how many rows a search
+/// returns) reads too few lists.
+///
+/// A row whose signature has p of the 64 bits set has a mask's b bits by chance with probability
+/// C(64 - b, p - b) / C(64, p), the product of (p - i) / (64 - i) for i below b, were each bit as
+/// common as any other. It is not (common elements set their bits in many rows), so each of the
+/// mask's bits multiplies it by how much more often than the mean that bit is set in the column's
+/// rows that do not hold the asked elements. Summed over the column's rows, that is how many rows
+/// pass by chance; for `&&`, the chances of its masks are added (a bound). For `@>`, the rows that
+/// truly match set the mask's bits too, and make them look common: the commonest of Cohere 1M's
+/// Zipf tags, in 414,000 rows, seemed to collide in 245,000 others, not 5,000. So the rows taken to
+/// match (by the estimate with the margin below, which is low) are taken out of the bits' counts,
+/// and the estimate made again, once. (Not until it settles: where the mask's bits are set in half
+/// the rows, taking t rows out lowers the estimate by about t, and its error grows each round.)
+///
+/// It can be low by a tenth where elements come in groups (tags that occur together; 40,000 rows
+/// of 2 to 4 groups of 6 tags each: 10,400 against 11,600), and where nearly all kept rows only
+/// collide a tenth of them is more than the rows that match. So the rows taken to collide are a
+/// quarter more than the estimate: where they are most of the kept rows, the search reads every
+/// list, as an exact search does. Quals on several such columns multiply their shares. At least
+/// one row.
+fn true_share(quals: &[Qual], mapped: &store::Mapped, kept: usize) -> f64 {
+    const MARGIN: f64 = 1.25;
+    let chance = |p: usize, m: i64| -> f64 { (0..(m as u64).count_ones() as usize).map(|i| (p as f64 - i as f64).max(0.0) / (64 - i) as f64).product() };
+    let mut share = 1.0;
+    for q in quals.iter().filter(|q| q.strategy >= 7) {
+        let s = signatures(mapped, q.column);
+        let mean = s.set.iter().enumerate().map(|(p, &n)| (p as u64 * n) as f64).sum::<f64>() / (64 * s.rows.max(1)) as f64;
+        // (the rows this qual keeps: all the bitmap's when it is the only qual)
+        let kept = if quals.len() == 1 {
+            kept as f64
+        } else {
+            let (values, nulls) = mapped.columns[q.column];
+            values.chunks(64).zip(nulls).map(|(chunk, null)| (chunk.iter().enumerate().fold(0u64, |w, (i, &v)| w | (q.passes(v) as u64) << i) & !null).count_ones() as f64).sum()
+        };
+        if kept == 0.0 || mean == 0.0 {
+            continue;
+        }
+        let masks: Vec<i64> = match q.strategy {
+            7 if q.values[0] == 0 => Vec::new(), // (@> of no element: every row truly passes)
+            7 => vec![q.values[0]],
+            _ => q.values.clone(),
+        };
+        // The rows that pass by chance, were `truly` rows (each with every bit of a `@>` mask) to match.
+        let by_chance = |truly: f64| -> f64 {
+            let others = (s.rows as f64 - truly).max(1.0);
+            let lift = |m: i64| -> f64 { (0..64).filter(|&b| (m as u64) >> b & 1 == 1).map(|b| (s.bits[b] as f64 - truly).max(0.0) / others / mean).product() };
+            let lifts: Vec<f64> = masks.iter().map(|&m| lift(m)).collect();
+            (0..=64).map(|p| s.set[p] as f64 * others / s.rows as f64 * masks.iter().zip(&lifts).map(|(&m, l)| chance(p, m) * l).sum::<f64>().min(1.0)).sum()
+        };
+        let low = (kept - MARGIN * by_chance(0.0)).max(0.0);
+        let chanced = if q.strategy == 7 && low > 0.0 { by_chance(low) } else { by_chance(0.0) };
+        share *= ((kept - MARGIN * chanced).max(1.0) / kept).min(1.0);
+    }
+    share
+}
+
+/// The `Signatures` of array filter column `column`: one pass over it, once a map.
+fn signatures(mapped: &store::Mapped, column: usize) -> std::rc::Rc<store::Signatures> {
+    let mut made = mapped.signatures.borrow_mut();
+    if let Some((_, s)) = made.iter().find(|(c, _)| *c == column) {
+        return s.clone();
+    }
+    let (values, nulls) = mapped.columns[column];
+    let mut s = store::Signatures { rows: 0, set: [0; 65], bits: [0; 64] };
+    for (chunk, null) in values.chunks(64).zip(nulls) {
+        for (_, &v) in chunk.iter().enumerate().filter(|&(i, _)| null >> i & 1 == 0) {
+            let mut w = v as u64;
+            s.rows += 1;
+            s.set[w.count_ones() as usize] += 1;
+            while w != 0 {
+                s.bits[w.trailing_zeros() as usize] += 1;
+                w &= w - 1;
+            }
+        }
+    }
+    let s = std::rc::Rc::new(s);
+    made.push((column, s.clone()));
+    s
 }
 
 /// `kept`'s bits, compiled for AVX2: the comparisons go four values a vector instead of two.
@@ -2749,6 +2835,7 @@ struct ScanState {
     filters: Filters, // how the index keeps the filter columns' values, as the quals' are read
     quals: Vec<Qual>,
     include: Option<std::rc::Rc<[u64]>>, // the segment rows a search may return: those the quals keep
+    share: f64, // of those, the share estimated to truly pass the quals (`true_share`)
     query: Vec<f32>,
     tol: Tolerance,
     k: usize,
@@ -2937,6 +3024,10 @@ impl ScanState {
             self.searches += 1;
             return;
         }
+        // Rows that pass an array qual's signature only by chance are dropped by the executor's
+        // check: the segment's search returns enough rows that about k truly pass (`true_share`).
+        // The scan keeps the k it was asked for, so later searches do not compound the factor.
+        let need = if self.share < 1.0 { ((k as f64 / self.share).ceil() as usize).clamp(k, k.saturating_mul(100)) } else { k };
         let mut hits = match &self.mapped {
             Some(m) => loop {
                 // Every list: each row dropped is dropped with proof. Some lists: by proven.tail and
@@ -2957,7 +3048,7 @@ impl ScanState {
                 m.first_level_by_row(ask);
                 self.scratch.advise = ask.then_some(advise as fn(&[u8]));
                 let faults = major_faults();
-                let hits = m.seg.search_also(&self.query, k, probes, self.tol, self.include.as_deref(), tail, &also, &mut self.scratch);
+                let hits = m.seg.search_also(&self.query, need, probes, self.tol, self.include.as_deref(), tail, &also, &mut self.scratch);
                 self.scratch.advise = None; // (the scan's other searches, of every list, never ask)
                 if some {
                     waited(m, major_faults() - faults);
@@ -2967,7 +3058,7 @@ impl ScanState {
                 // the lists, at last all of them, before any row is handed out (later searches of
                 // this scan read as many), so that a LIMIT gets its rows: at one row in 10,000 a
                 // search of 256 of Cohere 1M's 15,625 lists holds about two.
-                if some && hits.len() < k {
+                if some && hits.len() < need {
                     probes = probes.saturating_mul(4);
                     if probes >= m.seg.lists() {
                         probes = 0;
@@ -2983,13 +3074,13 @@ impl ScanState {
         if !delta.is_empty() {
             hits.extend(delta);
             hits.sort_unstable_by(|a, b| (a.lower, a.id).partial_cmp(&(b.lower, b.id)).unwrap());
-            if hits.len() > k {
+            if hits.len() > need {
                 // Only rows whose lower bound is within the k-th smallest upper bound can be in the
                 // top k. One row past them stays, so the executor sees a bound that lets it stop;
                 // it is given the k-th bound itself, not its own: every row left out (of the segment
                 // or the delta) is farther than that, and values handed out later build on it.
                 let mut uppers: Vec<f64> = hits.iter().map(|h| h.upper).collect();
-                let kth = *uppers.select_nth_unstable_by(k - 1, |a, b| a.partial_cmp(b).unwrap()).1;
+                let kth = *uppers.select_nth_unstable_by(need - 1, |a, b| a.partial_cmp(b).unwrap()).1;
                 let within = hits.partition_point(|h| h.lower <= kth);
                 hits.truncate(within + 1);
                 if let Some(closing) = hits.get_mut(within) {
@@ -2998,7 +3089,7 @@ impl ScanState {
             }
         }
         let rows = self.mapped.as_ref().map_or(0, |m| m.seg.rows()) + self.live.as_ref().map_or(0, |l| l.delta.len() / self.size);
-        (self.hits, self.at, self.k, self.done) = (hits, 0, k, k >= rows);
+        (self.hits, self.at, self.k, self.done) = (hits, 0, k, need >= rows);
         self.searches += 1;
     }
 }
@@ -3025,6 +3116,7 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             filters: Filters::of(index),
             quals: Vec::new(),
             include: None,
+            share: 1.0,
             query: Vec::new(),
             tol: Tolerance::default(),
             k: 0,
@@ -3079,7 +3171,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             (*(*scan).instrument).nsearches += 1;
         }
         (st.active, st.mapped, st.live, st.include, st.k, st.at, st.done, st.last) = (false, None, None, None, 0, 0, true, f64::NEG_INFINITY);
-        (st.searches, st.guessed, st.matching, st.table) = (0, false, None, None);
+        (st.searches, st.guessed, st.matching, st.table, st.share) = (0, false, None, None, 1.0);
         st.asked.clear();
         st.added.clear();
         st.hits.clear();
@@ -3198,10 +3290,14 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         let live = store::live(index, &meta, mapped.as_deref());
         st.size = meta.record_len();
         if let Some(mapped) = mapped.as_deref().filter(|_| !st.quals.is_empty()) {
-            let bits = kept(&st.quals, mapped);
+            let (bits, share) = kept(&st.quals, mapped);
             let (kept, rows, lists) = (bits.iter().map(|w| w.count_ones() as usize).sum::<usize>(), mapped.seg.rows(), mapped.seg.lists());
+            st.share = share;
             if st.measured {
-                st.probes = widened(st.probes, kept, rows, lists, crate::RECALL.get() as f32, &meta.recall, &meta.filtered);
+                // (by the rows estimated to truly pass: those that only collided make the quals look
+                // less selective than they are)
+                let truly = ((kept as f64 * share).round() as usize).max(1);
+                st.probes = widened(st.probes, truly, rows, lists, crate::RECALL.get() as f32, &meta.recall, &meta.filtered);
             }
             st.probes = every_list_if_cheaper(st.probes, kept, rows, lists);
             st.include = Some(bits);
