@@ -2848,6 +2848,9 @@ struct ScanState {
     done: bool,
     returned: HashSet<u64>,
     last: f64, // the last ORDER BY value handed out; they never go down
+    before: f64, // `last` before the row handed out last (if that row was dead, the executor never saw its value)
+    handed: usize, // rows handed out from the last search (with an ORDER BY)
+    dead: usize, // of those, rows the executor found dead to every transaction (`kill_prior_tuple`)
     searches: usize, // made by this scan so far
     levels: usize,   // how the delta's rows are kept: 0 as vectors, else encoded (see store::Meta)
     added: Vec<Option<Vec<u64>>>, // per batch of encoded delta rows, a bit per row a search may return (None: all of them)
@@ -3018,6 +3021,7 @@ impl ScanState {
 
     /// Searches for `k` rows: the segment by its bounds, the delta exactly, merged nearest lower bound first.
     fn search(&mut self, k: usize, mut probes: usize) {
+        (self.handed, self.dead) = (0, 0);
         if let Some((index, snapshot)) = self.table {
             // (each pass reads the whole table; keeping a thousand rows costs little beside that,
             // and saves the passes a larger LIMIT than the planner saw would take)
@@ -3129,6 +3133,9 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             done: true,
             returned: HashSet::new(),
             last: f64::NEG_INFINITY,
+            before: f64::NEG_INFINITY,
+            handed: 0,
+            dead: 0,
             searches: 0,
             guessed: false,
             levels: 0,
@@ -3176,6 +3183,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         }
         (st.active, st.mapped, st.live, st.include, st.k, st.at, st.done, st.last) = (false, None, None, None, 0, 0, true, f64::NEG_INFINITY);
         (st.searches, st.guessed, st.matching, st.table, st.share) = (0, false, None, None, 1.0);
+        (st.before, st.handed, st.dead) = (f64::NEG_INFINITY, 0, 0);
         st.asked.clear();
         st.added.clear();
         st.hits.clear();
@@ -3349,7 +3357,26 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
             ((*scan).xs_heaptid, (*scan).xs_recheck) = (unpack(id), !sure || !st.quals.is_empty());
             return true;
         }
+        // The row handed out last was dead to every transaction: deleted, and not yet removed by
+        // vacuum (whose fold drops it from the cache). The executor read it from the heap and saw
+        // neither the row nor its ORDER BY value, so the bound goes back to what it was before it,
+        // and later searches may hand out rows nearer than that row.
+        if (*scan).kill_prior_tuple && st.handed > 0 {
+            st.last = st.before;
+            st.dead += 1;
+        }
         loop {
+            // Most rows this search handed out were dead: its lists are full of rows deleted
+            // together (a topic or a tenant) that vacuum has not removed yet, and the live rows
+            // nearest the query lie in other lists too. Search again with four times the lists
+            // (at last every list) before handing out another row, so that the live rows come
+            // from a search wide enough to hold them; rows handed out already are not again.
+            if st.probes > 0 && st.dead >= 3 && st.dead * 2 > st.handed {
+                st.probes = wider(st.probes, st.mapped.as_ref().map_or(0, |m| m.seg.lists()));
+                st.search(st.k + st.returned.len(), st.probes);
+                pgrx::check_for_interrupts();
+                continue;
+            }
             if let Some(&h) = st.hits.get(st.at) {
                 st.at += 1;
                 if !st.returned.insert(h.id) {
@@ -3371,7 +3398,9 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 if st.guessed && st.searches > 1 && lower < st.last {
                     continue;
                 }
+                st.before = st.last;
                 st.last = st.last.max(lower);
+                st.handed += 1;
                 (*scan).xs_heaptid = unpack(h.id);
                 *(*scan).xs_orderbyvals = st.last.into_datum().unwrap();
                 *(*scan).xs_orderbynulls = false;
@@ -3397,10 +3426,20 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                     _ => 10,
                 }
             };
+            // (as above, for a search that handed out too few rows to tell before it ran out)
+            if st.probes > 0 && st.dead * 2 > st.handed {
+                st.probes = wider(st.probes, st.mapped.as_ref().map_or(0, |m| m.seg.lists()));
+            }
             st.search(k, st.probes);
             pgrx::check_for_interrupts();
         }
     }
+}
+
+/// Four times `probes` lists, or every list (0) once that is as many as the segment has.
+fn wider(probes: usize, lists: usize) -> usize {
+    let more = probes.saturating_mul(4);
+    if more >= lists { 0 } else { more }
 }
 
 /// The rows that may satisfy a ==> query, as a bitmap Postgres can combine with other indexes'.

@@ -2176,6 +2176,40 @@ RESET ROLE;
 SELECT pg_temp.check(count(*) = 0, 'a refused calibration stores nothing') AS calibrated FROM proven_calibration('proven_cal_l2'::regclass);
 DROP TABLE proven_cal, proven_cal_q, proven_cal_got;
 DROP ROLE proven_cal_reader, proven_cal_maintainer;
+-- Rows deleted together and not yet vacuumed (a topic or a tenant removed): the cache keeps them
+-- until vacuum's fold, and a search near them hands them out first. The executor finds them dead
+-- to every transaction (kill_prior_tuple): the scan lets their ORDER BY values go, and when most
+-- of what it handed out was dead it reads four times the lists. Here the 3,000 rows nearest row 1
+-- of 20,000 are deleted, and 20 queries lie inside that hole (the vectors of the 20 rows nearest
+-- row 1): their nearest live rows are on the hole's edge, in lists a search at proven.recall 0.9
+-- would not read. (A transaction older than the DELETE would keep the rows from being dead to
+-- every transaction; none is open here.)
+SELECT setseed(0.7);
+CREATE TABLE proven_hole WITH (autovacuum_enabled = off) AS SELECT i AS id, pg_temp.vec(i) AS embedding FROM generate_series(1, 20000) i;
+CREATE INDEX proven_hole_l2 ON proven_hole USING proven (embedding vector_l2_ops);
+ANALYZE proven_hole;
+SET enable_indexscan = off;
+CREATE TEMP TABLE proven_hole_q AS SELECT row_number() OVER () AS i, embedding AS q
+  FROM (SELECT embedding FROM proven_hole ORDER BY embedding <-> (SELECT embedding FROM proven_hole WHERE id = 1) LIMIT 20) s;
+DELETE FROM proven_hole WHERE id IN (SELECT id FROM proven_hole ORDER BY embedding <-> (SELECT embedding FROM proven_hole WHERE id = 1) LIMIT 3000);
+CREATE TEMP TABLE proven_hole_exact AS SELECT i, array_agg(id) AS ids FROM proven_hole_q,
+  LATERAL (SELECT id FROM proven_hole ORDER BY embedding <-> q LIMIT 10) s GROUP BY i;
+RESET enable_indexscan;
+SELECT pg_temp.check(count(*) = 0, 'no prepared transaction is left to hold the deleted rows back') AS hole FROM pg_prepared_xacts;
+BEGIN;
+SET LOCAL enable_seqscan = off;
+SET LOCAL proven.recall = 0.9;
+CREATE TEMP TABLE proven_hole_got AS SELECT i, array_agg(id) AS ids FROM proven_hole_q,
+  LATERAL (SELECT id FROM proven_hole ORDER BY embedding <-> q LIMIT 10) s GROUP BY i;
+COMMIT;
+SELECT pg_temp.check(sum(cardinality(ARRAY(SELECT unnest(g.ids) INTERSECT SELECT unnest(e.ids)))) >= 180,
+  format('20 queries inside 3,000 deleted rows not yet vacuumed find %s of their exact 200 nearest live rows at proven.recall 0.9',
+         sum(cardinality(ARRAY(SELECT unnest(g.ids) INTERSECT SELECT unnest(e.ids)))))) AS hole
+  FROM proven_hole_got g JOIN proven_hole_exact e USING (i);
+SELECT pg_temp.differing('3,000 rows near one row deleted, not vacuumed', '<->', 'proven_hole', 'vector', ARRAY['']);
+VACUUM proven_hole;
+SELECT pg_temp.differing('and vacuumed', '<->', 'proven_hole', 'vector', ARRAY['']);
+DROP TABLE proven_hole, proven_hole_q, proven_hole_exact, proven_hole_got;
 -- How long the cache file a fold replaced stays: sql/check_keep.sql (it reconnects, which drops
 -- pg_temp's helpers: so after every check that uses them).
 \ir check_keep.sql
