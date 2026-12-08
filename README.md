@@ -654,7 +654,24 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   search of every list ranks only the lists that hold them, while a search of some lists ranks
   every list's centre to find the nearest. So once the lists a search would skip hold no more
   than one kept row for every 8 lists, it reads every list instead, and the answer is exact: on
-  Cohere 1M at one row in 1,000, every target is answered exactly, in 0.65 ms. The table is
+  Cohere 1M at one row in 1,000, every target is answered exactly, in 0.65 ms.
+  The rows a filter keeps may lie far from the query (a filter that keeps one topic, and a query
+  from another). The nearest lists then hold fewer kept rows than lists do on average, and the
+  nearest kept rows lie in lists the search would not read. So a search under quals reads on,
+  nearest list first, until the lists it reads hold as many kept rows as that many lists hold on
+  average. Under quals that keep fewer than one row in 8, if the nearest lists hold fewer kept rows
+  than chance explains (three standard deviations), it reads every list instead, and the answer is
+  exact. On Cohere 1M in 100 topics, a filter that keeps a topic far from the query found 0.976 and
+  0.973 of the kept 10 at targets 0.9 and 0.99, in 2.5 to 3.8 ms (it found 0.34 and 0.83 before).
+  The rest is drift (see `proven_calibrate`): the kept rows' lists rank poorly from far away.
+  Quals on columns the index does not hold (`price < 10`) are the executor's, which drops the rows
+  that fail them. The planner estimates the share of rows that pass them, and the scan prepares for
+  the LIMIT over that share (with three standard deviations more), and reads more lists as for its
+  own quals. On Cohere 1M at 0.9 and 0.99, `price < 10` (one row in 10) found 0.942 and 0.995 of
+  the true 10 in 2.9 and 3.5 ms, and `price < 1` (one in 100) 0.944 and 0.998 in 18 and 19 ms. The
+  scan depends on the planner's estimate: where the estimate is wrong, or a saved plan's estimate is
+  stale, the scan searches again for four times as many rows, and rows it can no longer hand out
+  in order are left out. The table is
   always measured at `proven.tail` 0.5 and `proven.hedge` 0.4 (their defaults), whatever the
   session that builds the index, or grows one built empty, has set; and a scan whose list count
   `proven.recall` chose searches at 0.5 and 0.4 too, ignoring the session's `proven.tail` and
@@ -667,7 +684,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   STORAGE PLAIN` before loading keeps a vector of up to about 2,000 floats in its row: on 100k
   Cohere embeddings an approximate query went from 0.192 to 0.160 ms.
 - **LIMIT.** No LIMIT reaches an index scan, so the scan prepares for the LIMIT the planner saw
-  (`proven.k` overrides it) and searches again for four times as many rows if asked for more.
+  (`proven.k` overrides it), over the share of rows the planner estimates pass the quals the index
+  does not hold, and searches again for four times as many rows if asked for more.
 
 - **Sets and `==>`.** A `vector[]` column is indexed member by member, each under its row's
   ctid. `column ==> vquery(text, ...)` asks which rows have which named vectors, a row having a

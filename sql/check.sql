@@ -1224,6 +1224,41 @@ SELECT pg_temp.check(:'r80' = :'r80_wide' AND :'r80' = :'r80_narrow' AND split_p
 RESET enable_seqscan;
 DROP TABLE proven_hedge;
 
+-- A filter on a column the index does not hold (`price < 10`: one row in ten; `price < 1`: one in
+-- 100) is the executor's: it drops the rows the scan hands out that fail it. The scan prepares for
+-- the LIMIT over the share of rows the planner estimates pass, and widens its lists alike, so each
+-- query gets its 10 rows and proven.recall holds. (It used to prepare 10 rows and search again for
+-- more, and left out the rows that came too late to hand out in order: on Cohere 1M, 0.17 of the
+-- true 10 at proven.recall 0.9, in 1.6 s.) The same rows as in proven_hedge, a price apiece.
+CREATE TABLE proven_where (id int, price int, embedding vector(16));
+INSERT INTO proven_where SELECT i, (i * 7919) % 100, (SELECT array_agg(sin(i * 0.53 + j * 0.9) + (i % 13) * 0.25 * cos(j * 1.3) ORDER BY j) FROM generate_series(1, 16) j)::vector(16) FROM generate_series(1, 6000) i;
+ANALYZE proven_where;
+CREATE INDEX proven_where_idx ON proven_where USING proven (embedding vector_l2_ops);
+-- (found of the true 10 nearest that pass `w` over 100 queries, and the queries that got fewer than 10)
+CREATE FUNCTION pg_temp.recalled_where(target float8, w text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE q vector; got int[]; truth int[]; found int := 0; short int := 0;
+BEGIN
+  PERFORM set_config('proven.recall', target::text, true), set_config('enable_seqscan', 'off', true);
+  FOR i IN 1..100 LOOP
+    q := (SELECT embedding + '[0.01,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0.02]' FROM proven_where WHERE id = i * 59);
+    EXECUTE format('SELECT ARRAY(SELECT id FROM proven_where WHERE %s ORDER BY embedding <-> %L::vector LIMIT 10)', w, q) INTO got;
+    EXECUTE format('SELECT ARRAY(SELECT id FROM proven_where WHERE %s ORDER BY (embedding <-> %L::vector) + 0, id LIMIT 10)', w, q) INTO truth;
+    found := found + cardinality(ARRAY(SELECT unnest(got) INTERSECT SELECT unnest(truth)));
+    short := short + (cardinality(got) < 10)::int;
+  END LOOP;
+  RETURN found || ' ' || short;
+END $$;
+BEGIN;
+SELECT pg_temp.recalled_where(0.9, 'price < 10') AS w90, pg_temp.recalled_where(0.99, 'price < 10') AS w99, pg_temp.recalled_where(0.9, 'price < 1') AS w90_1 \gset
+COMMIT;
+SELECT pg_temp.check(split_part(:'w90', ' ', 2) = '0' AND split_part(:'w90', ' ', 1)::int >= 850,
+  format('price < 10 at proven.recall 0.9: %s of 1000 found, %s of 100 queries short', split_part(:'w90', ' ', 1), split_part(:'w90', ' ', 2))) AS recall_where;
+SELECT pg_temp.check(split_part(:'w99', ' ', 2) = '0' AND split_part(:'w99', ' ', 1)::int >= 950,
+  format('price < 10 at proven.recall 0.99: %s of 1000 found, %s of 100 queries short', split_part(:'w99', ' ', 1), split_part(:'w99', ' ', 2))) AS recall_where;
+SELECT pg_temp.check(split_part(:'w90_1', ' ', 2) = '0' AND split_part(:'w90_1', ' ', 1)::int >= 850,
+  format('price < 1 at proven.recall 0.9: %s of 1000 found, %s of 100 queries short', split_part(:'w90_1', ' ', 1), split_part(:'w90_1', ' ', 2))) AS recall_where;
+DROP TABLE proven_where;
+
 -- Lists can be empty (a centre no row chose keeps its place), and a query far from the rows can
 -- rank those nearest. A search of one list does not spend it on an empty one: 600 copies each of
 -- five points in 64 lists, and queries far from them, get 10 rows.
