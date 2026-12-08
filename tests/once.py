@@ -333,6 +333,12 @@ def t_p3_p4():
     after2 = (answers(0), answers(3))
     bad = exact(n, plan="index")[0]
     check("P3: a 0.2.0 index read by the new binary gives the same answers, exact and approximate", before == after == after2 and bad == 0 and info(n, "items_ix")["format"] == 4, f"exact same: {before[0] == after[0]}, approximate same: {before[1] == after[1]}, differing from seq scan: {bad}")
+    refused = ""
+    try:
+        n.sql("SELECT proven_calibrate('items_ix', ARRAY(SELECT embedding FROM items LIMIT 5))")
+    except psycopg.Error as e:
+        refused = str(e)
+    check("P3: proven_calibrate refuses a 0.2.0 (format 4) index, naming REINDEX", "format 5" in refused and "REINDEX" in refused and not n.sql("SELECT * FROM proven_calibration('items_ix'::regclass)"), refused.strip()[:120])
     n.sql("CREATE INDEX items_v5 ON items USING proven (embedding halfvec_cosine_ops)")
     n.sql("DROP INDEX items_ix")
     n.stop()

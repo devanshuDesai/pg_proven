@@ -561,7 +561,18 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   `proven.tail = 1` found 0.9986, the exact search's own share there (SIFT has tied distances),
   in 2.9 ms against 8.9 for the exact search. A target that no measured count reached searches
   every list, which is exact. To check a target on your own queries, compare its answers
-  with those of `proven.recall = 1` (the default), which are exact. The table is
+  with those of `proven.recall = 1` (the default), which are exact. To make the table fit your
+  queries, measure it on them: `SELECT * FROM proven_calibrate('idx', ARRAY(SELECT q FROM
+  sample))`, where the array holds a sample of real queries of the indexed type, searches each
+  count of the build's table for each query, as `proven.recall` searches it, and compares what
+  each finds with the exact search's 10 nearest (its third argument sets another k). It stores
+  the shares in the index (`SELECT * FROM proven_calibration('idx'::regclass)` shows them), and
+  `proven.recall` reads them in place of the build's table, under filter quals too, until the
+  index is built again; inserts and folds keep them, and an empty array clears them. It needs
+  MAINTAIN on the table and a format 5 index, and stops with an error if the planner chooses
+  another index for the column and operator. On 8,000 rows of 64 dimensions and queries shifted
+  off them (`sql/check.sql`), the build's table chose 8 lists for 0.9, which found 0.867 of the
+  queries' true 10; the stored table chose 16, which found all of them. The table is
   of the top 10: with `LIMIT 100` the same list count finds a smaller share of the 100 nearest
   (OpenAI's 500k rows of 1,536 dimensions: targets 0.9, 0.95 and 0.99 found 0.84, 0.90 and 0.978
   of the top 100). For a larger LIMIT set a higher target or `proven.probes`. Under filter quals

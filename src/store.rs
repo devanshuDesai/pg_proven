@@ -132,6 +132,13 @@ pub(crate) struct Meta {
     /// found. All zeros where nothing was measured (too few rows, sets, a metapage written before
     /// this field).
     pub(crate) filtered: [f32; 16],
+    /// Measured by `proven_calibrate` on queries it was given, as `recall` is on the index's own
+    /// rows; `proven.recall` reads this table where it has one. All zeros where none was measured,
+    /// and again after a build or `adopt`: other lists need other measurements.
+    pub(crate) calibrated: [(u32, f32); 16],
+    /// How many queries `calibrated` was measured on.
+    pub(crate) calibrated_queries: u32,
+    spare: u32,
 }
 
 /// The fields a format 4 metapage holds (the rest read as zeros).
@@ -448,6 +455,9 @@ pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber
             hash_key: v5.map_or(0, |v| v.1),
             history: [[0; 3]; HISTORY], // (fold 0: nonce 0, nothing folded)
             filtered,
+            calibrated: [(0, 0.0); 16],
+            calibrated_queries: 0,
+            spare: 0,
         };
         let state = pg_sys::smgr_bulk_start_rel(index, fork);
         let put = |block: usize, data: &[u8]| {
@@ -460,6 +470,32 @@ pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber
         (0..dead_pages).for_each(|i| put(1 + data_pages + i, &[0u8; CAPACITY]));
         pg_sys::smgr_bulk_finish(state);
         meta
+    }
+}
+
+/// Writes the table `proven_calibrate` measured (all zeros clears it) to the metapage of a format 5
+/// index, if it is still the build `generation` the table was measured on (else false: rebuilt
+/// since, so the table is not its lists'). Under the fold lock: a fold or vacuum writes the
+/// metapage from a copy it read after taking that lock, and would otherwise put back the old table.
+pub(crate) unsafe fn set_calibrated(index: pg_sys::Relation, generation: u64, table: [(u32, f32); 16], queries: u32) -> bool {
+    // SAFETY: page 0 of one of our indexes, changed under the fold lock and its exclusive buffer
+    // lock, logged as a generic WAL record.
+    unsafe {
+        pg_sys::LockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+        let done = {
+            let meta_buf = Locked::read(index, 0, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+            let mut meta = meta_of(meta_buf.page());
+            let same = meta.v5() && meta.generation == generation;
+            if same {
+                (meta.calibrated, meta.calibrated_queries) = (table, queries);
+                let state = pg_sys::GenericXLogStart(index);
+                put_meta(pg_sys::GenericXLogRegisterBuffer(state, meta_buf.0, 0).cast::<u8>(), &meta);
+                pg_sys::GenericXLogFinish(state);
+            }
+            same
+        };
+        pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+        done
     }
 }
 
@@ -1739,6 +1775,8 @@ pub(crate) unsafe fn adopt(index: pg_sys::Relation, meta: &Meta, made: &Made, mu
             fold_nonce: 0,
             model_bytes: made.model_bytes,
             history: [[0; 3]; HISTORY],
+            calibrated: [(0, 0.0); 16], // (measured on the lists it replaces)
+            calibrated_queries: 0,
             ..now
         };
         // The records appended since the rows were read, encoded for the new layout.

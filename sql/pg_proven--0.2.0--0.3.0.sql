@@ -1,9 +1,14 @@
 -- pg_proven 0.2.0 to 0.3.0: ALTER EXTENSION pg_proven UPDATE leaves the catalog as a fresh
 -- CREATE EXTENSION of 0.3.0 makes it. 0.3.0 stores an index's codes once, in its cache file
 -- (format 5); indexes built by 0.2.0 (format 4) go on answering as they did until REINDEX, and the
--- 0.3.0 library reads them before the update too. The update adds functions and operator classes;
--- it changes no index.
+-- 0.3.0 library reads them before the update too. The update adds functions and operator classes,
+-- and drops two measurement functions; it changes no index.
 \echo Use "ALTER EXTENSION pg_proven UPDATE TO '0.3.0'" to load this file. \quit
+
+-- Two measurement functions of 0.2.0 that the 0.3.0 library no longer has (a call would fail to
+-- find the symbol).
+DROP FUNCTION proven_pin_bench(oid, integer, boolean);
+DROP FUNCTION proven_reencode_bench(oid, integer, boolean);
 
 -- What an index's pages hold and which cache file they name (format 4 or 5).
 CREATE FUNCTION proven_index_info("index" oid) RETURNS TABLE (
@@ -50,3 +55,84 @@ CREATE OPERATOR CLASS text_ops DEFAULT FOR TYPE text USING proven AS
 CREATE OPERATOR CLASS array_ops DEFAULT FOR TYPE anyarray USING proven AS
     OPERATOR 7 @> (anyarray, anyarray),
     OPERATOR 8 && (anyarray, anyarray);
+
+-- A recall table measured on the user's own queries, which proven.recall reads in place of the
+-- build's (format 5): proven_set_calibration stores it, proven_calibration shows it, and
+-- proven_calibrate measures and stores it.
+CREATE FUNCTION proven_set_calibration("index" oid, generation text, lists int[], recall real[], queries int) RETURNS void
+    STRICT VOLATILE PARALLEL UNSAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_set_calibration_wrapper';
+CREATE FUNCTION proven_calibration("index" oid) RETURNS TABLE (lists int, recall real, queries int)
+    STRICT STABLE PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_calibration_wrapper';
+-- Measures, on the queries given (an array of the indexed type: a sample of real queries), what
+-- share of their true k nearest a search of 1, 2, 4, ... lists finds, as the build measured on its
+-- own rows, and stores that table: proven.recall reads it in place of the build's until the index
+-- is built again. Each count is searched as proven.recall searches it, through the index and the
+-- executor's check of each distance, rows added since the build and all; the true nearest are the
+-- exact search's (proven.recall = 1). An empty array clears the table. Returns the table stored.
+-- Needs MAINTAIN on the table; format 5 only.
+CREATE FUNCTION proven_calibrate("index" regclass, queries anyarray, k int DEFAULT 10)
+RETURNS TABLE (lists int, recall real) VOLATILE LANGUAGE plpgsql
+SET proven.probes = 0 SET proven.recall = 1 SET proven.tail = 0.5 SET proven.hedge = 0.4
+SET enable_seqscan = off SET enable_bitmapscan = off
+AS $$
+DECLARE
+    gen text; fmt int; tbl regclass; col text; typ text; pred text; op text; name text; query text; plan text;
+    counts int[]; found bigint[]; asked bigint := 0; n int := 0; truth tid[]; got tid[]; q record;
+BEGIN
+    SELECT i.generation, i.format INTO gen, fmt FROM proven_index_info("index") i;
+    IF fmt <> 5 THEN
+        RAISE EXCEPTION 'proven: only a format 5 index can be calibrated (REINDEX it)';
+    END IF;
+    IF coalesce(cardinality(queries), 0) = 0 THEN
+        PERFORM proven_set_calibration("index", gen, '{}', '{}', 0);
+        RETURN;
+    END IF;
+    IF k < 1 THEN
+        RAISE EXCEPTION 'proven_calibrate: k must be at least 1';
+    END IF;
+    SELECT x.indrelid::regclass, quote_ident(a.attname), format_type(a.atttypid, a.atttypmod), pg_get_expr(x.indpred, x.indrelid), o.oprname, quote_ident(c.relname)
+      INTO tbl, col, typ, pred, op, name
+      FROM pg_index x
+      JOIN pg_class c ON c.oid = x.indexrelid
+      JOIN pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = x.indkey[0]
+      JOIN pg_opclass oc ON oc.oid = x.indclass[0]
+      JOIN pg_amop m ON m.amopfamily = oc.opcfamily AND m.amoppurpose = 'o' AND m.amoplefttype = oc.opcintype
+      JOIN pg_operator o ON o.oid = m.amopopr
+     WHERE x.indexrelid = "index";
+    IF col IS NULL THEN
+        RAISE EXCEPTION 'proven_calibrate: % does not order by distance to a column', "index";
+    END IF;
+    SELECT array_agg(r.lists ORDER BY r.lists) INTO counts FROM proven_recall("index") r;
+    IF counts IS NULL THEN
+        RAISE EXCEPTION 'proven_calibrate: % has no list counts to measure (too few rows: proven.recall searches every list)', "index";
+    END IF;
+    query := format('SELECT array_agg(ctid) FROM (SELECT ctid FROM %s%s ORDER BY %s OPERATOR(%s) $1::%s LIMIT %s) s',
+                    tbl, CASE WHEN pred IS NULL THEN '' ELSE ' WHERE ' || pred END, col, op, typ, k);
+    -- (another index could be planned for the same ORDER BY: then this would measure that one)
+    FOR plan IN EXECUTE 'EXPLAIN ' || query USING queries[array_lower(queries, 1)] LOOP
+        EXIT WHEN plan LIKE '%Index Scan using ' || name || ' on %';
+        plan := NULL;
+    END LOOP;
+    IF plan IS NULL THEN
+        RAISE EXCEPTION 'proven_calibrate: the planner does not choose % for this query (another index on the column?)', "index";
+    END IF;
+    found := array_fill(0::bigint, ARRAY[cardinality(counts)]);
+    FOR q IN SELECT v FROM unnest(queries) AS v LOOP
+        PERFORM set_config('proven.probes', '0', true);
+        EXECUTE query INTO truth USING q.v;
+        CONTINUE WHEN truth IS NULL;
+        n := n + 1;
+        asked := asked + cardinality(truth);
+        FOR i IN 1 .. cardinality(counts) LOOP
+            PERFORM set_config('proven.probes', counts[i]::text, true);
+            EXECUTE query INTO got USING q.v;
+            found[i] := found[i] + (SELECT count(*) FROM unnest(got) g WHERE g = ANY (truth));
+        END LOOP;
+    END LOOP;
+    IF n = 0 THEN
+        RAISE EXCEPTION 'proven_calibrate: no query found a row';
+    END IF;
+    PERFORM proven_set_calibration("index", gen, counts, ARRAY(SELECT (f::float8 / asked)::real FROM unnest(found) WITH ORDINALITY AS t(f, o) ORDER BY o), n);
+    RETURN QUERY SELECT c.lists, c.recall FROM proven_calibration("index") c;
+END
+$$;

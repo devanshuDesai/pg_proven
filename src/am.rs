@@ -2282,14 +2282,18 @@ pub(crate) const FILTERED_KEEP: u64 = 100;
 /// build measured nothing (too few rows; an index built before it measured this), a is 1: as many
 /// lists more as it takes to read as many kept rows as the search would read rows with no quals.
 /// Every list (0, so a proof) once that is all of them. Where few rows are kept the kernel scores
-/// them one at a time, so the lists added cost little.
-fn widened(probes: usize, kept: usize, rows: usize, lists: usize, target: f32, recall: &[(u32, f32); 16], filtered: &[f32; 16]) -> usize {
+/// them one at a time, so the lists added cost little. `built` is the count the build's own table
+/// gives the target (0: none reached it), from which a is measured; `probes` may be more, from a
+/// table `proven_calibrate` measured, and is widened by the same factor.
+#[allow(clippy::too_many_arguments)]
+fn widened(probes: usize, built: usize, kept: usize, rows: usize, lists: usize, target: f32, recall: &[(u32, f32); 16], filtered: &[f32; 16]) -> usize {
     if probes == 0 || kept >= rows {
         return probes;
     }
+    let base = if built == 0 { probes } else { built };
     let a = if filtered.iter().any(|&r| r > 0.0) {
         let reached = recall.iter().zip(filtered).find(|&(&(p, _), &r)| p > 0 && r >= target).map_or(lists, |(&(p, _), _)| p as usize);
-        ((reached as f64).ln() - (probes as f64).ln()).max(0.0) / (FILTERED_KEEP as f64).ln()
+        ((reached as f64).ln() - (base as f64).ln()).max(0.0) / (FILTERED_KEEP as f64).ln()
     } else {
         1.0
     };
@@ -3196,12 +3200,15 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             error!("proven: the query has {} dimensions, the index {dim}", st.query.len());
         }
         (st.metric, st.order, st.filter_columns, st.levels) = (meta.metric(), order_of(index), meta.filter_columns(), meta.levels as usize);
-        // proven.probes if set; else the fewest lists that reached proven.recall when the index was
+        // proven.probes if set; else the fewest lists that reached proven.recall on the queries
+        // proven_calibrate was given, if it was run since the build, or else when the index was
         // built (searched as they were measured: see `search`); else (the default, and whenever no
         // measured count reached the target) every list.
         let target = crate::RECALL.get() as f32;
+        let reached = |table: &[(u32, f32); 16]| table.iter().find(|&&(p, r)| p > 0 && r >= target).map_or(0, |&(p, _)| p as usize);
+        let table = if meta.calibrated[0].0 > 0 { &meta.calibrated } else { &meta.recall };
         (st.probes, st.measured) = match crate::PROBES.get() {
-            0 if target < 1.0 => (meta.recall.iter().find(|&&(p, r)| p > 0 && r >= target).map_or(0, |&(p, _)| p as usize), true),
+            0 if target < 1.0 => (reached(table), true),
             p => (p.max(0) as usize, false),
         };
         // What pgvector's float4 arithmetic can add to or take from the squared distance: its sums
@@ -3297,7 +3304,9 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
                 // (by the rows estimated to truly pass: those that only collided make the quals look
                 // less selective than they are)
                 let truly = ((kept as f64 * share).round() as usize).max(1);
-                st.probes = widened(st.probes, truly, rows, lists, crate::RECALL.get() as f32, &meta.recall, &meta.filtered);
+                let target = crate::RECALL.get() as f32;
+                let built = meta.recall.iter().find(|&&(p, r)| p > 0 && r >= target).map_or(0, |&(p, _)| p as usize);
+                st.probes = widened(st.probes, built, truly, rows, lists, target, &meta.recall, &meta.filtered);
             }
             st.probes = every_list_if_cheaper(st.probes, kept, rows, lists);
             st.include = Some(bits);
@@ -3460,6 +3469,142 @@ fn proven_filtered_recall(index: pg_sys::Oid) -> TableIterator<'static, (name!(l
     let measured = kept.iter().any(|&r| r > 0.0);
     TableIterator::new(table.into_iter().zip(kept).filter(move |&((p, _), _)| measured && p > 0).map(|((p, _), r)| (p as i32, if r > f32::MIN_POSITIVE { r } else { 0.0 })))
 }
+
+/// The table `proven_calibrate` measured on the queries it was given (lists searched, share of
+/// their true nearest found, and how many queries), which `proven.recall` reads in place of
+/// `proven_recall`'s. No rows where none was measured since the index was built.
+#[pg_extern(stable, parallel_safe)]
+fn proven_calibration(index: pg_sys::Oid) -> TableIterator<'static, (name!(lists, i32), name!(recall, f32), name!(queries, i32))> {
+    // SAFETY: one of our indexes, open.
+    let (table, queries) = with_index(index, |rel| {
+        let m = unsafe { store::read_meta(rel) };
+        (m.calibrated, m.calibrated_queries as i32)
+    });
+    TableIterator::new(table.into_iter().filter(|&(p, _)| p > 0).map(move |(p, r)| (p as i32, r, queries)))
+}
+
+/// Stores a table `proven_calibrate` measured: `lists` searched (increasing), the share of the
+/// true nearest found at each, and how many queries, for the build `generation` that
+/// `proven_index_info` names (refused if the index was built again since). Empty arrays clear it.
+/// Needs MAINTAIN on the table; format 5 only.
+#[pg_extern(volatile, parallel_unsafe)]
+fn proven_set_calibration(index: pg_sys::Oid, generation: &str, lists: Vec<i32>, recall: Vec<f32>, queries: i32) {
+    // SAFETY: as proven_fold.
+    unsafe {
+        if pg_sys::RecoveryInProgress() {
+            ereport!(ERROR, PgSqlErrorCode::ERRCODE_READ_ONLY_SQL_TRANSACTION, "proven: an index cannot be calibrated during recovery");
+        }
+        let heap = pg_sys::IndexGetRelation(index, false);
+        let acl = pg_sys::pg_class_aclcheck(heap, pg_sys::GetUserId(), pg_sys::ACL_MAINTAIN as pg_sys::AclMode);
+        if acl != pg_sys::AclResult::ACLCHECK_OK {
+            pg_sys::aclcheck_error(acl, pg_sys::ObjectType::OBJECT_TABLE, pg_sys::get_rel_name(heap));
+        }
+        if lists.len() != recall.len() || lists.len() > 16 {
+            error!("proven_set_calibration: as many shares as list counts, 16 at most");
+        }
+        let mut table = [(0u32, 0f32); 16];
+        let mut last = 0;
+        for (i, (&p, &r)) in lists.iter().zip(&recall).enumerate() {
+            if p <= last || !(0.0..=1.0).contains(&r) {
+                error!("proven_set_calibration: list counts must increase from 1, and shares lie in [0, 1]");
+            }
+            (table[i], last) = ((p as u32, r), p);
+        }
+        let rel = pg_sys::index_open(index, pg_sys::RowExclusiveLock as pg_sys::LOCKMODE);
+        if (*(*rel).rd_rel).relam != pg_sys::get_index_am_oid(c"proven".as_ptr(), false) {
+            ereport!(ERROR, PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE, "proven_set_calibration: not a proven index");
+        }
+        let meta = store::read_meta(rel);
+        if !meta.v5() {
+            error!("proven: only a format 5 index can be calibrated (REINDEX it)");
+        }
+        let built = u64::from_str_radix(generation, 16).unwrap_or(0);
+        if !store::set_calibrated(rel, built, table, queries.max(0) as u32) {
+            ereport!(ERROR, PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "proven: the index was built again during the calibration; run it again");
+        }
+        pg_sys::index_close(rel, pg_sys::RowExclusiveLock as pg_sys::LOCKMODE);
+    }
+}
+
+extension_sql!(
+    r#"
+-- Measures, on the queries given (an array of the indexed type: a sample of real queries), what
+-- share of their true k nearest a search of 1, 2, 4, ... lists finds, as the build measured on its
+-- own rows, and stores that table: proven.recall reads it in place of the build's until the index
+-- is built again. Each count is searched as proven.recall searches it, through the index and the
+-- executor's check of each distance, rows added since the build and all; the true nearest are the
+-- exact search's (proven.recall = 1). An empty array clears the table. Returns the table stored.
+-- Needs MAINTAIN on the table; format 5 only.
+CREATE FUNCTION proven_calibrate("index" regclass, queries anyarray, k int DEFAULT 10)
+RETURNS TABLE (lists int, recall real) VOLATILE LANGUAGE plpgsql
+SET proven.probes = 0 SET proven.recall = 1 SET proven.tail = 0.5 SET proven.hedge = 0.4
+SET enable_seqscan = off SET enable_bitmapscan = off
+AS $$
+DECLARE
+    gen text; fmt int; tbl regclass; col text; typ text; pred text; op text; name text; query text; plan text;
+    counts int[]; found bigint[]; asked bigint := 0; n int := 0; truth tid[]; got tid[]; q record;
+BEGIN
+    SELECT i.generation, i.format INTO gen, fmt FROM proven_index_info("index") i;
+    IF fmt <> 5 THEN
+        RAISE EXCEPTION 'proven: only a format 5 index can be calibrated (REINDEX it)';
+    END IF;
+    IF coalesce(cardinality(queries), 0) = 0 THEN
+        PERFORM proven_set_calibration("index", gen, '{}', '{}', 0);
+        RETURN;
+    END IF;
+    IF k < 1 THEN
+        RAISE EXCEPTION 'proven_calibrate: k must be at least 1';
+    END IF;
+    SELECT x.indrelid::regclass, quote_ident(a.attname), format_type(a.atttypid, a.atttypmod), pg_get_expr(x.indpred, x.indrelid), o.oprname, quote_ident(c.relname)
+      INTO tbl, col, typ, pred, op, name
+      FROM pg_index x
+      JOIN pg_class c ON c.oid = x.indexrelid
+      JOIN pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = x.indkey[0]
+      JOIN pg_opclass oc ON oc.oid = x.indclass[0]
+      JOIN pg_amop m ON m.amopfamily = oc.opcfamily AND m.amoppurpose = 'o' AND m.amoplefttype = oc.opcintype
+      JOIN pg_operator o ON o.oid = m.amopopr
+     WHERE x.indexrelid = "index";
+    IF col IS NULL THEN
+        RAISE EXCEPTION 'proven_calibrate: % does not order by distance to a column', "index";
+    END IF;
+    SELECT array_agg(r.lists ORDER BY r.lists) INTO counts FROM proven_recall("index") r;
+    IF counts IS NULL THEN
+        RAISE EXCEPTION 'proven_calibrate: % has no list counts to measure (too few rows: proven.recall searches every list)', "index";
+    END IF;
+    query := format('SELECT array_agg(ctid) FROM (SELECT ctid FROM %s%s ORDER BY %s OPERATOR(%s) $1::%s LIMIT %s) s',
+                    tbl, CASE WHEN pred IS NULL THEN '' ELSE ' WHERE ' || pred END, col, op, typ, k);
+    -- (another index could be planned for the same ORDER BY: then this would measure that one)
+    FOR plan IN EXECUTE 'EXPLAIN ' || query USING queries[array_lower(queries, 1)] LOOP
+        EXIT WHEN plan LIKE '%Index Scan using ' || name || ' on %';
+        plan := NULL;
+    END LOOP;
+    IF plan IS NULL THEN
+        RAISE EXCEPTION 'proven_calibrate: the planner does not choose % for this query (another index on the column?)', "index";
+    END IF;
+    found := array_fill(0::bigint, ARRAY[cardinality(counts)]);
+    FOR q IN SELECT v FROM unnest(queries) AS v LOOP
+        PERFORM set_config('proven.probes', '0', true);
+        EXECUTE query INTO truth USING q.v;
+        CONTINUE WHEN truth IS NULL;
+        n := n + 1;
+        asked := asked + cardinality(truth);
+        FOR i IN 1 .. cardinality(counts) LOOP
+            PERFORM set_config('proven.probes', counts[i]::text, true);
+            EXECUTE query INTO got USING q.v;
+            found[i] := found[i] + (SELECT count(*) FROM unnest(got) g WHERE g = ANY (truth));
+        END LOOP;
+    END LOOP;
+    IF n = 0 THEN
+        RAISE EXCEPTION 'proven_calibrate: no query found a row';
+    END IF;
+    PERFORM proven_set_calibration("index", gen, counts, ARRAY(SELECT (f::float8 / asked)::real FROM unnest(found) WITH ORDINALITY AS t(f, o) ORDER BY o), n);
+    RETURN QUERY SELECT c.lists, c.recall FROM proven_calibration("index") c;
+END
+$$;
+"#,
+    name = "proven_calibrate",
+    requires = [proven_set_calibration, proven_calibration, proven_index_info, proven_recall]
+);
 
 /// What the index's metapage says: its format (4: codes in pages, as 0.2.0; 5: codes in the cache
 /// file alone), its build and fold, the rows built, the bytes written at build (and of them the
