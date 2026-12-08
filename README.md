@@ -85,8 +85,14 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   on the 300,000 rows above), and a base backup holds the index twice; but a node with no cache
   makes it again from the pages (about a minute at 10M rows) rather than from the table, so a
   standby is ready as soon as a REINDEX replays. Format 5 suits most: its cost is the time a node
-  without a cache takes to make one, during which queries use a sequential scan. The option is
-  taken at CREATE INDEX and REINDEX; both formats answer exactly.
+  without a cache takes to make one, during which queries use a sequential scan. Those scans also
+  take the CPU the rebuild needs. On a standby of 300,000 rows (Cohere, 768 d, 4 cores), the cache
+  was ready 4.2 s after a REINDEX replayed with 2 queries a second, but 27 s after it with 100
+  queries a second. Meanwhile queries waited up to 24 s behind the sequential scans. With
+  `codes_in_pages`, the cache was ready 0.2 s after the REINDEX replayed, and one second had a p99
+  of 0.48 s. For standbys that serve many queries, use `codes_in_pages`, or set
+  `proven.reindex_growth = 0` (below) and REINDEX at a quiet hour. The option is taken at CREATE
+  INDEX and REINDEX; both formats answer exactly.
 - **Rebuilds.** A node with no cache of a format 5 index's build makes one from the table, in a
   background worker: one per index, started by the first index scan that needs it or by
   `SELECT proven_rebuild('idx'::regclass)` (which waits for it, unless its second argument is
@@ -464,7 +470,7 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   whose `lists` the user named, and does not start unless the disk has room for a second cache.
   The rebuilt index keeps its name but has a new OID, as after any `REINDEX CONCURRENTLY`;
   standbys replay it as they replay any REINDEX, and make its cache from their own copy of the
-  table. A server that stops during a rebuild leaves the invalid index until that index's next
+  table: a standby under load serves sequential scans meanwhile (see `codes_in_pages`). A server that stops during a rebuild leaves the invalid index until that index's next
   fold, when the worker drops it before it starts again. `REINDEX` by hand is still for data that
   has drifted from what the basis was made on.
 - **Deletes.** Vacuum marks dead rows (a bit per built row, a tombstone per delta record) and folds,
