@@ -1238,6 +1238,12 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     // and took as long.
     // SAFETY: a GUC's value, read on the backend's thread.
     let mwm = unsafe { pg_sys::maintenance_work_mem } as usize * 1024;
+    // glibc raises its threshold for mapping a block of its own each time such a block is freed
+    // (up to 32 MB), so the build's buffers of a few MB come to stay in its threads' arenas once
+    // freed: Cohere 1M held 146 MB there during k-means. Fixed at 1 MB, they go back when freed.
+    // (For the rest of the backend's life too: what Postgres allocates is in far smaller blocks.)
+    // SAFETY: glibc's mallopt, which takes effect for later allocations.
+    unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20) };
     o.window = mwm.max(n * (rows.dim() + 64) / 8);
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     (o.metric, o.cancel) = (metric, Some(stop.clone()));
