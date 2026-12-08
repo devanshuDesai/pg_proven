@@ -2840,6 +2840,7 @@ struct ScanState {
     quals: Vec<Qual>,
     include: Option<std::rc::Rc<[u64]>>, // the segment rows a search may return: those the quals keep
     share: f64, // of those, the share estimated to truly pass the quals (`true_share`)
+    alive: f64, // the share of the table's rows that are live (`live_share`)
     query: Vec<f32>,
     tol: Tolerance,
     k: usize,
@@ -3035,7 +3036,12 @@ impl ScanState {
         // Rows that pass an array qual's signature only by chance are dropped by the executor's
         // check: the segment's search returns enough rows that about k truly pass (`true_share`).
         // The scan keeps the k it was asked for, so later searches do not compound the factor.
-        let need = if self.share < 1.0 { ((k as f64 / self.share).ceil() as usize).clamp(k, k.saturating_mul(100)) } else { k };
+        // So too for the rows deleted and not yet vacuumed, which the cache keeps until vacuum's
+        // fold and the executor drops: enough rows that about k of them are live (`live_share`).
+        // A search that came up short would need another, whose rows nearer than those handed out
+        // could not be handed out in order.
+        let share = self.share * self.alive;
+        let need = if share < 1.0 { ((k as f64 / share).ceil() as usize).clamp(k, k.saturating_mul(100)) } else { k };
         let mut hits = match &self.mapped {
             Some(m) => loop {
                 // Every list: each row dropped is dropped with proof. Some lists: by proven.tail and
@@ -3125,6 +3131,7 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             quals: Vec::new(),
             include: None,
             share: 1.0,
+            alive: 1.0,
             query: Vec::new(),
             tol: Tolerance::default(),
             k: 0,
@@ -3183,6 +3190,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         }
         (st.active, st.mapped, st.live, st.include, st.k, st.at, st.done, st.last) = (false, None, None, None, 0, 0, true, f64::NEG_INFINITY);
         (st.searches, st.guessed, st.matching, st.table, st.share) = (0, false, None, None, 1.0);
+        st.alive = live_share((*scan).heapRelation);
         (st.before, st.handed, st.dead) = (f64::NEG_INFINITY, 0, 0);
         st.asked.clear();
         st.added.clear();
@@ -3433,6 +3441,24 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
             st.search(k, st.probes);
             pgrx::check_for_interrupts();
         }
+    }
+}
+
+/// The share of a table's rows that are live, as the cumulative statistics count them (live and
+/// dead tuples, as autovacuum reads them): 1 without statistics (a standby, `track_counts` off), at
+/// least 0.1.
+unsafe fn live_share(heap: pg_sys::Relation) -> f64 {
+    if heap.is_null() {
+        return 1.0;
+    }
+    // SAFETY: the scan's open heap relation; the entry, if any, is the statistics snapshot's copy.
+    unsafe {
+        let entry = pg_sys::pgstat_fetch_stat_tabentry_ext((*(*heap).rd_rel).relisshared, (*heap).rd_id);
+        if entry.is_null() {
+            return 1.0;
+        }
+        let (live, dead) = ((*entry).live_tuples.max(0) as f64, (*entry).dead_tuples.max(0) as f64);
+        if dead == 0.0 { 1.0 } else { (live / (live + dead)).max(0.1) }
     }
 }
 
