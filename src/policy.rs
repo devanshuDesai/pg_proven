@@ -18,7 +18,12 @@
 //! a null and a false have the same effect: a policy itself, or a term of its ANDs and ORs. The
 //! subquery must not refer to the row (other than, for `EXISTS`, in the one equality rewritten),
 //! nor call volatile functions: the third form runs it once a scan, where a filter runs it for
-//! each row. `proven.rewrite_policies = off` turns this off for plans made afterwards.
+//! each row. For `EXISTS`, the rest of the subquery then runs on every row of its tables, not only
+//! on the rows of the row's own tenant, so it must not apply a function that is not leakproof to
+//! their columns (such a function, `used / lim`, can raise an error on another tenant's row). The
+//! `= ANY` is hashed where its operator has a hash function, so where no index takes it, as a
+//! filter it costs one lookup a row, as the hashed subquery did. `proven.rewrite_policies = off`
+//! turns this off; changing it makes the backend's saved plans again, as `DISCARD PLANS` does.
 
 use pgrx::prelude::*;
 use pgrx::{GucSetting, PgList};
@@ -45,9 +50,21 @@ unsafe extern "C-unwind" fn planner(parse: *mut pg_sys::Query, query_string: *co
             rewrite_query(parse, 0);
         }
         match PREV_PLANNER {
-            Some(prev) => prev(parse, query_string, options, params),
+            // (another extension's hook: an ERROR in it must cross our frames as pgrx requires)
+            Some(prev) => pg_sys::ffi::pg_guard_ffi_boundary(|| prev(parse, query_string, options, params)),
             None => pg_sys::standard_planner(parse, query_string, options, params),
         }
+    }
+}
+
+/// The assign hook of `proven.rewrite_policies`: a saved plan (a prepared statement's, PL/pgSQL's)
+/// was made with or without the rewrite, so when the setting changes they are made again, as
+/// after `DISCARD PLANS`. (Postgres calls the hook before it stores the new value.)
+#[pg_guard]
+pub(crate) unsafe extern "C-unwind" fn rewrite_policies_assign(newval: bool, _extra: *mut std::ffi::c_void) {
+    if newval != REWRITE_POLICIES.get() {
+        // SAFETY: marks this backend's saved plans invalid; it allocates nothing and cannot fail.
+        unsafe { pg_sys::ResetPlanCache() };
     }
 }
 
@@ -258,7 +275,7 @@ unsafe fn exists_to_any(link: *mut pg_sys::SubLink, table: &mut Table) -> Option
         (*(*q).jointree).quals = if rest.is_null() { std::ptr::null_mut() } else { pg_sys::make_ands_explicit(rest).cast() };
         let target = pg_sys::makeTargetEntry(inner.cast(), 1, c"x".as_ptr().cast_mut(), false);
         (*q).targetList = pg_sys::lappend(std::ptr::null_mut(), target.cast());
-        if !uncorrelated(q) || !table.filters_on(attno) {
+        if !uncorrelated(q) || !runs_on_any_row(q) || !table.filters_on(attno) {
             return None;
         }
         // (x, a level up in the subquery, is the row's own column in the policy)
@@ -293,6 +310,48 @@ unsafe fn uncorrelated(query: *mut pg_sys::Query) -> bool {
     unsafe { !pg_sys::contain_vars_of_level(query.cast(), 1) && !pg_sys::contain_volatile_functions(query.cast()) }
 }
 
+/// Whether the subquery of an `EXISTS`, without its one equality on the row, may run on every row
+/// of its tables: they are tables (or their joins), and neither its quals, its output, its joins'
+/// conditions nor its tables' own policies apply a function that is not leakproof to a column.
+/// The `EXISTS` ran it only on the rows of the row's own tenant (its equality first, or as an
+/// index condition), and a leaky function (`used / lim`, a cast of text) can raise an error on
+/// another tenant's row that the `EXISTS` never read.
+unsafe fn runs_on_any_row(q: *mut pg_sys::Query) -> bool {
+    // SAFETY: the copied subquery, before planning.
+    unsafe {
+        fn leaky(node: *mut pg_sys::Node) -> bool {
+            // SAFETY: an expression of the subquery, or null.
+            !node.is_null() && unsafe { pg_sys::contain_leaked_vars(node) }
+        }
+        fn leaky_from(node: *mut pg_sys::Node) -> bool {
+            // SAFETY: a node of the subquery's join tree.
+            unsafe {
+                match tag(node) {
+                    pg_sys::NodeTag::T_RangeTblRef => false,
+                    pg_sys::NodeTag::T_FromExpr => {
+                        let f = node.cast::<pg_sys::FromExpr>();
+                        leaky((*f).quals) || PgList::<pg_sys::Node>::from_pg((*f).fromlist).iter_ptr().any(leaky_from)
+                    }
+                    pg_sys::NodeTag::T_JoinExpr => {
+                        let j = node.cast::<pg_sys::JoinExpr>();
+                        leaky((*j).quals) || leaky_from((*j).larg) || leaky_from((*j).rarg)
+                    }
+                    _ => true,
+                }
+            }
+        }
+        for rte in PgList::<pg_sys::RangeTblEntry>::from_pg((*q).rtable).iter_ptr() {
+            match (*rte).rtekind {
+                pg_sys::RTEKind::RTE_RELATION if !leaky((*rte).securityQuals.cast()) => {}
+                pg_sys::RTEKind::RTE_JOIN => {}
+                _ => return false,
+            }
+        }
+        let output = PgList::<pg_sys::TargetEntry>::from_pg((*q).targetList).iter_ptr().any(|t| leaky((*t).expr.cast()));
+        !output && !leaky_from((*q).jointree.cast())
+    }
+}
+
 /// `x op ANY (ARRAY(subselect))`, for a subselect of one column of type `element`.
 unsafe fn any_of(x: *mut pg_sys::Node, opno: pg_sys::Oid, collation: pg_sys::Oid, subselect: *mut pg_sys::Query, element: pg_sys::Oid) -> Option<*mut pg_sys::Node> {
     // SAFETY: new nodes in the planner's memory context.
@@ -310,6 +369,15 @@ unsafe fn any_of(x: *mut pg_sys::Node, opno: pg_sys::Oid, collation: pg_sys::Oid
         (*any).xpr.type_ = pg_sys::NodeTag::T_ScalarArrayOpExpr;
         (*any).opno = opno;
         (*any).opfuncid = pg_sys::get_opcode(opno);
+        // Hashed where the operator has one hash function for both sides, as Postgres hashes `=
+        // ANY` of a constant array: where no index takes the condition, the filter then costs one
+        // lookup a row, not one comparison for each value. The executor builds the table at the
+        // first row, from the array the subquery made; the subquery is uncorrelated, so the array
+        // does not change while the plan runs, and it is never null (no rows give '{}').
+        let (mut left, mut right) = (pg_sys::InvalidOid, pg_sys::InvalidOid);
+        if pg_sys::get_op_hash_functions_ext(opno, pg_sys::exprType(x), &mut left, &mut right) && left == right {
+            (*any).hashfuncid = left;
+        }
         (*any).useOr = true;
         (*any).inputcollid = collation;
         (*any).args = pg_sys::lappend(pg_sys::lappend(std::ptr::null_mut(), x.cast()), array.cast());

@@ -703,17 +703,30 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   rows: the index never sees the tenants. Before a query is planned, pg_proven rewrites both as the
   `= ANY (ARRAY(...))` form, when a proven index on the table holds the policy's column
   (`proven.rewrite_policies`, on by default). The forms are equal for every row. The subquery then
-  runs once, before the scan, and the index searches only those tenants' rows. A subquery that
-  refers to the row other than in that one equality, or calls volatile functions, is left as it
-  is; so is every policy when the library is loaded only by the query itself (the first query of
-  a connection that uses a proven index, unless `shared_preload_libraries` or
-  `session_preload_libraries` names `pg_proven`). For an `IN` policy left as a filter, the scan
+  runs once, before the scan, and the index searches only those tenants' rows. Where no index
+  takes the rewritten condition (a count by a sequential scan), it is a filter hashed as Postgres
+  hashes `= ANY` of a constant list: one lookup a row, as the `IN` subquery's hashed SubPlan. A
+  subquery that refers to the row other than in that one equality, or calls volatile functions, is
+  left as it is. So is an `EXISTS` whose other conditions apply a function that is not leakproof
+  to a column (`100 / m.weight > 0`): rewritten, they would run on every membership row, not only
+  on the row's own tenant's, and could fail on another tenant's row. (Postgres itself may plan
+  such an `EXISTS` as a hashed `ANY` subquery that runs them on every row: with a zero weight in
+  another tenant, stock Postgres 18 raised the division by zero in our test.) Every policy is left
+  as it is when the library is loaded only by the query itself (the first query of a connection
+  that uses a proven index, unless `shared_preload_libraries` or `session_preload_libraries` names
+  `pg_proven`). Changing `proven.rewrite_policies` makes the backend's saved plans again, as
+  `DISCARD PLANS` does. The rewritten subquery's rows are held in one array, which Postgres limits
+  to 1 GB. For an `IN` policy left as a filter, the scan
   plans its share as a semi-join would: the subquery's estimated rows over the column's distinct
   values, an average that is too low for a large tenant (then the scan reads more than it needs)
   and too high for a small one. In `sql/check.sql` (20,000 rows of 64 dimensions in 50 tenants;
   a role in two of them), exact search returns what the table owner's sequential scan returns
   under each policy and each form, rewritten or not, before and after updates, inserts and a
-  fold, with no row of another tenant and no query short of its LIMIT.
+  fold, with no row of another tenant and no query short of its LIMIT. On Cohere 1M with 2,000
+  tenants of Zipf sizes (open-search-bench `lab/vec/rls.py`), under the setting, `IN`, `= ANY`
+  and `EXISTS` forms alike, exact search takes 1.6 to 2.3 ms for a tenant of 13,387 rows and 0.4 to
+  0.5 ms for one of 86, and `proven.recall = 0.9` finds 0.948 and 1.0; before the rewrite, the `IN`
+  and `EXISTS` forms took 156 and 173 ms for exact search, and `EXISTS` found 0.571 at 0.9.
 - **Store the vectors inline.** The executor checks about a dozen candidates a query against the
   heap, and Postgres TOASTs a vector of more than about 500 floats by default, which makes each
   check a TOAST index lookup and several chunk fetches. `ALTER TABLE t ALTER COLUMN embedding SET

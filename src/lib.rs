@@ -220,14 +220,18 @@ pub extern "C-unwind" fn _PG_init() {
         GucContext::Userset,
         GucFlags::default(),
     );
-    GucRegistry::define_bool_guc(
+    // SAFETY: the assign hook is a #[pg_guard] function.
+    unsafe { GucRegistry::define_bool_guc_with_hooks(
         c"proven.rewrite_policies",
         c"Rewrite row-level security policies of the form col IN (SELECT ...) or EXISTS (SELECT ... WHERE inner = col ...) so that a proven index holding col answers them.",
-        c"Postgres keeps such a policy as a filter above the index scan and takes it to keep half the rows: the index never sees the tenants, and a scan for one tenant's nearest rows hands out rows of all of them. On (the default), before a query is planned, a policy of either form on a column that a proven index holds as a filter column is rewritten as col = ANY (ARRAY(SELECT ...)): the subquery runs once, before the scan, and the index searches only the rows of the values it returns. The forms are equal for every row. A subquery that refers to the row other than in that one equality, or calls volatile functions, is left as it is. Takes effect for plans made after it is set.",
+        c"Postgres keeps such a policy as a filter above the index scan and takes it to keep half the rows: the index never sees the tenants, and a scan for one tenant's nearest rows hands out rows of all of them. On (the default), before a query is planned, a policy of either form on a column that a proven index holds as a filter column is rewritten as col = ANY (ARRAY(SELECT ...)): the subquery runs once, before the scan, and the index searches only the rows of the values it returns. The forms are equal for every row. A subquery that refers to the row other than in that one equality, or calls volatile functions, is left as it is, and so is an EXISTS whose other conditions apply a function that is not leakproof to a column. Changing the setting makes the backend's saved plans again, as DISCARD PLANS does.",
         &policy::REWRITE_POLICIES,
         GucContext::Userset,
         GucFlags::default(),
-    );
+        None,
+        Some(policy::rewrite_policies_assign),
+        None,
+    ) };
     GucRegistry::define_bool_guc(
         c"proven.cache_in_backups",
         c"Whether base backups (pg_basebackup) and pg_rewind copy the cache files under $PGDATA.",

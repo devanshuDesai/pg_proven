@@ -2296,37 +2296,45 @@ DROP TABLE proven_hole, proven_hole_q, proven_hole_exact, proven_hole_got;
 -- first policy's condition itself; pg_proven rewrites the other two as tenant_id = ANY (ARRAY(
 -- SELECT ...)), which it answers too (proven.rewrite_policies), and with that off they are filters
 -- above the scan. Under each, the index scan must return what the owner's sequential scan returns
--- with the condition written out. The membership table holds a null tenant for each member.
+-- with the condition written out. The membership table holds a null tenant for each member. A
+-- fourth role's EXISTS policy also divides by a membership column: run on every membership row, as
+-- the rewrite would run it, a division can fail on another tenant's row, so it is not rewritten.
 CREATE TABLE proven_rls AS SELECT i AS id, i % 50 AS tenant_id, pg_temp.vec(i) AS embedding FROM generate_series(1, 20000) i;
 CREATE INDEX proven_rls_cos ON proven_rls USING proven (embedding vector_cosine_ops, tenant_id);
 ANALYZE proven_rls;
 CREATE TABLE proven_rls_member (member name, tenant_id int);
 INSERT INTO proven_rls_member VALUES ('proven_rls_member', 7), ('proven_rls_member', 31), ('proven_rls_member', NULL),
-  ('proven_rls_exists', 7), ('proven_rls_exists', 31), ('proven_rls_exists', NULL);
+  ('proven_rls_exists', 7), ('proven_rls_exists', 31), ('proven_rls_exists', NULL),
+  ('proven_rls_leaky', 7), ('proven_rls_leaky', 31), ('proven_rls_leaky', NULL);
 CREATE ROLE proven_rls_app;
 CREATE ROLE proven_rls_member;
 CREATE ROLE proven_rls_exists;
-GRANT SELECT ON proven_rls TO proven_rls_app, proven_rls_member, proven_rls_exists;
-GRANT SELECT ON proven_rls_member TO proven_rls_member, proven_rls_exists;
+CREATE ROLE proven_rls_leaky;
+GRANT SELECT ON proven_rls TO proven_rls_app, proven_rls_member, proven_rls_exists, proven_rls_leaky;
+GRANT SELECT ON proven_rls_member TO proven_rls_member, proven_rls_exists, proven_rls_leaky;
 ALTER TABLE proven_rls ENABLE ROW LEVEL SECURITY;
 CREATE POLICY by_setting ON proven_rls TO proven_rls_app USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::int);
 CREATE POLICY by_member ON proven_rls TO proven_rls_member
   USING (tenant_id IN (SELECT m.tenant_id FROM proven_rls_member m WHERE m.member = current_user));
 CREATE POLICY by_exists ON proven_rls TO proven_rls_exists
   USING (EXISTS (SELECT 1 FROM proven_rls_member m WHERE m.tenant_id = proven_rls.tenant_id AND m.member = current_user));
+CREATE POLICY by_leaky ON proven_rls TO proven_rls_leaky
+  USING (EXISTS (SELECT 1 FROM proven_rls_member m WHERE m.tenant_id = proven_rls.tenant_id AND m.member = current_user AND 100 / (m.tenant_id + 1) >= 0));
 CREATE TEMP TABLE proven_rls_q AS SELECT id AS qid, embedding::text AS q FROM proven_rls WHERE id % 487 = 3;
 -- For each query: the owner's (who bypasses the policies) nearest 10 under `cond` by a sequential
 -- scan, against the nearest 10 that `who` gets by the index with app.tenant_id = `tenant`, exactly,
 -- or at proven.recall = `target` (then the share of the owner's 10 that the role found, 0.85 at
 -- least, and never fewer than 10 rows), with proven.rewrite_policies = `rewrite`. With it on, every
--- policy must be an index condition; with it off, the membership policies must not be. As a filter,
+-- policy must be an index condition (unless `rewritten` is false); with it off, the membership
+-- policies must not be. As a filter,
 -- the planner takes the IN policy to keep half the rows; it keeps 1 in 25. With the scan planned for
 -- half, the IN policy found 138 of 420 at 0.9, and 2 queries of 42 came back short at 0.99; with the
 -- scan's share lowered from the rows it handed out, 240 at 0.9 and 2 short; with each search's
 -- closing value held to its k-th bound, none short; with the share planned as a semi-join would
 -- (`in_subquery_correction`), 393. The EXISTS policy as a filter is planned at half.
-CREATE FUNCTION pg_temp.rls_differing(step text, who text, tenant text, cond text, target float8 DEFAULT NULL, rewrite bool DEFAULT true) RETURNS text LANGUAGE plpgsql AS $$
+CREATE FUNCTION pg_temp.rls_differing(step text, who text, tenant text, cond text, target float8 DEFAULT NULL, rewrite bool DEFAULT true, rewritten bool DEFAULT NULL) RETURNS text LANGUAGE plpgsql AS $$
 DECLARE r record; sql text; plan text; a text[]; b text[]; bad int := 0; short int := 0; n int := 0; found int := 0; outside int := 0;
+  expect bool := coalesce(rewritten, rewrite);
 BEGIN
   FOR r IN SELECT qid, q FROM proven_rls_q ORDER BY qid LOOP
     PERFORM set_config('enable_indexscan', 'off', true);
@@ -2347,8 +2355,8 @@ BEGIN
     PERFORM set_config('proven.recall', '1', true);
     PERFORM set_config('proven.rewrite_policies', 'on', true);
     IF plan NOT LIKE '%"Index Name": "proven_rls_cos"%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
-    IF (rewrite OR cond LIKE 'tenant_id = %') AND plan NOT LIKE '%"Index Cond": "(tenant_id = %' THEN RAISE EXCEPTION '%: the policy was not answered in the index: %', step, plan; END IF;
-    IF NOT rewrite AND cond NOT LIKE 'tenant_id = %' AND plan LIKE '%"Index Cond"%' THEN RAISE EXCEPTION '%: the policy was rewritten with proven.rewrite_policies off: %', step, plan; END IF;
+    IF (expect OR cond LIKE 'tenant_id = %') AND plan NOT LIKE '%"Index Cond": "(tenant_id = %' THEN RAISE EXCEPTION '%: the policy was not answered in the index: %', step, plan; END IF;
+    IF NOT expect AND cond NOT LIKE 'tenant_id = %' AND plan LIKE '%"Index Cond"%' THEN RAISE EXCEPTION '%: the policy was rewritten where it must not be: %', step, plan; END IF;
     n := n + 1;
     IF cardinality(a) IS DISTINCT FROM 10 THEN short := short + 1; END IF;
     IF target IS NULL THEN
@@ -2391,6 +2399,45 @@ SELECT pg_temp.rls_differing('row-level security by EXISTS on membership, tenant
 SELECT pg_temp.rls_differing('row-level security by membership, not rewritten', 'proven_rls_member', '', 'tenant_id IN (7, 31)', NULL, false);
 SELECT pg_temp.rls_differing('row-level security by membership, not rewritten', 'proven_rls_member', '', 'tenant_id IN (7, 31)', 0.9, false);
 SELECT pg_temp.rls_differing('row-level security by EXISTS on membership, not rewritten', 'proven_rls_exists', '', 'tenant_id IN (7, 31)', NULL, false);
+SELECT pg_temp.rls_differing('row-level security by EXISTS that divides by a membership column, not rewritten', 'proven_rls_leaky', '', 'tenant_id IN (7, 31)', NULL, true, false);
+-- Where no index takes the rewritten policy (a count, by a sequential scan), it is a filter, hashed:
+-- it must keep exactly the rows the policy keeps, with the null tenant in the membership table.
+SELECT count(*) AS proven_rls_kept FROM proven_rls WHERE tenant_id IN (7, 31) \gset
+SET enable_indexscan = off;
+SET enable_bitmapscan = off;
+SET ROLE proven_rls_member;
+SELECT count(*) = :proven_rls_kept AS a_count_under_the_rewritten_in_keeps_the_policys_rows FROM proven_rls;
+RESET ROLE;
+SET ROLE proven_rls_exists;
+SELECT count(*) = :proven_rls_kept AS a_count_under_the_rewritten_exists_keeps_the_policys_rows FROM proven_rls;
+RESET ROLE;
+SET ROLE proven_rls_leaky;
+SELECT count(*) = :proven_rls_kept AS a_count_under_the_leaky_exists_keeps_the_policys_rows FROM proven_rls;
+RESET ROLE;
+RESET enable_indexscan;
+RESET enable_bitmapscan;
+-- A saved plan (a prepared statement's generic plan) made with the rewrite is made again when
+-- proven.rewrite_policies changes: off, the policy is a filter again; on, an index condition again.
+CREATE FUNCTION pg_temp.rls_saved_plan() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE q text := (SELECT q FROM proven_rls_q ORDER BY qid LIMIT 1); before text; off text; again text;
+BEGIN
+  PERFORM set_config('plan_cache_mode', 'force_generic_plan', true);
+  PERFORM set_config('role', 'proven_rls_member', true);
+  EXECUTE 'PREPARE proven_rls_k(vector) AS SELECT id FROM proven_rls ORDER BY embedding <=> $1 LIMIT 10';
+  EXECUTE format('EXPLAIN (FORMAT JSON) EXECUTE proven_rls_k(%L)', q) INTO before;
+  PERFORM set_config('proven.rewrite_policies', 'off', true);
+  EXECUTE format('EXPLAIN (FORMAT JSON) EXECUTE proven_rls_k(%L)', q) INTO off;
+  PERFORM set_config('proven.rewrite_policies', 'on', true);
+  EXECUTE format('EXPLAIN (FORMAT JSON) EXECUTE proven_rls_k(%L)', q) INTO again;
+  EXECUTE 'DEALLOCATE proven_rls_k';
+  PERFORM set_config('role', 'none', true);
+  PERFORM set_config('plan_cache_mode', 'auto', true);
+  IF before NOT LIKE '%"Index Cond": "(tenant_id = %' THEN RAISE EXCEPTION 'the saved plan was not rewritten: %', before; END IF;
+  IF off LIKE '%"Index Cond"%' THEN RAISE EXCEPTION 'the saved plan kept the rewrite after proven.rewrite_policies was turned off: %', off; END IF;
+  IF again NOT LIKE '%"Index Cond": "(tenant_id = %' THEN RAISE EXCEPTION 'the saved plan was not rewritten again: %', again; END IF;
+  RETURN 'a saved plan follows proven.rewrite_policies: an index condition, a filter, an index condition';
+END $$;
+SELECT pg_temp.rls_saved_plan();
 -- Rows moved from tenant 8 to tenant 7, and new rows: the index must take each row's new tenant.
 UPDATE proven_rls SET tenant_id = 7 WHERE tenant_id = 8 AND id % 3 = 0;
 INSERT INTO proven_rls SELECT 30000 + i, (ARRAY[7, 31, 8, 12])[1 + i % 4], pg_temp.vec(i + 11) FROM generate_series(1, 1500) i;
@@ -2406,7 +2453,7 @@ SELECT pg_temp.rls_differing('row-level security by membership, after folding th
 SELECT pg_temp.rls_differing('row-level security by EXISTS on membership, after folding them', 'proven_rls_exists', '', 'tenant_id IN (7, 31)');
 SELECT pg_temp.rls_differing('row-level security by EXISTS on membership, after folding them', 'proven_rls_exists', '', 'tenant_id IN (7, 31)', 0.9);
 DROP TABLE proven_rls, proven_rls_member, proven_rls_q;
-DROP ROLE proven_rls_app, proven_rls_member, proven_rls_exists;
+DROP ROLE proven_rls_app, proven_rls_member, proven_rls_exists, proven_rls_leaky;
 -- How long the cache file a fold replaced stays: sql/check_keep.sql (it reconnects, which drops
 -- pg_temp's helpers: so after every check that uses them).
 \ir check_keep.sql
