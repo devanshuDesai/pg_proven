@@ -2040,12 +2040,19 @@ unsafe extern "C-unwind" fn amcostestimate(
             price_out(startup, total);
             return;
         }
-        // No LIMIT reaches an index scan, but the planner knows it here. Remember it for the scan
-        // of this index that follows; a stale or missing value only costs a second search.
-        PLANNED_LIMIT.set(((*info).indexoid, (*root).limit_tuples));
         // The share of rows the filter columns' quals keep, as the planner estimates it.
         let quals = pg_sys::get_quals_from_indexclauses((*path).indexclauses);
         let kept = pg_sys::clauselist_selectivity(root, quals, (*(*info).rel).relid as i32, pg_sys::JoinType::JOIN_INNER, std::ptr::null_mut());
+        // No LIMIT reaches an index scan, but the planner knows it here. Remember it for the scan
+        // of this index that follows, with the share of the rows the scan hands out that the
+        // executor keeps: quals on columns the index does not hold (`price < 10`) are checked on
+        // each row, so a LIMIT takes that many times more rows from the index. (The table's rows
+        // estimated after all its quals, over those after the index's own.) A stale or missing
+        // value costs later searches (see amgettuple).
+        let rel = (*info).rel;
+        let all = (*rel).rows / (*rel).tuples.max(1.0);
+        let passes = if kept > 0.0 && all.is_finite() { (all / kept).clamp(1e-6, 1.0) } else { 1.0 };
+        PLANNED_LIMIT.set(((*info).indexoid, (*root).limit_tuples, passes));
         // Before the first row comes back, every kept row's first level is scored: a small fraction
         // of an operator call each (and a comparison per row for the filter). Reading on costs more
         // per row than a sort would, so only a LIMIT wins.
@@ -2324,8 +2331,9 @@ unsafe fn grow_once(index: pg_sys::Relation, meta: &store::Meta) -> Result<bool,
 }
 
 thread_local! {
-    /// The LIMIT the planner last costed a scan of an index under: (index, rows; negative if unknown).
-    static PLANNED_LIMIT: std::cell::Cell<(pg_sys::Oid, f64)> = const { std::cell::Cell::new((pg_sys::InvalidOid, -1.0)) };
+    /// The LIMIT the planner last costed a scan of an index under: (index, rows, negative if
+    /// unknown; the share of the rows the scan hands out that the table's other quals keep).
+    static PLANNED_LIMIT: std::cell::Cell<(pg_sys::Oid, f64, f64)> = const { std::cell::Cell::new((pg_sys::InvalidOid, -1.0, 1.0)) };
 }
 
 /// One comparison a scan's quals make on a filter column (counted from 0, after the vector): a
@@ -2970,6 +2978,7 @@ struct ScanState {
     quals: Vec<Qual>,
     include: Option<std::rc::Rc<[u64]>>, // the segment rows a search may return: those the quals keep
     share: f64, // of those, the share estimated to truly pass the quals (`true_share`)
+    passes: f64, // the share of the rows handed out that the table's other quals keep, as planned
     alive: f64, // the share of the table's rows that are live (`live_share`)
     query: Vec<f32>,
     tol: Tolerance,
@@ -3261,6 +3270,7 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             quals: Vec::new(),
             include: None,
             share: 1.0,
+            passes: 1.0,
             alive: 1.0,
             query: Vec::new(),
             tol: Tolerance::default(),
@@ -3442,20 +3452,34 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         }
         let live = store::live(index, &meta, mapped.as_deref());
         st.size = meta.record_len();
-        if let Some(mapped) = mapped.as_deref().filter(|_| !st.quals.is_empty()) {
-            let (bits, share) = kept(&st.quals, mapped);
-            let (kept, rows, lists) = (bits.iter().map(|w| w.count_ones() as usize).sum::<usize>(), mapped.seg.rows(), mapped.seg.lists());
-            st.share = share;
-            if st.measured {
-                // (by the rows estimated to truly pass: those that only collided make the quals look
-                // less selective than they are)
-                let truly = ((kept as f64 * share).round() as usize).max(1);
-                let target = crate::RECALL.get() as f32;
-                let built = meta.recall.iter().find(|&&(p, r)| p > 0 && r >= target).map_or(0, |&(p, _)| p as usize);
+        // The share of the rows handed out that the table's other quals keep, as the planner
+        // estimated it for this index (see amcostestimate).
+        let planned = PLANNED_LIMIT.get();
+        st.passes = if ordered && planned.0 == (*index).rd_id { planned.2 } else { 1.0 };
+        if let Some(mapped) = mapped.as_deref() {
+            let (rows, lists) = (mapped.seg.rows(), mapped.seg.lists());
+            let target = crate::RECALL.get() as f32;
+            let built = meta.recall.iter().find(|&&(p, r)| p > 0 && r >= target).map_or(0, |&(p, _)| p as usize);
+            if !st.quals.is_empty() {
+                let (bits, share) = kept(&st.quals, mapped);
+                let kept = bits.iter().map(|w| w.count_ones() as usize).sum::<usize>();
+                st.share = share;
+                if st.measured {
+                    // (by the rows estimated to truly pass: those that only collided make the quals
+                    // look less selective than they are; and of those, the share the table's other
+                    // quals keep)
+                    let truly = ((kept as f64 * share * st.passes).round() as usize).max(1);
+                    st.probes = widened(st.probes, built, truly, rows, lists, target, &meta.recall, &meta.filtered);
+                }
+                st.probes = every_list_if_cheaper(st.probes, kept, rows, lists);
+                st.include = Some(bits);
+            } else if st.measured && st.passes < 1.0 {
+                // Quals on columns the index does not hold drop rows as its own quals would, after
+                // the search: its lists are widened alike, so that the nearest rows they keep are
+                // found. (The kernel scores every row of the lists read, as it does without quals.)
+                let truly = ((rows as f64 * st.passes).round() as usize).max(1);
                 st.probes = widened(st.probes, built, truly, rows, lists, target, &meta.recall, &meta.filtered);
             }
-            st.probes = every_list_if_cheaper(st.probes, kept, rows, lists);
-            st.include = Some(bits);
         }
         // The encoded delta rows a search may return: not those a qual drops (nor any vacuum
         // removed, though rows past the cache are only ever removed in an index of vectors).
@@ -3553,15 +3577,16 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
             if st.done {
                 return false;
             }
-            // The first search prepares for proven.k rows, or the LIMIT the planner saw for this
-            // index, or 10; each time the executor wants more, four times as many.
+            // The first search prepares for proven.k rows, or for the LIMIT the planner saw for this
+            // index (else 10) with as many more as the table's other quals will drop; each time the
+            // executor wants more, four times as many.
             let k = if st.k > 0 {
                 st.k.saturating_mul(4)
             } else {
                 match (crate::K.get(), PLANNED_LIMIT.get()) {
                     (k, _) if k > 0 => k as usize,
-                    (_, (index, limit)) if index == (*(*scan).indexRelation).rd_id && limit >= 1.0 => limit.min(1e6) as usize,
-                    _ => 10,
+                    (_, (index, limit, _)) if index == (*(*scan).indexRelation).rd_id && limit >= 1.0 => rows_for(limit.min(1e6), st.passes),
+                    _ => rows_for(10.0, st.passes),
                 }
             };
             // (as above, for a search that handed out too few rows to tell before it ran out)
@@ -3590,6 +3615,17 @@ unsafe fn live_share(heap: pg_sys::Relation) -> f64 {
         let (live, dead) = ((*entry).live_tuples.max(0) as f64, (*entry).dead_tuples.max(0) as f64);
         if dead == 0.0 { 1.0 } else { (live / (live + dead)).max(0.1) }
     }
+}
+
+/// The rows a scan hands out for `limit` of them to pass quals that keep a share `passes` of them:
+/// `limit` when all pass; else enough that `limit` pass in all but about one scan in a thousand
+/// (three standard deviations of the binomial count, and 2 more for a small `limit`). At most a
+/// million.
+fn rows_for(limit: f64, passes: f64) -> usize {
+    if passes >= 1.0 {
+        return limit.max(1.0) as usize;
+    }
+    ((limit + 3.0 * limit.sqrt() + 2.0) / passes).ceil().min(1e6) as usize
 }
 
 /// Four times `probes` lists, or every list (0) once that is as many as the segment has.
