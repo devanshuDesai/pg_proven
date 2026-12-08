@@ -661,9 +661,10 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   nearest list first, until the lists it reads hold as many kept rows as quals that keep rows at
   random would leave in them (their rows times the share of rows the quals keep). Under quals that keep fewer than one row in 8, if the nearest lists hold fewer kept rows
   than chance explains (three standard deviations), it reads every list instead, and the answer is
-  exact. On Cohere 1M in 100 topics, a filter that keeps a topic far from the query found 0.976 and
-  0.973 of the kept 10 at targets 0.9 and 0.99, in 2.0 ms (it found 0.33 and 0.83 before).
-  The rest is drift (see `proven_calibrate`): the kept rows' lists rank poorly from far away.
+  exact. On Cohere 1M in 100 topics, a filter that keeps a topic far from the query found 0.994 and
+  0.990 of the kept 10 at targets 0.9 and 0.99, in 2.7 and 4.7 ms (it found 0.33 and 0.83 before
+  this reading on, and 0.976 and 0.973 when the lists' kept rows were measured against the average
+  list's, not their own sizes).
   Quals on columns the index does not hold (`price < 10`) are the executor's, which drops the rows
   that fail them. The planner estimates the share of rows that pass them, and the scan prepares for
   enough rows that the LIMIT passes at three standard deviations below the mean count, and reads
