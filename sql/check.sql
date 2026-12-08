@@ -2289,6 +2289,102 @@ SELECT pg_temp.differing('3,000 rows near one row deleted, not vacuumed', '<->',
 VACUUM proven_hole;
 SELECT pg_temp.differing('and vacuumed', '<->', 'proven_hole', 'vector', ARRAY['']);
 DROP TABLE proven_hole, proven_hole_q, proven_hole_exact, proven_hole_got;
+-- Row-level security, as a SaaS isolates its tenants: a policy keyed on a session setting, and one
+-- on a membership table, each for a role that does not own the table. Postgres adds the policy's
+-- condition to each of the role's queries. The index holds tenant_id, so it answers the first
+-- policy's condition itself; the second (a subquery) is a filter above the scan. Under each, the
+-- index scan must return what the owner's sequential scan returns with the condition written out.
+CREATE TABLE proven_rls AS SELECT i AS id, i % 50 AS tenant_id, pg_temp.vec(i) AS embedding FROM generate_series(1, 20000) i;
+CREATE INDEX proven_rls_cos ON proven_rls USING proven (embedding vector_cosine_ops, tenant_id);
+ANALYZE proven_rls;
+CREATE TABLE proven_rls_member (member name, tenant_id int);
+INSERT INTO proven_rls_member VALUES ('proven_rls_member', 7), ('proven_rls_member', 31);
+CREATE ROLE proven_rls_app;
+CREATE ROLE proven_rls_member;
+GRANT SELECT ON proven_rls TO proven_rls_app, proven_rls_member;
+GRANT SELECT ON proven_rls_member TO proven_rls_member;
+ALTER TABLE proven_rls ENABLE ROW LEVEL SECURITY;
+CREATE POLICY by_setting ON proven_rls TO proven_rls_app USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::int);
+CREATE POLICY by_member ON proven_rls TO proven_rls_member
+  USING (tenant_id IN (SELECT m.tenant_id FROM proven_rls_member m WHERE m.member = current_user));
+CREATE TEMP TABLE proven_rls_q AS SELECT id AS qid, embedding::text AS q FROM proven_rls WHERE id % 487 = 3;
+-- For each query: the owner's (who bypasses the policies) nearest 10 under `cond` by a sequential
+-- scan, against the nearest 10 that `who` gets by the index with app.tenant_id = `tenant`, exactly,
+-- or at proven.recall = `target` (then the share of the owner's 10 that the role found, 0.85 at
+-- least, and never fewer than 10 rows. The planner takes the membership policy to keep half the
+-- rows; it keeps 1 in 25. With the scan planned for half, the membership policy found 138 of 420 at
+-- 0.9, and 2 queries of 42 came back short at 0.99; with the scan's share lowered from the rows it
+-- handed out, 240 at 0.9 and 2 short; with each search's closing value held to its k-th bound,
+-- none short. pg_proven now plans the share as a semi-join would (`in_subquery_correction`).
+CREATE FUNCTION pg_temp.rls_differing(step text, who text, tenant text, cond text, target float8 DEFAULT NULL) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r record; sql text; plan text; a text[]; b text[]; bad int := 0; short int := 0; n int := 0; found int := 0; outside int := 0;
+BEGIN
+  FOR r IN SELECT qid, q FROM proven_rls_q ORDER BY qid LOOP
+    PERFORM set_config('enable_indexscan', 'off', true);
+    PERFORM set_config('enable_bitmapscan', 'off', true);
+    EXECUTE format('SELECT array_agg(id || '':'' || d) FROM (SELECT id, embedding <=> %L::vector AS d FROM proven_rls WHERE %s ORDER BY embedding <=> %L::vector LIMIT 10) s', r.q, cond, r.q) INTO b;
+    PERFORM set_config('enable_indexscan', 'on', true);
+    PERFORM set_config('enable_bitmapscan', 'on', true);
+    PERFORM set_config('app.tenant_id', tenant, true);
+    PERFORM set_config('enable_seqscan', 'off', true);
+    IF target IS NOT NULL THEN PERFORM set_config('proven.recall', target::text, true); END IF;
+    PERFORM set_config('role', who, true);
+    sql := format('SELECT id, embedding <=> %L::vector AS d FROM proven_rls ORDER BY embedding <=> %L::vector LIMIT 10', r.q, r.q);
+    EXECUTE 'EXPLAIN (FORMAT JSON) ' || sql INTO plan;
+    EXECUTE format('SELECT array_agg(id || '':'' || d) FROM (%s) s', sql) INTO a;
+    PERFORM set_config('role', 'none', true);
+    PERFORM set_config('enable_seqscan', 'on', true);
+    PERFORM set_config('proven.recall', '1', true);
+    IF plan NOT LIKE '%"Index Name": "proven_rls_cos"%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
+    IF cond LIKE 'tenant_id = %' AND plan NOT LIKE '%"Index Cond": "(tenant_id = %' THEN RAISE EXCEPTION 'the policy was not answered in the index: %', plan; END IF;
+    n := n + 1;
+    IF cardinality(a) IS DISTINCT FROM 10 THEN short := short + 1; END IF;
+    IF target IS NULL THEN
+      IF a IS DISTINCT FROM b THEN bad := bad + 1; END IF;
+    ELSE
+      -- (every row the role got must be one the owner's condition allows: none from another tenant)
+      EXECUTE format('SELECT count(*) FROM proven_rls WHERE id = ANY(%L::int[]) AND NOT (%s)', ARRAY(SELECT split_part(x, ':', 1)::int FROM unnest(a) x), cond) INTO outside;
+      IF outside > 0 THEN RAISE EXCEPTION '%: % rows outside the policy', step, outside; END IF;
+      found := found + cardinality(ARRAY(SELECT split_part(x, ':', 1) FROM unnest(a) x INTERSECT SELECT split_part(x, ':', 1) FROM unnest(b) x));
+    END IF;
+  END LOOP;
+  IF short > 0 THEN RAISE EXCEPTION '%: % of % queries returned fewer than 10 rows', step, short, n; END IF;
+  IF target IS NULL THEN
+    IF bad > 0 THEN RAISE EXCEPTION '%: % of % queries differ from the owner''s sequential scan', step, bad, n; END IF;
+    RETURN format('%s: %s of %s queries differ from the owner''s sequential scan', step, bad, n);
+  END IF;
+  IF found < 0.85 * 10 * n THEN RAISE EXCEPTION '%: found % of the owner''s % nearest rows at proven.recall %', step, found, 10 * n, target; END IF;
+  RETURN format('%s: found %s of the owner''s %s nearest rows at proven.recall %s, none outside the policy', step, found, 10 * n, target);
+END $$;
+SELECT q AS rls_q FROM proven_rls_q ORDER BY qid LIMIT 1 \gset
+SET ROLE proven_rls_app;
+SET app.tenant_id = 7;
+SET enable_seqscan = off;
+SELECT count(*) = 400 AND bool_and(tenant_id = 7) AS the_app_role_sees_its_tenant_only FROM proven_rls;
+SELECT count(*) = 10 AND bool_and(tenant_id = 7) AS its_nearest_rows_are_its_tenants FROM (SELECT id, tenant_id FROM proven_rls ORDER BY embedding <=> :'rls_q'::vector LIMIT 10) s;
+SELECT count(*) = 0 AS a_condition_on_another_tenant_finds_nothing FROM (SELECT id FROM proven_rls WHERE tenant_id = 8 ORDER BY embedding <=> :'rls_q'::vector LIMIT 10) s;
+RESET app.tenant_id;
+SELECT count(*) = 0 AS with_no_tenant_set_it_sees_nothing FROM (SELECT id FROM proven_rls ORDER BY embedding <=> :'rls_q'::vector LIMIT 10) s;
+RESET enable_seqscan;
+RESET ROLE;
+SELECT pg_temp.rls_differing('row-level security by a setting, tenant 7', 'proven_rls_app', '7', 'tenant_id = 7');
+SELECT pg_temp.rls_differing('row-level security by a setting, tenant 31', 'proven_rls_app', '31', 'tenant_id = 31');
+SELECT pg_temp.rls_differing('row-level security by membership (a subquery), tenants 7 and 31', 'proven_rls_member', '', 'tenant_id IN (7, 31)');
+SELECT pg_temp.rls_differing('row-level security by a setting, tenant 7', 'proven_rls_app', '7', 'tenant_id = 7', 0.9);
+SELECT pg_temp.rls_differing('row-level security by membership, tenants 7 and 31', 'proven_rls_member', '', 'tenant_id IN (7, 31)', 0.9);
+SELECT pg_temp.rls_differing('row-level security by membership, tenants 7 and 31', 'proven_rls_member', '', 'tenant_id IN (7, 31)', 0.99);
+-- Rows moved from tenant 8 to tenant 7, and new rows: the index must take each row's new tenant.
+UPDATE proven_rls SET tenant_id = 7 WHERE tenant_id = 8 AND id % 3 = 0;
+INSERT INTO proven_rls SELECT 30000 + i, (ARRAY[7, 31, 8, 12])[1 + i % 4], pg_temp.vec(i + 11) FROM generate_series(1, 1500) i;
+SELECT pg_temp.rls_differing('row-level security by a setting, after rows moved to tenant 7 and 1,500 inserts', 'proven_rls_app', '7', 'tenant_id = 7');
+SELECT pg_temp.rls_differing('row-level security by membership, after them', 'proven_rls_member', '', 'tenant_id IN (7, 31)');
+SELECT proven_fold('proven_rls_cos'::regclass) AS folded;
+SELECT pg_temp.rls_differing('row-level security by a setting, after folding them', 'proven_rls_app', '7', 'tenant_id = 7');
+SELECT pg_temp.rls_differing('row-level security by membership, after folding them', 'proven_rls_member', '', 'tenant_id IN (7, 31)');
+SELECT pg_temp.rls_differing('row-level security by a setting, after folding them', 'proven_rls_app', '7', 'tenant_id = 7', 0.9);
+SELECT pg_temp.rls_differing('row-level security by membership, after folding them', 'proven_rls_member', '', 'tenant_id IN (7, 31)', 0.9);
+DROP TABLE proven_rls, proven_rls_member, proven_rls_q;
+DROP ROLE proven_rls_app, proven_rls_member;
 -- How long the cache file a fold replaced stays: sql/check_keep.sql (it reconnects, which drops
 -- pg_temp's helpers: so after every check that uses them).
 \ir check_keep.sql

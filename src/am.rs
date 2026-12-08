@@ -2014,8 +2014,10 @@ unsafe fn limit_of(state: *mut pg_sys::LimitState) -> f64 {
             let datum = pg_sys::ExecEvalExprSwitchContext(eval, (*state).ps.ps_ExprContext, &mut null);
             (!null).then(|| datum.value() as i64)
         };
-        match value((*plan).limitCount, (*state).limitCount) {
-            Some(count) if count >= 0 => count as f64 + value((*plan).limitOffset, (*state).limitOffset).unwrap_or(0).max(0) as f64,
+        // (an OFFSET that is not known, as `OFFSET (SELECT 100)`, leaves the rows taken unknown too)
+        let offset = if (*plan).limitOffset.is_null() { Some(0) } else { value((*plan).limitOffset, (*state).limitOffset) };
+        match (value((*plan).limitCount, (*state).limitCount), offset) {
+            (Some(count), Some(offset)) if count >= 0 => count as f64 + offset.max(0) as f64,
             _ => 0.0,
         }
     }
@@ -2178,7 +2180,8 @@ unsafe extern "C-unwind" fn amcostestimate(
         let own_quals = pg_sys::add_predicate_to_index_quals(info, quals);
         let own = pg_sys::clauselist_selectivity(root, own_quals, (*rel).relid as i32, pg_sys::JoinType::JOIN_INNER, std::ptr::null_mut()) * (*rel).tuples.max(1.0);
         let out = (*path).path.rows;
-        let passes = if out.is_finite() && out < own - 1.0 { (out / own).clamp(1e-6, 1.0) } else { 1.0 };
+        let seen = out * in_subquery_correction(root, rel);
+        let passes = if seen.is_finite() && seen < own - 1.0 { (seen / own).clamp(1e-6, 1.0) } else { 1.0 };
         (*path).path.rows = with_passes(out, passes);
         // Before the first row comes back, every kept row's first level is scored: a small fraction
         // of an operator call each (and a comparison per row for the filter). Reading on costs more
@@ -2187,6 +2190,73 @@ unsafe extern "C-unwind" fn amcostestimate(
         *total = *startup + rows * kept * pg_sys::cpu_index_tuple_cost;
         (*selectivity, *correlation, *pages) = (kept, 0.0, (*info).pages as f64);
         price_out(startup, total);
+    }
+}
+
+/// How many times more (or fewer) of a relation's rows its quals keep than the planner estimates,
+/// for quals of the form `column IN (SELECT ...)` with no reference to the outer row: the form of
+/// a row-level security policy on a membership table, which Postgres cannot turn into a join (the
+/// policy runs before the query's own quals). The planner takes such a qual (a SubPlan) to keep
+/// half the rows; a semi-join of the same tables would estimate the subquery's rows over the
+/// column's distinct values, as this does: 2 of 50 tenants when a role belongs to two. Only the
+/// share the scan plans with uses it (`passes`): the planner's own row counts stay as they are.
+/// 1 when the column has no statistics.
+unsafe fn in_subquery_correction(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> f64 {
+    // SAFETY: the planner's structures for this relation, during its planning.
+    unsafe {
+        let strip = |mut node: *mut pg_sys::Node| {
+            while !node.is_null() && (*node).type_ == pg_sys::NodeTag::T_RelabelType {
+                node = (*node.cast::<pg_sys::RelabelType>()).arg.cast();
+            }
+            node
+        };
+        let tag = |node: *mut pg_sys::Node| if node.is_null() { pg_sys::NodeTag::T_Invalid } else { (*node).type_ };
+        let subplans = pgrx::PgList::<pg_sys::Plan>::from_pg((*(*root).glob).subplans);
+        let mut factor = 1.0;
+        for info in pgrx::PgList::<pg_sys::RestrictInfo>::from_pg((*rel).baserestrictinfo).iter_ptr() {
+            let mut clause = (*info).clause.cast::<pg_sys::Node>();
+            if tag(clause) == pg_sys::NodeTag::T_AlternativeSubPlan {
+                // (a hashed and a plain form of the same subquery, until the plan picks one)
+                clause = pgrx::PgList::<pg_sys::Node>::from_pg((*clause.cast::<pg_sys::AlternativeSubPlan>()).subplans).get_ptr(0).unwrap_or(std::ptr::null_mut());
+            }
+            if tag(clause) != pg_sys::NodeTag::T_SubPlan {
+                continue;
+            }
+            let sub = clause.cast::<pg_sys::SubPlan>();
+            if (*sub).subLinkType != pg_sys::SubLinkType::ANY_SUBLINK || !(*sub).args.is_null() || tag((*sub).testexpr) != pg_sys::NodeTag::T_OpExpr {
+                continue;
+            }
+            let op = (*sub).testexpr.cast::<pg_sys::OpExpr>();
+            let args = pgrx::PgList::<pg_sys::Node>::from_pg((*op).args);
+            let (Some(a), Some(b), 2) = (args.get_ptr(0), args.get_ptr(1), args.len()) else { continue };
+            let (a, b) = (strip(a), strip(b));
+            let var = match (tag(a), tag(b)) {
+                (pg_sys::NodeTag::T_Var, pg_sys::NodeTag::T_Param) => a,
+                (pg_sys::NodeTag::T_Param, pg_sys::NodeTag::T_Var) => b,
+                _ => continue,
+            };
+            if (*var.cast::<pg_sys::Var>()).varno as i64 != (*rel).relid as i64 || pg_sys::get_oprrest((*op).opno).to_u32() != pg_sys::F_EQSEL {
+                continue;
+            }
+            let Some(plan) = usize::try_from((*sub).plan_id - 1).ok().and_then(|i| subplans.get_ptr(i)) else { continue };
+            let found = (*plan).plan_rows;
+            let mut stats = pg_sys::VariableStatData::default();
+            pg_sys::examine_variable(root, var, (*rel).relid as i32, &mut stats);
+            let mut guessed = false;
+            let distinct = pg_sys::get_variable_numdistinct(&mut stats, &mut guessed);
+            if !stats.statsTuple.is_null() {
+                if let Some(free) = stats.freefunc {
+                    free(stats.statsTuple);
+                }
+            }
+            let planned = pg_sys::clause_selectivity(root, info.cast(), (*rel).relid as i32, pg_sys::JoinType::JOIN_INNER, std::ptr::null_mut());
+            if guessed || !(distinct >= 1.0) || !(found.is_finite() && found >= 0.0) || !(planned > 0.0) {
+                continue;
+            }
+            let kept = (found.max(1.0) / distinct).clamp(1.0 / (*rel).tuples.max(1.0), 1.0);
+            factor *= kept / planned;
+        }
+        factor
     }
 }
 
@@ -3143,10 +3213,11 @@ struct ScanState {
     quals: Vec<Qual>,
     include: Option<std::rc::Rc<[u64]>>, // the segment rows a search may return: those the quals keep
     share: f64, // of those, the share estimated to truly pass the quals (`true_share`)
-    passes: f64, // the share of the rows handed out that the plan above keeps, as planned (`plan_scans`)
+    passes: f64, // the share of the rows handed out that the plan above keeps: as planned, or lower as the rows handed out show
+    planned: f64, // that share as planned (`plan_scans`), which each rescan starts from
     limit: f64,  // the rows the plan's nearest LIMIT above takes (0: none known), as planned
     kept_rows: usize, // the segment rows the index's own quals keep (all of them without quals)
-    widening: Option<Widening>, // for the first search: the lists proven.recall chose, before `passes` is applied
+    widening: Option<Widening>, // the lists proven.recall chose, before `passes` is applied (at the first search, and again when it proves too high)
     alive: f64, // the share of the table's rows that are live (`live_share`)
     query: Vec<f32>,
     tol: Tolerance,
@@ -3155,6 +3226,7 @@ struct ScanState {
     at: usize,
     done: bool,
     returned: HashSet<u64>,
+    given: usize, // the rows this rescan has handed out (`returned` also holds rows found too late to hand out)
     last: f64, // the last ORDER BY value handed out; they never go down
     before: f64, // `last` before the row handed out last (if that row was dead, the executor never saw its value)
     handed: usize, // rows handed out from the last search (with an ORDER BY)
@@ -3410,6 +3482,7 @@ impl ScanState {
                 }
             }
         }
+        cap_closing(&mut hits, need);
         let rows = self.mapped.as_ref().map_or(0, |m| m.seg.rows()) + self.live.as_ref().map_or(0, |l| l.delta.len() / self.size);
         (self.hits, self.at, self.k, self.done) = (hits, 0, k, need >= rows);
         self.searches += 1;
@@ -3440,6 +3513,7 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             include: None,
             share: 1.0,
             passes: 1.0,
+            planned: 1.0,
             limit: 0.0,
             kept_rows: usize::MAX,
             widening: None,
@@ -3451,6 +3525,7 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             at: 0,
             done: true,
             returned: HashSet::new(),
+            given: 0,
             last: f64::NEG_INFINITY,
             before: f64::NEG_INFINITY,
             handed: 0,
@@ -3493,9 +3568,10 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         if !orderbys.is_null() {
             let keys = orderbys as usize;
             if let Some((_, limit, passes)) = PLANNED.with_borrow_mut(|planned| planned.iter().position(|p| p.0 == keys).map(|at| planned.swap_remove(at))) {
-                (st.limit, st.passes) = (limit, passes);
+                (st.limit, st.planned) = (limit, passes);
             }
         }
+        st.passes = st.planned;
         // Counted as other access methods count a scan (pgstat_count_index_scan): idx_scan in
         // pg_stat_user_indexes, and EXPLAIN ANALYZE's index searches.
         if (*index).pgstat_info.is_null() && (*index).pgstat_enabled {
@@ -3516,6 +3592,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         st.added.clear();
         st.hits.clear();
         st.returned.clear();
+        st.given = 0;
         st.query.clear();
         st.quals.clear();
         let keys = std::slice::from_raw_parts((*scan).keyData, (*scan).numberOfKeys as usize);
@@ -3733,6 +3810,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 st.before = st.last;
                 st.last = st.last.max(lower);
                 st.handed += 1;
+                st.given += 1;
                 (*scan).xs_heaptid = unpack(h.id);
                 *(*scan).xs_orderbyvals = st.last.into_datum().unwrap();
                 *(*scan).xs_orderbynulls = false;
@@ -3751,9 +3829,34 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
             // scan (else 10) with as many more as the plan between will drop (`plan_scans`); each
             // time the executor wants more, four times as many.
             let k = if st.k > 0 {
+                // The executor wants more rows than the plan foresaw. Mostly that is because fewer
+                // than the LIMIT of the rows handed out passed the quals and joins above: the share
+                // they keep is then at most LIMIT / rows handed, which is below the plan's estimate
+                // (the first search prepared enough for that), and the lists are widened for it
+                // now. (The planner takes a qual it cannot estimate, such as `IN (subquery)` in a
+                // row-level security policy, to keep half the rows.) A search that only went deeper
+                // into the same lists would hand out their farther rows first, and the nearer rows a
+                // wider search finds later could not be handed out in order: at one row in 25
+                // kept, LIMIT 10 then came back with 7 rows. The executor may also want more to
+                // order the rows it holds, or past an OFFSET it could not know; then the wider
+                // search only costs more. Rows dead to every transaction are widened for apart.
+                if let Some(widening) = st.widening {
+                    let handed = st.given;
+                    let seen = if st.limit >= 1.0 && handed > 0 { (st.limit / handed as f64).min(1.0) } else { 1.0 };
+                    if seen < st.passes && st.probes > 0 && st.dead * 2 <= st.handed {
+                        st.passes = seen;
+                        let wider = widening.probes(seen);
+                        if wider == 0 || wider > st.probes {
+                            st.probes = wider;
+                        }
+                        if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) {
+                            debug1!("proven: {handed} rows handed out kept fewer than the LIMIT {}: a share {seen:.4} kept above, {} lists", st.limit, st.probes);
+                        }
+                    }
+                }
                 st.k.saturating_mul(4)
             } else {
-                if let Some(widening) = st.widening.take() {
+                if let Some(widening) = st.widening {
                     st.probes = widening.probes(st.passes);
                 }
                 let k = match crate::K.get() {
@@ -3772,6 +3875,26 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
             st.search(k, st.probes);
             pgrx::check_for_interrupts();
         }
+    }
+}
+
+/// The row a search closes with (no upper bound) tells the executor that every row handed out
+/// later is at least as far as its value. A search of some lists that need not prove closes with
+/// a row it dropped under that row's own bound, which can be far past the rows it found: on 64-d
+/// rows, 0.87 against 0.61 for the farthest found. The executor needs no more than the `need`-th
+/// smallest upper bound of the rows found to release `need` of them; a later search could hand out
+/// only rows proven farther than the larger value, and left out the rest. Under a row-level
+/// security policy that kept 1 row in 25, a scan so came back with 7 rows of a LIMIT 10.
+fn cap_closing(hits: &mut [proven::Hit], need: usize) {
+    let Some(at) = hits.iter().position(|h| h.upper == f64::INFINITY) else { return };
+    let mut uppers: Vec<f64> = hits.iter().map(|h| h.upper).filter(|u| u.is_finite()).collect();
+    if need == 0 || uppers.len() < need {
+        return;
+    }
+    let kth = *uppers.select_nth_unstable_by(need - 1, |a, b| a.total_cmp(b)).1;
+    if kth < hits[at].lower {
+        hits[at].lower = kth;
+        hits.sort_unstable_by(|a, b| (a.lower, a.id).partial_cmp(&(b.lower, b.id)).unwrap());
     }
 }
 
