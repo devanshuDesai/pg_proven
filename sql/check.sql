@@ -28,8 +28,11 @@ BEGIN
       EXECUTE 'EXPLAIN (FORMAT JSON) ' || sql INTO plan;
       IF plan NOT LIKE '%"Index Name": "' || tbl || '_%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
       EXECUTE format('SELECT array_agg(id || '':'' || d) FROM (%s) s', sql) INTO a;
+      -- (and no bitmap scan, which the index answers too)
       PERFORM set_config('enable_indexscan', 'off', true);
+      PERFORM set_config('enable_bitmapscan', 'off', true);
       EXECUTE format('SELECT array_agg(id || '':'' || d) FROM (%s) s', sql) INTO b;
+      PERFORM set_config('enable_bitmapscan', 'on', true);
       n := n + 1;
       IF a IS DISTINCT FROM b THEN bad := bad + 1; END IF;
     END LOOP;
@@ -469,6 +472,7 @@ BEGIN
   EXECUTE format('SELECT array_agg(id || '':'' || d) FROM (%s) s', sql) INTO a;
   PERFORM set_config('enable_seqscan', 'on', true);
   PERFORM set_config('enable_indexscan', 'off', true);
+  PERFORM set_config('enable_bitmapscan', 'off', true); -- (a bitmap scan is the index's too)
   EXECUTE format('SELECT array_agg(id || '':'' || d) FROM (%s) s', sql) INTO b;
   PERFORM set_config('enable_indexscan', 'on', true);
   IF a IS DISTINCT FROM b OR cardinality(a) <> 10 THEN RAISE EXCEPTION '%: % against %', w, a, b; END IF;
@@ -485,6 +489,109 @@ DROP TABLE proven_collide;
 \else
 \echo 'skipped (the collisions were found for a little-endian machine): a collision of the hashes'
 \endif
+
+-- Filter columns of arrays (operator class array_ops: int4[] tags, text[] labels, and a JSONB
+-- document's tags through an expression): each row's array is kept as a 64-bit signature, two bits
+-- for each element, so @> and && are answered in the index; a row whose bits only collide passes
+-- there, and the executor's check of each heap row drops it. With 40 tags, a row of 3 to 6 of them
+-- sets up to 12 of the 64 bits, so such rows are common here. = on an array is the executor's.
+DROP TABLE IF EXISTS proven_tags;
+CREATE FUNCTION proven_check_jtags(doc jsonb) RETURNS text[] LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT ARRAY(SELECT jsonb_array_elements_text(doc->'tags')) $$;
+CREATE TABLE proven_tags AS SELECT i AS id, pg_temp.vec(i) AS embedding,
+  CASE WHEN i % 41 = 0 THEN NULL WHEN i % 43 = 0 THEN '{}' ELSE ARRAY(SELECT (i * 7 + j * j * 13) % 40 FROM generate_series(1, 3 + i % 4) j) END AS tags,
+  CASE WHEN i % 47 = 0 THEN NULL WHEN i % 53 = 0 THEN ARRAY['red', NULL] ELSE ARRAY(SELECT (ARRAY['red', 'blue', 'green', 'grey', 'black', 'white', 'gold'])[1 + (i + j * 3) % 7] FROM generate_series(1, 1 + i % 3) j) END AS labels,
+  jsonb_build_object('tags', ARRAY['t' || i % 30, 't' || i % 17]) AS doc
+  FROM generate_series(1, 12000) i;
+CREATE INDEX proven_tags_l2 ON proven_tags USING proven (embedding vector_l2_ops, tags, labels, proven_check_jtags(doc));
+CREATE INDEX proven_tags_cos ON proven_tags USING proven (embedding vector_cosine_ops, tags, labels);
+ANALYZE proven_tags;
+CREATE FUNCTION pg_temp.tag_filters() RETURNS text[] LANGUAGE sql AS $$ SELECT ARRAY[
+  'WHERE tags @> ARRAY[3] ', 'WHERE tags @> ARRAY[3, 17] ', 'WHERE tags @> ARRAY[3, 17, 29] ', 'WHERE tags && ARRAY[5, 11] ', 'WHERE tags && ARRAY[39] ',
+  'WHERE tags @> ''{}'' ', 'WHERE tags && ''{}'' ', 'WHERE tags @> ARRAY[NULL::int] ', 'WHERE tags && ARRAY[NULL, 7] ', 'WHERE tags @> ARRAY[1000] ',
+  'WHERE labels @> ARRAY[''red''] ', 'WHERE labels && ARRAY[''blue'', ''gold''] ', 'WHERE labels @> ARRAY[''green'', ''grey''] ',
+  'WHERE tags @> ARRAY[3] AND labels && ARRAY[''red''] ', 'WHERE tags && ARRAY[1, 2] AND id % 2 = 0 ',
+  'WHERE tags = ''{}'' ', 'WHERE tags = (SELECT tags FROM proven_tags WHERE id = 77) ', 'WHERE NOT tags @> ARRAY[3] '] $$;
+CREATE FUNCTION pg_temp.jtag_filters() RETURNS text[] LANGUAGE sql AS $$ SELECT ARRAY[
+  'WHERE proven_check_jtags(doc) @> ARRAY[''t7''] ', 'WHERE proven_check_jtags(doc) && ARRAY[''t3'', ''t16''] ',
+  'WHERE proven_check_jtags(doc) @> ARRAY[''t7'', ''t7''] AND tags && ARRAY[1, 2, 3] '] $$;
+-- The index condition of a filtered query's scan ('' if none).
+CREATE FUNCTION pg_temp.tag_cond(w text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE plan text;
+BEGIN
+  EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM proven_tags %s ORDER BY embedding <-> (SELECT embedding FROM proven_tags WHERE id = 3) LIMIT 10', w) INTO plan;
+  IF plan NOT LIKE '%"Index Name": "proven_tags_l2"%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
+  RETURN coalesce(substring(plan from '"Index Cond": "([^"]*)"'), '');
+END $$;
+SELECT bool_and((pg_temp.tag_cond(w) <> '') = (w ~ '^WHERE [a-z_(]+\)? (@>|&&)') AND pg_temp.tag_cond(w) !~ ' = ')
+  AS array_contains_and_overlaps_are_index_conds_equality_is_not FROM unnest(pg_temp.tag_filters() || pg_temp.jtag_filters()) w;
+SELECT pg_temp.differing('array filters after build', op, 'proven_tags', 'vector', pg_temp.tag_filters()) FROM unnest(ARRAY['<->', '<=>']) op;
+SELECT pg_temp.differing('JSONB tags (an expression) after build', '<->', 'proven_tags', 'vector', pg_temp.jtag_filters());
+INSERT INTO proven_tags SELECT 100000 + i, pg_temp.vec(i + 5),
+  CASE WHEN i % 37 = 0 THEN NULL ELSE ARRAY(SELECT (i * 11 + j * 5) % 45 FROM generate_series(1, 2 + i % 5) j) END,
+  ARRAY[(ARRAY['red', 'blue', 'green', 'teal'])[1 + i % 4]], jsonb_build_object('tags', ARRAY['t' || i % 31]) FROM generate_series(1, 2000) i;
+SELECT pg_temp.differing('array filters after 2000 inserts', op, 'proven_tags', 'vector', pg_temp.tag_filters()) FROM unnest(ARRAY['<->', '<=>']) op;
+SELECT proven_fold('proven_tags_l2'::regclass) AS folded_l2, proven_fold('proven_tags_cos'::regclass) AS folded_cos;
+SELECT pg_temp.differing('array filters after folding them', op, 'proven_tags', 'vector', pg_temp.tag_filters()) FROM unnest(ARRAY['<->', '<=>']) op;
+UPDATE proven_tags SET tags = tags || 3, labels = ARRAY['red'] WHERE id % 50 = 11;
+DELETE FROM proven_tags WHERE id % 7 = 2;
+VACUUM proven_tags;
+SELECT pg_temp.differing('array filters after updates, deletes and vacuum', op, 'proven_tags', 'vector', pg_temp.tag_filters()) FROM unnest(ARRAY['<->', '<=>']) op;
+SELECT pg_temp.differing('JSONB tags after updates, deletes and vacuum', '<->', 'proven_tags', 'vector', pg_temp.jtag_filters());
+-- A prepared statement's generic plan: the tags are a parameter, read as the scan starts.
+SET plan_cache_mode = force_generic_plan;
+PREPARE proven_tags_near(int[], vector) AS SELECT array_agg(id) FROM (SELECT id FROM proven_tags WHERE tags @> $1 ORDER BY embedding <-> $2 LIMIT 10) s;
+CREATE FUNCTION pg_temp.tags_parameter() RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE t int[]; q vector; plan text; a int[]; b int[];
+BEGIN
+  -- (two of a row's tags, and its vector: at least 10 rows have both)
+  FOR t, q IN SELECT tags[1:2], embedding FROM proven_tags WHERE id % 487 = 5 AND cardinality(tags) >= 2 ORDER BY id LIMIT 8 LOOP
+    EXECUTE format('EXPLAIN (FORMAT JSON) EXECUTE proven_tags_near(%L, %L)', t, q) INTO plan;
+    IF plan NOT LIKE '%"Index Cond": "(tags @> $1)"%' THEN RAISE EXCEPTION 'the parameter is not the index''s condition: %', plan; END IF;
+    EXECUTE format('EXECUTE proven_tags_near(%L, %L)', t, q) INTO a;
+    b := ARRAY(SELECT id FROM proven_tags WHERE tags @> t ORDER BY (embedding <-> q) + 0, id LIMIT 10);
+    IF a IS DISTINCT FROM b OR cardinality(a) <> 10 THEN RAISE EXCEPTION 'tags %: % against %', t, a, b; END IF;
+  END LOOP;
+  RETURN true;
+END $$;
+SELECT pg_temp.tags_parameter() AS tags_given_as_a_parameter_are_answered_in_the_index;
+DEALLOCATE proven_tags_near;
+RESET plan_cache_mode;
+-- Made again from the table: the signatures are read from the index's pages.
+SELECT 'proven_tags_l2'::regclass::oid AS tags_l2, 'proven_tags_cos'::regclass::oid AS tags_cos \gset
+BEGIN;
+DROP INDEX proven_tags_l2, proven_tags_cos;
+CREATE TEMP TABLE proven_tags_pk (id int PRIMARY KEY) ON COMMIT DELETE ROWS;
+CREATE TEMP TABLE proven_tags_fk (id int REFERENCES proven_tags_pk);
+\set ON_ERROR_STOP 0
+\echo 'an ERROR "unsupported ON COMMIT and foreign key combination" is expected next:'
+COMMIT;
+\set ON_ERROR_STOP 1
+SELECT proven_rebuild(:tags_l2) IS NOT NULL AND proven_rebuild(:tags_cos) IS NOT NULL AS rebuilt;
+SELECT pg_temp.differing('array filters, the caches made again from the table', op, 'proven_tags', 'vector', pg_temp.tag_filters()) FROM unnest(ARRAY['<->', '<=>']) op;
+DROP TABLE proven_tags;
+DROP FUNCTION proven_check_jtags(jsonb);
+-- An array of tags in the first column, where the vector goes, is refused with an error.
+CREATE TABLE pg_temp.proven_tags_first AS SELECT pg_temp.vec(1) AS embedding, ARRAY[1, 2] AS tags;
+DO $$ BEGIN
+  CREATE INDEX ON pg_temp.proven_tags_first USING proven (tags);
+  RAISE EXCEPTION 'an index on int4[] alone was made';
+EXCEPTION WHEN others THEN
+  IF SQLERRM NOT LIKE '%first column must be a vector%' THEN RAISE; END IF;
+END $$;
+DO $$ BEGIN
+  CREATE INDEX ON pg_temp.proven_tags_first USING proven (tags, embedding);
+  RAISE EXCEPTION 'an index on (int4[], vector) was made';
+EXCEPTION WHEN others THEN
+  IF SQLERRM NOT LIKE '%first column must be a vector%' THEN RAISE; END IF;
+END $$;
+-- An array whose element type has no extended hash function cannot be a filter column.
+DO $$ BEGIN
+  CREATE TABLE pg_temp.proven_points AS SELECT pg_temp.vec(1) AS embedding, ARRAY[point(1, 2)] AS p;
+  CREATE INDEX ON pg_temp.proven_points USING proven (embedding vector_l2_ops, p);
+  RAISE EXCEPTION 'an index on point[] was made';
+EXCEPTION WHEN others THEN
+  IF SQLERRM NOT LIKE '%extended hash function%' THEN RAISE; END IF;
+END $$;
 
 -- Sets of vectors and TIN-like queries (==>): photos holding the faces of some of 40 people.
 -- Every line should again say 0 differ; the index's answer is compared with the heap's.
@@ -718,6 +825,7 @@ BEGIN
       IF plan NOT LIKE '%"Index Name": "' || tbl || '_%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
       EXECUTE format('SELECT array_agg(id ORDER BY o), array_agg(d ORDER BY o) FROM (SELECT row_number() OVER () AS o, * FROM (%s) s) s', sql) INTO ai, ad;
       PERFORM set_config('enable_indexscan', 'off', true);
+      PERFORM set_config('enable_bitmapscan', 'off', true); -- (a bitmap scan is the index's too)
       EXECUTE format('SELECT array_agg(id ORDER BY o), array_agg(d ORDER BY o) FROM (SELECT row_number() OVER () AS o, * FROM (%s) s) s', sql) INTO bi, bd;
       n := n + 1;
       IF ai IS DISTINCT FROM bi THEN tied := tied + 1; END IF;
@@ -1865,6 +1973,7 @@ BEGIN
       EXECUTE format('SELECT array_agg(id || '':'' || d) FROM (%s) s', sql) INTO a;
       PERFORM set_config('enable_seqscan', 'on', true);
       PERFORM set_config('enable_indexscan', 'off', true);
+      PERFORM set_config('enable_bitmapscan', 'off', true); -- (a bitmap scan is the index's too)
       EXECUTE format('SELECT array_agg(id || '':'' || d) FROM (%s) s', sql) INTO b;
       PERFORM set_config('enable_indexscan', 'on', true);
       n := n + 1;

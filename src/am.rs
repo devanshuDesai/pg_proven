@@ -190,6 +190,15 @@ CREATE OPERATOR CLASS uuid_ops DEFAULT FOR TYPE uuid USING proven AS
     OPERATOR 3 =;
 CREATE OPERATOR CLASS text_ops DEFAULT FOR TYPE text USING proven AS
     OPERATOR 3 =;
+-- Arrays, of any element type with an extended hash function (integers, text, uuid, ...), are
+-- kept as a 64-bit signature: each non-NULL element sets two of its bits, chosen by the element
+-- type's own hash under the column's collation. @> and && are answered from the signatures: a row
+-- passes @> when its signature has every bit the query's elements set, and && when it has both
+-- bits of one of them. A row whose signature only collided passes too; the executor checks every
+-- row the index returns and drops it. (Write x = ANY(tags) as tags @> ARRAY[x].)
+CREATE OPERATOR CLASS array_ops DEFAULT FOR TYPE anyarray USING proven AS
+    OPERATOR 7 @> (anyarray, anyarray),
+    OPERATOR 8 && (anyarray, anyarray);
 ",
     name = "proven_opclasses",
     requires = [proven_handler]
@@ -432,6 +441,46 @@ enum Filter {
     /// and asks the scan for the next. Only `=` is offered on these columns: a hash does not order,
     /// and under `<>` a row that only collided would be dropped by the index, never seen by the check.
     Hashed(pg_sys::FmgrInfo, pg_sys::Oid),
+    /// Arrays (operator class `array_ops`, for `anyarray`): as a 64-bit signature, the bits that
+    /// `element_bits` gives each non-NULL element's hash (the element type's extended hash function,
+    /// under the index column's collation, with `FILTER_HASH_SEED`). `@>` (strategy 7) and `&&` (8)
+    /// are answered from the signatures (`Qual::passes`): a row that has the elements has their
+    /// bits, so the index never drops a row that matches; a row whose bits only collided passes,
+    /// and the executor's check of every row the scan returns under quals drops it.
+    Signature(pg_sys::FmgrInfo, pg_sys::Oid),
+}
+
+/// The two bits of a filter signature (`Filter::Signature`) an array element with hash `h` sets.
+/// Part of the index's format: it never changes.
+fn element_bits(h: u64) -> i64 {
+    ((1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63))) as i64
+}
+
+/// `element_bits` of each non-NULL element of array `datum`, hashed by `function` under
+/// `collation`. What it allocates is freed: the build calls it for each row in one memory context.
+unsafe fn element_masks(function: &mut pg_sys::FmgrInfo, collation: pg_sys::Oid, datum: pg_sys::Datum) -> Vec<i64> {
+    // SAFETY: a non-NULL array; its element type's extended hash function.
+    unsafe {
+        let array = pg_sys::pg_detoast_datum(datum.cast_mut_ptr()).cast::<pg_sys::ArrayType>();
+        let (mut len, mut byval, mut align) = (0i16, false, 0 as std::ffi::c_char);
+        pg_sys::get_typlenbyvalalign((*array).elemtype, &mut len, &mut byval, &mut align);
+        let (mut values, mut nulls, mut n) = (std::ptr::null_mut(), std::ptr::null_mut(), 0);
+        pg_sys::deconstruct_array(array, (*array).elemtype, len as i32, byval, align, &mut values, &mut nulls, &mut n);
+        let masks = (0..n as usize)
+            .filter(|&i| !*nulls.add(i))
+            .map(|i| element_bits(pg_sys::FunctionCall2Coll(function, collation, *values.add(i), FILTER_HASH_SEED.into()).value() as u64))
+            .collect();
+        if !values.is_null() {
+            pg_sys::pfree(values.cast());
+        }
+        if !nulls.is_null() {
+            pg_sys::pfree(nulls.cast());
+        }
+        if array.cast() != datum.cast_mut_ptr::<std::ffi::c_void>() {
+            pg_sys::pfree(array.cast());
+        }
+        masks
+    }
 }
 
 /// How the index keeps each of its filter columns' values (`Filter`): looked up once for a build,
@@ -454,6 +503,17 @@ impl Filters {
                     pg_sys::fmgr_info((*entry).hash_extended_proc, &mut function);
                     Filter::Hashed(function, *(*index).rd_indcollation.add(c))
                 }
+                pg_sys::ANYARRAYOID => {
+                    // (the column's own type: the operator class is polymorphic)
+                    let column = PgTupleDesc::from_pg_unchecked((*index).rd_att).get(c).map_or(pg_sys::InvalidOid, |a| a.atttypid);
+                    let element = pg_sys::get_element_type(column);
+                    if element == pg_sys::InvalidOid || (*pg_sys::lookup_type_cache(element, pg_sys::TYPECACHE_HASH_EXTENDED_PROC as i32)).hash_extended_proc == pg_sys::InvalidOid {
+                        error!("proven: a filter column of type {} needs an element type with an extended hash function", column.to_u32());
+                    }
+                    let mut function = std::mem::zeroed::<pg_sys::FmgrInfo>();
+                    pg_sys::fmgr_info((*pg_sys::lookup_type_cache(element, pg_sys::TYPECACHE_HASH_EXTENDED_PROC as i32)).hash_extended_proc, &mut function);
+                    Filter::Signature(function, *(*index).rd_indcollation.add(c))
+                }
                 ty => Filter::Ordered(ty),
             };
             Filters((1..keys).map(filter).collect())
@@ -467,6 +527,8 @@ impl Filters {
             // SAFETY: a value of the column's type, or of one binary-coercible to it (varchar's to
             // text), not NULL; the function the type's hash class has for it.
             Filter::Hashed(function, collation) => unsafe { pg_sys::FunctionCall2Coll(function, *collation, datum, FILTER_HASH_SEED.into()) }.value() as i64,
+            // SAFETY: a non-NULL array of the column's type; its element type's hash function.
+            Filter::Signature(function, collation) => unsafe { element_masks(function, *collation, datum) }.into_iter().fold(0, |sig, m| sig | m),
         }
     }
 
@@ -485,6 +547,20 @@ impl Filters {
                         error!("proven: a uuid or text filter column answers only =, not comparison {}", key.sk_strategy);
                     }
                     datums.into_iter().map(|d| self.value(c, d)).collect()
+                }
+                Filter::Signature(ref mut function, collation) => {
+                    if array {
+                        error!("proven: an array filter column answers @> and && with one array, not = ANY");
+                    }
+                    let masks = element_masks(function, collation, key.sk_argument).into_iter();
+                    match key.sk_strategy {
+                        // @>: the bits of all the query's elements, which a row must all have (none:
+                        // 0, which every non-NULL row has)
+                        7 => vec![masks.fold(0, |all, m| all | m)],
+                        // &&: each element's bits, of which a row must have one element's (none: no row)
+                        8 => masks.collect(),
+                        s => error!("proven: an array filter column answers only @> and &&, not comparison {s}"),
+                    }
                 }
                 Filter::Ordered(column) => {
                     let ty = if array {
@@ -615,6 +691,10 @@ unsafe fn order_of(index: pg_sys::Relation) -> Order {
         let (family, ty) = (*(*index).rd_opfamily, *(*index).rd_opcintype);
         // (a set column's distance operator takes the set and one vector)
         let op = pg_sys::get_opfamily_member(family, ty, if is_set(index) { pg_sys::get_element_type(ty) } else { ty }, 1);
+        if op == pg_sys::InvalidOid {
+            // (a filter column's class, as array_ops, has no distance to order by)
+            error!("proven: the first column must be a vector (vector, halfvec, sparsevec, bit, or an array of vector or halfvec), ordered by a distance");
+        }
         let name = std::ffi::CStr::from_ptr(pg_sys::get_opname(op)).to_string_lossy().into_owned();
         match name.as_str() {
             "<->" => Order::L2,
@@ -2121,6 +2201,9 @@ thread_local! {
 /// One comparison a scan's quals make on a filter column (counted from 0, after the vector): a
 /// non-NULL value passes when it compares as `strategy` says (1 <, 2 <=, 3 =, 4 >=, 5 >, 6 <>) with
 /// any of `values`, which hold one value, or for `=` (an IN list, `= ANY(array)`) all of them, sorted.
+/// On an array column's signatures (`Filter::Signature`), 7 (`@>`) and 8 (`&&`): a value passes when
+/// it has every bit of one of `values` (for @> one value, the bits of all the query's elements; for
+/// && one value an element).
 struct Qual {
     column: usize,
     strategy: u16,
@@ -2142,7 +2225,7 @@ impl Qual {
     /// The qual of a scan key, with `values` as `key_values` read them; `None` if no row can pass
     /// (an array with no non-NULL element).
     fn new(column: usize, strategy: u16, mut values: Vec<i64>) -> Option<Qual> {
-        if !(1..=6).contains(&strategy) {
+        if !(1..=8).contains(&strategy) {
             error!("proven: unknown comparison {strategy}");
         }
         // Against any of several values, an order comparison is one against the loosest of them.
@@ -2163,6 +2246,7 @@ impl Qual {
     fn passes(&self, v: i64) -> bool {
         match self.strategy {
             3 => self.values.binary_search(&v).is_ok(),
+            7 | 8 => self.values.iter().any(|&m| v & m == m),
             s => self.values.iter().any(|&x| keeps(s, v, x)),
         }
     }
@@ -2277,8 +2361,10 @@ fn kept_bits(quals: &[Qual], columns: &[(&[i64], &[u64])], words: usize) -> Vec<
             (5, _) => keep!(v, v > x),
             (6, 1) => keep!(v, v != x),
             (6, _) => keep!(_v, true), // any value differs from one of two different values
+            // an array's signature has all the bits of @>'s one value
+            (7, 1) => keep!(v, v & x == x),
             // `=` a short list: a compare per value, OR'd; a long one: a search per row
-            (_, n) if n <= 16 => {
+            (3, n) if n <= 16 => {
                 for ((word, chunk), null) in bits.iter_mut().zip(values.chunks(64)).zip(nulls) {
                     let any = q.values.iter().fold(0u64, |m, &x| m | chunk.iter().enumerate().fold(0u64, |w, (i, &v)| w | ((v == x) as u64) << i));
                     *word &= !null & any;

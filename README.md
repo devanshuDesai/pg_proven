@@ -344,6 +344,18 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   nondeterministic ICU collation's sort keys can change with the ICU version, which changes their
   hashes: as for any index on such a column, REINDEX when Postgres warns that the collation's
   version changed.
+  Arrays (`int4[]`, `text[]`, `uuid[]`: any element type with an extended hash function), as
+  tables keep tags, are kept as a 64-bit signature: each non-NULL element sets two of its bits,
+  chosen by the element type's own hash under the column's collation. `@>` (has all of) and `&&`
+  (has any of) are answered in the index: a row passes when its signature has all the bits of the
+  asked elements (for `&&`, of one of them). A row that has the elements always has their bits, so
+  the index never leaves out a row that matches; a row whose bits only come from other elements
+  passes too, and the executor's check drops it, as for a hash collision. The fewer distinct
+  elements a row has, the fewer rows pass falsely: a row of 6 elements sets at most 12 of the 64
+  bits, and then passes `@> ARRAY[x]` falsely with a chance of up to about 1 in 30 (12/64 for each
+  of x's two bits). A JSONB array becomes a filter column through an expression, by an IMMUTABLE
+  function that returns its elements as an array (`sql/check.sql` has one). `=` on an array, and
+  `<@`, are left to the executor.
 - **Inserts.** A row added after the build is encoded with the segment's basis, filed under its
   nearest list and appended to a delta in the index's pages (generic WAL). Each backend lays out
   the rows not yet folded in batches, each at most half the size of the one before, so a backend
@@ -643,7 +655,9 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
   with "too many dynamic shared memory segments" and rolls back. Later uses attach to the segment
   and take no slot.
 - Filter columns of other types (numeric, `char(n)`: anything that neither orders as an int8 nor
-  is uuid or text), and ranges or `<>` on uuid and text filter columns, which a hash cannot answer.
+  is uuid, text or an array), and ranges or `<>` on uuid and text filter columns, which a hash
+  cannot answer. Arrays with many distinct elements a row (more than about 10) pass `@>` falsely
+  more often, which costs the executor's check of more heap rows, not exactness.
 - For `==>`: a selectivity estimate (the planner assumes few rows match); narrowing an ORDER BY
   scan to the rows that match (they are checked one by one on the heap); per-name radii.
 

@@ -40,3 +40,13 @@ CREATE OPERATOR CLASS uuid_ops DEFAULT FOR TYPE uuid USING proven AS
     OPERATOR 3 =;
 CREATE OPERATOR CLASS text_ops DEFAULT FOR TYPE text USING proven AS
     OPERATOR 3 =;
+
+-- Arrays, of any element type with an extended hash function (integers, text, uuid, ...), are
+-- kept as a 64-bit signature: each non-NULL element sets two of its bits, chosen by the element
+-- type's own hash under the column's collation. @> and && are answered from the signatures: a row
+-- passes @> when its signature has every bit the query's elements set, and && when it has both
+-- bits of one of them. A row whose signature only collided passes too; the executor checks every
+-- row the index returns and drops it. (Write x = ANY(tags) as tags @> ARRAY[x].)
+CREATE OPERATOR CLASS array_ops DEFAULT FOR TYPE anyarray USING proven AS
+    OPERATOR 7 @> (anyarray, anyarray),
+    OPERATOR 8 && (anyarray, anyarray);
