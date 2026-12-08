@@ -662,13 +662,14 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   average. Under quals that keep fewer than one row in 8, if the nearest lists hold fewer kept rows
   than chance explains (three standard deviations), it reads every list instead, and the answer is
   exact. On Cohere 1M in 100 topics, a filter that keeps a topic far from the query found 0.976 and
-  0.973 of the kept 10 at targets 0.9 and 0.99, in 2.5 to 3.8 ms (it found 0.34 and 0.83 before).
+  0.973 of the kept 10 at targets 0.9 and 0.99, in 2.0 ms (it found 0.33 and 0.83 before).
   The rest is drift (see `proven_calibrate`): the kept rows' lists rank poorly from far away.
   Quals on columns the index does not hold (`price < 10`) are the executor's, which drops the rows
   that fail them. The planner estimates the share of rows that pass them, and the scan prepares for
-  the LIMIT over that share (with three standard deviations more), and reads more lists as for its
-  own quals. On Cohere 1M at 0.9 and 0.99, `price < 10` (one row in 10) found 0.942 and 0.995 of
-  the true 10 in 2.9 and 3.5 ms, and `price < 1` (one in 100) 0.944 and 0.998 in 18 and 19 ms. The
+  enough rows that the LIMIT passes at three standard deviations below the mean count, and reads
+  more lists as for its own quals. On Cohere 1M at 0.9 and 0.99, `price < 10` (one row in 10) found
+  0.942 and 0.995 of the true 10 in 2.4 and 3.5 ms, and `price < 1` (one in 100) 0.944 and 0.998 in
+  13 and 22 ms (before: 0.17 and 0.03, in 1.4 to 1.9 s). The
   scan depends on the planner's estimate: where the estimate is wrong, or a saved plan's estimate is
   stale, the scan searches again for four times as many rows, and rows it can no longer hand out
   in order are left out. The table is
