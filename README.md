@@ -681,13 +681,33 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   (every row of the index passes it). The scan depends on its plan's estimate: a generic plan
   estimates `price < $1` at one row in 3 whatever `$1` is, and where the estimate is wrong the
   scan searches again for four times as many rows, and rows it can no longer hand out in order are
-  left out. The table is
+  left out. When the executor asks for more rows than the plan foresaw, the scan takes the share
+  the rows handed out show (at most the LIMIT over them) and reads more lists for it. Each search
+  ends with a value that tells the executor how far every later row is at least; it is at most the
+  k-th upper bound of the rows the search found, so that a later search can still hand out the
+  rows just past them. The table is
   always measured at `proven.tail` 0.5 and `proven.hedge` 0.4 (their defaults), whatever the
   session that builds the index, or grows one built empty, has set; and a scan whose list count
   `proven.recall` chose searches at 0.5 and 0.4 too, ignoring the session's `proven.tail` and
   `proven.hedge`, so it finds what the table says. Those two settings apply to scans whose list
   count `proven.probes` names. (An index built when the hedge's default was 0.25 keeps the table
   measured then until it is rebuilt; its scans run at 0.4, which as a rule finds at least as much.)
+- **Row-level security.** Postgres adds a policy's condition to each query of a role the policy
+  applies to. A policy on a filter column the index holds is an index condition, as the query's
+  own would be: `tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::int`, or, for a
+  membership table, `tenant_id = ANY (ARRAY(SELECT tenant_id FROM members WHERE member =
+  current_user))`. A policy written `tenant_id IN (SELECT ...)` is a filter above the scan:
+  Postgres cannot turn it into a join (a policy runs before the query's own quals) and takes it to
+  keep half the rows. pg_proven plans the scan's share for it as a semi-join would: the
+  subquery's estimated rows over the column's distinct values. In `sql/check.sql` (20,000 rows of
+  64 dimensions in 50 tenants; a role in two of them), exact search returns what the table owner's
+  sequential scan returns under each policy, before and after updates, inserts and a fold; at
+  `proven.recall` 0.9 the setting policy found 393 of the owner's 420 nearest rows, the `IN`
+  policy 393 (404 after the fold), and at 0.99 the `IN` policy 417, with no row of another tenant
+  and no query short of its LIMIT. Before these changes the `IN` policy found 138 at 0.9, and 2
+  queries of 42 returned fewer than 10 rows at 0.99. A policy that refers to the row
+  (`EXISTS (SELECT 1 FROM members m WHERE m.tenant_id = t.tenant_id ...)`) is still planned at
+  half; the `= ANY (ARRAY(...))` form, which the index answers, is the one to prefer.
 - **Store the vectors inline.** The executor checks about a dozen candidates a query against the
   heap, and Postgres TOASTs a vector of more than about 500 floats by default, which makes each
   check a TOAST index lookup and several chunk fetches. `ALTER TABLE t ALTER COLUMN embedding SET
