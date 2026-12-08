@@ -1739,21 +1739,26 @@ unsafe fn file(index: pg_sys::Relation, mut taken: Filing) {
         // pending list). At four times the line (a worker that cannot keep up, or one waiting for
         // a lock this transaction holds), the insert waits for the fold lock and folds what is left.
         // It tries the lock every 10 ms rather than wait in its queue: a waiter there cancels an
-        // autovacuum that holds it (vacuum's cleanup folds) after deadlock_timeout.
+        // autovacuum that holds it (vacuum's cleanup folds) after deadlock_timeout. Where no file
+        // system has room for the cache a fold writes, the insert does not fold: its rows stay
+        // unfolded and it goes on, as the table's own writes do while they have room.
         if let Some(m) = &mapped {
             let (line, n) = (fold_line(m.seg.rows()), now.unfolded());
             if n >= 4 * line {
-                while !pg_sys::ConditionalLockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) {
-                    pg_sys::WaitLatch(pg_sys::MyLatch, (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH) as i32, 10, pg_sys::PG_WAIT_EXTENSION);
-                    pg_sys::ResetLatch(pg_sys::MyLatch);
-                    pgrx::check_for_interrupts();
+                if room_to_fold(index, &now) {
+                    while !pg_sys::ConditionalLockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) {
+                        pg_sys::WaitLatch(pg_sys::MyLatch, (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH) as i32, 10, pg_sys::PG_WAIT_EXTENSION);
+                        pg_sys::ResetLatch(pg_sys::MyLatch);
+                        pgrx::check_for_interrupts();
+                    }
+                    let meta = store::read_meta(index);
+                    if meta.unfolded() >= line && room_to_fold(index, &meta) {
+                        store::fold(index, None);
+                    }
+                    pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+                    crate::reindex::after_fold(index);
                 }
-                if store::read_meta(index).unfolded() >= line {
-                    store::fold(index, None);
-                }
-                pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
-                crate::reindex::after_fold(index);
-            } else if n >= line && !crate::fold::request(index) && pg_sys::ConditionalLockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) {
+            } else if n >= line && !crate::fold::request(index) && room_to_fold(index, &now) && pg_sys::ConditionalLockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) {
                 store::fold(index, None);
                 pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
                 crate::reindex::after_fold(index);
@@ -1861,7 +1866,9 @@ unsafe extern "C-unwind" fn ambulkdelete(
     }
 }
 
-/// After vacuum, whatever is left unfolded is folded.
+/// After vacuum, whatever is left unfolded is folded, where a file system has room for the cache.
+/// (Without room the rows stay unfolded and the vacuum finishes: this fold only makes searches
+/// faster. Rows vacuum removed are another matter: `ambulkdelete` has to fold them out.)
 #[pg_guard]
 unsafe extern "C-unwind" fn amvacuumcleanup(info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_sys::IndexBulkDeleteResult) -> *mut pg_sys::IndexBulkDeleteResult {
     // SAFETY: vacuum's arguments.
@@ -1871,6 +1878,10 @@ unsafe extern "C-unwind" fn amvacuumcleanup(info: *mut pg_sys::IndexVacuumInfo, 
             return stats;
         }
         pg_sys::LockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+        if !room_to_fold(index, &store::read_meta(index)) {
+            pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+            return stats;
+        }
         let (_, left) = store::fold(index, None);
         grow(index); // an index built empty, if it has rows enough
         pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
@@ -2071,6 +2082,29 @@ const FOLD_ROWS: usize = 10_000;
 /// The unfolded rows at which an insert has them folded, for a cache of `rows` rows.
 pub(crate) fn fold_line(rows: usize) -> usize {
     FOLD_ROWS.max(rows / 16)
+}
+
+thread_local! {
+    /// When this backend last wrote to the server's log that it could not fold for lack of room.
+    static NO_ROOM_NOTED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether some file system has room for the cache a fold of what `meta` names writes
+/// (`store::fold_room`). If none has, the caller does not fold, and the server's log says so, at
+/// most once a minute a backend.
+fn room_to_fold(index: pg_sys::Relation, meta: &store::Meta) -> bool {
+    let (room, need, free) = store::fold_room(meta);
+    if !room && NO_ROOM_NOTED.with(|t| t.get().map_or(true, |t| t.elapsed().as_secs() >= 60)) {
+        NO_ROOM_NOTED.with(|t| t.set(Some(std::time::Instant::now())));
+        log!(
+            "proven: no room for a new cache of index \"{}\" (about {} MB needed, {} MB free): its {} unfolded rows stay unfolded",
+            store::name_of(index),
+            need >> 20,
+            free >> 20,
+            meta.unfolded()
+        );
+    }
+    room
 }
 
 /// Rows (not removed by vacuum) at which an index built empty, or truncated, is given a segment.

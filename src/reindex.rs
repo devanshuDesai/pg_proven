@@ -15,8 +15,9 @@
 //!
 //! A table whose rows are replaced keeps its size, but not its index: each row inserted adds a
 //! record to the index's pages, and vacuum marks a removed row's record dead without freeing it. So
-//! the worker also rebuilds an index (format 5) that holds as many rows vacuum removed since its
-//! build as the build had: the pages then hold at most about one build's worth of dead records.
+//! the worker also rebuilds an index (format 5) from which vacuum has removed, since its build, as
+//! many rows as the build had: the pages then hold at most about one build's worth of dead records.
+//! The metapage counts the rows each fold removes, whether or not its node has a cache.
 //!
 //! The worker starts when the transaction that folded commits (not at all if it rolls back), so it
 //! never waits for that transaction. One such worker runs at a time on a server, connected as the
@@ -159,8 +160,8 @@ fn rows_of(meta: &store::Meta) -> (usize, usize) {
     (meta.rows() + added, meta.rows())
 }
 
-/// Whether `index`, whose metapage is `meta`, has outgrown its lists, or holds as many rows that
-/// vacuum removed as its build had, and may be rebuilt here.
+/// Whether `index`, whose metapage is `meta`, has outgrown its lists, or vacuum has removed as many
+/// rows from it as its build had, and may be rebuilt here.
 unsafe fn outgrown(index: pg_sys::Relation, meta: &store::Meta) -> bool {
     let g = growth();
     let (now, built) = rows_of(meta);

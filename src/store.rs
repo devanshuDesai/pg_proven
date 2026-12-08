@@ -141,8 +141,12 @@ pub(crate) struct Meta {
     /// The k of the true k nearest `calibrated` counts the share of (0 where none was measured).
     pub(crate) calibrated_k: u32,
     /// The rows the cache holds: the build's, then each fold's that writes a cache (0 in a
-    /// metapage written before this field).
+    /// metapage written before this field, and after a fold with no cache on its node).
     pub(crate) cached_rows: u64,
+    /// Rows vacuum removed since the build: built rows and delta records, each of which keeps its
+    /// room in the pages until the index is built again. Each fold that removes rows adds them (0
+    /// in a metapage written before this field; format 5 only).
+    pub(crate) removed_since_build: u64,
 }
 
 /// The fields a format 4 metapage holds (the rest read as zeros).
@@ -206,15 +210,10 @@ impl Meta {
     pub(crate) fn unfolded(&self) -> usize {
         ((self.delta_bytes - self.folded) as usize).checked_div(self.record_len()).unwrap_or(0)
     }
-    /// Rows that vacuum removed since the build and that still take room in the pages: the built
-    /// rows and the folded delta records, less the rows the cache holds. 0 where the metapage does
-    /// not count the cache's rows (format 4, or written before `cached_rows` existed).
+    /// Rows that vacuum removed since the build and that still take room in the pages
+    /// (`removed_since_build`).
     pub(crate) fn removed_rows(&self) -> usize {
-        if self.cached_rows == 0 {
-            return 0;
-        }
-        let folded = (self.folded as usize).checked_div(self.record_len()).unwrap_or(0);
-        (self.rows() + folded).saturating_sub(self.cached_rows as usize)
+        self.removed_since_build as usize
     }
 }
 
@@ -473,6 +472,7 @@ pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber
             calibrated_queries: 0,
             calibrated_k: 0,
             cached_rows: rows as u64,
+            removed_since_build: 0,
         };
         let state = pg_sys::smgr_bulk_start_rel(index, fork);
         let put = |block: usize, data: &[u8]| {
@@ -664,7 +664,11 @@ pub(crate) fn roots() -> Vec<PathBuf> {
 /// Bytes free on the file system where a new build of `index` would write its cache, and the
 /// length of the cache `meta` names: whether a REINDEX has room for a second cache beside it.
 pub(crate) fn build_room(meta: &Meta) -> (u64, u64) {
-    let mut dir = roots().remove(0);
+    (free_at(roots().remove(0)), meta.cache_bytes)
+}
+
+/// Bytes free on the file system that holds `dir` (a root; `u64::MAX` if that cannot be read).
+fn free_at(mut dir: PathBuf) -> u64 {
     if dir.is_relative() {
         // SAFETY: set by the postmaster before any backend starts.
         dir = Path::new(&unsafe { std::ffi::CStr::from_ptr(pg_sys::DataDir) }.to_string_lossy().into_owned()).join(dir);
@@ -677,7 +681,41 @@ pub(crate) fn build_room(meta: &Meta) -> (u64, u64) {
         // SAFETY: a path and a statvfs of ours.
         (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
     });
-    (free.unwrap_or(u64::MAX), meta.cache_bytes)
+    free.unwrap_or(u64::MAX)
+}
+
+/// Whether a fold of what `meta` names has room for the cache it writes in some root: (room, bytes
+/// it would need, the most bytes free in a root). The need is the cache's bytes a row, for each row
+/// the cache holds and each unfolded record (vacuum's removals not taken off), and a sixteenth more.
+/// An index with no cache needs none.
+pub(crate) fn fold_room(meta: &Meta) -> (bool, u64, u64) {
+    if meta.cache_bytes == 0 {
+        return (true, 0, 0);
+    }
+    let held = if meta.cached_rows > 0 { meta.cached_rows as usize } else { meta.rows() + (meta.folded as usize).checked_div(meta.record_len()).unwrap_or(0) };
+    let need = meta.cache_bytes + meta.cache_bytes / held.max(1) as u64 * meta.unfolded() as u64;
+    let need = need + need / 16;
+    let free = roots().into_iter().map(free_at).max().unwrap_or(u64::MAX);
+    (free >= need, need, free)
+}
+
+/// The index's name, for messages.
+pub(crate) fn name_of(index: pg_sys::Relation) -> String {
+    // SAFETY: an open relation's name.
+    unsafe { std::ffi::CStr::from_ptr((*(*index).rd_rel).relname.data.as_ptr()) }.to_string_lossy().into_owned()
+}
+
+/// The error a fold raises when no root has room for its cache, before it writes anything.
+fn no_room(index: pg_sys::Relation, need: u64, free: u64) -> ! {
+    pg_sys::panic::ErrorReport::new(
+        PgSqlErrorCode::ERRCODE_DISK_FULL,
+        format!("proven: no room for a new cache of index \"{}\": it needs about {} MB, and the disk has {} MB free", name_of(index), need >> 20, free >> 20),
+        pgrx::function_name!(),
+    )
+    .set_detail("A fold writes the whole cache anew, beside the one it replaces. Until there is room, inserted rows stay unfolded (searches read them all) and VACUUM of the table cannot finish.")
+    .set_hint("Free space on the disk, or set proven.cache_dir to a file system with room. VACUUM (INDEX_CLEANUP OFF) vacuums the table without its indexes meanwhile.")
+    .report(PgLogLevel::ERROR);
+    unreachable!()
 }
 
 /// This cluster's directory under `proven.cache_dir`: its system identifier and a hash of its data
@@ -1642,6 +1680,12 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
             // for itself alone (see `rebuild`), which other backends would otherwise go on making.
             let stale = keep.as_ref().is_some_and(|k| k.iter().map(|w| w.count_ones() as usize).sum::<usize>() != from.seg.rows());
             if removed > 0 || !unfolded.is_empty() || stale || from.private {
+                // (no root with room: an error before any byte is written, so a partial file does
+                // not take the room the table's own writes need meanwhile)
+                let (room, need, free) = fold_room(&meta);
+                if !room {
+                    no_room(index, need, free);
+                }
                 // (in the first root that takes it, under a name no undone fold had: `Meta::fold_nonce`)
                 let nonce = new_generation().max(1);
                 let mut failed = None;
@@ -1674,9 +1718,11 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
             next.fold = meta.fold + 1;
             if meta.v5() && meta.bytes > 0 {
                 (next.fold_nonce, next.folded) = (new_generation().max(1), end as u64);
-                next.cached_rows = 0; // (no cache counted them: `removed_rows` waits for one that does)
+                next.cached_rows = 0; // (no cache holds them: `fold_room` counts from the pages)
             }
         }
+        // (counted whether or not a cache is written: each removed row keeps its room in the pages)
+        next.removed_since_build = meta.removed_since_build + removed as u64;
         // The verdict, and the new cache, go to the pages under the metapage's lock.
         let meta_buf = Locked::read(index, 0, pg_sys::BUFFER_LOCK_EXCLUSIVE);
         let change = |block: pg_sys::BlockNumber, edit: &dyn Fn(*mut u8)| {
@@ -1796,6 +1842,7 @@ pub(crate) unsafe fn adopt(index: pg_sys::Relation, meta: &Meta, made: &Made, mu
             calibrated_queries: 0,
             calibrated_k: 0,
             cached_rows: made.rows as u64,
+            removed_since_build: 0,
             ..now
         };
         // The records appended since the rows were read, encoded for the new layout.

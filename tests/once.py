@@ -40,13 +40,13 @@ class Node:
     def pg(self, prog, *args, check=True):
         return run([self.bin / prog, *args], check=check)
 
-    def init(self, conf="", preload=False):
+    def init(self, conf="", preload=False, waldir=None):
         self.destroy()
         Node.made.add(self)
         self.dir.mkdir(mode=0o700)
         if AS:
             shutil.chown(self.dir, "vecbench")
-        self.pg("initdb", "-D", self.dir, "-U", "bench", "--no-sync", "--data-checksums")
+        self.pg("initdb", "-D", self.dir, "-U", "bench", "--no-sync", "--data-checksums", *(["--waldir", waldir] if waldir else []))
         self.conf(f"listen_addresses = 'localhost'\nport = {self.port}\nwal_level = replica\nmax_wal_senders = 4\nhot_standby = on\n"
                   f"fsync = on\nmax_connections = 40\njit = off\nmax_wal_size = 512MB\nshared_buffers = 128MB\nmax_worker_processes = 16\n"
                   f"log_line_prefix = '%m [%p] '\nunix_socket_directories = '{self.dir}'\n"
@@ -2233,8 +2233,8 @@ def t_w2_worker_faults():
     a time, and every table exact. (a) pg_terminate_backend on each fold worker at a random point of its fold,
     six tables of 100k rows crossing the line: each stops in its fold (a fold checks for interrupts every 8,192
     rows it writes) and is gone within 2 s, no PANIC or crash restart, every table folds (an index whose worker
-    failed folds in its inserts) and answers exactly. (e) A fold by hand under statement_timeout at half an equal
-    fold's time: it stops within 0.2 s of the timeout, moves nothing on and leaves no file. (b) Autovacuum every second,
+    failed folds in its inserts) and answers exactly. (e) A fold by hand under statement_timeout at a quarter of an
+    equal fold's time: it stops within 0.2 s of the timeout, moves nothing on and leaves no file. (b) Autovacuum every second,
     deadlock_timeout 100 ms, three writers crossing the line: no autovacuum cancelled (a worker or an insert queued
     for the fold lock behind autovacuum's fold would cancel it)."""
     import random
@@ -2366,8 +2366,9 @@ def t_w2_worker_faults():
           f"{len(kills)} terminated, {stopped} stopped in their folds, gone in {[round(g, 2) for g in gone_in]} s; crash lines {crashed(log)[:2]}; "
           f"folds {folds0} -> {folds}; insert errors {errors[:2]}; differ {bads}")
 
-    # (e) a fold made by hand, under statement_timeout at half the time an equal fold took: it stops
-    # within 0.2 s of the timeout (the next 8,192 rows, and the writeback thread's piece of 8 MB as the
+    # (e) a fold made by hand, under statement_timeout at a quarter of the time an equal fold took (half
+    # was not enough: e1's fold once ended before it, faster than e0's first): it stops within 0.2 s of
+    # the timeout (the next 8,192 rows, and the writeback thread's piece of 8 MB as the
     # error unwinds), moves nothing on, leaves no file, and the next fold works
     tables(["e0", "e1"], rows=200_000)
     for t in ("e0", "e1"):
@@ -2378,7 +2379,7 @@ def t_w2_worker_faults():
     before, files0 = info(p, "e1_ix"), sorted(f.name for f in p.cache_dir().iterdir())
     err, t0 = "", time.time()
     with p.connect() as c:
-        c.execute(f"SET statement_timeout = {max(1, int(took * 500))}")
+        c.execute(f"SET statement_timeout = {max(1, int(took * 250))}")
         try:
             c.execute("SELECT proven_fold('e1_ix'::regclass)")
         except psycopg.Error as e:
@@ -2389,9 +2390,9 @@ def t_w2_worker_faults():
     p.sql("SELECT proven_fold('e1_ix'::regclass)")
     bad2, _ = exact(p, table="e1", plan="index", nq=20)
     check("W2: a fold by hand under statement_timeout stops soon after it, moves nothing on and leaves no file; the next fold works",
-          "statement timeout" in err and stopped_in < took / 2 + 0.2 and after["fold"] == before["fold"] and files1 == files0
+          "statement timeout" in err and stopped_in < took / 4 + 0.2 and after["fold"] == before["fold"] and files1 == files0
           and bad == 0 and plans == {"index"} and info(p, "e1_ix")["fold"] == before["fold"] + 1 and bad2 == 0,
-          f"an equal fold took {took:.2f} s; timeout at {took / 2:.2f} s, error {err!r} after {stopped_in:.2f} s; "
+          f"an equal fold took {took:.2f} s; timeout at {took / 4:.2f} s, error {err!r} after {stopped_in:.2f} s; "
           f"fold {before['fold']} -> {after['fold']} -> {info(p, 'e1_ix')['fold']}; files the same: {files1 == files0}; {bad} then {bad2} of 20 differ")
 
     # (b) autovacuum with writers crossing the line: none cancelled
@@ -2838,6 +2839,158 @@ def t_a7_rows_replaced():
               f"pages {size0 >> 10} kB built, {[s >> 10 for s in sizes]} kB after each round, {size1 >> 10} kB rebuilt; built rows {built} "
               f"of {rows}; {bad3} + {bad} differ; plans {plans}; leftovers {left}")
     p.destroy()
+
+
+def t_a8_removed_without_cache():
+    """A8: as A7, on a node that has no cache file of the index (removed while the server was down, and no query
+    asks for one): its folds write no cache, yet the metapage counts the rows each removes, so the index is rebuilt
+    after the 4th round (24,000 removed) and not after the 3rd. (On 47583a6 the count came from the cache's rows,
+    and no rebuild came.) Exact answers then match the sequential scan."""
+    p = Node("nocache", 28994).init().start()
+    extensions(p)
+    vectors = cohere(44_000)
+    load(p, n=20_000, vectors=vectors)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    oid0 = p.one("SELECT 'items_ix'::regclass::oid")
+    p.stop()
+    gone_files = [f for f in (p.dir / "pg_proven").rglob("*.seg")]
+    for f in gone_files:
+        f.unlink()
+    p.start()
+    rng = np.random.default_rng(12)
+    live, fresh = list(range(20_000)), 20_000
+    log_start = len(p.log())
+    early = None
+    for r in range(1, 5):
+        gone = set(rng.choice(live, 6_000, replace=False).tolist())
+        live = [i for i in live if i not in gone]
+        with p.connect() as c:
+            c.execute("DELETE FROM items WHERE id = ANY(%s)", (sorted(gone),))
+        load(p, n=6_000, start_id=fresh, create=False, vectors=vectors[fresh:fresh + 6_000])
+        live += list(range(fresh, fresh + 6_000))
+        fresh += 6_000
+        p.sql("VACUUM items")
+        if r == 3:
+            early = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=10, after=log_start)
+    no_cache = not any((p.dir / "pg_proven").rglob("*.seg")) if not early else None
+    rebuilt = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=120, after=log_start)
+    line = [l for l in p.log()[log_start:].splitlines() if "rebuilt it with REINDEX" in l]
+    oid1 = p.one("SELECT 'items_ix'::regclass::oid")
+    built = info(p, "items_ix")["built_rows"]
+    bad, plans = exact(p, plan="index", nq=40)
+    ok = (gone_files and not early and no_cache and rebuilt and oid1 != oid0 and built == 20_000 and bad == 0 and plans == {"index"}
+          and "24000 of them removed" in (line[-1] if line else "") and not leftovers(p) and not crashed(p.log()[log_start:]))
+    check("A8: rows replaced on a node with no cache: the removed rows are counted and the index rebuilt",
+          ok, f"{len(gone_files)} cache files removed; no cache through round 4 {no_cache}; rebuilt after round 3 {bool(early)}, "
+              f"after round 4 {bool(rebuilt)} ({line[-1].split('proven: ')[-1][:200] if line else ''}); built rows {built}; "
+              f"{bad} differ; plans {plans}")
+    p.destroy()
+
+
+def t_d1_no_room():
+    """D1: a data directory on a 300 MB file system (its WAL on another, as a separate WAL volume often is), and an
+    index of 20,000 rows. With 12 MB left free, kept so after each 1,000-row insert so the table can always grow, a
+    fold has no room for the cache it writes (about 19 MB and more). 50,000 rows are inserted, past four times the
+    fold line: no insert fails (before, those that folded themselves failed with "No space left on device"), the
+    server's log says the rows stay unfolded, and exact answers match the sequential scan. With rows deleted, VACUUM
+    fails with SQLSTATE 53100 before it writes a byte of cache, and VACUUM (INDEX_CLEANUP OFF) finishes. With room
+    again, VACUUM folds everything in, exact answers match, and no temporary cache file is left."""
+    import pwd
+    vol, wal = ROOT / "once-dvol", ROOT / "once-dwal"
+    for d in (vol, wal):
+        if d.exists() and os.path.ismount(d):
+            subprocess.run(["umount", d], check=True)
+        if d.exists():
+            shutil.rmtree(d)
+    vol.mkdir()
+    pw = pwd.getpwnam("vecbench") if AS else None
+    opts = f"size=300m,mode=0700" + (f",uid={pw.pw_uid},gid={pw.pw_gid}" if pw else "")
+    m = subprocess.run(["mount", "-t", "tmpfs", "-o", opts, "tmpfs", vol], capture_output=True, text=True)
+    if m.returncode:
+        check("D1: no room for a fold's cache", False, f"cannot mount a tmpfs (root needed): {m.stderr.strip()}")
+        return
+    wal.mkdir(mode=0o700)
+    if AS:
+        shutil.chown(wal, "vecbench", "vecbench")
+    filler = vol / "filler"
+
+    def free_mb():
+        st = os.statvfs(vol)
+        return st.f_bavail * st.f_frsize / 2**20
+
+    def room(mb):
+        """Sets the filler's length so that mb stay free (0: no filler)."""
+        have = filler.stat().st_size if filler.exists() else 0
+        want = max(0, int(have + (free_mb() - mb) * 2**20)) if mb else 0
+        if not want:
+            filler.unlink(missing_ok=True)
+        elif want < have:
+            os.truncate(filler, want)
+        elif want > have:
+            fd = os.open(filler, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                os.posix_fallocate(fd, 0, want)
+            finally:
+                os.close(fd)
+
+    p = Node("dvol", 28993)
+    p.dir = vol / "data"
+    try:
+        p.init(conf="proven.replaced_cache_keep = 0", waldir=wal).start()
+        extensions(p)
+        vectors = cohere(71_000)
+        load(p, n=20_000, vectors=vectors)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        fold0 = info(p, "items_ix")["fold"]
+        log_start = len(p.log())
+        room(12)
+        failed, why = 0, set()
+        for b in range(50):
+            try:
+                load(p, n=1_000, start_id=20_000 + 1_000 * b, create=False, vectors=vectors[20_000 + 1_000 * b:21_000 + 1_000 * b])
+            except psycopg.Error as e:
+                failed += 1
+                why.add(str(e).splitlines()[0][:120])
+            room(12)
+        time.sleep(3)
+        meta = info(p, "items_ix")
+        unfolded = (meta["delta_bytes"] - meta["folded"]) // 632
+        noted = "stay unfolded" in p.log()[log_start:]
+        bad1, plans1 = exact(p, plan="index", nq=20)
+        p.sql("DELETE FROM items WHERE id % 50 = 0")
+        code, msg = None, ""
+        try:
+            p.sql("VACUUM items")
+        except psycopg.Error as e:
+            code, msg = e.sqlstate, str(e).splitlines()[0][:160]
+        tmp_files = [f.name for f in (p.dir / "pg_proven").rglob("pgsql_tmp*") if f.is_file()]
+        off_ok = True
+        try:
+            p.sql("VACUUM (INDEX_CLEANUP OFF) items")
+        except psycopg.Error:
+            off_ok = False
+        room(0)
+        p.sql("VACUUM items")
+        meta2 = info(p, "items_ix")
+        bad2, plans2 = exact(p, plan="index", nq=20)
+        rows = p.one("SELECT count(*) FROM items")
+        left = [f.name for f in (p.dir / "pg_proven").rglob("pgsql_tmp*") if f.is_file()]
+        ok = (failed == 0 and unfolded >= 45_000 and meta["fold"] == fold0 and noted and bad1 == 0 and plans1 == {"index"}
+              and code == "53100" and "no room for a new cache" in msg and not tmp_files and off_ok
+              and meta2["delta_bytes"] == meta2["folded"] and meta2["fold"] > fold0 and bad2 == 0 and plans2 == {"index"}
+              and rows == 70_000 - 1_400 and not left and not crashed(p.log()))
+        check("D1: no room for a fold's cache: inserts go on, VACUUM fails early and clearly, and all folds in with room",
+              ok, f"{failed} of 50 inserts failed {sorted(why)[:2]}; {unfolded} rows unfolded, folds {fold0} -> {meta['fold']}, "
+                  f"noted {noted}; {bad1} differ ({plans1}); VACUUM {code} {msg!r}, temporary files {tmp_files}, "
+                  f"INDEX_CLEANUP OFF ok {off_ok}; with room: fold {meta2['fold']}, unfolded bytes "
+                  f"{meta2['delta_bytes'] - meta2['folded']}, {bad2} differ ({plans2}), {rows} rows, left {left}")
+    finally:
+        p.destroy()
+        subprocess.run(["umount", vol], check=False)
+        shutil.rmtree(vol, ignore_errors=True)
+        shutil.rmtree(wal, ignore_errors=True)
 
 
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}

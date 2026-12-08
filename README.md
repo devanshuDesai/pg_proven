@@ -406,6 +406,16 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   3 over 1 s with the insert folding; queries 0.90 to 1.11 ms in median, p99 1.7 to 2.2 ms,
   during the inserts. A fold writes its cache file to the disk 8 MB at a time as it fills it, each
   piece before the next, so that commits' WAL flushes do not queue behind the whole file.
+  A fold needs room for its new cache beside the one it replaces. Where no directory it may write
+  to (`proven.cache_dir`, `$PGDATA/pg_proven`) has room for the cache's bytes a row, times the rows
+  it holds and the unfolded ones, and a sixteenth more, the fold writes nothing. An insert then
+  does not fold and goes on, and the server's log says so, at most once a minute a backend. A
+  worker, `proven_fold`, and a vacuum that removed rows fail at once with SQLSTATE 53100
+  (`disk_full`), and the message names the room they need. A vacuum that removed no rows leaves
+  them unfolded and finishes. Searches read every unfolded row, so they slow down as those grow.
+  `VACUUM (INDEX_CLEANUP OFF)` vacuums the table meanwhile (Postgres's failsafe does so by itself
+  near wraparound). Before this, an insert that folded failed with `No space left on device` while
+  the table itself could still grow (`tests/once.py` D1).
   An index built on an empty table, or truncated, has no basis to encode rows with: it keeps their
   vectors and scores them exactly, until it has 10,000. The insert that brings it there (or vacuum,
   or `proven_fold`, if rows were removed meanwhile) builds a segment from them as `CREATE INDEX`
@@ -429,9 +439,10 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   made from a quarter of N or more, and the builds on the way cost at most a third of the last.
   A table whose rows are replaced keeps its size, but its index pages grow: each inserted row adds
   a record (632 bytes at 768 d), and vacuum marks a removed row's record dead without freeing it.
-  So the worker also rebuilds a format 5 index that holds as many rows that vacuum removed since
-  its build as the build had (with `proven.reindex_growth` above 0): the pages then hold at most
-  about one build's worth of dead records. On Cohere 800k with 80,000 rows replaced and a `VACUUM`
+  So the worker also rebuilds a format 5 index from which vacuum has removed, since its build, as
+  many rows as the build had (with `proven.reindex_growth` above 0): the pages then hold at most
+  about one build's worth of dead records. The metapage counts the rows each fold removes, whether
+  or not the node has a cache. On Cohere 800k with 80,000 rows replaced and a `VACUUM`
   each round (`lab/vec/churn.py`), the pages grew from 16 MB to 493 MB over 10 rounds, and the
   vacuum's WAL from 26 to 249 MB a round over the first 9. After round 10 vacuum had removed 800,000 rows, as many
   as the build had, and a rebuild took 60.6 s, during which `proven.recall = 0.99` found 0.9957
