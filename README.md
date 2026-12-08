@@ -475,7 +475,24 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   has drifted from what the basis was made on.
 - **Deletes.** Vacuum marks dead rows (a bit per built row, a tombstone per delta record) and folds,
   so no cache holds a row whose ctid may since belong to another: it writes a new cache whenever
-  any row of the current one is dead, including rows a fold cut short by a crash had marked.
+  any row of the current one is dead, including rows a fold cut short by a crash had marked. That
+  is a whole cache per vacuum that removes rows (464 MB at Cohere 800k, 7.1 GB at 10M), however
+  few rows it removes.
+- **Deleted rows before vacuum.** Until vacuum removes them, deleted rows stay in the cache, and a
+  search hands them out to the executor, which drops them. So a search asks for enough rows that
+  about k of them are live (by the share of the table's rows the statistics count as live). It
+  also reads `kill_prior_tuple`: a row the heap shows dead to every transaction gives back its
+  place in the order, and when at least 3 of a search's rows, and most of them, were dead (a topic
+  or a tenant deleted together), it searches again with four times the lists before it hands out
+  another row. On Cohere 800k with 80,000 rows replaced each round and vacuum after each:
+  - With rows deleted at random, every target held before vacuum: 0.991 to 0.996 at 0.99.
+  - With the 80,000 rows nearest one row deleted, `proven.recall` found 0.904 to 0.911 at 0.9 and
+    0.985 to 0.988 at 0.99. Before this change it found 0.79 to 0.85 and 0.87 to 0.93.
+  - Queries near the hole still cost more: a p95 of 29 to 77 ms at 0.99, against VectorChord's
+    8.5 to 9.4 ms at probes 160 (median 1.1 to 2.8 ms against 5.5 to 6.5). After vacuum, 1.1 to
+    1.7 ms.
+  - A standby sees neither `kill_prior_tuple` nor the primary's statistics, so it searches as
+    before this change until the primary's vacuum reaches it.
 - **Smaller codes.** A row keeps codes for the leading coordinates of the index's PCA basis that
   hold all but 0.6% of the rows' variance (512 of Cohere's 768): 608 bytes a row in all, of which
   512 are codes, and one norm for the rest. `WITH (four_bit_levels = true)` (format 5 only) keeps
