@@ -606,7 +606,7 @@ SELECT bool_and(pg_temp.crowd_recall(w, target) >= target::real - 0.05) AS rare_
 -- The same where tags come in groups that rows share (2 to 4 of 400 groups of 6 tags, the first
 -- groups commonest), so that a rare tag's bits are set together more often than their counts say:
 -- in a like table of 40,000 rows the estimate of the rows that only collide was up to a tenth low,
--- and one rare tag's recall at 0.9 was 0.37 before the estimate had a margin.
+-- and one rare tag's recall at 0.9 was 0.585 before the estimate had a margin.
 CREATE TABLE proven_grouped AS SELECT i AS id, pg_temp.vec(i) AS embedding,
   ARRAY(SELECT DISTINCT grp * 10 + e FROM (SELECT floor(400 * power(random(), 2))::int AS grp FROM generate_series(1, 2 + i % 3)) gs, generate_series(0, 5) e)
     || CASE WHEN i % 100 < 6 THEN ARRAY[9000 + i % 100] ELSE '{}' END AS tags
