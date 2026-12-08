@@ -2049,9 +2049,11 @@ unsafe extern "C-unwind" fn amcostestimate(
         // each row, so a LIMIT takes that many times more rows from the index. (The table's rows
         // estimated after all its quals, over those after the index's own.) A stale or missing
         // value costs later searches (see amgettuple).
+        // (The table's rows are rounded to a whole number: within a row of what the index's own
+        // quals keep, every row passes.)
         let rel = (*info).rel;
-        let all = (*rel).rows / (*rel).tuples.max(1.0);
-        let passes = if kept > 0.0 && all.is_finite() { (all / kept).clamp(1e-6, 1.0) } else { 1.0 };
+        let own = kept * (*rel).tuples.max(1.0);
+        let passes = if (*rel).rows.is_finite() && (*rel).rows < own - 1.0 { ((*rel).rows / own).clamp(1e-6, 1.0) } else { 1.0 };
         PLANNED_LIMIT.set(((*info).indexoid, (*root).limit_tuples, passes));
         // Before the first row comes back, every kept row's first level is scored: a small fraction
         // of an operator call each (and a comparison per row for the filter). Reading on costs more
@@ -3618,14 +3620,18 @@ unsafe fn live_share(heap: pg_sys::Relation) -> f64 {
 }
 
 /// The rows a scan hands out for `limit` of them to pass quals that keep a share `passes` of them:
-/// `limit` when all pass; else enough that `limit` pass in all but about one scan in a thousand
-/// (three standard deviations of the binomial count, and 2 more for a small `limit`). At most a
-/// million.
+/// `limit` when all pass; else the fewest, n, whose count that passes is `limit` or more at three
+/// standard deviations below its mean (n p - 3 sqrt(n p (1 - p)) = limit: in all but about one
+/// scan in a thousand). At most a million.
 fn rows_for(limit: f64, passes: f64) -> usize {
+    let limit = limit.max(1.0);
     if passes >= 1.0 {
-        return limit.max(1.0) as usize;
+        return limit as usize;
     }
-    ((limit + 3.0 * limit.sqrt() + 2.0) / passes).ceil().min(1e6) as usize
+    // (sqrt(n p) is the positive root of x^2 - 3 sqrt(1 - p) x - limit)
+    let s = (1.0 - passes).sqrt();
+    let x = (3.0 * s + (9.0 * s * s + 4.0 * limit).sqrt()) / 2.0;
+    (x * x / passes).ceil().min(1e6) as usize
 }
 
 /// Four times `probes` lists, or every list (0) once that is as many as the segment has.
