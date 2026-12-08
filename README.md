@@ -573,9 +573,15 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   `proven.recall` reads that table in place of the build's, under filter quals too, until the
   index is built again; inserts and folds keep them, and an empty array clears them. It needs
   MAINTAIN on the table and a format 5 index, and stops with an error if the planner chooses
-  another index for the column and operator. On 8,000 rows of 64 dimensions and queries shifted
-  off them (`sql/check.sql`), the build's table chose 8 lists for 0.9, which found 0.867 of the
-  queries' true 10; the stored table chose 16, which found all of them. The table is
+  another index for the column and operator. On Cohere 800k with the index built on one half of
+  the rows (split along their main direction) and 500 of Cohere's queries, 240 of them from the
+  other half, targets 0.9, 0.95 and 0.99 found 0.870, 0.927 and 0.988 with the build's table, and
+  0.927, 0.968 and 0.9986 with a table calibrated on 500 other queries (12.5 s); the queries from
+  the other half found 0.903, 0.958 and 0.9975. After a build on all rows, the build's table gave
+  0.895, 0.965 and 0.985, the calibrated one 0.939, 0.965 and 0.995. Where the build's table was
+  optimistic, the calibrated one searches twice the lists. A target holds for the mix of queries
+  in the sample, not for each part of it: after that build, the first half's queries found 0.948
+  at 0.95. The table is
   of the top 10: with `LIMIT 100` the same list count finds a smaller share of the 100 nearest
   (OpenAI's 500k rows of 1,536 dimensions: targets 0.9, 0.95 and 0.99 found 0.84, 0.90 and 0.978
   of the top 100). For a larger LIMIT set a higher target or `proven.probes`. Under filter quals
