@@ -713,7 +713,11 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
   row once, as the column does: 2 bytes a dimension for `halfvec` (and for `bit`), 4 for `vector`
   and `sparsevec` (densified), so 20,000 rows of `halfvec(768)` take 30.7 MB of it and 10 million
   15.4 GB (`temp_file_limit` applies). Inner product adds nothing: the kernel lifts each row as it
-  reads it.
+  reads it. With Postgres in a memory cgroup that counts its page cache too, Cohere 1M
+  (`halfvec(768)`) builds in 62 s with no limit, 73 s in 1 GiB, 90 s in 512 MiB and 106 s in
+  384 MiB. The build's own memory peaks at about 290 MB there, so 384 MiB is about the least it
+  builds in; and under a limit the encoding writes its cache file several times over (6.9 GB for
+  608 MB in 512 MiB).
 - Concurrent inserts take turns on the metapage (eight clients: 10,000 to 15,000 rows a second
   on 100k rows). At 1M rows, three clients inserted 2,679 to 3,006 rows a second against
   VectorChord's 3,710 to 4,210 (two runs). The difference is CPU: an insert takes 0.41 ms to
