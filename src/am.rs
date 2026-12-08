@@ -1334,7 +1334,7 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
         ([(0u32, 0f32); 16], [0f32; 16])
     } else {
         store::read_at_random(&seg);
-        let measured = wait_for(&stop, || pool.install(|| measure_recall(&seg, rows, ids, &row_of, crate::MEASURED, &stop, measuring)));
+        let measured = wait_for(&stop, || pool.install(|| measure_recall(&seg, rows, ids, &row_of, crate::measured(seg.dims()), &stop, measuring)));
         measuring(false);
         store::advise_all(seg_part, libc::MADV_NORMAL);
         measured
@@ -3357,9 +3357,9 @@ impl ScanState {
                 let tail = if probes == 0 || probes >= m.seg.lists() {
                     1.0.into()
                 } else if self.measured {
-                    proven::Tail { half_basis: crate::HALF_BASIS.get(), ..crate::MEASURED }
+                    proven::Tail { half_basis: crate::half_basis(m.seg.dims()), ..crate::MEASURED }
                 } else {
-                    proven::Tail { share: crate::TAIL.get(), hedge: crate::HEDGE.get(), half_basis: crate::HALF_BASIS.get() }
+                    proven::Tail { share: crate::TAIL.get(), hedge: crate::HEDGE.get(), half_basis: crate::half_basis(m.seg.dims()) }
                 };
                 self.guessed |= tail.share < 1.0;
                 // (rows added since the last fold, encoded: read beside the segment's own, list by list)

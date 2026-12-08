@@ -54,8 +54,60 @@ pub(crate) static TAIL: GucSetting<f64> = GucSetting::<f64>::new(MEASURED.share)
 /// overlap with the k-th row's: more hands the executor more rows to check and misses fewer.
 pub(crate) static HEDGE: GucSetting<f64> = GucSetting::<f64>::new(MEASURED.hedge);
 /// When only some lists are read, whether the query is rotated with a 16-bit copy of the index's
-/// basis (`proven::Tail::half_basis`): half the bytes to read, and memory in each backend.
-pub(crate) static HALF_BASIS: GucSetting<bool> = GucSetting::<bool>::new(MEASURED.half_basis);
+/// basis (`proven::Tail::half_basis`): half the bytes to read, and memory in each backend. `auto`
+/// above `HALF_BASIS_ABOVE` dimensions (see `half_basis`), `on` always, `off` never.
+#[derive(PostgresGucEnum, Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum HalfBasis {
+    #[name = c"auto"]
+    Auto,
+    #[name = c"on"]
+    On,
+    #[name = c"off"]
+    Off,
+    // The other spellings Postgres takes for a boolean, as the setting was one before `auto`.
+    #[name = c"true"]
+    #[hidden = true]
+    True,
+    #[name = c"false"]
+    #[hidden = true]
+    False,
+    #[name = c"yes"]
+    #[hidden = true]
+    Yes,
+    #[name = c"no"]
+    #[hidden = true]
+    No,
+    #[name = c"1"]
+    #[hidden = true]
+    One,
+    #[name = c"0"]
+    #[hidden = true]
+    Zero,
+}
+pub(crate) static HALF_BASIS: GucSetting<HalfBasis> = GucSetting::<HalfBasis>::new(HalfBasis::Auto);
+
+/// Dimensions above which `proven.half_basis = auto` rotates with the 16-bit copy. At 768 the
+/// stored basis is 1.5 MB. There the copy was 1.0 to 1.1 times faster from 32 lists in the kernel
+/// alone (0.95 times at 512 lists), and with 64 clients on 4 cores it lost 11% to 17% of the queries
+/// a second: each backend's copy pushes the others' out of the processor's cache, where the stored
+/// basis, one map for all, stays. At 1,536 the copy was 1.10 to 1.37 times faster in the kernel; at
+/// 3,072, 1.22 to 1.37 times in Postgres.
+const HALF_BASIS_ABOVE: usize = 1024;
+
+/// Whether a search of some lists in `d` dimensions rotates with the 16-bit copy of the basis.
+pub(crate) fn half_basis(d: usize) -> bool {
+    match HALF_BASIS.get() {
+        HalfBasis::Auto => d > HALF_BASIS_ABOVE,
+        HalfBasis::On | HalfBasis::True | HalfBasis::Yes | HalfBasis::One => true,
+        HalfBasis::Off | HalfBasis::False | HalfBasis::No | HalfBasis::Zero => false,
+    }
+}
+
+/// The tail and hedge the build measures its table with (`MEASURED`), and the copy of the basis as
+/// `proven.half_basis = auto` takes it in `d` dimensions.
+pub(crate) fn measured(d: usize) -> proven::Tail {
+    proven::Tail { half_basis: d > HALF_BASIS_ABOVE, ..MEASURED }
+}
 /// Rows the first search of a scan aims for; 0 takes the query's LIMIT as the planner saw it.
 pub(crate) static K: GucSetting<i32> = GucSetting::<i32>::new(0);
 /// A directory for the indexes' cache files other than `$PGDATA/pg_proven` (see `store::roots`).
@@ -133,10 +185,10 @@ pub extern "C-unwind" fn _PG_init() {
         GucContext::Userset,
         GucFlags::default(),
     );
-    GucRegistry::define_bool_guc(
+    GucRegistry::define_enum_guc(
         c"proven.half_basis",
-        c"In a search of only some lists, rotate the query with a 16-bit copy of the index's basis: faster at high dimensions, and memory in each backend.",
-        c"Before it reads a row, a search rotates the query with the index's basis, a pass over about d x d numbers (33 MB at 3,072 dimensions, half of a search's time at 32 lists). A search of some lists, which already gives up rows, may use a copy rounded to 16 bits, half the bytes, and counts that rounding at six standard deviations in each row's bounds: on 3,072-dimension embeddings, 1.22 to 1.37 times faster at the same recall. Each backend makes the copy the first time it needs it (55 ms at 3,072 dimensions, 2.5 ms at 768) and keeps it while it keeps the index mapped: 17 MB of its own memory at 3,072 dimensions, 3.8 MB at 1,536, 0.8 MB at 768. Off, searches use the stored basis and backends make no copy. A search of every list always uses the stored basis. Only on x86 machines with AVX-512 or F16C; elsewhere it does nothing.",
+        c"In a search of only some lists, rotate the query with a 16-bit copy of the index's basis: auto (above 1,024 dimensions), on, or off. Faster at high dimensions; memory in each backend.",
+        c"Before it reads a row, a search rotates the query with the index's basis, a pass over about d x d numbers (33 MB at 3,072 dimensions, half of a search's time at 32 lists). A search of some lists, which already gives up rows, may use a copy rounded to 16 bits, half the bytes, and counts that rounding at six standard deviations in each row's bounds: on 3,072-dimension embeddings, 1.22 to 1.37 times faster at the same recall. Each backend makes the copy the first time it needs it (55 ms at 3,072 dimensions, 12 ms at 1,536) and keeps it while it keeps the index mapped: 17 MB of its own memory at 3,072 dimensions, 3.8 MB at 1,536. At 768 dimensions it gained little alone, and with 64 clients on 4 cores it cost 11% to 17% of the queries a second, as each backend's copy pushed the others' out of the processor's cache: auto (the default) makes it only above 1,024 dimensions. Off, searches use the stored basis, one map for all backends, and backends make no copy. A search of every list always uses the stored basis. Only on x86 machines with AVX-512 or F16C; elsewhere it does nothing.",
         &HALF_BASIS,
         GucContext::Userset,
         GucFlags::default(),
