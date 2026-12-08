@@ -915,12 +915,22 @@ unsafe extern "C-unwind" fn build_row(_index: pg_sys::Relation, tid: pg_sys::Ite
 
 /// How much of the true top 10 a search of only the nearest lists finds, for a ladder of list
 /// counts: measured on up to 200 of the indexed rows used as queries (each row's own match set
-/// aside), against the exact answer the same index gives, each search of some lists weighing what
-/// it has not read by `tail` (`MEASURED`). This is what `proven.recall` consults. Then the same
+/// aside), against the exact answer, each search of some lists weighing what it has not read by
+/// `tail` (`MEASURED`). The exact answers come from one pass over the rows for all the queries
+/// (`proven::nearest_rows`), not from a search of every list for each: with the cache not all in
+/// memory, each such search read the whole cache again (Cohere 1M in 512 MiB: about 400 s). A
+/// query whose search of some lists found all of its true 10 counts all 10 for each larger count,
+/// unsearched: a search of more lists reads the same lists and more. This is what `proven.recall` consults. Then the same
 /// under a filter that keeps one row in `FILTERED_KEEP`, picked at random, where that keeps 100 rows
 /// or more: the true 10 nearest kept rows are farther out, among more lists, and how many more
 /// lists reach a recall under it is how `proven.recall` widens its count under quals (`widened`).
-fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &dyn Fn(u64) -> usize, tail: proven::Tail) -> ([(u32, f32); 16], [f32; 16]) {
+///
+/// The queries are measured in parallel on the calling thread's rayon pool (each with a scratch of
+/// its own; the counts are summed, so the table is what one thread would find), and stop early,
+/// their table then of no use, once `stop` is set. `measuring(true)` is called once the pass over
+/// the rows is done: from then on the rows are read a few at a time, at random.
+fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &(dyn Fn(u64) -> usize + Sync), tail: proven::Tail, stop: &std::sync::atomic::AtomicBool, measuring: &(dyn Fn(bool) + Sync)) -> ([(u32, f32); 16], [f32; 16]) {
+    use rayon::prelude::*;
     // The squared distance the index ranks by: between the vectors, or between their directions.
     let unit = |v: &[f32]| match seg.metric() {
         Metric::L2 => 1.0,
@@ -932,20 +942,20 @@ fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &
     };
     const K: usize = 10;
     let ladder: Vec<usize> = (0..16).map(|i| 1usize << i).take_while(|&p| p < seg.lists()).collect();
-    let mut found = vec![0usize; ladder.len()];
-    let (mut scratch, mut asked) = (Scratch::default(), 0);
-    let (mut query, mut other) = (vec![0f32; rows.dim()], vec![0f32; rows.dim()]);
+    // A thread's scratch, and its buffers for the query row and another row.
+    type Own = (Scratch, Vec<f32>, Vec<f32>);
     // The other rows nearest to row `q`, by exact distance among what a search of `probes` lists
     // returns (of the rows `include` keeps, if given).
-    let mut nearest = |q: usize, probes: usize, include: Option<&[u64]>| -> Vec<u64> {
-        rows.row(q, &mut query);
+    let nearest = |own: &mut Own, q: usize, probes: usize, include: Option<&[u64]>| -> Vec<u64> {
+        let (scratch, query, other) = own;
+        rows.row(q, query);
         let mut scored: Vec<(f64, u64)> = seg
-            .search_with(&query, K + 1, probes, Tolerance::default(), include, if probes == 0 { 1.0.into() } else { tail }, &mut scratch)
+            .search_with(query, K + 1, probes, Tolerance::default(), include, if probes == 0 { 1.0.into() } else { tail }, scratch)
             .iter()
             .filter(|h| h.id != ids[q])
             .map(|h| {
-                rows.row(row_of(h.id), &mut other);
-                (distance(&other, &query), h.id)
+                rows.row(row_of(h.id), other);
+                (distance(other, query), h.id)
             })
             .collect();
         scored.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -964,22 +974,62 @@ fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &
     let mut keep = vec![0u64; n.div_ceil(64)];
     (0..n).filter(|&r| mix(r) % FILTERED_KEEP == 0).for_each(|r| keep[r / 64] |= 1 << (r % 64));
     let filter = (keep.iter().map(|w| w.count_ones() as usize).sum::<usize>() >= 100).then_some(&keep[..]);
-    let (mut found_kept, mut asked_kept) = (vec![0usize; ladder.len()], 0);
-    for q in (0..ids.len()).step_by((ids.len() / 200).max(1)).take(200) {
-        let truth = nearest(q, 0, None);
-        asked += truth.len();
+    // The exact answers, the filter's as well, by the rows' places in `rows`.
+    let queries: Vec<usize> = (0..ids.len()).step_by((ids.len() / 200).max(1)).take(200).collect();
+    let keep_rows = filter.map(|_| {
+        let mut by_row = vec![0u64; rows.len().div_ceil(64)];
+        let at = seg.ids();
+        (0..n).filter(|&r| keep[r / 64] >> (r % 64) & 1 == 1).map(|r| row_of(at[r])).for_each(|r| by_row[r / 64] |= 1 << (r % 64));
+        by_row
+    });
+    let (truths, truths_kept) = match proven::nearest_rows(rows, &queries, K, seg.metric(), keep_rows.as_deref(), Some(stop)) {
+        Ok(t) => t,
+        Err(_) => return ([(0u32, 0f32); 16], [0f32; 16]), // (stopped: the table is not used)
+    };
+    measuring(true);
+    // For each query: the true 10 it asked for, and of them how many each search found; then the
+    // same under the filter.
+    let none = || (0usize, vec![0usize; ladder.len()], 0usize, vec![0usize; ladder.len()]);
+    let ladder_found = |own: &mut Own, q: usize, truth: &[u64], include: Option<&[u64]>, found: &mut [usize]| {
+        let mut all = false;
         for (i, &p) in ladder.iter().enumerate() {
-            found[i] += nearest(q, p, None).iter().filter(|id| truth.contains(id)).count();
+            found[i] += if all {
+                truth.len()
+            } else {
+                let f = nearest(own, q, p, include).iter().filter(|id| truth.contains(id)).count();
+                all = f == truth.len();
+                f
+            };
         }
-        if filter.is_some() {
-            let truth = nearest(q, 0, filter);
-            asked_kept += truth.len();
-            for (i, &p) in ladder.iter().enumerate() {
-                found_kept[i] += nearest(q, p, filter).iter().filter(|id| truth.contains(id)).count();
-            }
-        }
-        pgrx::check_for_interrupts();
-    }
+    };
+    let (asked, found, asked_kept, found_kept) = (0..queries.len())
+        .into_par_iter()
+        .map_init(
+            || (Scratch::default(), vec![0f32; rows.dim()], vec![0f32; rows.dim()]),
+            |own, j| {
+                let mut c = none();
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return c;
+                }
+                let q = queries[j];
+                let truth: Vec<u64> = truths[j].iter().map(|&r| ids[r]).collect();
+                c.0 += truth.len();
+                ladder_found(own, q, &truth, None, &mut c.1);
+                if filter.is_some() {
+                    let truth: Vec<u64> = truths_kept[j].iter().map(|&r| ids[r]).collect();
+                    c.2 += truth.len();
+                    ladder_found(own, q, &truth, filter, &mut c.3);
+                }
+                c
+            },
+        )
+        .reduce(none, |mut a, b| {
+            a.0 += b.0;
+            a.1.iter_mut().zip(&b.1).for_each(|(x, y)| *x += y);
+            a.2 += b.2;
+            a.3.iter_mut().zip(&b.3).for_each(|(x, y)| *x += y);
+            a
+        });
     let (mut out, mut kept) = ([(0u32, 0f32); 16], [0f32; 16]);
     for (i, &p) in ladder.iter().enumerate() {
         out[i] = (p as u32, found[i] as f32 / asked.max(1) as f32);
@@ -1155,7 +1205,10 @@ struct Made {
 /// empty, once it has enough rows, both do. Why not, if the kernel refuses the rows or its build
 /// fails, having made nothing (and left no file).
 #[allow(clippy::too_many_arguments)]
-fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], metric: Metric, filter_columns: usize, filter: &dyn Fn(usize, usize) -> Option<i64>, is_set: bool, progress: bool) -> Result<Made, NotMade> {
+///
+/// `measuring` is told when the recall measurement starts (true) and ends (false): it reads the
+/// rows a row at a time, at random.
+fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], metric: Metric, filter_columns: usize, filter: &dyn Fn(usize, usize) -> Option<i64>, is_set: bool, progress: bool, measuring: &(dyn Fn(bool) + Sync)) -> Result<Made, NotMade> {
     let n = ids.len();
     // The segment is built straight into its cache file, then the filter columns after it, in
     // the segment's row order: the build's memory is its working data, not the index it makes.
@@ -1176,6 +1229,16 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     o.four_bit_tail = opts.four_bit_levels && !opts.codes_in_pages;
     // WITH (sketch_dims = n): the sketch's bits (0: the kernel's choice)
     o.sketch = (opts.sketch_dims > 0).then_some(opts.sketch_dims as usize);
+    // The encoding writes the cache file a window of rows at a time, each about
+    // maintenance_work_mem of it (but in at most 8 windows, by an estimate of its size that is
+    // high), so that where the file does not fit in the memory the system can give it, fewer of
+    // its pages are written out and then written again. Fewer, not none: Cohere 1M in 512 MiB with
+    // maintenance_work_mem 256 MB wrote 6.9 GB for a 608 MB file in 3 windows, against 9.1 GB in
+    // one. Smaller windows write less but read the rows once a window: 64 MB windows wrote 4.3 GB
+    // and took as long.
+    // SAFETY: a GUC's value, read on the backend's thread.
+    let mwm = unsafe { pg_sys::maintenance_work_mem } as usize * 1024;
+    o.window = mwm.max(n * (rows.dim() + 64) / 8);
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     (o.metric, o.cancel) = (metric, Some(stop.clone()));
     let words = n.div_ceil(64);
@@ -1222,7 +1285,6 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
             .map_err(|e| NotMade::Failed(e.to_string()))
         })
     });
-    drop(pool);
     if stop.load(std::sync::atomic::Ordering::Relaxed) {
         // Stopped for an interrupt that is still pending: the build's file goes first (a FATAL
         // exits without unwinding), then Postgres raises the interrupt's own error.
@@ -1258,7 +1320,28 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     // (Not for sets: several indexed rows share a ctid, and the measurement names rows by it.)
     // (With the fixed tail and hedge a search whose lists proven.recall chose uses, whatever the
     // session building or growing the index has set: the table and the searches it picks for agree.)
-    let (recall, filtered) = if is_set { ([(0u32, 0f32); 16], [0f32; 16]) } else { measure_recall(&seg, rows, ids, &row_of, crate::MEASURED) };
+    // Measured on the build's threads, while this one services interrupts. Meanwhile the sections a
+    // search reads a row at a time are read at random, as a search's are: with the file not all in
+    // memory, each such fault otherwise read a read-ahead window (Cohere 1M in 512 MiB: 203 GB read
+    // in 342 s). Then back to read-ahead, for the passes through the file that follow.
+    let (recall, filtered) = if is_set {
+        ([(0u32, 0f32); 16], [0f32; 16])
+    } else {
+        store::read_at_random(&seg);
+        let measured = wait_for(&stop, || pool.install(|| measure_recall(&seg, rows, ids, &row_of, crate::MEASURED, &stop, measuring)));
+        measuring(false);
+        store::advise_all(seg_part, libc::MADV_NORMAL);
+        measured
+    };
+    drop(pool);
+    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+        // (as above: the file first, then the interrupt's own error)
+        drop(seg);
+        drop(map);
+        drop(tmp);
+        pgrx::check_for_interrupts();
+        ereport!(ERROR, PgSqlErrorCode::ERRCODE_QUERY_CANCELED, "proven: the build of the index's segment was cancelled");
+    }
     if progress {
         report_phase(5);
     }
@@ -1315,7 +1398,14 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
         // kernel reads it, not spooled again.
         let norm = if order == Order::Ip && n > 0 { norm_bound(state.longest.sqrt(), options(index).norm_headroom) } else { 0.0 };
         let rows = Kept { from: state.vectors.rows(&map), d: state.d, m2: (order == Order::Ip).then_some(norm * norm) };
-        let made = match (n > 0).then(|| make_segment(index, &rows, &state.ids, order.metric(), filter_columns, &|c, r| state.filters[c][r], state.is_set, true)) {
+        // The measurement reads the spooled rows it compares hits with a row at a time: a page
+        // each, not a read-ahead window that would push the new cache's pages out of memory.
+        let measuring = |on: bool| {
+            if let Some(m) = &map {
+                let _ = m.advise(if on { memmap2::Advice::Random } else { memmap2::Advice::Normal });
+            }
+        };
+        let made = match (n > 0).then(|| make_segment(index, &rows, &state.ids, order.metric(), filter_columns, &|c, r| state.filters[c][r], state.is_set, true, &measuring)) {
             None => None,
             Some(Ok(made)) => Some(made),
             Some(Err(NotMade::Failed(e))) => error!("proven: {e}"),
@@ -2184,7 +2274,7 @@ unsafe fn grow_once(index: pg_sys::Relation, meta: &store::Meta) -> Result<bool,
         let rows = Kept { from: Source::Records(&live, 16 + 8 * f), d, m2: (order == Order::Ip).then_some(norm * norm) };
         let ids: Vec<u64> = live.iter().map(|r| store::word(r, 0)).collect();
         let filter = |c: usize, i: usize| (store::word(live[i], 1) >> c & 1 == 0).then(|| store::word(live[i], 2 + c) as i64);
-        let made = make_segment(index, &rows, &ids, order.metric(), f, &filter, set, false)?;
+        let made = make_segment(index, &rows, &ids, order.metric(), f, &filter, set, false, &|_| ())?;
         let seg = Segment::from_bytes(&made.map[..made.segment_bytes]).unwrap_or_else(|e| error!("proven: {e}"));
         // A row appended after the rows were read, encoded by the new segment as an insert would.
         let mut lifted = Vec::new();

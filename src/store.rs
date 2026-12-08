@@ -1311,7 +1311,7 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
 /// 9 rather than 29 at four levels, against `vm.max_map_count` (65,530 by default) for a backend
 /// that maps many indexes. Each range is narrowed to the pages wholly inside it, so a page shared
 /// with a section read list by list keeps its read-ahead.
-fn read_at_random(seg: &Segment) {
+pub(crate) fn read_at_random(seg: &Segment) {
     advise_sections(&seg.read_by_row(), libc::MADV_RANDOM);
 }
 
@@ -1385,7 +1385,7 @@ impl Mapped {
 }
 
 /// Advice on all of a map's pages (`bytes` starts the map, so on a page).
-fn advise_all(bytes: &[u8], advice: libc::c_int) {
+pub(crate) fn advise_all(bytes: &[u8], advice: libc::c_int) {
     if !bytes.is_empty() {
         // SAFETY: advice only, on the map's own pages; it changes no contents.
         unsafe { libc::madvise(bytes.as_ptr() as *mut libc::c_void, bytes.len(), advice) };
