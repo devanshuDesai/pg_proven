@@ -70,9 +70,13 @@ CREATE FUNCTION proven_calibration("index" oid) RETURNS TABLE (lists int, recall
 -- is built again. Each count is searched as proven.recall searches it, through the index and the
 -- executor's check of each distance, rows added since the build and all; the true nearest are the
 -- exact search's (proven.recall = 1). The share stored for a count is the mean of the queries'
--- shares less two standard errors of that mean, so that a target it reaches holds, at about 97.5%
--- confidence, for the mean over other queries like the sample's, and a small sample asks for more
--- lists; and at most the Wilson lower bound of the share of all the true nearest found, so that a
+-- shares less a margin: two standard errors of that mean, and 1.5 |skewness| / sqrt(queries) more
+-- where the shares are skewed to the low side (a Cornish-Fisher correction: shares of at most 1
+-- with a tail of low ones give a sample mean that falls above the true mean more often than a
+-- normal one would, and a sample with few low shares also measures a small spread). So a target
+-- it reaches holds, at about 97.5% confidence, for the mean over other queries like the sample's,
+-- and a small sample asks for more lists; with fewer than 100 queries the margin can fall short of
+-- that, and a NOTICE says so. The share stored is at most the Wilson lower bound of the share of all the true nearest found, so that a
 -- sample in which every query found the same share still keeps a margin. An empty array clears
 -- the table. Returns the table stored (recall) beside the mean (mean). Only the table's owner may
 -- calibrate: the table changes what every role's searches at proven.recall find. It takes no lock
@@ -86,7 +90,7 @@ SET enable_seqscan = off SET enable_bitmapscan = off
 AS $$
 DECLARE
     gen text; fmt int; tbl regclass; tbl_owner oid; valid bool; sets bool; col text; typ text; pred text; op text; name text;
-    query text; plan text; counts int[]; sum1 float8[]; sum2 float8[]; hits float8[]; hit int; share float8; asked float8 := 0;
+    query text; plan text; counts int[]; sum1 float8[]; sum2 float8[]; sum3 float8[]; hits float8[]; hit int; share float8; asked float8 := 0;
     means float8[]; bounds real[]; n int := 0; truth tid[]; got tid[]; q record;
 BEGIN
     -- (the checks that need no measurement come first: a calibration can take minutes)
@@ -158,6 +162,7 @@ BEGIN
     END IF;
     sum1 := array_fill(0::float8, ARRAY[cardinality(counts)]);
     sum2 := array_fill(0::float8, ARRAY[cardinality(counts)]);
+    sum3 := array_fill(0::float8, ARRAY[cardinality(counts)]);
     hits := array_fill(0::float8, ARRAY[cardinality(counts)]);
     FOR q IN SELECT v FROM unnest(queries) AS v LOOP
         PERFORM set_config('proven.probes', '0', true);
@@ -172,19 +177,27 @@ BEGIN
             share := hit::float8 / cardinality(truth);
             sum1[i] := sum1[i] + share;
             sum2[i] := sum2[i] + share * share;
+            sum3[i] := sum3[i] + share * share * share;
             hits[i] := hits[i] + hit;
         END LOOP;
     END LOOP;
     IF n = 0 THEN
         RAISE EXCEPTION 'proven_calibrate: no query found a row' USING ERRCODE = 'invalid_parameter_value';
     END IF;
+    IF n < 100 THEN
+        RAISE NOTICE 'proven_calibrate: % queries measured; with fewer than 100 the margin stored can fall short of 97.5%% confidence', n;
+    END IF;
     -- (one query has no spread to measure: its standard error is taken as 0.5, the most a share
-    -- has. The Wilson bound, at two standard deviations, takes each true nearest asked for as a
+    -- has. g is the shares' skewness, from their first three moments; 1.5 = (2 z^2 + 1) / 6 at
+    -- z = 2. The Wilson bound, at two standard deviations, takes each true nearest asked for as a
     -- trial: a floor, since one query's nearest are not found independently.)
     means := ARRAY(SELECT least(1, a.s / n) FROM unnest(sum1) WITH ORDINALITY AS a(s, o) ORDER BY a.o);
-    bounds := ARRAY(SELECT greatest(0, least(least(1, a.s / n) - 2 * CASE WHEN n > 1 THEN sqrt(greatest(0, (a.s2 - a.s * a.s / n) / (n - 1)) / n) ELSE 0.5 END,
+    bounds := ARRAY(SELECT greatest(0, least(least(1, a.s / n) - (2 + 1.5 * greatest(0, -m.g) / sqrt(n::float8))
+                                                                 * CASE WHEN n > 1 THEN sqrt(greatest(0, (a.s2 - a.s * a.s / n) / (n - 1)) / n) ELSE 0.5 END,
                                              (b.p + 2 / asked - 2 * sqrt(b.p * (1 - b.p) / asked + 1 / (asked * asked))) / (1 + 4 / asked)))::real
-                      FROM unnest(sum1, sum2, hits) WITH ORDINALITY AS a(s, s2, h, o), LATERAL (SELECT least(1, a.h / asked) AS p) b
+                      FROM unnest(sum1, sum2, sum3, hits) WITH ORDINALITY AS a(s, s2, s3, h, o), LATERAL (SELECT least(1, a.h / asked) AS p) b,
+                           LATERAL (SELECT a.s / n AS x, a.s2 / n - (a.s / n) ^ 2 AS v) d,
+                           LATERAL (SELECT CASE WHEN d.v > 1e-12 THEN (a.s3 / n - 3 * d.x * a.s2 / n + 2 * d.x ^ 3) / d.v ^ 1.5 ELSE 0 END AS g) m
                      ORDER BY a.o);
     PERFORM @extschema@.proven_set_calibration("index", gen, counts, bounds, n, k);
     RETURN QUERY SELECT c.lists, c.recall, m.x::real FROM @extschema@.proven_calibration("index") c JOIN unnest(counts, means) AS m(l, x) ON m.l = c.lists ORDER BY c.lists;

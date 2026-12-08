@@ -636,13 +636,24 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   count of the build's table for each query, as `proven.recall` searches it, and compares what
   each finds with the exact search's 10 nearest. Its third argument sets another k: give it your
   queries' LIMIT, since `proven.recall` reads the table whatever the LIMIT is (the k it was
-  measured for is stored with it). For each count it stores the mean share less two standard
-  errors of that mean, or, if lower, the Wilson lower bound (two standard deviations) of the
-  share of all the true nearest found, so that a sample in which every query found all of them
-  still keeps a margin (500 queries at k 10: 0.9992, not 1). The mean over all queries like the
+  measured for is stored with it). For each count it stores the mean share less a margin, or, if
+  lower, the Wilson lower bound (two standard deviations) of the share of all the true nearest
+  found, so that a sample in which every query found all of them still keeps a margin (500
+  queries at k 10: 0.9992, not 1). The margin is two standard errors of the mean, and 1.5
+  |skewness| / sqrt(n) standard errors more where the shares are skewed to the low side, as
+  they are when most queries find all their nearest and a few find far fewer (a Cornish-Fisher
+  correction: there a sample that drew few of the low shares measures both a high mean and a
+  small spread, so two standard errors alone are too few). The mean over all queries like the
   sample's then reaches a target the stored share reaches, at about 97.5% confidence; one other
   set of 500 such queries, with its own sampling error, finds less than the target about 8% of
-  the time. A sample of one query stores 0 for every count. It returns the share stored beside the
+  the time. On Cohere 800k (`lab/vec/calsplits.py` in open-search-bench: 1,000 random splits of
+  1,000 queries into a sample and the rest), with two standard errors alone a sample of 100
+  queries missed a target of 0.9 on the other 900 in 4.3% of splits after a load and 3.2% after
+  a rebuild, more than the 2.9% sampling alone gives where the stored share sits exactly on the
+  target; with the correction, 1.5% and 2.1%, for the same median count of lists. Samples of 200
+  and 500 missed at most 1.3% and 0.1% of the time. Samples of 50 still missed up to 3.7% (2.6%
+  by sampling alone), so with fewer than 100 queries the function says so in a NOTICE. A sample
+  of one query stores 0 for every count. It returns the share stored beside the
   mean, and `SELECT * FROM proven_calibration('idx'::regclass)` shows what is stored, on how many
   queries and for which k. `proven.recall` reads that table in place of the build's, under filter
   quals too, until the index is built again: a `REINDEX`, the automatic rebuild (which logs a

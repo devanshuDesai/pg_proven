@@ -2100,8 +2100,8 @@ SELECT pg_temp.check(array_agg(g.lists ORDER BY g.lists) = (SELECT array_agg(lis
   FROM proven_cal_got g LEFT JOIN proven_calibration('proven_cal_l2'::regclass) c USING (lists);
 -- Its means are what searches of those lists find: here measured again by hand for each count, at
 -- proven.tail 0.5 and proven.hedge 0.4, as a scan that proven.recall plans searches them. What it
--- stores is the mean less two standard errors of it, or the Wilson lower bound (z = 2) of the
--- share of all the true nearest asked for, if lower.
+-- stores is the mean less (2 + 1.5 max(0, -skewness) / sqrt(n)) standard errors of it, or the
+-- Wilson lower bound (z = 2) of the share of all the true nearest asked for, if lower.
 CREATE FUNCTION pg_temp.cal_found(idx text, op text, lists int, k int DEFAULT 10, OUT mean real, OUT bound real) LANGUAGE plpgsql AS $$
 DECLARE r record; truth int[]; got int[]; shares float8[] := '{}'; asked float8 := 0;
 BEGIN
@@ -2114,12 +2114,15 @@ BEGIN
     shares := shares || ((SELECT count(*) FROM unnest(got) g WHERE g = ANY (truth))::float8 / cardinality(truth));
     asked := asked + cardinality(truth);
   END LOOP;
-  SELECT avg(x)::real, greatest(0, least(avg(x) - 2 * stddev_samp(x) / sqrt(count(*)),
-                                         (avg(x) + 2 / asked - 2 * sqrt(avg(x) * (1 - avg(x)) / asked + 1 / (asked * asked))) / (1 + 4 / asked)))::real
-    INTO mean, bound FROM unnest(shares) x;
+  SELECT s.m::real, greatest(0, least(s.m - (2 + 1.5 * greatest(0, -s.g) / sqrt(s.n)) * s.sd / sqrt(s.n),
+                                      (s.m + 2 / asked - 2 * sqrt(s.m * (1 - s.m) / asked + 1 / (asked * asked))) / (1 + 4 / asked)))::real
+    INTO mean, bound
+    FROM (SELECT avg(x) AS m, stddev_samp(x) AS sd, count(*)::float8 AS n,
+                 CASE WHEN var_pop(x) > 1e-12 THEN (avg(x ^ 3) - 3 * avg(x) * avg(x * x) + 2 * avg(x) ^ 3) / var_pop(x) ^ 1.5 ELSE 0 END AS g
+            FROM unnest(shares) x) s;
 END $$;
 SELECT pg_temp.check(bool_and(abs(g.mean - f.mean) < 1e-6 AND abs(g.recall - f.bound) < 1e-5),
-  'each mean is what a search of that many lists finds on the same queries, and each share stored that less two standard errors') AS calibrated
+  'each mean is what a search of that many lists finds on the same queries, and each share stored that less its margin') AS calibrated
   FROM proven_cal_got g, LATERAL pg_temp.cal_found('proven_cal_l2', '<->', g.lists) f;
 -- Where every query found all 10 (no spread), the share stored is the Wilson bound of 300 of 300
 -- found, 300/304, not 1: a target of 0.99 then asks for a count that more queries were measured at.
