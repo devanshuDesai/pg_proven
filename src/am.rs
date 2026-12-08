@@ -3470,9 +3470,10 @@ fn proven_filtered_recall(index: pg_sys::Oid) -> TableIterator<'static, (name!(l
     TableIterator::new(table.into_iter().zip(kept).filter(move |&((p, _), _)| measured && p > 0).map(|((p, _), r)| (p as i32, if r > f32::MIN_POSITIVE { r } else { 0.0 })))
 }
 
-/// The table `proven_calibrate` measured on the queries it was given (lists searched, share of
-/// their true nearest found, and how many queries), which `proven.recall` reads in place of
-/// `proven_recall`'s. No rows where none was measured since the index was built.
+/// The table `proven_calibrate` measured on the queries it was given (lists searched, the share of
+/// their true nearest found less two standard errors of it, and how many queries), which
+/// `proven.recall` reads in place of `proven_recall`'s. No rows where none was measured since the
+/// index was built.
 #[pg_extern(stable, parallel_safe)]
 fn proven_calibration(index: pg_sys::Oid) -> TableIterator<'static, (name!(lists, i32), name!(recall, f32), name!(queries, i32))> {
     // SAFETY: one of our indexes, open.
@@ -3533,16 +3534,20 @@ extension_sql!(
 -- own rows, and stores that table: proven.recall reads it in place of the build's until the index
 -- is built again. Each count is searched as proven.recall searches it, through the index and the
 -- executor's check of each distance, rows added since the build and all; the true nearest are the
--- exact search's (proven.recall = 1). An empty array clears the table. Returns the table stored.
--- Needs MAINTAIN on the table; format 5 only.
+-- exact search's (proven.recall = 1). The share stored for a count is the mean of the queries'
+-- shares less two standard errors of that mean, so that a target it reaches holds, at about 97.5%
+-- confidence, on other queries like the sample's, and a small sample asks for more lists. An empty
+-- array clears the table. Returns the table stored (recall) beside the mean (mean). Needs
+-- MAINTAIN on the table; format 5 only.
 CREATE FUNCTION proven_calibrate("index" regclass, queries anyarray, k int DEFAULT 10)
-RETURNS TABLE (lists int, recall real) VOLATILE LANGUAGE plpgsql
+RETURNS TABLE (lists int, recall real, mean real) VOLATILE LANGUAGE plpgsql
 SET proven.probes = 0 SET proven.recall = 1 SET proven.tail = 0.5 SET proven.hedge = 0.4
 SET enable_seqscan = off SET enable_bitmapscan = off
 AS $$
 DECLARE
     gen text; fmt int; tbl regclass; col text; typ text; pred text; op text; name text; query text; plan text;
-    counts int[]; found bigint[]; asked bigint := 0; n int := 0; truth tid[]; got tid[]; q record;
+    counts int[]; sum1 float8[]; sum2 float8[]; share float8; means float8[]; bounds real[]; n int := 0;
+    truth tid[]; got tid[]; q record;
 BEGIN
     SELECT i.generation, i.format INTO gen, fmt FROM proven_index_info("index") i;
     IF fmt <> 5 THEN
@@ -3581,24 +3586,30 @@ BEGIN
     IF plan IS NULL THEN
         RAISE EXCEPTION 'proven_calibrate: the planner does not choose % for this query (another index on the column?)', "index";
     END IF;
-    found := array_fill(0::bigint, ARRAY[cardinality(counts)]);
+    sum1 := array_fill(0::float8, ARRAY[cardinality(counts)]);
+    sum2 := array_fill(0::float8, ARRAY[cardinality(counts)]);
     FOR q IN SELECT v FROM unnest(queries) AS v LOOP
         PERFORM set_config('proven.probes', '0', true);
         EXECUTE query INTO truth USING q.v;
         CONTINUE WHEN truth IS NULL;
         n := n + 1;
-        asked := asked + cardinality(truth);
         FOR i IN 1 .. cardinality(counts) LOOP
             PERFORM set_config('proven.probes', counts[i]::text, true);
             EXECUTE query INTO got USING q.v;
-            found[i] := found[i] + (SELECT count(*) FROM unnest(got) g WHERE g = ANY (truth));
+            share := (SELECT count(*) FROM unnest(got) g WHERE g = ANY (truth))::float8 / cardinality(truth);
+            sum1[i] := sum1[i] + share;
+            sum2[i] := sum2[i] + share * share;
         END LOOP;
     END LOOP;
     IF n = 0 THEN
         RAISE EXCEPTION 'proven_calibrate: no query found a row';
     END IF;
-    PERFORM proven_set_calibration("index", gen, counts, ARRAY(SELECT (f::float8 / asked)::real FROM unnest(found) WITH ORDINALITY AS t(f, o) ORDER BY o), n);
-    RETURN QUERY SELECT c.lists, c.recall FROM proven_calibration("index") c;
+    -- (one query has no spread to measure: its standard error is taken as 0.5, the most a share has)
+    means := ARRAY(SELECT least(1, a.s / n) FROM unnest(sum1) WITH ORDINALITY AS a(s, o) ORDER BY a.o);
+    bounds := ARRAY(SELECT greatest(0, least(1, a.s / n) - 2 * CASE WHEN n > 1 THEN sqrt(greatest(0, (a.s2 - a.s * a.s / n) / (n - 1)) / n) ELSE 0.5 END)::real
+                    FROM unnest(sum1, sum2) WITH ORDINALITY AS a(s, s2, o) ORDER BY a.o);
+    PERFORM proven_set_calibration("index", gen, counts, bounds, n);
+    RETURN QUERY SELECT c.lists, c.recall, m.x::real FROM proven_calibration("index") c JOIN unnest(counts, means) AS m(l, x) ON m.l = c.lists ORDER BY c.lists;
 END
 $$;
 "#,

@@ -565,9 +565,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   queries, measure it on them: `SELECT * FROM proven_calibrate('idx', ARRAY(SELECT q FROM
   sample))`, where the array holds a sample of real queries of the indexed type, searches each
   count of the build's table for each query, as `proven.recall` searches it, and compares what
-  each finds with the exact search's 10 nearest (its third argument sets another k). It stores
-  the shares in the index (`SELECT * FROM proven_calibration('idx'::regclass)` shows them), and
-  `proven.recall` reads them in place of the build's table, under filter quals too, until the
+  each finds with the exact search's 10 nearest (its third argument sets another k). For each
+  count it stores the mean share less two standard errors of that mean, so that a target the
+  stored share reaches holds, at about 97.5% confidence, on other queries like the sample's (a
+  sample of one query stores 0 for every count). It returns the share stored beside the mean,
+  and `SELECT * FROM proven_calibration('idx'::regclass)` shows what is stored.
+  `proven.recall` reads that table in place of the build's, under filter quals too, until the
   index is built again; inserts and folds keep them, and an empty array clears them. It needs
   MAINTAIN on the table and a format 5 index, and stops with an error if the planner chooses
   another index for the column and operator. On 8,000 rows of 64 dimensions and queries shifted

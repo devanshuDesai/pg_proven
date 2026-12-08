@@ -2014,15 +2014,16 @@ CREATE TEMP TABLE proven_cal_q AS SELECT i, pg_temp.off_row(i) AS q FROM generat
 SELECT pg_temp.check(count(*) = 0, 'an index built has no calibration') AS calibration FROM proven_calibration('proven_cal_l2'::regclass);
 CREATE TEMP TABLE proven_cal_got AS SELECT * FROM proven_calibrate('proven_cal_l2', ARRAY(SELECT q FROM proven_cal_q ORDER BY i));
 SELECT pg_temp.check(array_agg(g.lists ORDER BY g.lists) = (SELECT array_agg(lists ORDER BY lists) FROM proven_recall('proven_cal_l2'::regclass))
-                     AND bool_and(g.recall BETWEEN 0 AND 1) AND bool_and(c.queries = 30) AND count(*) = count(c.lists)
+                     AND bool_and(g.recall BETWEEN 0 AND g.mean) AND bool_and(c.queries = 30) AND count(*) = count(c.lists)
                      AND bool_and(c.lists = g.lists AND c.recall = g.recall),
   format('proven_calibrate measures the build''s list counts on 30 queries and stores what it returns (%s)',
-         string_agg(g.lists || ':' || g.recall, ' ' ORDER BY g.lists))) AS calibrated
+         string_agg(g.lists || ':' || g.recall || '/' || g.mean, ' ' ORDER BY g.lists))) AS calibrated
   FROM proven_cal_got g LEFT JOIN proven_calibration('proven_cal_l2'::regclass) c USING (lists);
--- Its shares are what searches of those lists find: here measured again by hand for each count,
--- at proven.tail 0.5 and proven.hedge 0.4, as a scan that proven.recall plans searches them.
-CREATE FUNCTION pg_temp.cal_found(idx text, op text, lists int) RETURNS real LANGUAGE plpgsql AS $$
-DECLARE r record; truth int[]; got int[]; found int := 0; asked int := 0;
+-- Its means are what searches of those lists find: here measured again by hand for each count, at
+-- proven.tail 0.5 and proven.hedge 0.4, as a scan that proven.recall plans searches them. What it
+-- stores is the mean less two standard errors of it.
+CREATE FUNCTION pg_temp.cal_found(idx text, op text, lists int, OUT mean real, OUT bound real) LANGUAGE plpgsql AS $$
+DECLARE r record; truth int[]; got int[]; shares float8[] := '{}';
 BEGIN
   PERFORM set_config('enable_seqscan', 'off', true), set_config('proven.tail', '0.5', true), set_config('proven.hedge', '0.4', true);
   FOR r IN SELECT q FROM proven_cal_q ORDER BY i LOOP
@@ -2030,18 +2031,17 @@ BEGIN
     EXECUTE format('SELECT array_agg(id) FROM (SELECT id FROM proven_cal ORDER BY embedding %s $1 LIMIT 10) s', op) INTO truth USING r.q;
     PERFORM set_config('proven.probes', lists::text, true);
     EXECUTE format('SELECT array_agg(id) FROM (SELECT id FROM proven_cal ORDER BY embedding %s $1 LIMIT 10) s', op) INTO got USING r.q;
-    asked := asked + cardinality(truth);
-    found := found + (SELECT count(*) FROM unnest(got) g WHERE g = ANY (truth));
+    shares := shares || ((SELECT count(*) FROM unnest(got) g WHERE g = ANY (truth))::float8 / cardinality(truth));
   END LOOP;
-  RETURN (found::float8 / asked)::real;
+  SELECT avg(x)::real, greatest(0, avg(x) - 2 * stddev_samp(x) / sqrt(count(*)))::real INTO mean, bound FROM unnest(shares) x;
 END $$;
-SELECT pg_temp.check(bool_and(abs(recall - pg_temp.cal_found('proven_cal_l2', '<->', lists)) < 1e-6),
-  'each share is what a search of that many lists finds on the same queries') AS calibrated
-  FROM proven_calibration('proven_cal_l2'::regclass);
+SELECT pg_temp.check(bool_and(abs(g.mean - f.mean) < 1e-6 AND abs(g.recall - f.bound) < 1e-5),
+  'each mean is what a search of that many lists finds on the same queries, and each share stored that less two standard errors') AS calibrated
+  FROM proven_cal_got g, LATERAL pg_temp.cal_found('proven_cal_l2', '<->', g.lists) f;
 -- (a cosine index on the same column: proven_calibrate finds its operator, and the planner's choice of it)
-SELECT pg_temp.check(count(*) > 0 AND bool_and(abs(c.recall - pg_temp.cal_found('proven_cal_cos', '<=>', c.lists)) < 1e-6),
+SELECT pg_temp.check(count(*) > 0 AND bool_and(abs(c.mean - f.mean) < 1e-6 AND abs(c.recall - f.bound) < 1e-5),
   'a cosine index is calibrated through <=>') AS calibrated
-  FROM proven_calibrate('proven_cal_cos', ARRAY(SELECT q FROM proven_cal_q ORDER BY i)) c;
+  FROM proven_calibrate('proven_cal_cos', ARRAY(SELECT q FROM proven_cal_q ORDER BY i)) c, LATERAL pg_temp.cal_found('proven_cal_cos', '<=>', c.lists) f;
 -- proven.recall reads the stored table: given one that claims every true neighbour from 1 list, a
 -- scan at proven.recall 0.9 searches 1 list (the build's table needs more for 0.9 here), and finds
 -- what proven.probes = 1 finds.
@@ -2074,6 +2074,12 @@ RESET enable_seqscan;
 INSERT INTO proven_cal SELECT 10000 + i, pg_temp.vec(i) FROM generate_series(1, 2000) i;
 SELECT proven_fold('proven_cal_l2'::regclass) AS folded;
 SELECT pg_temp.check(count(*) = 1 AND min(lists) = 1 AND min(queries) = 1, 'a fold keeps the stored table') AS calibrated FROM proven_calibration('proven_cal_l2'::regclass);
+-- One query has no spread to measure: every share stored is 0, and proven.recall then searches
+-- every list (the exact answer).
+SELECT pg_temp.check(count(*) > 0 AND max(recall) = 0 AND max(mean) > 0, 'one query: every share stored is 0') AS calibrated
+  FROM proven_calibrate('proven_cal_l2', ARRAY(SELECT q FROM proven_cal_q WHERE i = 1));
+SELECT pg_temp.check(pg_temp.cal_ids('proven.recall', '0.9') = pg_temp.cal_ids('proven.recall', '1'),
+  'and proven.recall 0.9 then gives the exact answer') AS calibrated;
 SELECT pg_temp.check(count(*) = 0, 'an empty array clears the stored table') AS calibrated FROM proven_calibrate('proven_cal_l2', '{}'::vector[]);
 SELECT pg_temp.check(count(*) = 0, 'and it stays cleared') AS calibrated FROM proven_calibration('proven_cal_l2'::regclass);
 SELECT proven_set_calibration('proven_cal_l2'::regclass, generation, '{1, 4}', '{0.5, 1}', 2) FROM proven_index_info('proven_cal_l2'::regclass);
