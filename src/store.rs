@@ -147,6 +147,40 @@ pub(crate) struct Meta {
     /// room in the pages until the index is built again. Each fold that removes rows adds them (0
     /// in a metapage written before this field; format 5 only).
     pub(crate) removed_since_build: u64,
+    /// How long the build's lists are, for its rows: the mean, over the rows, of the length of
+    /// the list a row is in (`crowd`). A search reads lists of about this length near a query like
+    /// the rows. 0 in a metapage written before this field, and for an index built empty.
+    pub(crate) build_crowd: f32,
+    /// The same at the last fold that added at least `CROWD_ROWS` rows and a thirty-second of the
+    /// cache's rows (a fold the inserts start adds a sixteenth), for those rows alone: the mean
+    /// length of the list each went to, after the fold. Rows unlike the build's (a new embedding
+    /// model's, a new topic) are filed under the few lists nearest them, which then grow long,
+    /// and a query like them reads those lists. 0 until such a fold.
+    pub(crate) fold_crowd: f32,
+}
+
+/// The fewest rows a fold adds for `Meta::fold_crowd` to measure them.
+pub(crate) const CROWD_ROWS: usize = 10_000;
+
+/// The mean, over a segment's rows, of the length of the list a row is in: the sum of the lists'
+/// squared lengths over the sum of their lengths, from their offsets (`Segment::off`).
+pub(crate) fn crowd(off: &[u64]) -> f32 {
+    let (squares, rows) = off.windows(2).map(|w| (w[1] - w[0]) as f64).fold((0.0, 0.0), |(s, n), k| (s + k * k, n + k));
+    if rows > 0.0 { (squares / rows) as f32 } else { 0.0 }
+}
+
+/// For a fold: the mean, over the rows it adds, of the length of the list each goes to; and how
+/// many rows it adds.
+fn crowd_of_added(fold: &proven::Fold) -> (f64, usize) {
+    let off = fold.off();
+    let (mut sum, mut added) = (0.0, 0usize);
+    for l in 0..off.len().saturating_sub(1) {
+        let (a, b) = (off[l] as usize, off[l + 1] as usize);
+        let k = (a..b).filter(|&i| matches!(fold.source(i), Source::Added(..))).count();
+        sum += (k * (b - a)) as f64;
+        added += k;
+    }
+    (if added > 0 { sum / added as f64 } else { 0.0 }, added)
 }
 
 /// The fields a format 4 metapage holds (the rest read as zeros).
@@ -438,7 +472,7 @@ unsafe fn put_meta(page: *mut u8, meta: &Meta) {
 /// ctids, the hashes and the filter columns (`v5_bytes`); `None` for format 4, whose are the
 /// segment and the filter columns. `cache_bytes` is the length of the build's cache.
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber::Type, bytes: &[u8], segment_bytes: u64, cache_bytes: u64, filter_columns: usize, rows: usize, dim: usize, shape: (usize, usize, usize), metric: Metric, recall: [(u32, f32); 16], filtered: [f32; 16], generation: u64, norm_bound: f64, v5: Option<(u64, u64)>) -> Meta {
+pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber::Type, bytes: &[u8], segment_bytes: u64, cache_bytes: u64, filter_columns: usize, rows: usize, dim: usize, shape: (usize, usize, usize), metric: Metric, recall: [(u32, f32); 16], filtered: [f32; 16], generation: u64, norm_bound: f64, v5: Option<(u64, u64)>, crowd: f32) -> Meta {
     let (data_pages, dead_pages) = (bytes.len().div_ceil(CAPACITY), rows.div_ceil(8).div_ceil(CAPACITY));
     // SAFETY: the index is being created by this backend, so the bulk writer owns its pages.
     unsafe {
@@ -473,6 +507,8 @@ pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber
             calibrated_k: 0,
             cached_rows: rows as u64,
             removed_since_build: 0,
+            build_crowd: crowd,
+            fold_crowd: 0.0,
         };
         let state = pg_sys::smgr_bulk_start_rel(index, fork);
         let put = |block: usize, data: &[u8]| {
@@ -1549,14 +1585,15 @@ unsafe fn make_cache(index: pg_sys::Relation, meta: &Meta, path: &Path) -> io::R
     // SAFETY: as above.
     unsafe { read_run(index, meta.delta_start, 0, meta.folded as usize, &mut records) };
     let out = TempFile::new(path, "");
-    let (len, _) = write_fold(meta, &base, Some(&keep), &records, |_| false, &out, None)?;
+    let (len, ..) = write_fold(meta, &base, Some(&keep), &records, |_| false, &out, None)?;
     Ok((out, len))
 }
 
 /// Writes to `to` (synced) the cache that holds `from`'s rows whose `keep` bit is set and the
 /// encoded `records` that are not marked gone nor named by `gone`: the folded segment, then its
-/// filter columns. Returns its length and rows.
-fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], mut gone: impl FnMut(u64) -> bool, to: &Path, id: Option<CacheId>) -> io::Result<(u64, usize)> {
+/// filter columns. Returns its length and rows, and the mean length of the list each added row
+/// went to with how many were added (`crowd_of_added`).
+fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], mut gone: impl FnMut(u64) -> bool, to: &Path, id: Option<CacheId>) -> io::Result<(u64, usize, f64, usize)> {
     let size = meta.record_len();
     let _through = from.read_through();
     let extra = extra_of(meta, &from.seg, records);
@@ -1568,6 +1605,7 @@ fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], 
         }
     }
     let fold = from.seg.fold(keep, &[(&extra, Some(&bits))]);
+    let (crowd, added) = crowd_of_added(&fold);
     let (n, columns) = (fold.rows(), meta.filter_columns());
     let (seg_bytes, words) = (fold.len().next_multiple_of(8), n.div_ceil(64));
     let len = seg_bytes + columns * 8 * (n + words);
@@ -1596,7 +1634,7 @@ fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], 
             }
         }
     })?;
-    Ok((len as u64, n))
+    Ok((len as u64, n, crowd, added))
 }
 
 /// Folds the whole delta into a new cache, leaving out every row `gone` names (vacuum's verdict, if
@@ -1694,9 +1732,12 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
                     let tmp = TempFile::new(&path, "");
                     let id = meta.v5().then(|| CacheId { generation: meta.generation, fold: meta.fold + 1, nonce, rows: 0, folded: end as u64 });
                     match write_fold(&meta, from, keep.as_deref(), &unfolded, &mut dead, &tmp, id).and_then(|w| tmp.publish(&path).map(|()| w)) {
-                        Ok((bytes, rows)) => {
+                        Ok((bytes, rows, crowd, added)) => {
                             (next.cache_bytes, next.folded, next.fold, next.fold_nonce, left) = (bytes, end as u64, meta.fold + 1, nonce, rows);
                             next.cached_rows = rows as u64;
+                            if added >= CROWD_ROWS.max(rows / 32) {
+                                next.fold_crowd = crowd as f32;
+                            }
                             if let Some(why) = &failed {
                                 log!("proven: the index's cache went to {} ({why})", path.display());
                             }
@@ -1792,6 +1833,8 @@ pub(crate) struct Made<'a> {
     /// Format 5: the model's bytes at the start of `bytes` (padded to 8); and the cache's length.
     pub model_bytes: u64,
     pub cache_bytes: u64,
+    /// `Meta::build_crowd` of the segment.
+    pub crowd: f32,
 }
 
 /// Gives an index that keeps its rows as vectors (one built empty, or truncated) the segment `made`
@@ -1843,6 +1886,8 @@ pub(crate) unsafe fn adopt(index: pg_sys::Relation, meta: &Meta, made: &Made, mu
             calibrated_k: 0,
             cached_rows: made.rows as u64,
             removed_since_build: 0,
+            build_crowd: made.crowd,
+            fold_crowd: 0.0,
             ..now
         };
         // The records appended since the rows were read, encoded for the new layout.

@@ -208,13 +208,13 @@ def load(node, table="items", n=100_000, typ="halfvec", d=768, db="postgres", st
         c.execute(f"ANALYZE {table}")
 
 
-def exact(node, table="items", op="<=>", typ="halfvec", d=768, k=10, nq=20, where="", db="postgres", plan="any", conn=None):
-    """How many of nq queries' top k by the planner's plan (or the index, `plan` 'index') differ from a
-    sequential scan's in the same snapshot; and the plans used."""
+def exact(node, table="items", op="<=>", typ="halfvec", d=768, k=10, nq=20, where="", db="postgres", plan="any", conn=None, qs=None):
+    """How many of nq queries' top k (or of the queries `qs`) by the planner's plan (or the index, `plan` 'index')
+    differ from a sequential scan's in the same snapshot; and the plans used."""
     c = conn or node.connect(db, autocommit=False)
     bad, plans = 0, set()
     try:
-        for q in queries(nq, d):
+        for q in (queries(nq, d) if qs is None else qs):
             v = HalfVector(q) if typ == "halfvec" else Vector(q)
             c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
             sql = f"SELECT id, embedding {op} %s AS dist FROM {table} {where} ORDER BY embedding {op} %s LIMIT {k}"
@@ -237,7 +237,8 @@ def exact(node, table="items", op="<=>", typ="halfvec", d=768, k=10, nq=20, wher
 
 def info(node, index, db="postgres"):
     r = node.sql("SELECT * FROM proven_index_info(%s::regclass)", index, db=db)[0]
-    return dict(zip(["format", "generation", "fold", "nonce", "built_rows", "built_bytes", "model_bytes", "delta_bytes", "folded", "cache_file"], r))
+    return dict(zip(["format", "generation", "fold", "nonce", "built_rows", "built_bytes", "model_bytes", "delta_bytes", "folded", "cache_file",
+                     "build_crowd", "fold_crowd"], r))
 
 
 def extensions(node, db="postgres"):
@@ -2186,6 +2187,76 @@ def t_x7_every_row_disagrees():
     n.destroy()
 
 
+def wal_lsn(c):
+    """Where the node's next WAL record goes (pg_current_wal_insert_lsn()), as a byte count."""
+    return int(c.execute("SELECT pg_current_wal_insert_lsn() - '0/0'").fetchone()[0])
+
+
+def at_page_end(lsn):
+    """Whether `lsn`, as pg_current_wal_insert_lsn() gives it, says the last WAL record ends a WAL page: the next one
+    then starts after the next page's header (40 bytes on a segment's first page, else 24)."""
+    return lsn % 8192 == (40 if lsn % (16 << 20) < 8192 else 24)
+
+
+def pad_to_page_end(c, tries=20):
+    """Writes logical messages until the last WAL record ends a WAL page; the insert position then (or None). A message
+    record of m bytes (m >= 230) takes 55 + m: record header 24, long data header 5, message header 24, prefix 2."""
+    for _ in range(tries):
+        at = wal_lsn(c)
+        if at_page_end(at):
+            return at
+        left = 8192 - at % 8192
+        m = left - 55 if left - 55 >= 230 else left + 8192 - 24 - 55
+        c.execute("SELECT pg_logical_emit_message(false, 'p', repeat('x', %s))", (m,))
+    return None
+
+
+def t_x8_flush_at_wal_page_end():
+    """X8: a scan that takes a cache over (here, the first after SET TABLESPACE) flushes the WAL written so far before
+    it removes the old cache. When the last record ends a WAL page, the position the next record would start at is
+    past all the WAL there is, and a flush to it fails ("xlog flush request ... is not satisfied"; check.sql met this
+    by chance). The test pads WAL to a page's end with logical messages, then takes the cache over, several times. An
+    attempt counts when the scan took the cache over (the server log) and wrote no WAL (the insert position is the
+    same after). No scan fails, answers equal a sequential scan's, and one cache file is left."""
+    n = Node("r", 28997).init(conf="allow_in_place_tablespaces = on\nautovacuum = off").start()
+    extensions(n)
+    load(n, n=5_000, d=32)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    n.sql("CREATE TABLESPACE moved LOCATION ''")
+    q = HalfVector(queries(1, 32)[0])
+    sql = "SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10"
+    counted, failed, taken = 0, [], 0
+    with n.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        c.execute(sql, (q,)).fetchall()
+        for i in range(40):
+            if counted >= 5:
+                break
+            c.execute(f"ALTER INDEX items_ix SET TABLESPACE {'moved' if i % 2 == 0 else 'pg_default'}")
+            c.execute("SELECT relfilenode FROM pg_class WHERE oid = 'items_ix'::regclass").fetchall()
+            log0 = len(n.log())
+            at = pad_to_page_end(c)
+            try:
+                c.execute(sql, (q,)).fetchall()
+                err = None
+            except psycopg.Error as e:
+                err = str(e).splitlines()[0]
+            took = "folded the cache of index" in n.log()[log0:]
+            taken += took
+            if err:
+                failed.append(err)
+            if at is not None and took and wal_lsn(c) == at:
+                counted += 1
+    bad, plans = exact(n, d=32, nq=10, plan="index")
+    files = [f.name for f in n.cache_files("items_ix")]
+    named = info(n, "items_ix")["cache_file"]
+    check("X8: a cache taken over when the last WAL record ends a page: no failed scan, exact, one file",
+          counted >= 3 and not failed and bad == 0 and plans == {"index"} and files == [named] and not crashed(n.log()),
+          f"{counted} attempts at a page end ({taken} takeovers); failed: {failed[:2]} ({len(failed)}); {bad} differ ({plans}); "
+          f"files {files} (named {named})")
+    n.destroy()
+
+
 def wait_rebuilt(node, index, timeout=300, db="postgres"):
     """Waits until the cache the index's metapage names is on the node; seconds waited (None: timed out)."""
     t0 = time.time()
@@ -2954,6 +3025,51 @@ def t_a8_removed_without_cache():
           ok, f"{len(gone_files)} cache files removed; no cache through round 4 {no_cache}; rebuilt after round 3 {bool(early)}, "
               f"after round 4 {bool(rebuilt)} ({line[-1].split('proven: ')[-1][:200] if line else ''}); built rows {built}; "
               f"{bad} differ; plans {plans}")
+    p.destroy()
+
+
+def t_a9_reembedded():
+    """A9: rows given a new model's vectors in place (here each vector turned by one fixed random rotation, which
+    keeps every distance but moves the rows away from the lists the build made) are filed under the few lists
+    nearest them. Of 40,000 built rows: a fold of 10,000 more rows like the build's (more Cohere rows) measures
+    their lists at about 1.25 times the build's, and nothing is rebuilt; a fold of 10,000 rows given the new
+    vectors measures theirs at several times, and a worker rebuilds the index at the default
+    proven.reindex_growth (4), saying why in the log. Exact answers match the sequential scan before and after,
+    for queries like the old rows and like the new."""
+    p = Node("pri", 28996).init().start()
+    extensions(p)
+    vectors = cohere(50_000)
+    load(p, n=40_000, vectors=vectors)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    oid0 = p.one("SELECT 'items_ix'::regclass::oid")
+    log_start = len(p.log())
+    load(p, n=10_000, start_id=40_000, create=False, vectors=vectors[40_000:50_000])
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    like = info(p, "items_ix")
+    calm = not p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=10, after=log_start)
+    q, r = np.linalg.qr(np.random.default_rng(13).standard_normal((768, 768)))
+    turn = (q * np.sign(np.diag(r))).astype(np.float32)
+    load(p, table="turned", n=10_000, vectors=np.asarray(vectors[:10_000]) @ turn.T)
+    bad0, _ = exact(p, plan="index", nq=20)
+    p.sql("UPDATE items i SET embedding = t.embedding FROM turned t WHERE t.id = i.id")
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    moved = info(p, "items_ix")
+    rebuilt = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=120, after=log_start)
+    line = [l for l in p.log()[log_start:].splitlines() if "rebuilt it with REINDEX" in l]
+    oid1 = p.one("SELECT 'items_ix'::regclass::oid")
+    built = info(p, "items_ix")["built_rows"]
+    bad, plans = exact(p, plan="index", nq=20)
+    bad_new, plans_new = exact(p, plan="index", qs=queries(20) @ turn.T)
+    ratio = lambda i: i["fold_crowd"] / i["build_crowd"] if i["build_crowd"] else 0.0
+    ok = (calm and 1.0 <= ratio(like) < 2.0 and rebuilt and "times as long as the build's" in (line[-1] if line else "")
+          and oid1 != oid0 and built == 50_000 and bad0 == bad == bad_new == 0 and plans == plans_new == {"index"}
+          and not leftovers(p) and not crashed(p.log()[log_start:]))
+    check("A9: rows re-embedded in place crowd a few lists: rebuilt; as many rows like the build's: not",
+          ok, f"build's lists {like['build_crowd']:.0f} rows for its rows; a fold of rows like them {ratio(like):.2f} times, "
+              f"rebuilt {not calm}; a fold of re-embedded rows {ratio(moved):.2f} times, rebuilt {bool(rebuilt)} "
+              f"({line[-1].split('proven: ')[-1][:220] if line else ''}); built rows {built}; {bad0} + {bad} + {bad_new} differ; "
+              f"plans {plans} {plans_new}")
     p.destroy()
 
 

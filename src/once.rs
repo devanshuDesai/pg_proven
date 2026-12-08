@@ -121,11 +121,15 @@ pub(crate) unsafe fn built_ids(index: pg_sys::Relation, meta: &Meta) -> Vec<u64>
 /// Before the build's other cache files go: on a primary, the WAL that moved the metapage to the
 /// fold a new file is the cache of is on disk (a fold without a file, by vacuum with no cache, may
 /// not be yet). Else a crash could take the metapage back to a fold whose file was just removed.
+///
+/// The flush goes to the end of the WAL written so far (`GetXLogInsertEndRecPtr`), not to where
+/// the next record would start (`GetXLogInsertRecPtr`): when the last record ends a WAL page, the
+/// next starts after the new page's header, past all the WAL there is, and `XLogFlush` fails on it.
 fn durable() {
     // SAFETY: plain calls; a standby replays only WAL already on its disk.
     unsafe {
         if !pg_sys::RecoveryInProgress() {
-            pg_sys::XLogFlush(pg_sys::GetXLogInsertRecPtr());
+            pg_sys::XLogFlush(pg_sys::GetXLogInsertEndRecPtr());
         }
     }
 }
@@ -366,7 +370,7 @@ pub(crate) fn map_own(path: &Path, meta: &Meta) -> io::Result<Rc<Mapped>> {
 /// Writes the fold of `from` (rows whose `keep` bit is set, then the encoded `records` not marked
 /// gone) to `to`, as the cache `meta` names.
 pub(crate) fn write_cache(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], to: &Path) -> io::Result<(u64, usize)> {
-    write_fold(meta, from, keep, records, |_| false, to, Some(meta.cache_id(0)))
+    write_fold(meta, from, keep, records, |_| false, to, Some(meta.cache_id(0))).map(|(len, rows, ..)| (len, rows))
 }
 
 /// Seals a cache written whole at `tmp` (`len` bytes: a segment and its columns) as the cache

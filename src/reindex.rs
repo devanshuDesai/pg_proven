@@ -19,6 +19,18 @@
 //! many rows as the build had: the pages then hold at most about one build's worth of dead records.
 //! The metapage counts the rows each fold removes, whether or not its node has a cache.
 //!
+//! Rows unlike the build's (each row's vector replaced by a new embedding model's, or a new
+//! topic) are filed under the few lists nearest them, whose lengths then grow far faster than the
+//! index: on Cohere, with half of 200,000 rows given a new model's vectors in place, the index's
+//! lists had their build's rows, and a query like the new rows took 265 to 393 ms where it took
+//! 0.6 to 0.8 ms (open-search-bench `lab/vec/reembed.py`). So the worker also rebuilds an index
+//! whose last fold of many rows (`store::CROWD_ROWS`) filed them under lists `proven.reindex_growth`
+//! times as long, for its rows, as the build's are for its own (`Meta::build_crowd`,
+//! `Meta::fold_crowd`), once the rows added since the build reach an eighth of the build's. Where
+//! rows are added as the build's were, the two lengths grow as the index does, and this asks
+//! for a rebuild at the same growth as the rule above; the eighth spaces rebuilds out where every
+//! fold's rows go to few lists (a load sorted by topic).
+//!
 //! The worker starts when the transaction that folded commits (not at all if it rolls back), so it
 //! never waits for that transaction. One such worker runs at a time on a server, connected as the
 //! table's owner (a role that cannot log in too), as if the owner ran the REINDEX: event triggers
@@ -160,8 +172,16 @@ fn rows_of(meta: &store::Meta) -> (usize, usize) {
     (meta.rows() + added, meta.rows())
 }
 
+/// Whether the rows the last fold measured went to lists `g` times as long, for them, as the
+/// build's lists are for its rows, with an eighth of the build's rows added since it.
+fn crowded(meta: &store::Meta, g: f64) -> bool {
+    let (now, built) = rows_of(meta);
+    meta.build_crowd > 0.0 && meta.fold_crowd as f64 >= g * meta.build_crowd as f64 && 8 * (now - built) >= built
+}
+
 /// Whether `index`, whose metapage is `meta`, has outgrown its lists, or vacuum has removed as many
-/// rows from it as its build had, and may be rebuilt here.
+/// rows from it as its build had, or rows unlike the build's crowd a few of its lists (`crowded`),
+/// and may be rebuilt here.
 unsafe fn outgrown(index: pg_sys::Relation, meta: &store::Meta) -> bool {
     let g = growth();
     let (now, built) = rows_of(meta);
@@ -170,7 +190,7 @@ unsafe fn outgrown(index: pg_sys::Relation, meta: &store::Meta) -> bool {
         g > 0.0
             && meta.levels > 0
             && built > 0
-            && (now as f64 >= g * built as f64 || meta.removed_rows() >= built)
+            && (now as f64 >= g * built as f64 || meta.removed_rows() >= built || crowded(meta, g))
             && !pg_sys::IsBinaryUpgrade
             && !pg_sys::RecoveryInProgress()
             && (*(*index).rd_rel).relpersistence != pg_sys::RELPERSISTENCE_TEMP as std::ffi::c_char
@@ -465,6 +485,8 @@ struct Target {
     rows: usize,
     built: usize,
     removed: usize,
+    /// The last measured fold's lists over the build's (`crowded`), if it is to be logged.
+    crowded: Option<f64>,
     free: u64,
     cache: u64,
 }
@@ -476,8 +498,9 @@ impl Target {
     }
     /// What it holds, for the log.
     fn held(&self) -> String {
+        let crowded = self.crowded.map_or(String::new(), |c| format!("; rows added since went to lists {c:.1} times as long as the build's"));
         format!(
-            "{} rows, {:.1} times the {} its lists were made from ({} of them removed by vacuum since)",
+            "{} rows, {:.1} times the {} its lists were made from ({} of them removed by vacuum since{crowded})",
             self.rows,
             self.rows as f64 / self.built as f64,
             self.built,
@@ -667,6 +690,7 @@ unsafe fn look(oid: pg_sys::Oid) -> Option<Target> {
                     rows,
                     built,
                     removed: meta.removed_rows(),
+                    crowded: crowded(&meta, growth()).then(|| meta.fold_crowd as f64 / meta.build_crowd as f64),
                     free,
                     cache,
                 }

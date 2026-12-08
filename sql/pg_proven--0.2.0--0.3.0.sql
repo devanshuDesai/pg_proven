@@ -13,7 +13,8 @@ DROP FUNCTION proven_reencode_bench(oid, integer, boolean);
 -- What an index's pages hold and which cache file they name (format 4 or 5).
 CREATE FUNCTION proven_index_info("index" oid) RETURNS TABLE (
     format int, generation text, fold bigint, nonce text, built_rows bigint, built_bytes bigint,
-    model_bytes bigint, delta_bytes bigint, folded bigint, cache_file text)
+    model_bytes bigint, delta_bytes bigint, folded bigint, cache_file text, build_crowd real,
+    fold_crowd real)
     STRICT STABLE PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_index_info_wrapper';
 
 -- What an index measured at build under a filter that keeps one row in 100: per list count, the

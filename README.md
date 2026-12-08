@@ -448,6 +448,22 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   as the build had, and a rebuild took 60.6 s, during which `proven.recall = 0.99` found 0.9957
   (p95 1.34 ms); it put the pages back to 16 MB. (That run was on the build before this rule, with
   `proven.reindex_growth = 2`, whose rows-held count reached 1.6M at the same round.)
+  Rows unlike the build's rows set off a rebuild too. A fold files each new row under the nearest
+  of the build's lists. When every row gets a new embedding in place (an `UPDATE` to a new
+  model's vectors), the new vectors are unlike those the lists were made from, and most of them
+  go to a few lists. On Cohere 200k with half the rows re-embedded (turned by a random rotation,
+  `lab/vec/reembed.py`), queries like the new rows read those long lists: 265 to 393 ms, against
+  0.6 to 0.8 ms before. The growth and removal rules fire only at the end of such a migration.
+  So the build notes how long the list of each of its rows is, on average over its rows
+  (`build_crowd` in `proven_index_info`), and a fold that adds at least 10,000 rows and a
+  thirty-second of the index's rows notes the same for the rows it adds (`fold_crowd`). When the
+  fold's figure is `proven.reindex_growth` times the build's or more, and the rows added since
+  the build are an eighth of the build's or more, the worker rebuilds the index. When rows grow
+  evenly over the lists, this fires at about the growth the growth rule fires at. The eighth
+  limits the rebuilds of a load sorted by topic to one for each eighth of growth. In test A9
+  (40,000 Cohere rows), 10,000 more rows like them went to lists 1.27 times as long as the
+  build's, and the index stayed; 10,000 rows rotated in place went to lists 16.4 times as long,
+  and the worker rebuilt the index.
   Created empty and loaded to 800k rows 50,000 a transaction, the index was rebuilt at 43k and at
   363k rows (its lists then made from 400k) and answered 0.979 in 0.79 ms and 0.9993 in 1.02 ms,
   against 0.972 in 0.68 ms and 0.997 in 0.89 ms for a build after the load. The load took 108 s
