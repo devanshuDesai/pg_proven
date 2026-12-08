@@ -59,9 +59,9 @@ CREATE OPERATOR CLASS array_ops DEFAULT FOR TYPE anyarray USING proven AS
 -- A recall table measured on the user's own queries, which proven.recall reads in place of the
 -- build's (format 5): proven_set_calibration stores it, proven_calibration shows it, and
 -- proven_calibrate measures and stores it.
-CREATE FUNCTION proven_set_calibration("index" oid, generation text, lists int[], recall real[], queries int) RETURNS void
+CREATE FUNCTION proven_set_calibration("index" oid, generation text, lists int[], recall real[], queries int, k int) RETURNS void
     STRICT VOLATILE PARALLEL UNSAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_set_calibration_wrapper';
-CREATE FUNCTION proven_calibration("index" oid) RETURNS TABLE (lists int, recall real, queries int)
+CREATE FUNCTION proven_calibration("index" oid) RETURNS TABLE (lists int, recall real, queries int, k int)
     STRICT STABLE PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_calibration_wrapper';
 -- Measures, on the queries given (an array of the indexed type: a sample of real queries), what
 -- share of their true k nearest a search of 1, 2, 4, ... lists finds, as the build measured on its
@@ -70,45 +70,79 @@ CREATE FUNCTION proven_calibration("index" oid) RETURNS TABLE (lists int, recall
 -- executor's check of each distance, rows added since the build and all; the true nearest are the
 -- exact search's (proven.recall = 1). The share stored for a count is the mean of the queries'
 -- shares less two standard errors of that mean, so that a target it reaches holds, at about 97.5%
--- confidence, on other queries like the sample's, and a small sample asks for more lists. An empty
--- array clears the table. Returns the table stored (recall) beside the mean (mean). Needs
--- MAINTAIN on the table; format 5 only.
+-- confidence, for the mean over other queries like the sample's, and a small sample asks for more
+-- lists; and at most the Wilson lower bound of the share of all the true nearest found, so that a
+-- sample in which every query found the same share still keeps a margin. An empty array clears
+-- the table. Returns the table stored (recall) beside the mean (mean). Only the table's owner may
+-- calibrate: the table changes what every role's searches at proven.recall find. It takes no lock
+-- but its queries': if the index is built again meanwhile (a REINDEX, the automatic one too), it
+-- stores nothing and says so. Format 5, and not an index of sets (whose build measures no counts).
 CREATE FUNCTION proven_calibrate("index" regclass, queries anyarray, k int DEFAULT 10)
 RETURNS TABLE (lists int, recall real, mean real) VOLATILE LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
 SET proven.probes = 0 SET proven.recall = 1 SET proven.tail = 0.5 SET proven.hedge = 0.4
 SET enable_seqscan = off SET enable_bitmapscan = off
 AS $$
 DECLARE
-    gen text; fmt int; tbl regclass; col text; typ text; pred text; op text; name text; query text; plan text;
-    counts int[]; sum1 float8[]; sum2 float8[]; share float8; means float8[]; bounds real[]; n int := 0;
-    truth tid[]; got tid[]; q record;
+    gen text; fmt int; tbl regclass; tbl_owner oid; valid bool; sets bool; col text; typ text; pred text; op text; name text;
+    query text; plan text; counts int[]; sum1 float8[]; sum2 float8[]; hits float8[]; hit int; share float8; asked float8 := 0;
+    means float8[]; bounds real[]; n int := 0; truth tid[]; got tid[]; q record;
 BEGIN
-    SELECT i.generation, i.format INTO gen, fmt FROM proven_index_info("index") i;
-    IF fmt <> 5 THEN
-        RAISE EXCEPTION 'proven: only a format 5 index can be calibrated (REINDEX it)';
+    -- (the checks that need no measurement come first: a calibration can take minutes)
+    IF pg_is_in_recovery() THEN
+        RAISE EXCEPTION 'proven: an index cannot be calibrated during recovery' USING ERRCODE = 'read_only_sql_transaction';
     END IF;
-    IF coalesce(cardinality(queries), 0) = 0 THEN
-        PERFORM proven_set_calibration("index", gen, '{}', '{}', 0);
-        RETURN;
+    SELECT x.indrelid::regclass, c.relowner, x.indisvalid INTO tbl, tbl_owner, valid
+      FROM pg_index x JOIN pg_class c ON c.oid = x.indrelid WHERE x.indexrelid = "index";
+    IF tbl IS NULL THEN
+        RAISE EXCEPTION 'proven_calibrate: % is not an index', "index" USING ERRCODE = 'wrong_object_type';
+    END IF;
+    IF NOT pg_has_role(tbl_owner, 'USAGE') THEN
+        RAISE EXCEPTION 'proven_calibrate: must be owner of table %', tbl USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    IF NOT valid THEN
+        RAISE EXCEPTION 'proven_calibrate: index % is not valid (a CREATE INDEX CONCURRENTLY or REINDEX that did not finish)', "index"
+            USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
     IF k < 1 THEN
-        RAISE EXCEPTION 'proven_calibrate: k must be at least 1';
+        RAISE EXCEPTION 'proven_calibrate: k must be at least 1' USING ERRCODE = 'invalid_parameter_value';
     END IF;
-    SELECT x.indrelid::regclass, quote_ident(a.attname), format_type(a.atttypid, a.atttypmod), pg_get_expr(x.indpred, x.indrelid), o.oprname, quote_ident(c.relname)
-      INTO tbl, col, typ, pred, op, name
+    SELECT i.generation, i.format INTO gen, fmt FROM @extschema@.proven_index_info("index") i;
+    IF fmt <> 5 THEN
+        RAISE EXCEPTION 'proven: only a format 5 index can be calibrated (REINDEX it)' USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
+    IF coalesce(cardinality(queries), 0) = 0 THEN
+        PERFORM @extschema@.proven_set_calibration("index", gen, '{}', '{}', 0, 0);
+        RETURN;
+    END IF;
+    -- The index's first key (a column or an expression), the type its distance operator takes on
+    -- the right, that operator (schema-qualified: no search_path chooses it), the index's
+    -- predicate, and whether it indexes sets of vectors. Names are printed under this function's
+    -- search_path, so qualified where needed.
+    SELECT '(' || pg_get_indexdef(x.indexrelid, 1, true) || ')',
+           format_type(m.amoprighttype, CASE WHEN a.atttypid = m.amoprighttype THEN a.atttypmod END),
+           pg_get_expr(x.indpred, x.indrelid), format('%I.%s', s.nspname, o.oprname), quote_ident(c.relname), t.typcategory = 'A'
+      INTO col, typ, pred, op, name, sets
       FROM pg_index x
       JOIN pg_class c ON c.oid = x.indexrelid
-      JOIN pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = x.indkey[0]
       JOIN pg_opclass oc ON oc.oid = x.indclass[0]
+      JOIN pg_type t ON t.oid = oc.opcintype
       JOIN pg_amop m ON m.amopfamily = oc.opcfamily AND m.amoppurpose = 'o' AND m.amoplefttype = oc.opcintype
       JOIN pg_operator o ON o.oid = m.amopopr
+      JOIN pg_namespace s ON s.oid = o.oprnamespace
+      LEFT JOIN pg_attribute a ON x.indkey[0] <> 0 AND a.attrelid = x.indrelid AND a.attnum = x.indkey[0]
      WHERE x.indexrelid = "index";
     IF col IS NULL THEN
-        RAISE EXCEPTION 'proven_calibrate: % does not order by distance to a column', "index";
+        RAISE EXCEPTION 'proven_calibrate: % has no distance operator to order by', "index" USING ERRCODE = 'wrong_object_type';
     END IF;
-    SELECT array_agg(r.lists ORDER BY r.lists) INTO counts FROM proven_recall("index") r;
+    IF sets THEN
+        RAISE EXCEPTION 'proven_calibrate: % indexes sets of vectors, whose build measures no list counts (proven.recall searches every list there; proven.probes sets a count)', "index"
+            USING ERRCODE = 'feature_not_supported';
+    END IF;
+    SELECT array_agg(r.lists ORDER BY r.lists) INTO counts FROM @extschema@.proven_recall("index") r;
     IF counts IS NULL THEN
-        RAISE EXCEPTION 'proven_calibrate: % has no list counts to measure (too few rows: proven.recall searches every list)', "index";
+        RAISE EXCEPTION 'proven_calibrate: % has no list counts to measure (built on too few rows, or on none: proven.recall searches every list)', "index"
+            USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
     query := format('SELECT array_agg(ctid) FROM (SELECT ctid FROM %s%s ORDER BY %s OPERATOR(%s) $1::%s LIMIT %s) s',
                     tbl, CASE WHEN pred IS NULL THEN '' ELSE ' WHERE ' || pred END, col, op, typ, k);
@@ -118,31 +152,40 @@ BEGIN
         plan := NULL;
     END LOOP;
     IF plan IS NULL THEN
-        RAISE EXCEPTION 'proven_calibrate: the planner does not choose % for this query (another index on the column?)', "index";
+        RAISE EXCEPTION 'proven_calibrate: the planner does not choose % for this query (another index on the column?)', "index"
+            USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
     sum1 := array_fill(0::float8, ARRAY[cardinality(counts)]);
     sum2 := array_fill(0::float8, ARRAY[cardinality(counts)]);
+    hits := array_fill(0::float8, ARRAY[cardinality(counts)]);
     FOR q IN SELECT v FROM unnest(queries) AS v LOOP
         PERFORM set_config('proven.probes', '0', true);
         EXECUTE query INTO truth USING q.v;
         CONTINUE WHEN truth IS NULL;
         n := n + 1;
+        asked := asked + cardinality(truth);
         FOR i IN 1 .. cardinality(counts) LOOP
             PERFORM set_config('proven.probes', counts[i]::text, true);
             EXECUTE query INTO got USING q.v;
-            share := (SELECT count(*) FROM unnest(got) g WHERE g = ANY (truth))::float8 / cardinality(truth);
+            hit := (SELECT count(*) FROM unnest(got) g WHERE g = ANY (truth));
+            share := hit::float8 / cardinality(truth);
             sum1[i] := sum1[i] + share;
             sum2[i] := sum2[i] + share * share;
+            hits[i] := hits[i] + hit;
         END LOOP;
     END LOOP;
     IF n = 0 THEN
-        RAISE EXCEPTION 'proven_calibrate: no query found a row';
+        RAISE EXCEPTION 'proven_calibrate: no query found a row' USING ERRCODE = 'invalid_parameter_value';
     END IF;
-    -- (one query has no spread to measure: its standard error is taken as 0.5, the most a share has)
+    -- (one query has no spread to measure: its standard error is taken as 0.5, the most a share
+    -- has. The Wilson bound, at two standard deviations, takes each true nearest asked for as a
+    -- trial: a floor, since one query's nearest are not found independently.)
     means := ARRAY(SELECT least(1, a.s / n) FROM unnest(sum1) WITH ORDINALITY AS a(s, o) ORDER BY a.o);
-    bounds := ARRAY(SELECT greatest(0, least(1, a.s / n) - 2 * CASE WHEN n > 1 THEN sqrt(greatest(0, (a.s2 - a.s * a.s / n) / (n - 1)) / n) ELSE 0.5 END)::real
-                    FROM unnest(sum1, sum2) WITH ORDINALITY AS a(s, s2, o) ORDER BY a.o);
-    PERFORM proven_set_calibration("index", gen, counts, bounds, n);
-    RETURN QUERY SELECT c.lists, c.recall, m.x::real FROM proven_calibration("index") c JOIN unnest(counts, means) AS m(l, x) ON m.l = c.lists ORDER BY c.lists;
+    bounds := ARRAY(SELECT greatest(0, least(least(1, a.s / n) - 2 * CASE WHEN n > 1 THEN sqrt(greatest(0, (a.s2 - a.s * a.s / n) / (n - 1)) / n) ELSE 0.5 END,
+                                             (b.p + 2 / asked - 2 * sqrt(b.p * (1 - b.p) / asked + 1 / (asked * asked))) / (1 + 4 / asked)))::real
+                      FROM unnest(sum1, sum2, hits) WITH ORDINALITY AS a(s, s2, h, o), LATERAL (SELECT least(1, a.h / asked) AS p) b
+                     ORDER BY a.o);
+    PERFORM @extschema@.proven_set_calibration("index", gen, counts, bounds, n, k);
+    RETURN QUERY SELECT c.lists, c.recall, m.x::real FROM @extschema@.proven_calibration("index") c JOIN unnest(counts, means) AS m(l, x) ON m.l = c.lists ORDER BY c.lists;
 END
 $$;

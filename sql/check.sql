@@ -2014,30 +2014,65 @@ CREATE TEMP TABLE proven_cal_q AS SELECT i, pg_temp.off_row(i) AS q FROM generat
 SELECT pg_temp.check(count(*) = 0, 'an index built has no calibration') AS calibration FROM proven_calibration('proven_cal_l2'::regclass);
 CREATE TEMP TABLE proven_cal_got AS SELECT * FROM proven_calibrate('proven_cal_l2', ARRAY(SELECT q FROM proven_cal_q ORDER BY i));
 SELECT pg_temp.check(array_agg(g.lists ORDER BY g.lists) = (SELECT array_agg(lists ORDER BY lists) FROM proven_recall('proven_cal_l2'::regclass))
-                     AND bool_and(g.recall BETWEEN 0 AND g.mean) AND bool_and(c.queries = 30) AND count(*) = count(c.lists)
+                     AND bool_and(g.recall BETWEEN 0 AND g.mean) AND bool_and(c.queries = 30 AND c.k = 10) AND count(*) = count(c.lists)
                      AND bool_and(c.lists = g.lists AND c.recall = g.recall),
   format('proven_calibrate measures the build''s list counts on 30 queries and stores what it returns (%s)',
          string_agg(g.lists || ':' || g.recall || '/' || g.mean, ' ' ORDER BY g.lists))) AS calibrated
   FROM proven_cal_got g LEFT JOIN proven_calibration('proven_cal_l2'::regclass) c USING (lists);
 -- Its means are what searches of those lists find: here measured again by hand for each count, at
 -- proven.tail 0.5 and proven.hedge 0.4, as a scan that proven.recall plans searches them. What it
--- stores is the mean less two standard errors of it.
-CREATE FUNCTION pg_temp.cal_found(idx text, op text, lists int, OUT mean real, OUT bound real) LANGUAGE plpgsql AS $$
-DECLARE r record; truth int[]; got int[]; shares float8[] := '{}';
+-- stores is the mean less two standard errors of it, or the Wilson lower bound (z = 2) of the
+-- share of all the true nearest asked for, if lower.
+CREATE FUNCTION pg_temp.cal_found(idx text, op text, lists int, k int DEFAULT 10, OUT mean real, OUT bound real) LANGUAGE plpgsql AS $$
+DECLARE r record; truth int[]; got int[]; shares float8[] := '{}'; asked float8 := 0;
 BEGIN
   PERFORM set_config('enable_seqscan', 'off', true), set_config('proven.tail', '0.5', true), set_config('proven.hedge', '0.4', true);
   FOR r IN SELECT q FROM proven_cal_q ORDER BY i LOOP
     PERFORM set_config('proven.probes', '0', true), set_config('proven.recall', '1', true);
-    EXECUTE format('SELECT array_agg(id) FROM (SELECT id FROM proven_cal ORDER BY embedding %s $1 LIMIT 10) s', op) INTO truth USING r.q;
+    EXECUTE format('SELECT array_agg(id) FROM (SELECT id FROM proven_cal ORDER BY embedding %s $1 LIMIT %s) s', op, k) INTO truth USING r.q;
     PERFORM set_config('proven.probes', lists::text, true);
-    EXECUTE format('SELECT array_agg(id) FROM (SELECT id FROM proven_cal ORDER BY embedding %s $1 LIMIT 10) s', op) INTO got USING r.q;
+    EXECUTE format('SELECT array_agg(id) FROM (SELECT id FROM proven_cal ORDER BY embedding %s $1 LIMIT %s) s', op, k) INTO got USING r.q;
     shares := shares || ((SELECT count(*) FROM unnest(got) g WHERE g = ANY (truth))::float8 / cardinality(truth));
+    asked := asked + cardinality(truth);
   END LOOP;
-  SELECT avg(x)::real, greatest(0, avg(x) - 2 * stddev_samp(x) / sqrt(count(*)))::real INTO mean, bound FROM unnest(shares) x;
+  SELECT avg(x)::real, greatest(0, least(avg(x) - 2 * stddev_samp(x) / sqrt(count(*)),
+                                         (avg(x) + 2 / asked - 2 * sqrt(avg(x) * (1 - avg(x)) / asked + 1 / (asked * asked))) / (1 + 4 / asked)))::real
+    INTO mean, bound FROM unnest(shares) x;
 END $$;
 SELECT pg_temp.check(bool_and(abs(g.mean - f.mean) < 1e-6 AND abs(g.recall - f.bound) < 1e-5),
   'each mean is what a search of that many lists finds on the same queries, and each share stored that less two standard errors') AS calibrated
   FROM proven_cal_got g, LATERAL pg_temp.cal_found('proven_cal_l2', '<->', g.lists) f;
+-- Where every query found all 10 (no spread), the share stored is the Wilson bound of 300 of 300
+-- found, 300/304, not 1: a target of 0.99 then asks for a count that more queries were measured at.
+SELECT pg_temp.check(count(*) > 0 AND bool_and(abs(recall - 300 / 304.0) < 1e-6),
+  format('a count at which all 30 queries found all 10 stores 300/304 (%s of them)', count(*))) AS calibrated
+  FROM proven_cal_got WHERE mean = 1;
+-- k: the share of the true k nearest, measured and stored with it.
+SELECT pg_temp.check(count(*) > 0 AND bool_and(abs(c.mean - f.mean) < 1e-6 AND abs(c.recall - f.bound) < 1e-5)
+                     AND (SELECT bool_and(k = 5) FROM proven_calibration('proven_cal_l2'::regclass)),
+  'with k 5, the shares of the true 5 nearest, and k 5 stored') AS calibrated
+  FROM proven_calibrate('proven_cal_l2', ARRAY(SELECT q FROM proven_cal_q ORDER BY i), 5) c, LATERAL pg_temp.cal_found('proven_cal_l2', '<->', c.lists, 5) f;
+-- A search_path that puts other functions and operators of the same names first (before
+-- pg_catalog too) changes nothing it calls: it sets its own and names the extension's schema.
+CREATE SCHEMA proven_cal_evil;
+CREATE FUNCTION proven_cal_evil.proven_index_info(regclass) RETURNS TABLE (format int, generation text) LANGUAGE plpgsql AS
+  $$ BEGIN RAISE EXCEPTION 'proven_cal_evil.proven_index_info ran'; END $$;
+CREATE FUNCTION proven_cal_evil.proven_recall(regclass) RETURNS TABLE (lists int, recall real) LANGUAGE plpgsql AS
+  $$ BEGIN RAISE EXCEPTION 'proven_cal_evil.proven_recall ran'; END $$;
+CREATE FUNCTION proven_cal_evil.proven_set_calibration(regclass, text, int[], real[], int, int) RETURNS void LANGUAGE plpgsql AS
+  $$ BEGIN RAISE EXCEPTION 'proven_cal_evil.proven_set_calibration ran'; END $$;
+CREATE FUNCTION proven_cal_evil.proven_calibration(regclass) RETURNS TABLE (lists int, recall real, queries int, k int) LANGUAGE plpgsql AS
+  $$ BEGIN RAISE EXCEPTION 'proven_cal_evil.proven_calibration ran'; END $$;
+CREATE FUNCTION proven_cal_evil.cardinality(anyarray) RETURNS int LANGUAGE plpgsql AS
+  $$ BEGIN RAISE EXCEPTION 'proven_cal_evil.cardinality ran'; END $$;
+CREATE FUNCTION proven_cal_evil.boom(vector, vector) RETURNS float8 LANGUAGE plpgsql AS
+  $$ BEGIN RAISE EXCEPTION 'proven_cal_evil.<-> ran'; END $$;
+CREATE OPERATOR proven_cal_evil.<-> (LEFTARG = vector, RIGHTARG = vector, FUNCTION = proven_cal_evil.boom);
+SET search_path = proven_cal_evil, public, pg_catalog;
+SELECT pg_temp.check(count(*) > 0 AND bool_and(abs(c.recall - g.recall) < 1e-6), 'a search_path with look-alike functions and operators first changes nothing proven_calibrate calls') AS calibrated
+  FROM public.proven_calibrate('proven_cal_l2', ARRAY(SELECT q FROM proven_cal_q ORDER BY i)) c JOIN proven_cal_got g USING (lists);
+RESET search_path;
+DROP SCHEMA proven_cal_evil CASCADE;
 -- (a cosine index on the same column: proven_calibrate finds its operator, and the planner's choice of it)
 SELECT pg_temp.check(count(*) > 0 AND bool_and(abs(c.mean - f.mean) < 1e-6 AND abs(c.recall - f.bound) < 1e-5),
   'a cosine index is calibrated through <=>') AS calibrated
@@ -2058,7 +2093,7 @@ BEGIN
 END $$;
 SELECT min(lists) AS cal_build_lists FROM proven_recall('proven_cal_l2'::regclass) WHERE recall >= 0.9 \gset
 SELECT pg_temp.check(:cal_build_lists > 1, format('the build''s table needs %s lists for 0.9', :cal_build_lists)) AS calibrated;
-SELECT proven_set_calibration('proven_cal_l2'::regclass, generation, '{1}', '{1}', 1) FROM proven_index_info('proven_cal_l2'::regclass);
+SELECT proven_set_calibration('proven_cal_l2'::regclass, generation, '{1}', '{1}', 1, 10) FROM proven_index_info('proven_cal_l2'::regclass);
 SELECT pg_temp.check(pg_temp.cal_ids('proven.recall', '0.9') = pg_temp.cal_ids('proven.probes', '1')
                      AND pg_temp.cal_ids('proven.probes', '1') <> pg_temp.cal_ids('proven.probes', :'cal_build_lists'),
   'proven.recall 0.9 searches the lists the stored table names, not the build''s') AS calibrated;
@@ -2073,7 +2108,7 @@ RESET enable_seqscan;
 -- Inserts and a fold keep it; an empty array clears it; a REINDEX does too.
 INSERT INTO proven_cal SELECT 10000 + i, pg_temp.vec(i) FROM generate_series(1, 2000) i;
 SELECT proven_fold('proven_cal_l2'::regclass) AS folded;
-SELECT pg_temp.check(count(*) = 1 AND min(lists) = 1 AND min(queries) = 1, 'a fold keeps the stored table') AS calibrated FROM proven_calibration('proven_cal_l2'::regclass);
+SELECT pg_temp.check(count(*) = 1 AND min(lists) = 1 AND min(queries) = 1 AND min(k) = 10, 'a fold keeps the stored table') AS calibrated FROM proven_calibration('proven_cal_l2'::regclass);
 -- One query has no spread to measure: every share stored is 0, and proven.recall then searches
 -- every list (the exact answer).
 SELECT pg_temp.check(count(*) > 0 AND max(recall) = 0 AND max(mean) > 0, 'one query: every share stored is 0') AS calibrated
@@ -2082,11 +2117,23 @@ SELECT pg_temp.check(pg_temp.cal_ids('proven.recall', '0.9') = pg_temp.cal_ids('
   'and proven.recall 0.9 then gives the exact answer') AS calibrated;
 SELECT pg_temp.check(count(*) = 0, 'an empty array clears the stored table') AS calibrated FROM proven_calibrate('proven_cal_l2', '{}'::vector[]);
 SELECT pg_temp.check(count(*) = 0, 'and it stays cleared') AS calibrated FROM proven_calibration('proven_cal_l2'::regclass);
-SELECT proven_set_calibration('proven_cal_l2'::regclass, generation, '{1, 4}', '{0.5, 1}', 2) FROM proven_index_info('proven_cal_l2'::regclass);
+SELECT proven_set_calibration('proven_cal_l2'::regclass, generation, '{1, 4}', '{0.5, 1}', 2, 10) FROM proven_index_info('proven_cal_l2'::regclass);
 REINDEX INDEX proven_cal_l2;
 SELECT pg_temp.check(count(*) = 0, 'REINDEX clears the stored table') AS calibrated FROM proven_calibration('proven_cal_l2'::regclass);
+-- An index on an expression is calibrated through that expression. An index of sets is refused:
+-- its build measures no list counts (several members share a row), so proven.recall searches
+-- every list of it.
+CREATE INDEX proven_cal_half ON proven_cal USING proven ((embedding::halfvec(64)) halfvec_l2_ops);
+SELECT pg_temp.check(count(*) > 0 AND bool_and(recall BETWEEN 0 AND mean) AND bool_and(mean > 0),
+  format('an index on (embedding::halfvec(64)) is calibrated (%s)', string_agg(lists || ':' || recall || '/' || mean, ' ' ORDER BY lists))) AS calibrated
+  FROM proven_calibrate('proven_cal_half', ARRAY(SELECT q FROM proven_cal_q ORDER BY i));
+DROP INDEX proven_cal_half;
+CREATE TABLE proven_cal_set AS SELECT i AS id, ARRAY[pg_temp.vec(i), pg_temp.vec(i + 20000)] AS members FROM generate_series(1, 4000) i;
+CREATE INDEX proven_cal_set_l2 ON proven_cal_set USING proven (members vector_set_l2_ops);
 -- What it refuses: a table from another build (the generation it was measured on), list counts
--- that do not increase, shares out of [0, 1], and a role without MAINTAIN on the table.
+-- that do not increase, shares out of [0, 1], a k below 1, a relation that is not an index, an
+-- index of sets, an index that is not valid, and a role that does not own the table (MAINTAIN,
+-- which lets a role REINDEX, is not enough: the table changes what every role's searches find).
 CREATE FUNCTION pg_temp.cal_refused(call text, want text) RETURNS text LANGUAGE plpgsql AS $$
 BEGIN
   EXECUTE call;
@@ -2096,19 +2143,39 @@ EXCEPTION WHEN raise_exception THEN RAISE;
     IF SQLERRM NOT LIKE '%' || want || '%' THEN RAISE EXCEPTION 'failed: % refused with "%", not "%"', call, SQLERRM, want; END IF;
     RETURN SQLERRM;
 END $$;
-SELECT pg_temp.cal_refused($$SELECT proven_set_calibration('proven_cal_l2'::regclass, '0000000000000001', '{1}', '{1}', 1)$$, 'built again') AS refused;
-SELECT pg_temp.cal_refused(format($$SELECT proven_set_calibration('proven_cal_l2'::regclass, %L, '{4, 2}', '{0.5, 1}', 1)$$, generation), 'must increase') AS refused FROM proven_index_info('proven_cal_l2'::regclass);
-SELECT pg_temp.cal_refused(format($$SELECT proven_set_calibration('proven_cal_l2'::regclass, %L, '{1}', '{1.5}', 1)$$, generation), 'lie in [0, 1]') AS refused FROM proven_index_info('proven_cal_l2'::regclass);
-SELECT pg_temp.cal_refused(format($$SELECT proven_set_calibration('proven_cal_l2'::regclass, %L, '{1, 2}', '{1}', 1)$$, generation), 'as many shares') AS refused FROM proven_index_info('proven_cal_l2'::regclass);
+SELECT pg_temp.cal_refused($$SELECT proven_set_calibration('proven_cal_l2'::regclass, '0000000000000001', '{1}', '{1}', 1, 10)$$, 'built again') AS refused;
+SELECT pg_temp.cal_refused(format($$SELECT proven_set_calibration('proven_cal_l2'::regclass, %L, '{4, 2}', '{0.5, 1}', 1, 10)$$, generation), 'positive and increase') AS refused FROM proven_index_info('proven_cal_l2'::regclass);
+SELECT pg_temp.cal_refused(format($$SELECT proven_set_calibration('proven_cal_l2'::regclass, %L, '{1}', '{1.5}', 1, 10)$$, generation), 'lie in [0, 1]') AS refused FROM proven_index_info('proven_cal_l2'::regclass);
+SELECT pg_temp.cal_refused(format($$SELECT proven_set_calibration('proven_cal_l2'::regclass, %L, '{1, 2}', '{1}', 1, 10)$$, generation), 'as many shares') AS refused FROM proven_index_info('proven_cal_l2'::regclass);
+SELECT pg_temp.cal_refused(format($$SELECT proven_set_calibration('proven_cal_l2'::regclass, %L, '{1}', '{1}', 1, 0)$$, generation), 'a k of at least 1') AS refused FROM proven_index_info('proven_cal_l2'::regclass);
+SELECT pg_temp.cal_refused($$SELECT * FROM proven_calibrate('proven_cal_l2', ARRAY(SELECT q FROM proven_cal_q), 0)$$, 'k must be at least 1') AS refused;
+SELECT pg_temp.cal_refused($$SELECT * FROM proven_calibrate('proven_cal', ARRAY(SELECT q FROM proven_cal_q))$$, 'is not an index') AS refused;
+SELECT pg_temp.cal_refused($$SELECT * FROM proven_calibrate('proven_cal_set_l2', ARRAY(SELECT q FROM proven_cal_q))$$, 'sets of vectors') AS refused;
+DROP TABLE proven_cal_set;
+-- An index that is not valid (a REINDEX CONCURRENTLY swapped it for a new one, and drops it once
+-- the queries that read it end) is refused, by proven_calibrate before it measures and by
+-- proven_set_calibration when it stores.
+UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'proven_cal_l2'::regclass;
+SELECT pg_temp.cal_refused($$SELECT * FROM proven_calibrate('proven_cal_l2', ARRAY(SELECT q FROM proven_cal_q))$$, 'is not valid') AS refused;
+SELECT pg_temp.cal_refused(format($$SELECT proven_set_calibration('proven_cal_l2'::regclass, %L, '{1}', '{1}', 1, 10)$$, generation), 'built again') AS refused
+  FROM proven_index_info('proven_cal_l2'::regclass);
+UPDATE pg_index SET indisvalid = true WHERE indexrelid = 'proven_cal_l2'::regclass;
 CREATE ROLE proven_cal_reader;
 GRANT SELECT ON proven_cal TO proven_cal_reader;
 GRANT SELECT ON proven_cal_q TO proven_cal_reader;
 SET ROLE proven_cal_reader;
-SELECT pg_temp.cal_refused($$SELECT * FROM proven_calibrate('proven_cal_l2', ARRAY(SELECT q FROM proven_cal_q))$$, 'permission denied') AS refused;
+SELECT pg_temp.cal_refused($$SELECT * FROM proven_calibrate('proven_cal_l2', ARRAY(SELECT q FROM proven_cal_q))$$, 'must be owner') AS refused;
+RESET ROLE;
+CREATE ROLE proven_cal_maintainer;
+GRANT SELECT, MAINTAIN ON proven_cal TO proven_cal_maintainer;
+GRANT SELECT ON proven_cal_q TO proven_cal_maintainer;
+SET ROLE proven_cal_maintainer;
+SELECT pg_temp.cal_refused($$SELECT * FROM proven_calibrate('proven_cal_l2', ARRAY(SELECT q FROM proven_cal_q))$$, 'must be owner') AS refused;
+SELECT pg_temp.cal_refused(format($$SELECT proven_set_calibration('proven_cal_l2'::regclass, %L, '{1}', '{1}', 1, 10)$$, generation), 'must be owner') AS refused FROM proven_index_info('proven_cal_l2'::regclass);
 RESET ROLE;
 SELECT pg_temp.check(count(*) = 0, 'a refused calibration stores nothing') AS calibrated FROM proven_calibration('proven_cal_l2'::regclass);
 DROP TABLE proven_cal, proven_cal_q, proven_cal_got;
-DROP ROLE proven_cal_reader;
+DROP ROLE proven_cal_reader, proven_cal_maintainer;
 -- How long the cache file a fold replaced stays: sql/check_keep.sql (it reconnects, which drops
 -- pg_temp's helpers: so after every check that uses them).
 \ir check_keep.sql

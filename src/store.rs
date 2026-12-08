@@ -138,7 +138,8 @@ pub(crate) struct Meta {
     pub(crate) calibrated: [(u32, f32); 16],
     /// How many queries `calibrated` was measured on.
     pub(crate) calibrated_queries: u32,
-    spare: u32,
+    /// The k of the true k nearest `calibrated` counts the share of (0 where none was measured).
+    pub(crate) calibrated_k: u32,
 }
 
 /// The fields a format 4 metapage holds (the rest read as zeros).
@@ -457,7 +458,7 @@ pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber
             filtered,
             calibrated: [(0, 0.0); 16],
             calibrated_queries: 0,
-            spare: 0,
+            calibrated_k: 0,
         };
         let state = pg_sys::smgr_bulk_start_rel(index, fork);
         let put = |block: usize, data: &[u8]| {
@@ -473,11 +474,11 @@ pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber
     }
 }
 
-/// Writes the table `proven_calibrate` measured (all zeros clears it) to the metapage of a format 5
-/// index, if it is still the build `generation` the table was measured on (else false: rebuilt
+/// Writes the table `proven_calibrate` measured (all zeros clears it), on how many queries and for
+/// which k, to the metapage of a format 5 index, if it is still the build `generation` the table was measured on (else false: rebuilt
 /// since, so the table is not its lists'). Under the fold lock: a fold or vacuum writes the
 /// metapage from a copy it read after taking that lock, and would otherwise put back the old table.
-pub(crate) unsafe fn set_calibrated(index: pg_sys::Relation, generation: u64, table: [(u32, f32); 16], queries: u32) -> bool {
+pub(crate) unsafe fn set_calibrated(index: pg_sys::Relation, generation: u64, table: [(u32, f32); 16], queries: u32, k: u32) -> bool {
     // SAFETY: page 0 of one of our indexes, changed under the fold lock and its exclusive buffer
     // lock, logged as a generic WAL record.
     unsafe {
@@ -487,7 +488,7 @@ pub(crate) unsafe fn set_calibrated(index: pg_sys::Relation, generation: u64, ta
             let mut meta = meta_of(meta_buf.page());
             let same = meta.v5() && meta.generation == generation;
             if same {
-                (meta.calibrated, meta.calibrated_queries) = (table, queries);
+                (meta.calibrated, meta.calibrated_queries, meta.calibrated_k) = (table, queries, k);
                 let state = pg_sys::GenericXLogStart(index);
                 put_meta(pg_sys::GenericXLogRegisterBuffer(state, meta_buf.0, 0).cast::<u8>(), &meta);
                 pg_sys::GenericXLogFinish(state);
@@ -1777,6 +1778,7 @@ pub(crate) unsafe fn adopt(index: pg_sys::Relation, meta: &Meta, made: &Made, mu
             history: [[0; 3]; HISTORY],
             calibrated: [(0, 0.0); 16], // (measured on the lists it replaces)
             calibrated_queries: 0,
+            calibrated_k: 0,
             ..now
         };
         // The records appended since the rows were read, encoded for the new layout.

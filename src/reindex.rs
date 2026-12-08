@@ -525,6 +525,9 @@ fn room(target: &Target) -> bool {
 /// The REINDEX itself, of the index the target names if that is still `oid`.
 unsafe fn rebuild(target: &Target, oid: pg_sys::Oid) -> bool {
     let t0 = std::time::Instant::now();
+    // How many queries a table `proven_calibrate` stored was measured on (0: none stored), read
+    // with the index held, so that no calibration stored after the read goes unreported.
+    let calibrated = Cell::new(0u32);
     // SAFETY: a connected worker, outside a transaction, holding the table and the index.
     let done = unsafe {
         top_level("an automatic REINDEX", false, || {
@@ -532,6 +535,10 @@ unsafe fn rebuild(target: &Target, oid: pg_sys::Oid) -> bool {
             if named(&target.schema, &target.name) != oid {
                 error!("index {} is no longer named \"{}\"", u32::from(oid), target.shown());
             }
+            let rel = pg_sys::index_open(oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+            let meta = store::read_meta(rel);
+            pg_sys::index_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+            calibrated.set(if meta.calibrated[0].0 > 0 { meta.calibrated_queries } else { 0 });
             run(&command_on(c"REINDEX INDEX CONCURRENTLY ", &target.schema, &target.name));
         })
     };
@@ -544,6 +551,14 @@ unsafe fn rebuild(target: &Target, oid: pg_sys::Oid) -> bool {
             target.built,
             t0.elapsed().as_secs_f64()
         );
+        if calibrated.get() > 0 {
+            // (other lists need other measurements: the new index has the build's table alone)
+            warning!(
+                "proven: the rebuild of index \"{}\" cleared the table proven_calibrate measured on {} queries; proven.recall reads the build's table until proven_calibrate runs again",
+                target.shown(),
+                calibrated.get()
+            );
+        }
     }
     done
 }

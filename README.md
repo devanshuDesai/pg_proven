@@ -565,23 +565,38 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   queries, measure it on them: `SELECT * FROM proven_calibrate('idx', ARRAY(SELECT q FROM
   sample))`, where the array holds a sample of real queries of the indexed type, searches each
   count of the build's table for each query, as `proven.recall` searches it, and compares what
-  each finds with the exact search's 10 nearest (its third argument sets another k). For each
-  count it stores the mean share less two standard errors of that mean, so that a target the
-  stored share reaches holds, at about 97.5% confidence, on other queries like the sample's (a
-  sample of one query stores 0 for every count). It returns the share stored beside the mean,
-  and `SELECT * FROM proven_calibration('idx'::regclass)` shows what is stored.
-  `proven.recall` reads that table in place of the build's, under filter quals too, until the
-  index is built again; inserts and folds keep them, and an empty array clears them. It needs
-  MAINTAIN on the table and a format 5 index, and stops with an error if the planner chooses
-  another index for the column and operator. On Cohere 800k with the index built on one half of
-  the rows (split along their main direction) and 500 of Cohere's queries, 240 of them from the
-  other half, targets 0.9, 0.95 and 0.99 found 0.870, 0.927 and 0.988 with the build's table, and
-  0.927, 0.968 and 0.9986 with a table calibrated on 500 other queries (12.5 s); the queries from
-  the other half found 0.903, 0.958 and 0.9975. After a build on all rows, the build's table gave
-  0.895, 0.965 and 0.985, the calibrated one 0.939, 0.965 and 0.995. Where the build's table was
-  optimistic, the calibrated one searches twice the lists. A target holds for the mix of queries
-  in the sample, not for each part of it: after that build, the first half's queries found 0.948
-  at 0.95. The table is
+  each finds with the exact search's 10 nearest. Its third argument sets another k: give it your
+  queries' LIMIT, since `proven.recall` reads the table whatever the LIMIT is (the k it was
+  measured for is stored with it). For each count it stores the mean share less two standard
+  errors of that mean, or, if lower, the Wilson lower bound (two standard deviations) of the
+  share of all the true nearest found, so that a sample in which every query found all of them
+  still keeps a margin (500 queries at k 10: 0.9992, not 1). The mean over all queries like the
+  sample's then reaches a target the stored share reaches, at about 97.5% confidence; one other
+  set of 500 such queries, with its own sampling error, finds less than the target about 8% of
+  the time. A sample of one query stores 0 for every count. It returns the share stored beside the
+  mean, and `SELECT * FROM proven_calibration('idx'::regclass)` shows what is stored, on how many
+  queries and for which k. `proven.recall` reads that table in place of the build's, under filter
+  quals too, until the index is built again: a `REINDEX`, the automatic rebuild (which logs a
+  warning when it clears one), or a restore that builds the index. Inserts and folds keep it, but
+  what each count finds after a large load was not measured: calibrate again after one. An empty
+  array clears it. Only the table's owner may calibrate, since the table changes what every
+  role's searches find (MAINTAIN is not enough); it needs a format 5 index that is not of sets
+  (the build of an index of sets measures no list counts, so `proven.recall` searches every list
+  of it), and stops with an error if the planner chooses another index for the column and
+  operator. It takes no lock beyond its queries': if the index is built again while it measures (a
+  `REINDEX`, or the automatic rebuild), it stores nothing and says so. It runs as one statement,
+  whose snapshot keeps `VACUUM` from removing rows deleted meanwhile. It sets its own
+  `search_path`. On Cohere 800k with the index built on
+  one half of the rows (split along their main direction) and 500 of Cohere's queries, 240 of
+  them from the other half, targets 0.9, 0.95 and 0.99 found 0.870, 0.927 and 0.988 with the
+  build's table, and 0.927, 0.968 and 0.9986 with a table calibrated on 500 other queries
+  (12.5 s); the queries from the other half found 0.903, 0.958 and 0.9975. After a build on all
+  rows, the build's table gave 0.895, 0.965 and 0.985, the calibrated one 0.939, 0.965 and 0.995.
+  The calibrated table searches up to twice the lists: where the build's table was optimistic,
+  and where the margin takes a count below the target. A target holds for the mix of queries in
+  the sample, not for each part of it: after that build, the first half's queries found 0.948 at
+  0.95. Those tables were measured before the Wilson bound, which lowers only counts with almost
+  no spread. The build's table is
   of the top 10: with `LIMIT 100` the same list count finds a smaller share of the 100 nearest
   (OpenAI's 500k rows of 1,536 dimensions: targets 0.9, 0.95 and 0.99 found 0.84, 0.90 and 0.978
   of the top 100). For a larger LIMIT set a higher target or `proven.probes`. Under filter quals
@@ -696,6 +711,10 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
   then miss its recall target. An exact search (`proven.recall = 1`) is not affected.
 - For `==>`: a selectivity estimate (the planner assumes few rows match); narrowing an ORDER BY
   scan to the rows that match (they are checked one by one on the heap); per-name radii.
+- A table from `proven_calibrate` does not outlive a rebuild of the index, and the automatic
+  rebuild runs without one: until it is measured again, `proven.recall` reads the build's table,
+  which can be optimistic for queries unlike the rows. It was tested on one kind of drift (queries
+  and rows from the other side of the rows' main direction), not on a new embedding model's.
 
 ## Upgrading
 
