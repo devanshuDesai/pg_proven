@@ -20,7 +20,7 @@ SET proven.probes = 128;    -- or name the number of lists to search (there is o
 SET proven.hedge = 0.5;     -- with proven.probes: the executor checks a few more rows and fewer neighbours are missed (default 0.4)
 SET proven.tail = 0.35;     -- with proven.probes: drops more rows a list, so search more of them; a shorter tail below 0.98 recall (default 0.5; 1 for the top recall)
 SET proven.half_basis = off; -- searches of some lists rotate with the stored basis, not a 16-bit copy in each backend (default on)
-SET proven.k = 100;         -- rows a scan prepares for (default 0: the query's LIMIT, or 10 if the planner saw none)
+SET proven.k = 100;         -- rows a scan prepares for (default 0: the LIMIT above it in the plan, or 10 if none)
 
 -- Rows that hold sets of vectors, and queries over named vectors in TIN's words:
 CREATE INDEX ON photos USING proven (faces vector_set_cosine_ops);             -- faces vector(512)[]
@@ -658,8 +658,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   The rows a filter keeps may lie far from the query (a filter that keeps one topic, and a query
   from another). The nearest lists then hold fewer kept rows than lists do on average, and the
   nearest kept rows lie in lists the search would not read. So a search under quals reads on,
-  nearest list first, until the lists it reads hold as many kept rows as that many lists hold on
-  average. Under quals that keep fewer than one row in 8, if the nearest lists hold fewer kept rows
+  nearest list first, until the lists it reads hold as many kept rows as quals that keep rows at
+  random would leave in them (their rows times the share of rows the quals keep). Under quals that keep fewer than one row in 8, if the nearest lists hold fewer kept rows
   than chance explains (three standard deviations), it reads every list instead, and the answer is
   exact. On Cohere 1M in 100 topics, a filter that keeps a topic far from the query found 0.976 and
   0.973 of the kept 10 at targets 0.9 and 0.99, in 2.0 ms (it found 0.33 and 0.83 before).
@@ -669,10 +669,14 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   enough rows that the LIMIT passes at three standard deviations below the mean count, and reads
   more lists as for its own quals. On Cohere 1M at 0.9 and 0.99, `price < 10` (one row in 10) found
   0.942 and 0.995 of the true 10 in 2.4 and 3.5 ms, and `price < 1` (one in 100) 0.944 and 0.998 in
-  13 and 22 ms (before: 0.17 and 0.03, in 1.4 to 1.9 s). The
-  scan depends on the planner's estimate: where the estimate is wrong, or a saved plan's estimate is
-  stale, the scan searches again for four times as many rows, and rows it can no longer hand out
-  in order are left out. The table is
+  13 and 22 ms (before: 0.17 and 0.03, in 1.4 to 1.9 s). Each
+  scan takes the LIMIT and the share from the plan it runs in, not from the last plan the session
+  made: a saved plan, each branch of a UNION ALL, each partition of a table, and the outer side of
+  a join or semi-join each prepare for their own, and a partial index's predicate counts as passed
+  (every row of the index passes it). The scan depends on its plan's estimate: a generic plan
+  estimates `price < $1` at one row in 3 whatever `$1` is, and where the estimate is wrong the
+  scan searches again for four times as many rows, and rows it can no longer hand out in order are
+  left out. The table is
   always measured at `proven.tail` 0.5 and `proven.hedge` 0.4 (their defaults), whatever the
   session that builds the index, or grows one built empty, has set; and a scan whose list count
   `proven.recall` chose searches at 0.5 and 0.4 too, ignoring the session's `proven.tail` and
@@ -684,9 +688,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   check a TOAST index lookup and several chunk fetches. `ALTER TABLE t ALTER COLUMN embedding SET
   STORAGE PLAIN` before loading keeps a vector of up to about 2,000 floats in its row: on 100k
   Cohere embeddings an approximate query went from 0.192 to 0.160 ms.
-- **LIMIT.** No LIMIT reaches an index scan, so the scan prepares for the LIMIT the planner saw
-  (`proven.k` overrides it), over the share of rows the planner estimates pass the quals the index
-  does not hold, and searches again for four times as many rows if asked for more.
+- **LIMIT.** No LIMIT reaches an index scan, so when the query starts, each scan reads the LIMIT
+  above it in the plan (with its OFFSET; a constant or a statement parameter, else 10) and the
+  share of rows the plan expects to pass the quals the index does not hold and the joins and quals
+  between the scan and that LIMIT. It prepares for that many rows over that share (`proven.k`
+  overrides the count), and searches again for four times as many rows if asked for more.
 
 - **Sets and `==>`.** A `vector[]` column is indexed member by member, each under its row's
   ctid. `column ==> vquery(text, ...)` asks which rows have which named vectors, a row having a

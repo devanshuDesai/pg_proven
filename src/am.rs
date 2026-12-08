@@ -1881,7 +1881,8 @@ unsafe extern "C-unwind" fn aminsertcleanup(index: pg_sys::Relation, _info: *mut
 
 static mut PREV_EXECUTOR_START: pg_sys::ExecutorStart_hook_type = None;
 
-/// No query that may read waiting rows starts in this backend while they wait.
+/// No query that may read waiting rows starts in this backend while they wait. Once it has started,
+/// each ordered scan of ours learns what the plan above it wants (`plan_scans`).
 #[pg_guard]
 unsafe extern "C-unwind" fn executor_start(query: *mut pg_sys::QueryDesc, eflags: std::ffi::c_int) {
     // SAFETY: the query about to start.
@@ -1889,11 +1890,133 @@ unsafe extern "C-unwind" fn executor_start(query: *mut pg_sys::QueryDesc, eflags
         file_all_waiting();
     }
     // SAFETY: the hook that was installed before ours, or the executor's own, called as Postgres
-    // would call it.
+    // would call it; then the plan state it made.
     unsafe {
         match PREV_EXECUTOR_START {
             Some(prev) => pg_sys::ffi::pg_guard_ffi_boundary(|| prev(query, eflags)),
             None => pg_sys::standard_ExecutorStart(query, eflags),
+        }
+        if eflags & pg_sys::EXEC_FLAG_EXPLAIN_ONLY as std::ffi::c_int == 0 && !(*query).planstate.is_null() {
+            plan_scans((*query).planstate, None);
+        }
+    }
+}
+
+/// What the plan above an ordered scan wants of it: the rows its nearest LIMIT takes (with the
+/// OFFSET; 0 where none is known), and the share of the rows the scan hands out that reach that
+/// LIMIT through the joins and filters between, as the planner estimated it.
+#[derive(Clone, Copy)]
+struct Above {
+    limit: f64,
+    reach: f64,
+}
+
+/// Tells each ordered scan of ours in the plan below `node` what the plan wants of it: the LIMIT,
+/// and the share of the rows it hands out that pass the executor's quals on the table (carried in
+/// the scan's rows: `with_passes`) and the joins and filters up to that LIMIT. The first search
+/// prepares that many rows (`rows_for`): rows a later search finds nearer than those handed out
+/// cannot be handed out in order. A scan's own plan says so, not the last plan this backend made:
+/// a saved plan, a statement with several scans of one index, and the partitions of a table each
+/// get theirs.
+unsafe fn plan_scans(node: *mut pg_sys::PlanState, above: Option<Above>) {
+    // SAFETY: a plan state node of the query just started, with its plan; the index is ours when
+    // its access method is.
+    unsafe {
+        if (*node).type_ == pg_sys::NodeTag::T_IndexScanState {
+            let scan = node.cast::<pg_sys::IndexScanState>();
+            let index = (*scan).iss_RelationDesc;
+            if !index.is_null() && (*scan).iss_NumOrderByKeys > 0 && !(*scan).iss_OrderByKeys.is_null() && (*(*index).rd_indam).amgettuple.map(|f| f as *const ()) == Some(amgettuple as *const ()) {
+                let own = passes_of((*(*node).plan).plan_rows).unwrap_or(1.0);
+                let (limit, passes) = match above {
+                    Some(above) => (above.limit, (own * above.reach).clamp(1e-6, 1.0)),
+                    None => (0.0, own),
+                };
+                // (The executor begins the scan at its first row, and hands this array of ORDER BY
+                // keys to each rescan of it.)
+                let keys = (*scan).iss_OrderByKeys as usize;
+                PLANNED.with_borrow_mut(|planned| {
+                    planned.retain(|p| p.0 != keys);
+                    if planned.len() >= 1024 {
+                        planned.drain(..512); // (scans that never began: a LIMIT met before them)
+                    }
+                    planned.push((keys, limit, passes));
+                });
+            }
+        }
+        let walk = PlanWalk { node, above };
+        pg_sys::planstate_tree_walker_impl(node, Some(plan_child), (&raw const walk).cast_mut().cast());
+    }
+}
+
+thread_local! {
+    /// What the plan above each ordered scan of ours wants of it (`plan_scans`), by the address of
+    /// the scan's ORDER BY keys in the executor, until the scan's first rescan takes it.
+    static PLANNED: std::cell::RefCell<Vec<(usize, f64, f64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[derive(Clone, Copy)]
+struct PlanWalk {
+    node: *mut pg_sys::PlanState,
+    above: Option<Above>,
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn plan_child(child: *mut pg_sys::PlanState, walk: *mut std::ffi::c_void) -> bool {
+    // SAFETY: called by planstate_tree_walker with the context `plan_scans` gave it.
+    unsafe {
+        let PlanWalk { node, above } = *walk.cast::<PlanWalk>();
+        let rows = |n: *mut pg_sys::PlanState| (*(*n).plan).plan_rows;
+        // (the share of the rows in that come out, as estimated: at most 1)
+        let share = |out: f64, came: f64| if out.is_finite() && came.is_finite() && out > 0.0 && came > 0.0 { (out / came).clamp(1e-6, 1.0) } else { 1.0 };
+        let child_above = match (*node).type_ {
+            pg_sys::NodeTag::T_LimitState => Some(Above { limit: limit_of(node.cast()), reach: 1.0 }),
+            // Nodes that pass rows on in the order they come, some dropped by a qual.
+            pg_sys::NodeTag::T_ResultState
+            | pg_sys::NodeTag::T_ProjectSetState
+            | pg_sys::NodeTag::T_MaterialState
+            | pg_sys::NodeTag::T_MemoizeState
+            | pg_sys::NodeTag::T_LockRowsState
+            | pg_sys::NodeTag::T_SubqueryScanState
+            | pg_sys::NodeTag::T_AppendState
+            | pg_sys::NodeTag::T_MergeAppendState => above.map(|a| Above { reach: a.reach * if (*(*node).plan).qual.is_null() { 1.0 } else { share(rows(node), rows(child)) }, ..a }),
+            // A join's outer side comes out in order, as many rows as the join keeps of it.
+            pg_sys::NodeTag::T_NestLoopState | pg_sys::NodeTag::T_HashJoinState | pg_sys::NodeTag::T_MergeJoinState if child == (*node).lefttree => {
+                above.map(|a| Above { reach: a.reach * share(rows(node), rows(child)), ..a })
+            }
+            // Anything else may read all its rows (a sort, an aggregate, a hash table, a join's
+            // inner side), or does not say how many: no LIMIT reaches below it.
+            _ => None,
+        };
+        plan_scans(child, child_above);
+        false
+    }
+}
+
+/// The rows a LIMIT node takes: its count and offset where each is a constant or a parameter of the
+/// statement (as given to it); 0 where the count is none or not known before the node runs.
+unsafe fn limit_of(state: *mut pg_sys::LimitState) -> f64 {
+    // SAFETY: a LIMIT node's state, as ExecInitLimit made it, and its plan.
+    unsafe {
+        let plan = (*state).ps.plan.cast::<pg_sys::Limit>();
+        let value = |expr: *mut pg_sys::Node, eval: *mut pg_sys::ExprState| -> Option<i64> {
+            if expr.is_null() || eval.is_null() {
+                return None;
+            }
+            let known = match (*expr).type_ {
+                pg_sys::NodeTag::T_Const => true,
+                pg_sys::NodeTag::T_Param => (*expr.cast::<pg_sys::Param>()).paramkind == pg_sys::ParamKind::PARAM_EXTERN,
+                _ => false,
+            };
+            if !known {
+                return None;
+            }
+            let mut null = false;
+            let datum = pg_sys::ExecEvalExprSwitchContext(eval, (*state).ps.ps_ExprContext, &mut null);
+            (!null).then(|| datum.value() as i64)
+        };
+        match value((*plan).limitCount, (*state).limitCount) {
+            Some(count) if count >= 0 => count as f64 + value((*plan).limitOffset, (*state).limitOffset).unwrap_or(0).max(0) as f64,
+            _ => 0.0,
         }
     }
 }
@@ -2009,7 +2132,7 @@ unsafe extern "C-unwind" fn amcostestimate(
         let rel = pg_sys::index_open((*info).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
         let ready = crate::rebuild::cache_ready(rel);
         pg_sys::index_close(rel, pg_sys::NoLock as pg_sys::LOCKMODE);
-        let price_out = |startup: *mut pg_sys::Cost, total: *mut pg_sys::Cost| {
+        let price_out = move |startup: *mut pg_sys::Cost, total: *mut pg_sys::Cost| {
             if !ready {
                 *startup += 1.0e10;
                 *total += 1.0e10;
@@ -2043,18 +2166,20 @@ unsafe extern "C-unwind" fn amcostestimate(
         // The share of rows the filter columns' quals keep, as the planner estimates it.
         let quals = pg_sys::get_quals_from_indexclauses((*path).indexclauses);
         let kept = pg_sys::clauselist_selectivity(root, quals, (*(*info).rel).relid as i32, pg_sys::JoinType::JOIN_INNER, std::ptr::null_mut());
-        // No LIMIT reaches an index scan, but the planner knows it here. Remember it for the scan
-        // of this index that follows, with the share of the rows the scan hands out that the
-        // executor keeps: quals on columns the index does not hold (`price < 10`) are checked on
-        // each row, so a LIMIT takes that many times more rows from the index. (The table's rows
-        // estimated after all its quals, over those after the index's own.) A stale or missing
-        // value costs later searches (see amgettuple).
-        // (The table's rows are rounded to a whole number: within a row of what the index's own
-        // quals keep, every row passes.)
+        // The share of the rows the scan hands out that the executor keeps: quals on columns the
+        // index does not hold (`price < 10`), and a parameterized path's join quals, are checked on
+        // each row, so a LIMIT takes that many times more rows from the index. It is this path's
+        // rows (the table's after all its quals) over those the index's own quals keep, with a
+        // partial index's predicate, which the executor does not check again. (The planner rounds
+        // rows to whole numbers: within a row of each other, every row passes.) The plan carries
+        // it to the scan (`with_passes`, `plan_scans`), so that a plan saved and run later, or one
+        // of several scans of this index in one statement, has its own.
         let rel = (*info).rel;
-        let own = kept * (*rel).tuples.max(1.0);
-        let passes = if (*rel).rows.is_finite() && (*rel).rows < own - 1.0 { ((*rel).rows / own).clamp(1e-6, 1.0) } else { 1.0 };
-        PLANNED_LIMIT.set(((*info).indexoid, (*root).limit_tuples, passes));
+        let own_quals = pg_sys::add_predicate_to_index_quals(info, quals);
+        let own = pg_sys::clauselist_selectivity(root, own_quals, (*rel).relid as i32, pg_sys::JoinType::JOIN_INNER, std::ptr::null_mut()) * (*rel).tuples.max(1.0);
+        let out = (*path).path.rows;
+        let passes = if out.is_finite() && out < own - 1.0 { (out / own).clamp(1e-6, 1.0) } else { 1.0 };
+        (*path).path.rows = with_passes(out, passes);
         // Before the first row comes back, every kept row's first level is scored: a small fraction
         // of an operator call each (and a comparison per row for the filter). Reading on costs more
         // per row than a sort would, so only a LIMIT wins.
@@ -2332,12 +2457,6 @@ unsafe fn grow_once(index: pg_sys::Relation, meta: &store::Meta) -> Result<bool,
     }
 }
 
-thread_local! {
-    /// The LIMIT the planner last costed a scan of an index under: (index, rows, negative if
-    /// unknown; the share of the rows the scan hands out that the table's other quals keep).
-    static PLANNED_LIMIT: std::cell::Cell<(pg_sys::Oid, f64, f64)> = const { std::cell::Cell::new((pg_sys::InvalidOid, -1.0, 1.0)) };
-}
-
 /// One comparison a scan's quals make on a filter column (counted from 0, after the vector): a
 /// non-NULL value passes when it compares as `strategy` says (1 <, 2 <=, 3 =, 4 >=, 5 >, 6 <>) with
 /// any of `values`, which hold one value, or for `=` (an IN list, `= ANY(array)`) all of them, sorted.
@@ -2439,6 +2558,50 @@ fn widened(probes: usize, built: usize, kept: usize, rows: usize, lists: usize, 
     };
     let wide = (probes as f64 * (rows as f64 / kept.max(1) as f64).powf(a)).ceil();
     if wide >= lists as f64 { 0 } else { wide as usize }
+}
+
+/// What a rescan knows of the lists a search reads, before the share of the rows it hands out that
+/// the plan above keeps is known: that share is set when the executor starts (`plan_scans`), which
+/// may follow the first rescan (a scan with no keys to compute is rescanned as it starts).
+#[derive(Clone, Copy)]
+struct Widening {
+    probes: usize, // the lists proven.probes or proven.recall chose
+    built: usize,  // the count the build's own table gives the target (see `widened`)
+    kept: Option<(usize, f64)>, // under the index's own quals: the rows they keep, and the share of those estimated to truly pass
+    rows: usize,
+    lists: usize,
+    target: f32,
+    recall: [(u32, f32); 16],
+    filtered: [f32; 16],
+    measured: bool, // chosen by proven.recall
+}
+
+impl Widening {
+    /// The lists to read when the plan above keeps a share `passes` of the rows handed out.
+    fn probes(&self, passes: f64) -> usize {
+        let Widening { probes, built, rows, lists, target, .. } = *self;
+        match self.kept {
+            Some((kept, share)) => {
+                // (by the rows estimated to truly pass: those that only collided make the quals
+                // look less selective than they are; and of those, the share the plan keeps)
+                let probes = if self.measured {
+                    let truly = ((kept as f64 * share * passes).round() as usize).max(1);
+                    widened(probes, built, truly, rows, lists, target, &self.recall, &self.filtered)
+                } else {
+                    probes
+                };
+                every_list_if_cheaper(probes, kept, rows, lists)
+            }
+            // Quals on columns the index does not hold drop rows as its own quals would, after the
+            // search: its lists are widened alike, so that the nearest rows they keep are found.
+            // (The kernel scores every row of the lists read, as it does without quals.)
+            None if self.measured && passes < 1.0 => {
+                let truly = ((rows as f64 * passes).round() as usize).max(1);
+                widened(probes, built, truly, rows, lists, target, &self.recall, &self.filtered)
+            }
+            None => probes,
+        }
+    }
 }
 
 /// The segment rows a search may return under `quals` (at least one): a bit a row, cleared by each
@@ -2980,7 +3143,10 @@ struct ScanState {
     quals: Vec<Qual>,
     include: Option<std::rc::Rc<[u64]>>, // the segment rows a search may return: those the quals keep
     share: f64, // of those, the share estimated to truly pass the quals (`true_share`)
-    passes: f64, // the share of the rows handed out that the table's other quals keep, as planned
+    passes: f64, // the share of the rows handed out that the plan above keeps, as planned (`plan_scans`)
+    limit: f64,  // the rows the plan's nearest LIMIT above takes (0: none known), as planned
+    kept_rows: usize, // the segment rows the index's own quals keep (all of them without quals)
+    widening: Option<Widening>, // for the first search: the lists proven.recall chose, before `passes` is applied
     alive: f64, // the share of the table's rows that are live (`live_share`)
     query: Vec<f32>,
     tol: Tolerance,
@@ -3213,7 +3379,8 @@ impl ScanState {
                 // the lists, at last all of them, before any row is handed out (later searches of
                 // this scan read as many), so that a LIMIT gets its rows: at one row in 10,000 a
                 // search of 256 of Cohere 1M's 15,625 lists holds about two.
-                if some && hits.len() < need {
+                // (Not once it has every row the quals keep: more lists hold no more.)
+                if some && hits.len() < need && hits.len() < self.kept_rows {
                     probes = probes.saturating_mul(4);
                     if probes >= m.seg.lists() {
                         probes = 0;
@@ -3273,6 +3440,9 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             include: None,
             share: 1.0,
             passes: 1.0,
+            limit: 0.0,
+            kept_rows: usize::MAX,
+            widening: None,
             alive: 1.0,
             query: Vec::new(),
             tol: Tolerance::default(),
@@ -3318,6 +3488,14 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             std::ptr::copy(orderbys, (*scan).orderByData, norderbys as usize);
         }
         let (index, st) = ((*scan).indexRelation, &mut *(*scan).opaque.cast::<ScanState>());
+        // What the plan above wants of this scan, as the executor's start found it (`plan_scans`):
+        // kept for the scan's later rescans.
+        if !orderbys.is_null() {
+            let keys = orderbys as usize;
+            if let Some((_, limit, passes)) = PLANNED.with_borrow_mut(|planned| planned.iter().position(|p| p.0 == keys).map(|at| planned.swap_remove(at))) {
+                (st.limit, st.passes) = (limit, passes);
+            }
+        }
         // Counted as other access methods count a scan (pgstat_count_index_scan): idx_scan in
         // pg_stat_user_indexes, and EXPLAIN ANALYZE's index searches.
         if (*index).pgstat_info.is_null() && (*index).pgstat_enabled {
@@ -3454,34 +3632,24 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         }
         let live = store::live(index, &meta, mapped.as_deref());
         st.size = meta.record_len();
-        // The share of the rows handed out that the table's other quals keep, as the planner
-        // estimated it for this index (see amcostestimate).
-        let planned = PLANNED_LIMIT.get();
-        st.passes = if ordered && planned.0 == (*index).rd_id { planned.2 } else { 1.0 };
+        (st.widening, st.kept_rows) = (None, usize::MAX);
         if let Some(mapped) = mapped.as_deref() {
             let (rows, lists) = (mapped.seg.rows(), mapped.seg.lists());
             let target = crate::RECALL.get() as f32;
             let built = meta.recall.iter().find(|&&(p, r)| p > 0 && r >= target).map_or(0, |&(p, _)| p as usize);
+            let mut widening = Widening { probes: st.probes, built, kept: None, rows, lists, target, recall: meta.recall, filtered: meta.filtered, measured: st.measured };
             if !st.quals.is_empty() {
                 let (bits, share) = kept(&st.quals, mapped);
-                let kept = bits.iter().map(|w| w.count_ones() as usize).sum::<usize>();
+                st.kept_rows = bits.iter().map(|w| w.count_ones() as usize).sum::<usize>();
+                widening.kept = Some((st.kept_rows, share));
                 st.share = share;
-                if st.measured {
-                    // (by the rows estimated to truly pass: those that only collided make the quals
-                    // look less selective than they are; and of those, the share the table's other
-                    // quals keep)
-                    let truly = ((kept as f64 * share * st.passes).round() as usize).max(1);
-                    st.probes = widened(st.probes, built, truly, rows, lists, target, &meta.recall, &meta.filtered);
-                }
-                st.probes = every_list_if_cheaper(st.probes, kept, rows, lists);
                 st.include = Some(bits);
-            } else if st.measured && st.passes < 1.0 {
-                // Quals on columns the index does not hold drop rows as its own quals would, after
-                // the search: its lists are widened alike, so that the nearest rows they keep are
-                // found. (The kernel scores every row of the lists read, as it does without quals.)
-                let truly = ((rows as f64 * st.passes).round() as usize).max(1);
-                st.probes = widened(st.probes, built, truly, rows, lists, target, &meta.recall, &meta.filtered);
             }
+            // The share of the rows handed out that the plan above keeps is set when the executor
+            // starts (`plan_scans`), which may follow this first rescan: the first search applies
+            // it again.
+            st.probes = widening.probes(if ordered { st.passes } else { 1.0 });
+            st.widening = ordered.then_some(widening);
         }
         // The encoded delta rows a search may return: not those a qual drops (nor any vacuum
         // removed, though rows past the cache are only ever removed in an index of vectors).
@@ -3579,17 +3747,23 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
             if st.done {
                 return false;
             }
-            // The first search prepares for proven.k rows, or for the LIMIT the planner saw for this
-            // index (else 10) with as many more as the table's other quals will drop; each time the
-            // executor wants more, four times as many.
+            // The first search prepares for proven.k rows, or for the LIMIT the plan has above this
+            // scan (else 10) with as many more as the plan between will drop (`plan_scans`); each
+            // time the executor wants more, four times as many.
             let k = if st.k > 0 {
                 st.k.saturating_mul(4)
             } else {
-                match (crate::K.get(), PLANNED_LIMIT.get()) {
-                    (k, _) if k > 0 => k as usize,
-                    (_, (index, limit, _)) if index == (*(*scan).indexRelation).rd_id && limit >= 1.0 => rows_for(limit.min(1e6), st.passes),
-                    _ => rows_for(10.0, st.passes),
+                if let Some(widening) = st.widening.take() {
+                    st.probes = widening.probes(st.passes);
                 }
+                let k = match crate::K.get() {
+                    k if k > 0 => k as usize,
+                    _ => rows_for(if st.limit >= 1.0 { st.limit.min(1e6) } else { 10.0 }, st.passes),
+                };
+                if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) {
+                    debug1!("proven: the first search prepares {k} rows of {} lists (LIMIT {}, a share {:.4} kept above)", st.probes, st.limit, st.passes);
+                }
+                k
             };
             // (as above, for a search that handed out too few rows to tell before it ran out)
             if st.probes > 0 && st.dead * 2 > st.handed {
@@ -3632,6 +3806,32 @@ fn rows_for(limit: f64, passes: f64) -> usize {
     let s = (1.0 - passes).sqrt();
     let x = (3.0 * s + (9.0 * s * s + 4.0 * limit).sqrt()) / 2.0;
     (x * x / passes).ceil().min(1e6) as usize
+}
+
+/// An ordered scan's estimated rows (whole: `clamp_row_est`), with the share `passes` of the rows it
+/// hands out that the executor keeps added below an eighth of a row: the plan carries it to the
+/// scan (`passes_of`, `plan_scans`), wherever and however often the plan runs. EXPLAIN shows rows
+/// rounded to whole numbers. The share in steps of 1.4%, from 1 down to a millionth; rows from 2^38
+/// up carry none.
+fn with_passes(rows: f64, passes: f64) -> f64 {
+    if !(rows.is_finite() && (1.0..PASSES_ROWS).contains(&rows)) {
+        return rows;
+    }
+    let step = (-passes.clamp(1e-6, 1.0).ln() / 1e6f64.ln() * 1000.0).round();
+    rows.round() + (step + 1.0) / 8192.0
+}
+
+/// Rows from here up carry no share (their fractions are too coarse).
+const PASSES_ROWS: f64 = (1u64 << 38) as f64;
+
+/// The share `with_passes` added to a plan's rows, if any.
+fn passes_of(rows: f64) -> Option<f64> {
+    if !(rows.is_finite() && (1.0..PASSES_ROWS).contains(&rows)) {
+        return None;
+    }
+    let fraction = rows - rows.floor();
+    let step = (fraction * 8192.0).round() - 1.0;
+    ((0.0..=1000.0).contains(&step) && ((step + 1.0) / 8192.0 - fraction).abs() < 1e-9).then(|| 1e6f64.powf(-step / 1000.0))
 }
 
 /// Four times `probes` lists, or every list (0) once that is as many as the segment has.

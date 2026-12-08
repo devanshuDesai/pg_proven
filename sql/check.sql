@@ -1257,6 +1257,48 @@ SELECT pg_temp.check(split_part(:'w99', ' ', 2) = '0' AND split_part(:'w99', ' '
   format('price < 10 at proven.recall 0.99: %s of 1000 found, %s of 100 queries short', split_part(:'w99', ' ', 1), split_part(:'w99', ' ', 2))) AS recall_where;
 SELECT pg_temp.check(split_part(:'w90_1', ' ', 2) = '0' AND split_part(:'w90_1', ' ', 1)::int >= 850,
   format('price < 1 at proven.recall 0.9: %s of 1000 found, %s of 100 queries short', split_part(:'w90_1', ' ', 1), split_part(:'w90_1', ' ', 2))) AS recall_where;
+-- Each scan has its own plan's LIMIT and share, not those of the last plan this backend made for
+-- the index: a saved plan run after another statement's plan of the index (with no quals and
+-- LIMIT 1), a UNION ALL whose other branch is that statement, and the partitions of a table. (They
+-- used to take the last plan's: 1 row, all of them kept.)
+CREATE TABLE proven_parts (id int, price int, embedding vector(16)) PARTITION BY RANGE (id);
+CREATE TABLE proven_parts_1 PARTITION OF proven_parts FOR VALUES FROM (1) TO (3001);
+CREATE TABLE proven_parts_2 PARTITION OF proven_parts FOR VALUES FROM (3001) TO (6001);
+INSERT INTO proven_parts SELECT * FROM proven_where;
+ANALYZE proven_parts;
+CREATE INDEX proven_parts_idx ON proven_parts USING proven (embedding vector_l2_ops);
+CREATE FUNCTION pg_temp.recalled_planned(how text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE q vector; got int[]; truth int[]; found int := 0; short int := 0;
+BEGIN
+  PERFORM set_config('proven.recall', '0.99', true), set_config('enable_seqscan', 'off', true), set_config('plan_cache_mode', 'force_generic_plan', true);
+  FOR i IN 1..100 LOOP
+    q := (SELECT embedding + '[0.01,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0.02]' FROM proven_where WHERE id = i * 59);
+    IF how = 'saved' THEN
+      -- (static SQL: each statement planned once, generic, in the order written, and saved)
+      got := ARRAY(SELECT id FROM proven_where WHERE price < 10 ORDER BY embedding <-> q LIMIT 10);
+      PERFORM id FROM proven_where ORDER BY embedding <-> q LIMIT 1;
+    ELSIF how = 'union' THEN
+      got := (SELECT array_agg(id) FILTER (WHERE branch = 1) FROM ((SELECT id, 1 AS branch FROM proven_where WHERE price < 10 ORDER BY embedding <-> q LIMIT 10)
+        UNION ALL (SELECT id, 2 FROM proven_where ORDER BY embedding <-> q LIMIT 1)) u);
+    ELSE
+      got := ARRAY(SELECT id FROM proven_parts WHERE price < 10 ORDER BY embedding <-> q LIMIT 10);
+    END IF;
+    EXECUTE format('SELECT ARRAY(SELECT id FROM proven_where WHERE price < 10 ORDER BY (embedding <-> %L::vector) + 0, id LIMIT 10)', q) INTO truth;
+    found := found + cardinality(ARRAY(SELECT unnest(got) INTERSECT SELECT unnest(truth)));
+    short := short + (coalesce(cardinality(got), 0) < 10)::int;
+  END LOOP;
+  RETURN found || ' ' || short;
+END $$;
+BEGIN;
+SELECT pg_temp.recalled_planned('saved') AS saved, pg_temp.recalled_planned('union') AS union_all, pg_temp.recalled_planned('parts') AS parts \gset
+COMMIT;
+SELECT pg_temp.check(split_part(:'saved', ' ', 2) = '0' AND split_part(:'saved', ' ', 1)::int >= 950,
+  format('price < 10 at proven.recall 0.99, a saved plan run after another plan of the index: %s of 1000 found, %s of 100 queries short', split_part(:'saved', ' ', 1), split_part(:'saved', ' ', 2))) AS recall_planned;
+SELECT pg_temp.check(split_part(:'union_all', ' ', 2) = '0' AND split_part(:'union_all', ' ', 1)::int >= 950,
+  format('price < 10 at proven.recall 0.99, in a UNION ALL with another scan of the index: %s of 1000 found, %s of 100 queries short', split_part(:'union_all', ' ', 1), split_part(:'union_all', ' ', 2))) AS recall_planned;
+SELECT pg_temp.check(split_part(:'parts', ' ', 2) = '0' AND split_part(:'parts', ' ', 1)::int >= 950,
+  format('price < 10 at proven.recall 0.99, a table of two partitions: %s of 1000 found, %s of 100 queries short', split_part(:'parts', ' ', 1), split_part(:'parts', ' ', 2))) AS recall_planned;
+DROP TABLE proven_parts;
 DROP TABLE proven_where;
 
 -- Lists can be empty (a centre no row chose keeps its place), and a query far from the rows can

@@ -1296,6 +1296,75 @@ def t_q3_planned_set_scans():
     n.destroy()
 
 
+def t_q9_plans_tell_each_scan():
+    """Q9: each ordered scan takes the LIMIT above it, and the share of the rows it hands out that the plan keeps,
+    from its own plan, as its first search's DEBUG1 line says: under a qual the index does not hold, with an OFFSET,
+    as a saved generic plan run after other plans of the index (with a LIMIT parameter), in a UNION ALL with another
+    scan of the index, for a partial index (whose predicate the executor does not check again), under a semi-join,
+    and on a LATERAL join's inner side. (They used to take the last plan this backend made for the index.)"""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    n.sql("CREATE TABLE t (id int PRIMARY KEY, price int, tenant int, embedding vector(16))")
+    n.sql("INSERT INTO t SELECT i, (i * 7919) % 100, i % 4, (SELECT array_agg(sin(i * 0.53 + j * 0.9) + (i % 13) * 0.25 * cos(j * 1.3) ORDER BY j) "
+          "FROM generate_series(1, 16) j)::vector(16) FROM generate_series(1, 20000) i")
+    n.sql("CREATE INDEX t_ix ON t USING proven (embedding vector_l2_ops)")
+    n.sql("CREATE TABLE tp AS SELECT * FROM t")
+    n.sql("CREATE INDEX tp_part ON tp USING proven (embedding vector_l2_ops) WHERE tenant = 1")
+    n.sql("CREATE TABLE allow AS SELECT id FROM t WHERE id % 10 = 3")
+    n.sql("ALTER TABLE allow ADD PRIMARY KEY (id)")
+    for table in ("t", "tp", "allow"):
+        n.sql(f"ANALYZE {table}")
+    q = n.one("SELECT embedding::text FROM t WHERE id = 4242")
+    c = n.connect()
+    said = []
+    c.add_notice_handler(lambda d: said.append(d.message_primary))
+    c.execute("SET client_min_messages = debug1")
+    c.execute("SET enable_seqscan = off")
+    c.execute("SET proven.recall = 0.9")
+    line = re.compile(r"first search prepares (\d+) rows of (\d+) lists \(LIMIT ([\d.]+), a share ([\d.]+) kept above\)")
+
+    def firsts(sql):
+        said.clear()
+        cur = c.execute(sql)
+        if cur.description:
+            cur.fetchall()
+        return [(int(m[1]), float(m[3]), round(float(m[4]), 3)) for s in said if (m := line.search(s))]
+
+    got = {"plain": firsts(f"SELECT id FROM t ORDER BY embedding <-> '{q}' LIMIT 10"),
+           "price": firsts(f"SELECT id FROM t WHERE price < 10 ORDER BY embedding <-> '{q}' LIMIT 10"),
+           "offset": firsts(f"SELECT id FROM t ORDER BY embedding <-> '{q}' LIMIT 7 OFFSET 5")}
+    c.execute("SET plan_cache_mode = force_generic_plan")
+    c.execute("PREPARE f(vector, bigint) AS SELECT id FROM t WHERE price < 10 ORDER BY embedding <-> $1 LIMIT $2")
+    c.execute("PREPARE u(vector) AS SELECT id FROM t ORDER BY embedding <-> $1 LIMIT 1")
+    firsts(f"EXECUTE f('{q}', 10)")
+    firsts(f"EXECUTE u('{q}')")
+    # (another plan of the index: a qual that keeps one row in 20,000)
+    firsts(f"SELECT id FROM t WHERE id + 0 = 7 ORDER BY embedding <-> '{q}' LIMIT 1")
+    got["saved f"] = firsts(f"EXECUTE f('{q}', 10)")
+    got["saved u"] = firsts(f"EXECUTE u('{q}')")
+    c.execute("RESET plan_cache_mode")
+    got["union"] = firsts(f"(SELECT id FROM t WHERE price < 10 ORDER BY embedding <-> '{q}' LIMIT 10) UNION ALL (SELECT id FROM t ORDER BY embedding <-> '{q}' LIMIT 1)")
+    got["partial"] = firsts(f"SELECT id FROM tp WHERE tenant = 1 ORDER BY embedding <-> '{q}' LIMIT 10")
+    got["semi"] = firsts(f"SELECT id FROM t WHERE EXISTS (SELECT 1 FROM allow a WHERE a.id = t.id) ORDER BY embedding <-> '{q}' LIMIT 10")
+    got["lateral"] = firsts("SELECT s.id FROM (SELECT embedding AS v FROM t WHERE id IN (11, 12)) x "
+                            "CROSS JOIN LATERAL (SELECT id FROM t WHERE price < 10 ORDER BY embedding <-> x.v LIMIT 5) s")
+    c.close()
+    tenth = lambda share: 0.08 <= share <= 0.12
+    ok = {"plain": got["plain"] == [(10, 10.0, 1.0)],
+          "price": len(got["price"]) == 1 and got["price"][0][1] == 10.0 and tenth(got["price"][0][2]) and 150 <= got["price"][0][0] <= 400,
+          "offset": got["offset"] == [(12, 12.0, 1.0)],
+          "saved f": len(got["saved f"]) == 1 and got["saved f"][0][1] == 10.0 and tenth(got["saved f"][0][2]),
+          "saved u": got["saved u"] == [(1, 1.0, 1.0)],
+          "union": sorted(got["union"], key=lambda g: g[1]) [0] == (1, 1.0, 1.0) and len(got["union"]) == 2 and got["union"][0][1] + got["union"][1][1] == 11.0
+                   and all(tenth(g[2]) for g in got["union"] if g[1] == 10.0),
+          "partial": got["partial"] == [(10, 10.0, 1.0)],
+          "semi": len(got["semi"]) == 1 and got["semi"][0][1] == 10.0 and tenth(got["semi"][0][2]),
+          "lateral": len(got["lateral"]) == 2 and all(g[1] == 5.0 and tenth(g[2]) for g in got["lateral"])}
+    check("Q9: each ordered scan's first search takes its own plan's LIMIT and the share the plan above keeps",
+          all(ok.values()), f"{[k for k, v in ok.items() if not v] or 'all as planned'}; {got}")
+    n.destroy()
+
+
 def rss_anon(pid):
     """A process's anonymous resident memory, in MB."""
     for line in Path(f"/proc/{pid}/status").read_text().splitlines():
