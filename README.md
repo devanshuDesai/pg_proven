@@ -460,10 +460,20 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   fold's figure is `proven.reindex_growth` times the build's or more, and the rows added since
   the build are an eighth of the build's or more, the worker rebuilds the index. When rows grow
   evenly over the lists, this fires at about the growth the growth rule fires at. The eighth
-  limits the rebuilds of a load sorted by topic to one for each eighth of growth. In test A9
+  limits the rebuilds of a load sorted by topic to one for each eighth of growth; it also means
+  that until an eighth of the build's rows have been added, queries like the new rows read the
+  long lists. In test A9
   (40,000 Cohere rows), 10,000 more rows like them went to lists 1.27 times as long as the
   build's, and the index stayed; 10,000 rows rotated in place went to lists 16.4 times as long,
-  and the worker rebuilt the index.
+  and the worker rebuilt the index. In `reembed.py` (pg_proven 347dfe5) the worker rebuilt the
+  index twice during the migration. With half the rows re-embedded, queries took 2.11 ms at
+  `proven.recall = 0.9` and 3.42 ms at 0.99, against 356 and 393 ms before this rule and 0.59
+  and 1.03 ms before the migration. They stay 3 to 4 times as slow until the next rebuild: the
+  rows re-embedded after the first rebuild made its new lists about 3 times as long, below the
+  factor 4. Loaded topic by topic (32 k-means topics, 50,000 rows a transaction; `grow.py
+  ORDER=topic`), an index built on 200k rows and loaded to 800k was rebuilt once, at 800k, as
+  when loaded by id. Created empty, it was rebuilt three times: at 41,808 and 306,784 rows by
+  growth, and at 800k by this rule, as the build at 350k had seen only the first topics.
   Created empty and loaded to 800k rows 50,000 a transaction, the index was rebuilt at 43k and at
   363k rows (its lists then made from 400k) and answered 0.979 in 0.79 ms and 0.9993 in 1.02 ms,
   against 0.972 in 0.68 ms and 0.997 in 0.89 ms for a build after the load. The load took 108 s
