@@ -2202,6 +2202,47 @@ SELECT pg_temp.check(count(*) = 0, 'and it stays cleared') AS calibrated FROM pr
 SELECT proven_set_calibration('proven_cal_l2'::regclass, generation, '{1, 4}', '{0.5, 1}', 2, 10) FROM proven_index_info('proven_cal_l2'::regclass);
 REINDEX INDEX proven_cal_l2;
 SELECT pg_temp.check(count(*) = 0, 'REINDEX clears the stored table') AS calibrated FROM proven_calibration('proven_cal_l2'::regclass);
+-- calibrate_with names a query whose rows are sample queries: proven_recalibrate measures the table
+-- on them, as proven_calibrate does, for calibrate_k (10 if not set), so a table can be measured
+-- again after a REINDEX (the automatic rebuild calls it; once.py A10). REINDEX CONCURRENTLY keeps
+-- the option. Only the table's owner itself may call it: it runs the owner's query as the caller.
+CREATE FUNCTION pg_temp.cal_refused(call text, want text) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+  EXECUTE call;
+  RAISE EXCEPTION 'failed: % was not refused', call;
+EXCEPTION WHEN raise_exception THEN RAISE;
+  WHEN OTHERS THEN
+    IF SQLERRM NOT LIKE '%' || want || '%' THEN RAISE EXCEPTION 'failed: % refused with "%", not "%"', call, SQLERRM, want; END IF;
+    RETURN SQLERRM;
+END $$;
+CREATE TABLE proven_cal_sample AS SELECT i, q FROM proven_cal_q;
+SELECT pg_temp.cal_refused($$SELECT * FROM proven_recalibrate('proven_cal_l2')$$, 'no calibrate_with option') AS refused;
+ALTER INDEX proven_cal_l2 SET (calibrate_with = 'SELECT q FROM proven_cal_sample ORDER BY i');
+CREATE TEMP TABLE proven_recal_got AS SELECT * FROM proven_recalibrate('proven_cal_l2');
+CREATE TEMP TABLE proven_recal_ref AS SELECT * FROM proven_calibrate('proven_cal_l2', ARRAY(SELECT q FROM proven_cal_q ORDER BY i));
+SELECT pg_temp.check(count(*) > 0 AND count(*) = (SELECT count(*) FROM proven_recal_ref) AND bool_and(abs(g.recall - r.recall) < 1e-6 AND abs(g.mean - r.mean) < 1e-6),
+  'proven_recalibrate measures what proven_calibrate does on the rows of the calibrate_with query') AS calibrated
+  FROM proven_recal_got g JOIN proven_recal_ref r USING (lists);
+REINDEX INDEX proven_cal_l2;
+SELECT pg_temp.check(count(*) = 0, 'REINDEX clears that table too') AS calibrated FROM proven_calibration('proven_cal_l2'::regclass);
+SELECT pg_temp.check(count(*) > 0 AND bool_and(c.queries = 30 AND c.k = 10), 'and proven_recalibrate measures it again, on the 30 queries, for k 10') AS calibrated
+  FROM proven_recalibrate('proven_cal_l2') r JOIN proven_calibration('proven_cal_l2'::regclass) c USING (lists);
+ALTER INDEX proven_cal_l2 SET (calibrate_k = 5);
+SELECT pg_temp.check(count(*) > 0 AND bool_and(c.k = 5), 'calibrate_k sets the k it measures for') AS calibrated
+  FROM proven_recalibrate('proven_cal_l2') r JOIN proven_calibration('proven_cal_l2'::regclass) c USING (lists);
+ALTER INDEX proven_cal_l2 RESET (calibrate_k);
+REINDEX INDEX CONCURRENTLY proven_cal_l2;
+SELECT pg_temp.check(count(*) = 1, 'REINDEX CONCURRENTLY keeps the calibrate_with option') AS calibrated
+  FROM pg_class c, pg_options_to_table(c.reloptions) o WHERE c.oid = 'proven_cal_l2'::regclass AND o.option_name = 'calibrate_with';
+CREATE ROLE proven_cal_owner;
+GRANT SELECT ON proven_cal_sample TO proven_cal_owner;
+ALTER TABLE proven_cal OWNER TO proven_cal_owner;
+SELECT pg_temp.cal_refused($$SELECT * FROM proven_recalibrate('proven_cal_l2')$$, 'only the owner of table') AS refused;
+SET ROLE proven_cal_owner;
+SELECT pg_temp.check(count(*) > 0, 'the owner itself may') AS calibrated FROM proven_recalibrate('proven_cal_l2');
+RESET ROLE;
+ALTER TABLE proven_cal OWNER TO CURRENT_USER;
+SELECT pg_temp.check(count(*) = 0, 'an empty array clears what it stored') AS calibrated FROM proven_calibrate('proven_cal_l2', '{}'::vector[]);
 -- An index on an expression is calibrated through that expression. An index of sets is refused:
 -- its build measures no list counts (several members share a row), so proven.recall searches
 -- every list of it.
@@ -2216,7 +2257,7 @@ CREATE INDEX proven_cal_set_l2 ON proven_cal_set USING proven (members vector_se
 -- that do not increase, shares out of [0, 1], a k below 1, a relation that is not an index, an
 -- index of sets, an index that is not valid, and a role that does not own the table (MAINTAIN,
 -- which lets a role REINDEX, is not enough: the table changes what every role's searches find).
-CREATE FUNCTION pg_temp.cal_refused(call text, want text) RETURNS text LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION pg_temp.cal_refused(call text, want text) RETURNS text LANGUAGE plpgsql AS $$
 BEGIN
   EXECUTE call;
   RAISE EXCEPTION 'failed: % was not refused', call;
@@ -2254,10 +2295,11 @@ GRANT SELECT ON proven_cal_q TO proven_cal_maintainer;
 SET ROLE proven_cal_maintainer;
 SELECT pg_temp.cal_refused($$SELECT * FROM proven_calibrate('proven_cal_l2', ARRAY(SELECT q FROM proven_cal_q))$$, 'must be owner') AS refused;
 SELECT pg_temp.cal_refused(format($$SELECT proven_set_calibration('proven_cal_l2'::regclass, %L, '{1}', '{1}', 1, 10)$$, generation), 'must be owner') AS refused FROM proven_index_info('proven_cal_l2'::regclass);
+SELECT pg_temp.cal_refused($$SELECT * FROM proven_recalibrate('proven_cal_l2')$$, 'only the owner of table') AS refused;
 RESET ROLE;
 SELECT pg_temp.check(count(*) = 0, 'a refused calibration stores nothing') AS calibrated FROM proven_calibration('proven_cal_l2'::regclass);
-DROP TABLE proven_cal, proven_cal_q, proven_cal_got;
-DROP ROLE proven_cal_reader, proven_cal_maintainer;
+DROP TABLE proven_cal, proven_cal_q, proven_cal_got, proven_cal_sample, proven_recal_got, proven_recal_ref;
+DROP ROLE proven_cal_reader, proven_cal_maintainer, proven_cal_owner;
 -- Rows deleted together and not yet vacuumed (a topic or a tenant removed): the cache keeps them
 -- until vacuum's fold, and a search near them hands them out first. The executor finds them dead
 -- to every transaction (kill_prior_tuple): the scan lets their ORDER BY values go, and when most

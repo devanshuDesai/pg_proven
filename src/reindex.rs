@@ -534,8 +534,15 @@ unsafe fn attempt(oid: pg_sys::Oid, last: &mut Option<Target>) -> bool {
             return clean;
         };
         let rels = [target.table, oid];
-        let done = hold(&rels, &target) && drop_leftovers(&target) && holding(&rels) && room(&target) && rebuild(&target, oid);
+        let mut rebuilt = None;
+        let done = hold(&rels, &target) && drop_leftovers(&target) && holding(&rels) && room(&target) && {
+            rebuilt = rebuild(&target, oid);
+            rebuilt.is_some()
+        };
         release(&rels);
+        if let Some(calibrated) = rebuilt {
+            after_rebuild(&target, calibrated);
+        }
         if !done {
             let table = [target.table];
             let _ = hold(&table, &target) && drop_leftovers(&target);
@@ -561,8 +568,9 @@ fn room(target: &Target) -> bool {
     target.free >= need
 }
 
-/// The REINDEX itself, of the index the target names if that is still `oid`.
-unsafe fn rebuild(target: &Target, oid: pg_sys::Oid) -> bool {
+/// The REINDEX itself, of the index the target names if that is still `oid`. If it was done, how
+/// many queries a table `proven_calibrate` stored for the old index was measured on (0: none).
+unsafe fn rebuild(target: &Target, oid: pg_sys::Oid) -> Option<u32> {
     let t0 = std::time::Instant::now();
     // How many queries a table `proven_calibrate` stored was measured on (0: none stored), read
     // with the index held, so that no calibration stored after the read goes unreported.
@@ -588,16 +596,73 @@ unsafe fn rebuild(target: &Target, oid: pg_sys::Oid) -> bool {
             target.held(),
             t0.elapsed().as_secs_f64()
         );
-        if calibrated.get() > 0 {
-            // (other lists need other measurements: the new index has the build's table alone)
-            warning!(
-                "proven: the rebuild of index \"{}\" cleared the table proven_calibrate measured on {} queries; proven.recall reads the build's table until proven_calibrate runs again",
-                target.shown(),
-                calibrated.get()
-            );
-        }
     }
-    done
+    done.then(|| calibrated.get())
+}
+
+/// After a rebuild, with nothing held: other lists need other measurements, so the new index has
+/// the build's recall table alone. If it has a `calibrate_with` query (REINDEX CONCURRENTLY
+/// carries the option over), `proven_recalibrate` measures the table again on that query's rows,
+/// run as the table's owner, the role this worker is; if not, and the old index had a table
+/// `proven_calibrate` stored (`calibrated` queries), a warning says the rebuild cleared it.
+unsafe fn after_rebuild(target: &Target, calibrated: u32) {
+    let t0 = std::time::Instant::now();
+    let with = Cell::new(false);
+    let measured = Cell::new(0i32);
+    // SAFETY: a connected worker, outside a transaction, holding nothing.
+    let done = unsafe {
+        top_level("the measurement of a rebuilt index's recall table on its calibrate_with query", true, || {
+            let oid = named(&target.schema, &target.name);
+            if oid == pg_sys::InvalidOid {
+                return;
+            }
+            let found = Spi::connect_mut(|c| {
+                // (every name in pg_catalog or the extension's schema, as the worker's search_path has it)
+                let mut schema = None;
+                for r in c.select(
+                    "SELECT pg_catalog.quote_ident(n.nspname::pg_catalog.text) FROM pg_catalog.pg_class i
+                     CROSS JOIN LATERAL pg_catalog.pg_options_to_table(i.reloptions) o, pg_catalog.pg_extension e
+                     JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) e.extnamespace
+                     WHERE i.oid OPERATOR(pg_catalog.=) $1 AND o.option_name OPERATOR(pg_catalog.=) 'calibrate_with'
+                       AND e.extname OPERATOR(pg_catalog.=) 'pg_proven'",
+                    None,
+                    &[oid.into()],
+                )? {
+                    schema = r.get::<String>(1)?;
+                }
+                let Some(schema) = schema else { return Ok::<_, pgrx::spi::SpiError>(None) };
+                let mut queries = None;
+                let sql = format!("SELECT c.queries FROM {schema}.proven_recalibrate($1) r JOIN {schema}.proven_calibration($1) c USING (lists) LIMIT 1");
+                for r in c.update(sql.as_str(), None, &[oid.into()])? {
+                    queries = r.get::<i32>(1)?;
+                }
+                Ok(Some(queries.unwrap_or(0)))
+            });
+            match found {
+                Ok(Some(n)) => {
+                    with.set(true);
+                    measured.set(n);
+                }
+                Ok(None) => {}
+                Err(e) => error!("{e}"),
+            }
+        })
+    };
+    if with.get() {
+        log!(
+            "proven: measured the recall table of index \"{}\" again on {} queries of its calibrate_with query in {:.1} s",
+            target.shown(),
+            measured.get(),
+            t0.elapsed().as_secs_f64()
+        );
+    } else if calibrated > 0 {
+        warning!(
+            "proven: the rebuild of index \"{}\" cleared the table proven_calibrate measured on {} queries{}; proven.recall reads the build's table until proven_calibrate runs again (an index's calibrate_with option has the rebuild measure it again)",
+            target.shown(),
+            calibrated,
+            if done { "" } else { ", and measuring it again stopped" }
+        );
+    }
 }
 
 /// The relation `schema.name` names now (InvalidOid: none).

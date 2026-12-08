@@ -656,10 +656,21 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   of one query stores 0 for every count. It returns the share stored beside the
   mean, and `SELECT * FROM proven_calibration('idx'::regclass)` shows what is stored, on how many
   queries and for which k. `proven.recall` reads that table in place of the build's, under filter
-  quals too, until the index is built again: a `REINDEX`, the automatic rebuild (which logs a
-  warning when it clears one), or a restore that builds the index. Inserts and folds keep it, but
-  what each count finds after a large load was not measured: calibrate again after one. An empty
-  array clears it. Only the table's owner may calibrate, since the table changes what every
+  quals too, until the index is built again: a `REINDEX`, the automatic rebuild, or a restore
+  that builds the index. Inserts and folds keep it, but what each count finds after a large load
+  was not measured: calibrate again after one. An empty array clears it. To have a table measured
+  again after a rebuild, name a query whose rows are sample queries in the index's
+  `calibrate_with` option: `ALTER INDEX idx SET (calibrate_with = 'SELECT q FROM samples')`
+  (and `calibrate_k` for a k other than 10). `SELECT * FROM proven_recalibrate('idx')` then
+  calibrates on that query's rows, and after each automatic rebuild the worker calls it, as the
+  table's owner, and logs how many queries it measured and how long that took (`tests/once.py`
+  A10: 200 queries, 1.4 s on 50,000 rows); until it finishes, `proven.recall` reads the build's
+  table. A rebuild of an index without the option that had a calibrated table logs a warning that
+  it cleared it. `REINDEX CONCURRENTLY` and `pg_dump` keep the option. The query runs as its
+  caller, with names looked up in `"$user", public`, so only the table's owner itself may call
+  `proven_recalibrate`: not a superuser, nor another member of the owning role. After a `REINDEX`
+  of your own, call it yourself. The samples are yours to keep current: a table of recent
+  queries, say. Only the table's owner may calibrate, since the table changes what every
   role's searches find (MAINTAIN is not enough); it needs a format 5 index that is not of sets
   (the build of an index of sets measures no list counts, so `proven.recall` searches every list
   of it), and stops with an error if the planner chooses another index for the column and
@@ -860,10 +871,13 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
   then miss its recall target. An exact search (`proven.recall = 1`) is not affected.
 - For `==>`: a selectivity estimate (the planner assumes few rows match); narrowing an ORDER BY
   scan to the rows that match (they are checked one by one on the heap); per-name radii.
-- A table from `proven_calibrate` does not outlive a rebuild of the index, and the automatic
-  rebuild runs without one: until it is measured again, `proven.recall` reads the build's table,
-  which can be optimistic for queries unlike the rows. It was tested on one kind of drift (queries
-  and rows from the other side of the rows' main direction), not on a new embedding model's.
+- A table from `proven_calibrate` does not outlive a rebuild of the index. The automatic rebuild
+  measures it again only for an index with a `calibrate_with` query; without one, and after a
+  `REINDEX` you run until you call `proven_recalibrate`, `proven.recall` reads the build's table,
+  which can be optimistic for queries unlike the rows (Cohere 800k built on both halves of its
+  main direction: 0.8952 found at 0.9 and 0.9846 at 0.99, for 500 queries). Calibration was
+  tested on one kind of drift (queries and rows from the other side of the rows' main
+  direction), not on a new embedding model's.
 
 ## Upgrading
 

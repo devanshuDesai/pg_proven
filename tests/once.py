@@ -3073,6 +3073,52 @@ def t_a9_reembedded():
     p.destroy()
 
 
+def t_a10_recalibrated():
+    """A10: an index whose calibrate_with option names a table of sample queries keeps a calibrated recall table
+    through the automatic rebuild. The table belongs to a role that cannot log in. Its index of 40,000 rows is
+    calibrated, by that role, on 200 queries like the rows about to be re-embedded (proven_recalibrate). Then
+    10,000 rows re-embedded in place make a worker rebuild the index (as in A9). The worker measures the table
+    again on the same 200 queries, as the table's owner, and says so in the log, with no warning that the rebuild
+    cleared it. Exact answers match the sequential scan after."""
+    p = Node("pri", 28995).init().start()
+    extensions(p)
+    vectors = cohere(50_000)
+    load(p, n=40_000, vectors=vectors)
+    q, r = np.linalg.qr(np.random.default_rng(13).standard_normal((768, 768)))
+    turn = (q * np.sign(np.diag(r))).astype(np.float32)
+    load(p, table="turned", n=10_000, vectors=np.asarray(vectors[:10_000]) @ turn.T)
+    load(p, table="samples", n=200, vectors=queries(200) @ turn.T)
+    p.sql("CREATE ROLE app NOLOGIN")
+    p.sql("ALTER TABLE items OWNER TO app")
+    p.sql("ALTER TABLE samples OWNER TO app")
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops) WITH (calibrate_with = 'SELECT embedding FROM samples ORDER BY id')")
+    with p.connect() as c:
+        c.execute("SET ROLE app")
+        first = c.execute("SELECT count(*) FROM proven_recalibrate('items_ix')").fetchone()[0]
+    stored0 = p.one("SELECT min(queries) FROM proven_calibration('items_ix'::regclass)")
+    oid0 = p.one("SELECT 'items_ix'::regclass::oid")
+    log_start = len(p.log())
+    p.sql("UPDATE items i SET embedding = t.embedding FROM turned t WHERE t.id = i.id")
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    rebuilt = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=120, after=log_start)
+    measured = p.wait_log("measured the recall table of index", timeout=120, after=log_start)
+    text = p.log()[log_start:]
+    line = [l for l in text.splitlines() if "measured the recall table" in l]
+    oid1 = p.one("SELECT 'items_ix'::regclass::oid")
+    count, n, k = p.sql("SELECT count(*), min(queries), min(k) FROM proven_calibration('items_ix'::regclass)")[0]
+    bad, plans = exact(p, plan="index", nq=20)
+    bad_new, plans_new = exact(p, plan="index", qs=queries(20) @ turn.T)
+    ok = (first > 0 and stored0 == 200 and rebuilt and measured and oid1 != oid0 and count > 0 and n == 200 and k == 10
+          and "cleared the table" not in text and bad == bad_new == 0 and plans == plans_new == {"index"}
+          and not leftovers(p) and not crashed(text))
+    check("A10: calibrate_with: after the automatic rebuild the worker measures the recall table again, as the table's owner",
+          ok, f"calibrated by the owner on {stored0} queries ({first} counts); rebuilt {bool(rebuilt)}; "
+              f"{line[-1].split('proven: ')[-1][:160] if line else 'not measured again'}; stored after: {count} counts on {n} queries, k {k}; "
+              f"cleared warning {'cleared the table' in text}; {bad} + {bad_new} differ; plans {plans} {plans_new}")
+    p.destroy()
+
+
 def t_d1_no_room():
     """D1: a data directory on a 300 MB file system (its WAL on another, as a separate WAL volume often is), and an
     index of 20,000 rows. With 12 MB left free, kept so after each 1,000-row insert so the table can always grow, a

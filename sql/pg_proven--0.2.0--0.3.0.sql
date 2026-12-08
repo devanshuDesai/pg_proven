@@ -203,3 +203,42 @@ BEGIN
     RETURN QUERY SELECT c.lists, c.recall, m.x::real FROM @extschema@.proven_calibration("index") c JOIN unnest(counts, means) AS m(l, x) ON m.l = c.lists ORDER BY c.lists;
 END
 $$;
+
+-- Measures the index's recall table again, as proven_calibrate does, on the rows of the query its
+-- calibrate_with option holds (ALTER INDEX ... SET (calibrate_with = 'SELECT q FROM samples')), for
+-- the k its calibrate_k option holds (10 if not set). The query must return one column of the
+-- indexed type; it runs as the caller, with names looked up in "$user", public, so only the table's
+-- owner itself may call this (not a member of the owning role, nor a superuser: the owner wrote the
+-- query). The automatic rebuild calls it, as the owner, after it rebuilds an index that has the
+-- option, so a calibrated table outlives the rebuild; after a REINDEX of your own, call it yourself.
+CREATE FUNCTION proven_recalibrate("index" regclass)
+RETURNS TABLE (lists int, recall real, mean real) VOLATILE LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    tbl regclass; tbl_owner oid; src text; k int;
+BEGIN
+    SELECT x.indrelid::regclass, c.relowner INTO tbl, tbl_owner
+      FROM pg_index x JOIN pg_class c ON c.oid = x.indrelid WHERE x.indexrelid = "index";
+    IF tbl IS NULL THEN
+        RAISE EXCEPTION 'proven_recalibrate: % is not an index', "index" USING ERRCODE = 'wrong_object_type';
+    END IF;
+    IF tbl_owner IS DISTINCT FROM (SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user) THEN
+        RAISE EXCEPTION 'proven_recalibrate: only the owner of table % may call it (it runs the index''s calibrate_with query as its caller)', tbl
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    SELECT max(o.option_value) FILTER (WHERE o.option_name = 'calibrate_with'),
+           max(o.option_value) FILTER (WHERE o.option_name = 'calibrate_k')::int
+      INTO src, k
+      FROM pg_class c, pg_options_to_table(c.reloptions) o WHERE c.oid = "index";
+    IF src IS NULL THEN
+        RAISE EXCEPTION 'proven_recalibrate: index % has no calibrate_with option', "index"
+            USING ERRCODE = 'object_not_in_prerequisite_state',
+                  HINT = 'ALTER INDEX ... SET (calibrate_with = ''SELECT q FROM samples'') names the queries to measure on.';
+    END IF;
+    -- (this function's SET clause restores the search_path when it returns)
+    PERFORM set_config('search_path', '"$user", public', true);
+    RETURN QUERY EXECUTE format('SELECT * FROM @extschema@.proven_calibrate($1, ARRAY(SELECT s.q FROM (%s) s(q)), $2)', src)
+        USING "index", coalesce(k, 10);
+END
+$$;

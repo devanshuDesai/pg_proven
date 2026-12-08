@@ -384,6 +384,23 @@ pub extern "C-unwind" fn _PG_init() {
             i32::MAX,
             pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE,
         );
+        pg_sys::add_string_reloption(
+            RELOPT_KIND as pg_sys::bits32,
+            c"calibrate_with".as_ptr(),
+            c"A query whose rows (one column of the indexed type) are a sample of the index's real queries: proven_recalibrate measures the recall table proven.recall reads on them, as proven_calibrate does, and the automatic rebuild calls it after each rebuild, as the table's owner, so that a calibrated table outlives the rebuild. Names in it are looked up in \"$user\", public".as_ptr(),
+            std::ptr::null(),
+            None,
+            pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE,
+        );
+        pg_sys::add_int_reloption(
+            RELOPT_KIND as pg_sys::bits32,
+            c"calibrate_k".as_ptr(),
+            c"The k (the queries' LIMIT) proven_recalibrate measures the share of the true k nearest for".as_ptr(),
+            10,
+            1,
+            100_000,
+            pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE,
+        );
     }
     store::install();
     am::install_waiting();

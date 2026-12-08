@@ -2287,6 +2287,11 @@ struct Options {
     four_bit_levels: bool,
     /// Leading rotated coordinates a row's sketch keeps a sign bit for; 0 for the kernel's choice.
     sketch_dims: i32,
+    /// Where in these options the `calibrate_with` query is (0: not set). Read through
+    /// `pg_class.reloptions` by `proven_recalibrate`, not here.
+    calibrate_with: i32,
+    /// The k `proven_recalibrate` measures for.
+    calibrate_k: i32,
 }
 
 /// The index's options, or the defaults.
@@ -2294,7 +2299,7 @@ unsafe fn options(index: pg_sys::Relation) -> Options {
     // SAFETY: an open index; rd_options is NULL or what amoptions made.
     unsafe {
         let o = (*index).rd_options.cast::<Options>();
-        if o.is_null() { Options { vl_len_: 0, build_threads: 0, norm_headroom: NORM_HEADROOM, lists: 0, coded_dims: 0, codes_in_pages: false, four_bit_levels: false, sketch_dims: 0 } } else { o.read() }
+        if o.is_null() { Options { vl_len_: 0, build_threads: 0, norm_headroom: NORM_HEADROOM, lists: 0, coded_dims: 0, codes_in_pages: false, four_bit_levels: false, sketch_dims: 0, calibrate_with: 0, calibrate_k: 10 } } else { o.read() }
     }
 }
 
@@ -2369,6 +2374,8 @@ unsafe extern "C-unwind" fn amoptions(reloptions: pg_sys::Datum, validate: bool)
         option(c"codes_in_pages", pg_sys::relopt_type::RELOPT_TYPE_BOOL, std::mem::offset_of!(Options, codes_in_pages)),
         option(c"four_bit_levels", pg_sys::relopt_type::RELOPT_TYPE_BOOL, std::mem::offset_of!(Options, four_bit_levels)),
         option(c"sketch_dims", pg_sys::relopt_type::RELOPT_TYPE_INT, std::mem::offset_of!(Options, sketch_dims)),
+        option(c"calibrate_with", pg_sys::relopt_type::RELOPT_TYPE_STRING, std::mem::offset_of!(Options, calibrate_with)),
+        option(c"calibrate_k", pg_sys::relopt_type::RELOPT_TYPE_INT, std::mem::offset_of!(Options, calibrate_k)),
     ];
     // SAFETY: Postgres's arguments passed on, with our options' layout.
     unsafe { pg_sys::build_reloptions(reloptions, validate, crate::relopt_kind(), size_of::<Options>(), table.as_ptr(), table.len() as i32).cast() }
@@ -4246,6 +4253,51 @@ $$;
 "#,
     name = "proven_calibrate",
     requires = [proven_set_calibration, proven_calibration, proven_index_info, proven_recall]
+);
+
+extension_sql!(
+    r#"
+-- Measures the index's recall table again, as proven_calibrate does, on the rows of the query its
+-- calibrate_with option holds (ALTER INDEX ... SET (calibrate_with = 'SELECT q FROM samples')), for
+-- the k its calibrate_k option holds (10 if not set). The query must return one column of the
+-- indexed type; it runs as the caller, with names looked up in "$user", public, so only the table's
+-- owner itself may call this (not a member of the owning role, nor a superuser: the owner wrote the
+-- query). The automatic rebuild calls it, as the owner, after it rebuilds an index that has the
+-- option, so a calibrated table outlives the rebuild; after a REINDEX of your own, call it yourself.
+CREATE FUNCTION proven_recalibrate("index" regclass)
+RETURNS TABLE (lists int, recall real, mean real) VOLATILE LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    tbl regclass; tbl_owner oid; src text; k int;
+BEGIN
+    SELECT x.indrelid::regclass, c.relowner INTO tbl, tbl_owner
+      FROM pg_index x JOIN pg_class c ON c.oid = x.indrelid WHERE x.indexrelid = "index";
+    IF tbl IS NULL THEN
+        RAISE EXCEPTION 'proven_recalibrate: % is not an index', "index" USING ERRCODE = 'wrong_object_type';
+    END IF;
+    IF tbl_owner IS DISTINCT FROM (SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user) THEN
+        RAISE EXCEPTION 'proven_recalibrate: only the owner of table % may call it (it runs the index''s calibrate_with query as its caller)', tbl
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    SELECT max(o.option_value) FILTER (WHERE o.option_name = 'calibrate_with'),
+           max(o.option_value) FILTER (WHERE o.option_name = 'calibrate_k')::int
+      INTO src, k
+      FROM pg_class c, pg_options_to_table(c.reloptions) o WHERE c.oid = "index";
+    IF src IS NULL THEN
+        RAISE EXCEPTION 'proven_recalibrate: index % has no calibrate_with option', "index"
+            USING ERRCODE = 'object_not_in_prerequisite_state',
+                  HINT = 'ALTER INDEX ... SET (calibrate_with = ''SELECT q FROM samples'') names the queries to measure on.';
+    END IF;
+    -- (this function's SET clause restores the search_path when it returns)
+    PERFORM set_config('search_path', '"$user", public', true);
+    RETURN QUERY EXECUTE format('SELECT * FROM @extschema@.proven_calibrate($1, ARRAY(SELECT s.q FROM (%s) s(q)), $2)', src)
+        USING "index", coalesce(k, 10);
+END
+$$;
+"#,
+    name = "proven_recalibrate",
+    requires = ["proven_calibrate"]
 );
 
 /// What the index's metapage says: its format (4: codes in pages, as 0.2.0; 5: codes in the cache
