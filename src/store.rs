@@ -140,6 +140,9 @@ pub(crate) struct Meta {
     pub(crate) calibrated_queries: u32,
     /// The k of the true k nearest `calibrated` counts the share of (0 where none was measured).
     pub(crate) calibrated_k: u32,
+    /// The rows the cache holds: the build's, then each fold's that writes a cache (0 in a
+    /// metapage written before this field).
+    pub(crate) cached_rows: u64,
 }
 
 /// The fields a format 4 metapage holds (the rest read as zeros).
@@ -202,6 +205,16 @@ impl Meta {
     /// Delta records not folded into the cache.
     pub(crate) fn unfolded(&self) -> usize {
         ((self.delta_bytes - self.folded) as usize).checked_div(self.record_len()).unwrap_or(0)
+    }
+    /// Rows that vacuum removed since the build and that still take room in the pages: the built
+    /// rows and the folded delta records, less the rows the cache holds. 0 where the metapage does
+    /// not count the cache's rows (format 4, or written before `cached_rows` existed).
+    pub(crate) fn removed_rows(&self) -> usize {
+        if self.cached_rows == 0 {
+            return 0;
+        }
+        let folded = (self.folded as usize).checked_div(self.record_len()).unwrap_or(0);
+        (self.rows() + folded).saturating_sub(self.cached_rows as usize)
     }
 }
 
@@ -459,6 +472,7 @@ pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber
             calibrated: [(0, 0.0); 16],
             calibrated_queries: 0,
             calibrated_k: 0,
+            cached_rows: rows as u64,
         };
         let state = pg_sys::smgr_bulk_start_rel(index, fork);
         let put = |block: usize, data: &[u8]| {
@@ -1638,6 +1652,7 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
                     match write_fold(&meta, from, keep.as_deref(), &unfolded, &mut dead, &tmp, id).and_then(|w| tmp.publish(&path).map(|()| w)) {
                         Ok((bytes, rows)) => {
                             (next.cache_bytes, next.folded, next.fold, next.fold_nonce, left) = (bytes, end as u64, meta.fold + 1, nonce, rows);
+                            next.cached_rows = rows as u64;
                             if let Some(why) = &failed {
                                 log!("proven: the index's cache went to {} ({why})", path.display());
                             }
@@ -1659,6 +1674,7 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
             next.fold = meta.fold + 1;
             if meta.v5() && meta.bytes > 0 {
                 (next.fold_nonce, next.folded) = (new_generation().max(1), end as u64);
+                next.cached_rows = 0; // (no cache counted them: `removed_rows` waits for one that does)
             }
         }
         // The verdict, and the new cache, go to the pages under the metapage's lock.
@@ -1779,6 +1795,7 @@ pub(crate) unsafe fn adopt(index: pg_sys::Relation, meta: &Meta, made: &Made, mu
             calibrated: [(0, 0.0); 16], // (measured on the lists it replaces)
             calibrated_queries: 0,
             calibrated_k: 0,
+            cached_rows: made.rows as u64,
             ..now
         };
         // The records appended since the rows were read, encoded for the new layout.

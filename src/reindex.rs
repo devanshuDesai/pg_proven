@@ -13,6 +13,11 @@
 //! replay any REINDEX. A load from empty to N rows so rebuilds the index at a quarter of N or later,
 //! and the builds on the way cost at most a third of the last.
 //!
+//! A table whose rows are replaced keeps its size, but not its index: each row inserted adds a
+//! record to the index's pages, and vacuum marks a removed row's record dead without freeing it. So
+//! the worker also rebuilds an index (format 5) that holds as many rows vacuum removed since its
+//! build as the build had: the pages then hold at most about one build's worth of dead records.
+//!
 //! The worker starts when the transaction that folded commits (not at all if it rolls back), so it
 //! never waits for that transaction. One such worker runs at a time on a server, connected as the
 //! table's owner (a role that cannot log in too), as if the owner ran the REINDEX: event triggers
@@ -154,7 +159,8 @@ fn rows_of(meta: &store::Meta) -> (usize, usize) {
     (meta.rows() + added, meta.rows())
 }
 
-/// Whether `index`, whose metapage is `meta`, has outgrown its lists and may be rebuilt here.
+/// Whether `index`, whose metapage is `meta`, has outgrown its lists, or holds as many rows that
+/// vacuum removed as its build had, and may be rebuilt here.
 unsafe fn outgrown(index: pg_sys::Relation, meta: &store::Meta) -> bool {
     let g = growth();
     let (now, built) = rows_of(meta);
@@ -163,7 +169,7 @@ unsafe fn outgrown(index: pg_sys::Relation, meta: &store::Meta) -> bool {
         g > 0.0
             && meta.levels > 0
             && built > 0
-            && now as f64 >= g * built as f64
+            && (now as f64 >= g * built as f64 || meta.removed_rows() >= built)
             && !pg_sys::IsBinaryUpgrade
             && !pg_sys::RecoveryInProgress()
             && (*(*index).rd_rel).relpersistence != pg_sys::RELPERSISTENCE_TEMP as std::ffi::c_char
@@ -457,6 +463,7 @@ struct Target {
     table: pg_sys::Oid,
     rows: usize,
     built: usize,
+    removed: usize,
     free: u64,
     cache: u64,
 }
@@ -465,6 +472,16 @@ impl Target {
     /// The index's name, schema-qualified, for the log.
     fn shown(&self) -> String {
         format!("{}.{}", self.schema.to_string_lossy(), self.name.to_string_lossy())
+    }
+    /// What it holds, for the log.
+    fn held(&self) -> String {
+        format!(
+            "{} rows, {:.1} times the {} its lists were made from ({} of them removed by vacuum since)",
+            self.rows,
+            self.rows as f64 / self.built as f64,
+            self.built,
+            self.removed
+        )
     }
 }
 
@@ -510,11 +527,9 @@ fn room(target: &Target) -> bool {
     let need = target.cache + target.cache / 4;
     if target.free < need {
         log!(
-            "proven: index \"{}\" holds {} rows, {:.1} times the {} its lists were made from, but the disk has {} MB free, not the {} MB a REINDEX would need: not rebuilt",
+            "proven: index \"{}\" holds {}, but the disk has {} MB free, not the {} MB a REINDEX would need: not rebuilt",
             target.shown(),
-            target.rows,
-            target.rows as f64 / target.built as f64,
-            target.built,
+            target.held(),
             target.free >> 20,
             need >> 20
         );
@@ -544,11 +559,9 @@ unsafe fn rebuild(target: &Target, oid: pg_sys::Oid) -> bool {
     };
     if done {
         log!(
-            "proven: index \"{}\" held {} rows, {:.1} times the {} its lists were made from: rebuilt it with REINDEX CONCURRENTLY in {:.1} s",
+            "proven: index \"{}\" held {}: rebuilt it with REINDEX CONCURRENTLY in {:.1} s",
             target.shown(),
-            target.rows,
-            target.rows as f64 / target.built as f64,
-            target.built,
+            target.held(),
             t0.elapsed().as_secs_f64()
         );
         if calibrated.get() > 0 {
@@ -652,6 +665,7 @@ unsafe fn look(oid: pg_sys::Oid) -> Option<Target> {
                     table: (*(*rel).rd_index).indrelid,
                     rows,
                     built,
+                    removed: meta.removed_rows(),
                     free,
                     cache,
                 }

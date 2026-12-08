@@ -380,6 +380,7 @@ CREATE TABLE proven_tenants AS SELECT i AS id, pg_temp.vec(i) AS embedding,
   CASE WHEN i % 41 = 0 THEN NULL ELSE md5('tenant ' || i % 50)::uuid END AS tenant,
   CASE WHEN i % 43 = 0 THEN NULL ELSE 'org ' || i % 40 END AS org, ('team ' || i % 30)::varchar(20) AS team
   FROM generate_series(1, 12000) i;
+ALTER TABLE proven_tenants SET (autovacuum_enabled = off); -- (an autovacuum's fold would change the counts below)
 CREATE INDEX proven_tenants_l2 ON proven_tenants USING proven (embedding vector_l2_ops, tenant, org, team);
 CREATE INDEX proven_tenants_cos ON proven_tenants USING proven (embedding vector_cosine_ops, tenant, org, team);
 ANALYZE proven_tenants;
@@ -502,6 +503,7 @@ CREATE TABLE proven_tags AS SELECT i AS id, pg_temp.vec(i) AS embedding,
   CASE WHEN i % 47 = 0 THEN NULL WHEN i % 53 = 0 THEN ARRAY['red', NULL] ELSE ARRAY(SELECT (ARRAY['red', 'blue', 'green', 'grey', 'black', 'white', 'gold'])[1 + (i + j * 3) % 7] FROM generate_series(1, 1 + i % 3) j) END AS labels,
   jsonb_build_object('tags', ARRAY['t' || i % 30, 't' || i % 17]) AS doc
   FROM generate_series(1, 12000) i;
+ALTER TABLE proven_tags SET (autovacuum_enabled = off); -- (an autovacuum's fold would change the counts below)
 CREATE INDEX proven_tags_l2 ON proven_tags USING proven (embedding vector_l2_ops, tags, labels, proven_check_jtags(doc));
 CREATE INDEX proven_tags_cos ON proven_tags USING proven (embedding vector_cosine_ops, tags, labels);
 ANALYZE proven_tags;

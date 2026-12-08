@@ -427,6 +427,16 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   CONCURRENTLY`, which builds the new index beside the old while inserts and queries go on, adds
   the rows inserted meanwhile, and swaps the two. A load from empty to N rows so ends with lists
   made from a quarter of N or more, and the builds on the way cost at most a third of the last.
+  A table whose rows are replaced keeps its size, but its index pages grow: each inserted row adds
+  a record (632 bytes at 768 d), and vacuum marks a removed row's record dead without freeing it.
+  So the worker also rebuilds a format 5 index that holds as many rows that vacuum removed since
+  its build as the build had (with `proven.reindex_growth` above 0): the pages then hold at most
+  about one build's worth of dead records. On Cohere 800k with 80,000 rows replaced and a `VACUUM`
+  each round (`lab/vec/churn.py`), the pages grew from 16 MB to 493 MB over 10 rounds, and the
+  vacuum's WAL from 26 to 249 MB a round over the first 9. After round 10 vacuum had removed 800,000 rows, as many
+  as the build had, and a rebuild took 60.6 s, during which `proven.recall = 0.99` found 0.9957
+  (p95 1.34 ms); it put the pages back to 16 MB. (That run was on the build before this rule, with
+  `proven.reindex_growth = 2`, whose rows-held count reached 1.6M at the same round.)
   Created empty and loaded to 800k rows 50,000 a transaction, the index was rebuilt at 43k and at
   363k rows (its lists then made from 400k) and answered 0.979 in 0.79 ms and 0.9993 in 1.02 ms,
   against 0.972 in 0.68 ms and 0.997 in 0.89 ms for a build after the load. The load took 108 s
@@ -477,7 +487,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   so no cache holds a row whose ctid may since belong to another: it writes a new cache whenever
   any row of the current one is dead, including rows a fold cut short by a crash had marked. That
   is a whole cache per vacuum that removes rows (464 MB at Cohere 800k, 7.1 GB at 10M), however
-  few rows it removes.
+  few rows it removes. The pages keep the dead records until the index is built again (see the
+  rebuild above).
 - **Deleted rows before vacuum.** Until vacuum removes them, deleted rows stay in the cache, and a
   search hands them out to the executor, which drops them. So a search asks for enough rows that
   about k of them are live (by the share of the table's rows the statistics count as live). It

@@ -2791,6 +2791,55 @@ def t_a6_runs_as_owner():
               f"event trigger saw {rows}; built rows {built}; leftovers {left}; {bad} of 40 differ")
     p.destroy()
 
+def t_a7_rows_replaced():
+    """A7: an index whose table keeps its size while its rows are replaced (each round deletes 6,000 rows at random,
+    inserts 6,000 new ones, and vacuums) is rebuilt at the default proven.reindex_growth once vacuum has removed as
+    many rows since its build as the build had (20,000), though its rows never grow: not after 3 rounds (18,000
+    removed), and after the 4th (24,000). Exact answers match the sequential scan before and after, and the rebuilt
+    index's pages are back to their size after a build."""
+    p = Node("pri", 28992).init().start()
+    extensions(p)
+    vectors = cohere(44_000)
+    load(p, n=20_000, vectors=vectors)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    size0 = p.one("SELECT pg_relation_size('items_ix')")
+    oid0 = p.one("SELECT 'items_ix'::regclass::oid")
+    rng = np.random.default_rng(11)
+    live, fresh = list(range(20_000)), 20_000
+    log_start = len(p.log())
+    early, sizes = None, []
+    for r in range(1, 5):
+        gone = set(rng.choice(live, 6_000, replace=False).tolist())
+        live = [i for i in live if i not in gone]
+        with p.connect() as c:
+            c.execute("DELETE FROM items WHERE id = ANY(%s)", (sorted(gone),))
+        load(p, n=6_000, start_id=fresh, create=False, vectors=vectors[fresh:fresh + 6_000])
+        live += list(range(fresh, fresh + 6_000))
+        fresh += 6_000
+        p.sql("VACUUM items")
+        sizes.append(p.one("SELECT pg_relation_size('items_ix')"))
+        if r == 3:
+            early = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=10, after=log_start)
+            bad3, _ = exact(p, plan="index", nq=20)
+    rebuilt = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=120, after=log_start)
+    line = [l for l in p.log()[log_start:].splitlines() if "rebuilt it with REINDEX" in l]
+    oid1 = p.one("SELECT 'items_ix'::regclass::oid")
+    size1 = p.one("SELECT pg_relation_size('items_ix')")
+    built = info(p, "items_ix")["built_rows"]
+    rows = p.one("SELECT count(*) FROM items")
+    bad, plans = exact(p, plan="index", nq=40)
+    left = leftovers(p)
+    ok = (not early and rebuilt and oid1 != oid0 and built == rows == 20_000 and size1 <= size0 * 1.1 and sizes[2] > size0 * 2
+          and bad3 == 0 and bad == 0 and plans == {"index"} and not left and "24000 of them removed" in (line[-1] if line else "")
+          and not crashed(p.log()[log_start:]))
+    check("A7: rows replaced at a constant size: rebuilt once vacuum removed as many as the build had, not before",
+          ok, f"rebuilt after round 3 {bool(early)}, after round 4 {bool(rebuilt)} ({line[-1].split('proven: ')[-1][:200] if line else ''}); "
+              f"pages {size0 >> 10} kB built, {[s >> 10 for s in sizes]} kB after each round, {size1 >> 10} kB rebuilt; built rows {built} "
+              f"of {rows}; {bad3} + {bad} differ; plans {plans}; leftovers {left}")
+    p.destroy()
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":
