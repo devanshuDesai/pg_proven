@@ -2355,6 +2355,40 @@ CREATE INDEX proven_ver_bits_ix ON proven_ver_bits USING proven (embedding bit_h
 SELECT pg_temp.verified('proven_ver_bits_ix', true) AS verified;
 SELECT pg_temp.cal_refused($$SELECT * FROM proven_verify('proven_ver_bits_ix', NULL)$$, 'queries must be 0 or more') AS refused;
 DROP TABLE proven_ver_z, proven_ver_bits;
+-- A generic plan (a prepared statement's after five runs) has a parameter where a qual the index
+-- does not hold has a value. It is priced as if the qual kept one row, so the plan cache keeps
+-- making custom plans, which have the value; a plan forced generic reads every list in each search,
+-- from the planner's guess at the share the qual keeps up by four times, and so finds the exact rows.
+SET proven.recall = 0.9;
+PREPARE proven_gen(vector, int) AS SELECT id FROM proven_cal WHERE id < $2 ORDER BY embedding <=> $1 LIMIT 10;
+CREATE FUNCTION pg_temp.gen_run(q vector) RETURNS int[] LANGUAGE plpgsql AS $$
+DECLARE r record; ids int[] := '{}';
+BEGIN
+  FOR r IN EXECUTE format('EXECUTE proven_gen(%L, 400)', q) LOOP ids := ids || r.id; END LOOP;
+  RETURN ids;
+END $$;
+CREATE FUNCTION pg_temp.gen_plan(i int) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r record; plan text := '';
+BEGIN
+  FOR r IN EXECUTE format('EXPLAIN (COSTS OFF) EXECUTE proven_gen(%L, 400)', pg_temp.vec(i)) LOOP plan := plan || r."QUERY PLAN" || ' '; END LOOP;
+  RETURN plan;
+END $$;
+SELECT count(pg_temp.gen_run(pg_temp.vec(i))) AS runs FROM generate_series(1, 8) i;
+SELECT pg_temp.check(plan LIKE '%proven_cal_cos%' AND plan LIKE '%(id < 400)%' AND plan NOT LIKE '%$2%',
+  'after 8 runs, the plan cache still makes custom plans: ' || plan) AS generic FROM pg_temp.gen_plan(9) plan;
+SET plan_cache_mode = force_generic_plan;
+SELECT pg_temp.check(plan LIKE '%$2%', 'a plan forced generic (on 10,000 rows the sequential scan costs less than the index searched whole): ' || plan) AS generic FROM pg_temp.gen_plan(9) plan;
+DEALLOCATE proven_gen;
+SET enable_seqscan = off;
+PREPARE proven_gen(vector, int) AS SELECT id FROM proven_cal WHERE id < $2 ORDER BY embedding <=> $1 LIMIT 10;
+SELECT pg_temp.check(plan LIKE '%proven_cal_cos%' AND plan LIKE '%$2%', 'with sequential scans off, a plan forced generic through the index: ' || plan) AS generic FROM pg_temp.gen_plan(9) plan;
+SELECT pg_temp.check(sum(cardinality(ARRAY(SELECT unnest(pg_temp.gen_run(q)) INTERSECT
+         SELECT id FROM (SELECT id FROM proven_cal WHERE id < 400 ORDER BY (embedding <=> q) + 0 LIMIT 10) t))) = 200,
+  'a plan forced generic finds the exact 10 rows of 20 queries') AS generic FROM (SELECT pg_temp.vec(i) AS q FROM generate_series(1001, 1020) i) qs;
+RESET plan_cache_mode;
+RESET enable_seqscan;
+RESET proven.recall;
+DEALLOCATE proven_gen;
 -- An index that is not valid (a REINDEX CONCURRENTLY swapped it for a new one, and drops it once
 -- the queries that read it end) is refused, by proven_calibrate before it measures and by
 -- proven_set_calibration when it stores.

@@ -1934,6 +1934,15 @@ unsafe fn plan_scans(node: *mut pg_sys::PlanState, above: Option<Above>) {
                     Some(above) => (above.limit, (own * above.reach).clamp(1e-6, 1.0)),
                     None => (0.0, own),
                 };
+                // A generic plan's quals on columns the index does not hold have parameters where
+                // the values would be: the share they keep is the planner's guess. Each search of
+                // the scan then reads every list, so that each row it drops is dropped with proof,
+                // and a later search for more rows (four times as many) hands out every row nearer
+                // than those it lacked: exact, however few rows the quals keep. Sized by the guess,
+                // a search of the lists proven.recall chose lost rows no later search could hand
+                // out in order (on Cohere 1M, `price < $1` keeping 1%: 0.62 of the true 10 at
+                // proven.recall 0.95).
+                let unknown = has_extern_param((*(*node).plan).qual.cast(), std::ptr::null_mut());
                 // (The executor begins the scan at its first row, and hands this array of ORDER BY
                 // keys to each rescan of it.)
                 let keys = (*scan).iss_OrderByKeys as usize;
@@ -1942,7 +1951,7 @@ unsafe fn plan_scans(node: *mut pg_sys::PlanState, above: Option<Above>) {
                     if planned.len() >= 1024 {
                         planned.drain(..512); // (scans that never began: a LIMIT met before them)
                     }
-                    planned.push((keys, limit, passes));
+                    planned.push((keys, limit, passes, unknown));
                 });
             }
         }
@@ -1954,7 +1963,7 @@ unsafe fn plan_scans(node: *mut pg_sys::PlanState, above: Option<Above>) {
 thread_local! {
     /// What the plan above each ordered scan of ours wants of it (`plan_scans`), by the address of
     /// the scan's ORDER BY keys in the executor, until the scan's first rescan takes it.
-    static PLANNED: std::cell::RefCell<Vec<(usize, f64, f64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PLANNED: std::cell::RefCell<Vec<(usize, f64, f64, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[derive(Clone, Copy)]
@@ -2182,9 +2191,18 @@ unsafe extern "C-unwind" fn amcostestimate(
         let rel = (*info).rel;
         let own_quals = pg_sys::add_predicate_to_index_quals(info, quals);
         let own = pg_sys::clauselist_selectivity(root, own_quals, (*rel).relid as i32, pg_sys::JoinType::JOIN_INNER, std::ptr::null_mut()) * (*rel).tuples.max(1.0);
-        let out = (*path).path.rows;
-        let seen = out * in_subquery_correction(root, rel);
+        // A generic plan (a prepared statement's, once Postgres's plan cache makes one after five
+        // runs; a PL/pgSQL function's) has parameters where such a qual has values. The planner then
+        // guesses the share it keeps (a third, for `price < $1`), and a scan sized by that guess
+        // finds too few rows where the qual keeps far fewer: on Cohere 1M at proven.recall 0.95,
+        // `price < $1` keeping 1% of the rows found 0.62 of the true 10, against 0.98 with the
+        // value in the plan. So such a plan is priced as if the quals kept one row: its LIMIT then
+        // reads all the rows the scan can hand out, the plan costs more than the plans made for the
+        // values, and the plan cache keeps making those. A plan forced generic (plan_cache_mode)
+        // carries the planner's guess, and its scan searches every list (`plan_scans`).
+        let seen = (*path).path.rows * in_subquery_correction(root, rel);
         let passes = if seen.is_finite() && seen < own - 1.0 { (seen / own).clamp(1e-6, 1.0) } else { 1.0 };
+        let out = if executor_params(info, (*path).indexclauses) { 1.0 } else { (*path).path.rows };
         (*path).path.rows = with_passes(out, passes);
         // Before the first row comes back, every kept row's first level is scored: a small fraction
         // of an operator call each (and a comparison per row for the filter). Reading on costs more
@@ -2193,6 +2211,34 @@ unsafe extern "C-unwind" fn amcostestimate(
         *total = *startup + rows * kept * pg_sys::cpu_index_tuple_cost;
         (*selectivity, *correlation, *pages) = (kept, 0.0, (*info).pages as f64);
         price_out(startup, total);
+    }
+}
+
+/// Whether a qual the executor checks on the rows an index path hands out (one that is not among
+/// the path's index clauses) holds a parameter whose value the plan does not have (a generic plan's).
+unsafe fn executor_params(info: *mut pg_sys::IndexOptInfo, indexclauses: *mut pg_sys::List) -> bool {
+    // SAFETY: the planner's lists of the path being priced.
+    unsafe {
+        let answered: Vec<*mut pg_sys::RestrictInfo> = pgrx::PgList::<pg_sys::IndexClause>::from_pg(indexclauses).iter_ptr().map(|c| (*c).rinfo).collect();
+        pgrx::PgList::<pg_sys::RestrictInfo>::from_pg((*info).indrestrictinfo)
+            .iter_ptr()
+            .filter(|r| !answered.contains(r))
+            .any(|r| has_extern_param((*r).clause.cast(), std::ptr::null_mut()))
+    }
+}
+
+/// An expression walker: whether `node` holds a parameter given from outside the plan (`$1`).
+#[pg_guard]
+unsafe extern "C-unwind" fn has_extern_param(node: *mut pg_sys::Node, context: *mut std::ffi::c_void) -> bool {
+    // SAFETY: a node of a planner expression tree, or null.
+    unsafe {
+        if node.is_null() {
+            return false;
+        }
+        if (*node).type_ == pg_sys::NodeTag::T_Param {
+            return (*node.cast::<pg_sys::Param>()).paramkind == pg_sys::ParamKind::PARAM_EXTERN;
+        }
+        pg_sys::expression_tree_walker_impl(node, Some(has_extern_param), context)
     }
 }
 
@@ -3225,6 +3271,7 @@ struct ScanState {
     share: f64, // of those, the share estimated to truly pass the quals (`true_share`)
     passes: f64, // the share of the rows handed out that the plan above keeps: as planned, or lower as the rows handed out show
     planned: f64, // that share as planned (`plan_scans`), which each rescan starts from
+    unknown: bool, // is that share the planner's guess, for quals with parameters (a generic plan's)? Then every search reads every list.
     limit: f64,  // the rows the plan's nearest LIMIT above takes (0: none known), as planned
     kept_rows: usize, // the segment rows the index's own quals keep (all of them without quals)
     widening: Option<Widening>, // the lists proven.recall chose, before `passes` is applied (at the first search, and again when it proves too high)
@@ -3524,6 +3571,7 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             share: 1.0,
             passes: 1.0,
             planned: 1.0,
+            unknown: false,
             limit: 0.0,
             kept_rows: usize::MAX,
             widening: None,
@@ -3577,8 +3625,8 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         // kept for the scan's later rescans.
         if !orderbys.is_null() {
             let keys = orderbys as usize;
-            if let Some((_, limit, passes)) = PLANNED.with_borrow_mut(|planned| planned.iter().position(|p| p.0 == keys).map(|at| planned.swap_remove(at))) {
-                (st.limit, st.planned) = (limit, passes);
+            if let Some((_, limit, passes, unknown)) = PLANNED.with_borrow_mut(|planned| planned.iter().position(|p| p.0 == keys).map(|at| planned.swap_remove(at))) {
+                (st.limit, st.planned, st.unknown) = (limit, passes, unknown);
             }
         }
         st.passes = st.planned;
@@ -3874,13 +3922,16 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                     _ => rows_for(if st.limit >= 1.0 { st.limit.min(1e6) } else { 10.0 }, st.passes),
                 };
                 if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) {
-                    debug1!("proven: the first search prepares {k} rows of {} lists (LIMIT {}, a share {:.4} kept above)", st.probes, st.limit, st.passes);
+                    debug1!("proven: the first search prepares {k} rows of {} lists (LIMIT {}, a share {:.4} kept above{})", if st.unknown { 0 } else { st.probes }, st.limit, st.passes, if st.unknown { ", as the planner guessed it for parameters" } else { "" });
                 }
                 k
             };
             // (as above, for a search that handed out too few rows to tell before it ran out)
             if st.probes > 0 && st.dead * 2 > st.handed {
                 st.probes = wider(st.probes, st.mapped.as_ref().map_or(0, |m| m.seg.lists()));
+            }
+            if st.unknown {
+                st.probes = 0; // (`plan_scans`)
             }
             st.search(k, st.probes);
             pgrx::check_for_interrupts();
