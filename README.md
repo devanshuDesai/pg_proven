@@ -862,9 +862,10 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   and `EXISTS` forms took 156 and 173 ms for exact search, and `EXISTS` found 0.571 at 0.9.
 - **SERIALIZABLE.** Postgres finds the conflicts between serializable transactions with predicate
   locks: a scan locks what it read, and a write checks for locks on what it changes. pgvector's
-  HNSW and IVFFlat take no locks of their own, so Postgres locks the whole index for each of their
-  scans, and each insert into the index then conflicts with each serializable scan beside it.
-  pg_proven takes its own. A search of some lists, with an ORDER BY and no filter the index holds,
+  HNSW and IVFFlat, and VectorChord, take no locks of their own, so Postgres locks the whole index
+  for each of their scans, and each insert into the index then conflicts with each serializable
+  scan beside it, except a scan that begins while the insert runs (see "Indexes with no locks of
+  their own" below). pg_proven takes its own. A search of some lists, with an ORDER BY and no filter the index holds,
   locks the lists its answer depends on: those it read, those it passed over because they held no
   row, and one target more for rows farther out than the built rows. An insert checks the lock of
   the list its row goes to, and that target when its row is farther out. A search with an ORDER BY
@@ -886,13 +887,36 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   What the locks do not cover: a search of some lists also counts rows it cannot see, those of
   transactions that had not committed when it began. A row farther out than every other, or the
   only row of its list, moves its bounds or which lists it reads, whether the search can see the
-  row or not; no conflict is recorded for it. An HNSW search is the same: it walks the graph
-  through rows it cannot see. An exact search does not depend on such rows.
+  row or not; no conflict is recorded for it. Under a filter, the counts of the rows of each value
+  and of the rows the filter keeps decide whether a search reads more lists, or every list; these
+  counts also include such rows. How many lists a search reads also depends on Postgres's count of
+  live and dead rows (`pg_stat`), which other sessions change, and a fold or a VACUUM changes the
+  index: the same approximate search in one snapshot can give another answer after one of these.
+  An HNSW search is the same: it walks the graph through rows it cannot see, and VACUUM changes
+  the graph. An exact search does not depend on such rows. No test in `tests/once.py` runs a
+  rebuild (REINDEX, or pg_proven's automatic one) beside serializable writers.
+
+  **Indexes with no locks of their own miss a conflict.** For an index that takes no predicate
+  locks of its own (pgvector's HNSW and IVFFlat, VectorChord's vchordrq), Postgres checks an
+  INSERT for other transactions' locks on the index in `index_insert`, before the index stores the
+  new entry (`src/backend/access/index/indexam.c`). A search that begins between the check and the
+  store does not find the entry, so it records no conflict, and the check did not find the
+  search's lock. Two transactions that each search for a vector and insert it if absent then
+  record one conflict of the two that SERIALIZABLE needs to fail one of them, and both commit.
+  pg_proven checks after it files the row, where every search finds it. In `lab/vec/ssi_hold.py`
+  (20,000 rows), gdb holds one transaction inside its INSERT of a new vector while a second
+  transaction searches for the same vector and inserts it if absent; then each commits. With HNSW
+  (pgvector 0.8.7), IVFFlat and VectorChord (commit 0768657), both transactions committed and the
+  vector had two rows in each of 24 trials. With pg_proven, held before it filed the row or
+  between filing and its check, one transaction failed with 40001 and the vector had one row in
+  each of 12 trials. (Postgres could check after the index stores the entry, or such an index
+  could take its own locks and check after it stores the entry, as pg_proven does.)
 
   Postgres turns more page locks on one index than `max_pred_locks_per_relation` into a lock of
   the whole index. By default that is 31 (half of `max_pred_locks_per_transaction`, 64, less 1),
   and a search at `proven.recall = 0.95` reads more lists than that: 256 of 4,687 on 300,000 rows.
-  Above 1,024 lists, lists near each other form groups (about the square root of the list count).
+  Above 1,024 lists, the lists form groups of consecutive list numbers, about the square root of
+  the list count in each (68 groups of 69 lists on 300,000 rows).
   A search whose lists would pass the limit locks the groups of some of them in their place: as
   few groups as bring its locks under the limit, first the groups it read most lists of. A group's
   lock covers lists the search did not read, and an insert into any of them conflicts with it.
@@ -900,7 +924,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   and Postgres's shared pool of predicate locks (`max_pred_locks_per_transaction` times
   `max_connections` entries) has room for many such searches at once. A raised
   `max_pred_locks_per_relation` with the default pool is not enough: at 511, with 8 clients on
-  300,000 rows, 81 of about 54,700 transactions failed with "out of shared memory".
+  300,000 rows, 81 of about 54,700 transactions failed with "out of shared memory". Postgres
+  counts a transaction's page locks on an index across all its scans, and pg_proven counts them the
+  same way: a search reuses the locks its transaction holds on the index and counts only new ones
+  (Z4 (e): two searches in one transaction held 35 page locks, no lock of the whole index). A
+  search that would pass the limit even with groups locks the whole index, and logs a WARNING,
+  once a session, that names the setting to raise (Z4 (f)).
 
   In `lab/vec/serial.py` (300,000 Cohere rows; 8 clients for 60 s; each transaction the 10 nearest
   rows to one of the last 10,000 rows of the data, an INSERT of another new row, and COMMIT; a
@@ -909,13 +938,18 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
 
   | Index and setting | Recall@10 | SERIALIZABLE: commits/s | Failed (40001) | READ COMMITTED: commits/s |
   |---|---|---|---|---|
-  | proven, `proven.recall = 0.95` | 0.982 | 833, 951 (2 runs) | 4.9%, 5.3% | 990 |
+  | proven, `proven.recall = 0.95` | 0.982 | 833, 951 (2 builds, one run each) | 4.9%, 5.3% | 990 |
   | proven, `proven.recall = 0.99` | 0.995 | 609 | 16.2% | 911 |
   | HNSW, `ef_search = 40` (its default) | 0.912 | 183 | 68.0% | 490 |
   | HNSW, `ef_search = 200` | 0.972 | 78 | 80.7% | 338 |
 
   (The `ef_search = 40` run had the default pool and `max_pred_locks_per_relation = 511`; HNSW
-  takes one lock of the whole index whatever these are.) At recall 0.95 a search locked its 256
+  takes one lock of the whole index whatever these are.) The share of READ COMMITTED's commits
+  that SERIALIZABLE keeps separates the cost of the locks from the speed of each engine: proven
+  kept 84% and 96% at recall 0.95 and 67% at 0.99; HNSW 37% at `ef_search = 40` and 23% at 200.
+  The two proven runs at 0.95 came from two builds that search the same way at that recall
+  (e031cca, 248a4e0). The shares of lists covered below are estimates: `serial.py` takes the list
+  count as the built rows / 64. At recall 0.95 a search locked its 256
   lists, 5.5% of the index. At recall 0.99 it reads 512, one more than the limit leaves room for.
   The build before this one locked the group of every list it read: 50.7 groups a search, 74.7% of
   the lists, and 357 transactions a second committed with 58.3% failed. Now it locks one group and
@@ -924,11 +958,13 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   searches held a lock of the whole index, and proven committed 304 a second with 61.7% failed:
   above HNSW at its default `ef_search`, at a higher recall; still, set the pool. The locks cost search
   time: under SERIALIZABLE the median search took 3.4 to 3.9 ms at recall 0.95 and 5.6 ms at 0.99,
-  against 3.0 and 3.6 ms at READ COMMITTED. On 850,000 rows (13,281 lists; the same run, the
-  disk too small for 1,000,000 with their WAL), at recall 0.95 (0.973) a search locked its 256
-  lists, 1.9% of the index: 911 commits a second and 1.0% failed (READ COMMITTED: 1,199). At 0.99
-  (0.994) it locked 485 lists and 13 groups, 14.6% of the index, and never the whole index: 472 a
-  second and 20.5% failed. In `tests/once.py`
+  against 3.0 and 3.6 ms at READ COMMITTED. On 850,000 rows (13,281 lists), the same run with
+  `wal_level = minimal`, because the disk was too small for 1,000,000 rows with their WAL; one run
+  each, not directly comparable with the runs on 300,000 rows (READ COMMITTED committed 1,199 a
+  second there, against 990): at recall 0.95 (0.973) a search locked its 256 lists, 1.9% of the
+  index, and 911 transactions a second committed with 1.0% failed. At 0.99 (0.994) it locked 485
+  lists and 13 groups, about 14.6% of the index, and no search locked the whole index (each
+  transaction ran one search): 472 a second and 20.5% failed. In `tests/once.py`
   (20,000 rows), a search of 8 lists took 9 page locks and no lock of the whole index (Z1). Two
   writers far apart both committed (with exact searches, one failed), and write skew failed, as it
   must (Z1, Z4). A search of 48 lists under a limit of 40 took 37 locks, of lists and of groups
@@ -942,13 +978,15 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
 
   | Index and setting | Recall@10 | SERIALIZABLE: commits/s | Failed (40001) | READ COMMITTED: commits/s |
   |---|---|---|---|---|
-  | proven, `proven.recall = 0.95`: a lock of the tenant and the target for rows farther out | 0.973 | 878 | 3.2% | 1,025 |
+  | proven, `proven.recall = 0.95`: a lock of the tenant and the target for rows farther out | 0.973 | 878 | 3.2% | 1,025 (f2a099e) |
   | proven, the build before this one: a lock of the whole index | 0.974 | 208 | 76.0% | |
   | HNSW, `ef_search = 40`, `hnsw.iterative_scan = relaxed_order` | 0.938 | 22 | 84.2% | 130 |
   | b-tree on `tenant`, no vector index (exact: the planner sorts the tenant's rows) | 1.000 | 122 | 78.0% | 553 |
 
   (A build that locked only the tenant, and not the target for rows farther out, gave 911 and
-  3.1%; no list there held no row.) Two transactions in one tenant at once can each change what
+  3.1%; no list there held no row. Its READ COMMITTED run, 1,025, is the one in the table.) As a
+  share of READ COMMITTED, SERIALIZABLE kept about 86% of proven's commits, 17% of HNSW's (22 of
+  130) and 22% of the b-tree's (122 of 553). Two transactions in one tenant at once can each change what
   the other searched, so SERIALIZABLE must fail one of them, whatever the index; with 8 clients and
   100 tenants, some do meet. The
   b-tree's bitmap heap scan locks each row it reads, and Postgres turns that many row locks into a
@@ -977,7 +1015,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   tenant holds about 19% of the rows and gets 19% of the transactions, the smallest 0.2%. More
   transactions then meet in one tenant, and more must fail, whatever the index. With retries,
   commits/s counts transactions finished, and the p99 runs from a transaction's first attempt to
-  its COMMIT. With 32 clients on 4 CPUs each engine ran slower than with 8, at READ COMMITTED too.
+  its COMMIT. That p99 leaves out the transactions still retrying when the run stopped, and a
+  failed transaction ran again at once, with no wait: for HNSW and the b-tree it is a lower bound.
+  As a share of READ COMMITTED, SERIALIZABLE kept 81% of proven's commits with skew (753 of 925),
+  29% of HNSW's (44 of 152) and 37% of the b-tree's (44 of 118); with 32 clients, 91% of proven's
+  (510 of 561) and 6% of HNSW's (7 of 118). With 32 clients on 4 CPUs each engine ran slower than with 8, at READ COMMITTED too.
 - **Store the vectors inline.** The executor checks about a dozen candidates a query against the
   heap, and Postgres TOASTs a vector of more than about 500 floats by default, which makes each
   check a TOAST index lookup and several chunk fetches. `ALTER TABLE t ALTER COLUMN embedding SET
