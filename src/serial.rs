@@ -18,9 +18,12 @@
 //! the search did not read too, and an insert into any of them then conflicts. An insert checks the list its row
 //! is filed under and that list's group, and `ELSEWHERE` for a row farther out than the built rows
 //! (`Model::bmax`: every segment folded from them, which a search reads, keeps a bmax at least as
-//! large). Every other scan locks the whole index, as Postgres would: a search of every list (an
-//! exact one), one under a filter, one with no ORDER BY, and one on a node with no cache (which
-//! reads the table).
+//! large). A search under `=` or `IN` on a filter column the index holds (an integer, date, uuid or
+//! text one, not an array) reads no row with another value: it locks a target for each value it
+//! asks for (`value_page`), before it reads anything, in place of lists; an insert checks the
+//! targets of its row's filter values too. Every other scan locks the whole index, as Postgres
+//! would: a search of every list (an exact one) under no such filter, one under other filters, one
+//! with no ORDER BY, and one on a node with no cache (which reads the table).
 //!
 //! The scan and the insert need not see the index alike: a fold (which drops dead rows, and so
 //! can empty a list, and takes in rows filed since) may have reached one and not the other. So the
@@ -76,6 +79,23 @@ fn group_page(list: u32, lists: usize) -> Option<pg_sys::BlockNumber> {
     (lists > FLAT_LISTS).then(|| (lists + list as usize / per_group(lists)) as pg_sys::BlockNumber)
 }
 
+/// The lock targets of filter values: from `VALUES_FROM`, past any list's or group's (an index
+/// has at most a list a row, and far fewer than 2^31), for `VALUE_PAGES` targets, short of
+/// `ELSEWHERE`.
+const VALUES_FROM: pg_sys::BlockNumber = 0x8000_0000;
+const VALUE_PAGES: u64 = 0x4000_0000;
+
+/// The lock target of the value `value` (as the index keeps it: `Filters::value`) of filter
+/// column `column`. Values that share a target make conflicts that need not be, never fewer.
+pub(crate) fn value_page(column: usize, value: i64) -> pg_sys::BlockNumber {
+    // (a 64-bit mix, as splitmix64's last steps)
+    let mut h = (value as u64) ^ (column as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h = (h ^ h >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ h >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    VALUES_FROM + (h % VALUE_PAGES) as pg_sys::BlockNumber
+}
+
 /// The lists in the group whose lock target is `group` (from `group_page`), of `lists`.
 fn group_size(group: pg_sys::BlockNumber, lists: usize) -> usize {
     let (per, first) = (per_group(lists), (group as usize - lists) * per_group(lists));
@@ -100,6 +120,9 @@ pub(crate) struct Reads {
     mark: Option<store::Mark>,
     /// The whole index is locked; or is to be, at the next `settle`.
     whole: bool,
+    /// The values of a filter column the scan reads only rows of are locked (`lock_values`): what
+    /// it reads needs no other lock.
+    values: bool,
     to_lock_whole: bool,
     /// The lists read, a bit each, and the pages locked (lists' or groups').
     lists: Vec<u64>,
@@ -110,7 +133,7 @@ pub(crate) struct Reads {
 impl Reads {
     /// For a scan of `index` on `heap` under `snapshot`, in a serializable transaction.
     pub(crate) fn new(index: pg_sys::Relation, heap: pg_sys::Relation, snapshot: pg_sys::Snapshot) -> Reads {
-        Reads { index, heap, snapshot, mark: None, whole: false, to_lock_whole: false, lists: Vec::new(), units: Default::default(), elsewhere: false }
+        Reads { index, heap, snapshot, mark: None, whole: false, values: false, to_lock_whole: false, lists: Vec::new(), units: Default::default(), elsewhere: false }
     }
 
     /// Locks the whole index now, before the scan reads anything of it (so nothing filed later can
@@ -123,6 +146,27 @@ impl Reads {
         }
     }
 
+    /// The scan reads only rows whose filter column `column` has one of `values` (as the index
+    /// keeps them; a scan key's `=` or `IN`): locks each value's target now, before it reads
+    /// anything, as `lock_whole` does the index (a row filed later is checked against the lock, and
+    /// one filed before is in the delta the scan reads). The whole index in their place if they
+    /// would pass `page_locks_allowed`.
+    pub(crate) unsafe fn lock_values(&mut self, column: usize, values: &[i64]) {
+        let pages: std::collections::BTreeSet<pg_sys::BlockNumber> = values.iter().map(|&v| value_page(column, v)).collect();
+        if pages.is_empty() || self.units.len() + pages.len() > page_locks_allowed() {
+            // SAFETY: as `lock_whole`'s.
+            unsafe { self.lock_whole() };
+            return;
+        }
+        for page in pages {
+            if self.units.insert(page) {
+                // SAFETY: the scan's open index and its snapshot.
+                unsafe { pg_sys::PredicateLockPage(self.index, page, self.snapshot) };
+            }
+        }
+        self.values = true;
+    }
+
     /// Can this scan lock less than the whole index? Not without the table, whose tuples a row
     /// filed meanwhile is checked against (`settle`).
     pub(crate) fn may_lock_lists(&self) -> bool {
@@ -131,7 +175,7 @@ impl Reads {
 
     /// The scan reads the delta as `meta` has it, and locks what it read after.
     pub(crate) fn reading(&mut self, meta: &store::Meta) {
-        if !self.whole && self.mark.is_none() {
+        if !self.whole && !self.values && self.mark.is_none() {
             self.mark = Some(meta.mark());
         }
     }
@@ -139,6 +183,9 @@ impl Reads {
     /// A search's answer depends on the lists `read` of `lists` (`Scratch::lists_used`; `None`: on
     /// every list, or on what cannot be named by list).
     pub(crate) fn note(&mut self, read: Option<&[u32]>, lists: usize) {
+        if self.values {
+            return; // (its values' locks cover whatever lists it read)
+        }
         match read {
             Some(read) if !self.whole => {
                 self.lists.resize(self.lists.len().max(lists.div_ceil(64)), 0);
@@ -150,7 +197,9 @@ impl Reads {
 
     /// The search read everything of the index: the whole index is to be locked.
     pub(crate) fn read_all(&mut self) {
-        self.to_lock_whole = true;
+        if !self.values {
+            self.to_lock_whole = true;
+        }
     }
 
     /// The pages to lock for the lists `read` of `lists`, past what the scan holds: each list's
@@ -198,6 +247,9 @@ impl Reads {
         // SAFETY: the scan's open index, table and snapshot.
         unsafe {
             pause();
+            if self.values {
+                return; // (locked before the scan read anything)
+            }
             if self.to_lock_whole || seg.is_none() {
                 self.lock_whole();
             }
@@ -314,8 +366,9 @@ unsafe fn conflict_out(heap: pg_sys::Relation, id: u64, snapshot: pg_sys::Snapsh
 /// for the locks of serializable scans whose answer depends on where they go. `rows` are the rows'
 /// (list, |row - mean|); `lists` the lists the model has; `built` the built rows' bmax
 /// (`Model::bmax`), if the index keeps its model (format 5): a row farther out, or any row without
-/// it, can change any search (`ELSEWHERE`).
-pub(crate) unsafe fn filed(index: pg_sys::Relation, rows: &[(u32, f32)], lists: usize, built: Option<f64>) {
+/// it, can change any search (`ELSEWHERE`). `values` are the rows' filter values that are not NULL,
+/// as (column, value): a search under `=` on one locks its target (`value_page`).
+pub(crate) unsafe fn filed(index: pg_sys::Relation, rows: &[(u32, f32)], lists: usize, built: Option<f64>, values: &[(usize, i64)]) {
     if !serializable() || rows.is_empty() {
         return;
     }
@@ -326,6 +379,7 @@ pub(crate) unsafe fn filed(index: pg_sys::Relation, rows: &[(u32, f32)], lists: 
         if rows.iter().any(|&(list, norm)| list as usize >= lists || built.is_none_or(|b| norm as f64 > b)) {
             targets.insert(ELSEWHERE);
         }
+        targets.extend(values.iter().map(|&(c, v)| value_page(c, v)));
         // (each check also checks the whole index's locks)
         for target in targets {
             pg_sys::CheckForSerializableConflictIn(index, std::ptr::null_mut(), target);
@@ -333,11 +387,18 @@ pub(crate) unsafe fn filed(index: pg_sys::Relation, rows: &[(u32, f32)], lists: 
     }
 }
 
-/// An insert filed rows kept as vectors (an index with no segment, which every scan locks whole):
-/// checks for the locks on the whole index.
-pub(crate) unsafe fn filed_vectors(index: pg_sys::Relation) {
+/// An insert filed rows kept as vectors (an index with no segment, which a scan locks whole, or by
+/// the values of a filter column: `Reads::lock_values`): checks for the locks on the whole index,
+/// and on the rows' filter values (`values`, as `filed` takes them).
+pub(crate) unsafe fn filed_vectors(index: pg_sys::Relation, values: &[(usize, i64)]) {
     if serializable() {
         // SAFETY: an open index of ours, written by this transaction.
-        unsafe { pg_sys::CheckForSerializableConflictIn(index, std::ptr::null_mut(), pg_sys::InvalidBlockNumber) };
+        unsafe {
+            pg_sys::CheckForSerializableConflictIn(index, std::ptr::null_mut(), pg_sys::InvalidBlockNumber);
+            let targets: std::collections::BTreeSet<pg_sys::BlockNumber> = values.iter().map(|&(c, v)| value_page(c, v)).collect();
+            for target in targets {
+                pg_sys::CheckForSerializableConflictIn(index, std::ptr::null_mut(), target);
+            }
+        }
     }
 }

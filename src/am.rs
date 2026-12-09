@@ -1844,11 +1844,26 @@ unsafe fn file(index: pg_sys::Relation, mut taken: Filing) {
             // Under SERIALIZABLE, the rows filed (now in the delta, where a scan finds them) are
             // checked against the locks of scans that read where they go (`serial`).
             if *at > start {
+                // (the filed rows' filter values that are not NULL, for scans that lock values)
+                let values: Vec<(usize, i64)> = if crate::serial::serializable() {
+                    let mut v: Vec<(usize, i64)> = records[..*at - start]
+                        .iter()
+                        .flat_map(|record| {
+                            let nulls = store::word(record, 1);
+                            (0..filter_columns).filter(move |&c| nulls >> c & 1 == 0).map(move |c| (c, store::word(record, 2 + c) as i64))
+                        })
+                        .collect();
+                    v.sort_unstable();
+                    v.dedup();
+                    v
+                } else {
+                    Vec::new()
+                };
                 if placed.is_empty() {
-                    crate::serial::filed_vectors(index);
+                    crate::serial::filed_vectors(index, &values);
                 } else {
                     // (the built rows' bmax: the model's, which a format 5 index keeps)
-                    crate::serial::filed(index, &placed[..*at - start], lists, model.as_ref().map(|m| m.model.bmax()));
+                    crate::serial::filed(index, &placed[..*at - start], lists, model.as_ref().map(|m| m.model.bmax()), &values);
                 }
             }
             if crate::serial::serializable() {
@@ -3687,6 +3702,39 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
     }
 }
 
+/// For a scan's locks under SERIALIZABLE (`serial::Reads::lock_values`): a key of `scan` that keeps
+/// only rows whose filter column has one of some values (`=`, or `IN` and `= ANY`, on an integer,
+/// date, timestamp, boolean, uuid or text column), as (column, the values as the index keeps them),
+/// the one of fewest values. The keys hold together, so the scan reads no row without one of its
+/// values. None if no key does so (or one compares with NULL: the scan reads nothing).
+unsafe fn equal_values(scan: pg_sys::IndexScanDesc, filters: &mut Filters) -> Option<(usize, Vec<i64>)> {
+    let mut best: Option<(usize, Vec<i64>)> = None;
+    // SAFETY: the scan's keys, copied into its descriptor (`amrescan`).
+    unsafe {
+        for i in 0..(*scan).numberOfKeys as usize {
+            let key = &*(*scan).keyData.add(i);
+            if key.sk_flags & pg_sys::SK_ISNULL as i32 != 0 {
+                return None;
+            }
+            // (column 1 is the vector; 3 is `=`; an array column's signature answers @> and && only)
+            if key.sk_attno < 2 || key.sk_strategy != 3 {
+                continue;
+            }
+            let column = key.sk_attno as usize - 2;
+            if matches!(filters.0.get(column), None | Some(Filter::Signature(..))) {
+                continue;
+            }
+            let mut values = filters.key_values(column, key);
+            values.sort_unstable();
+            values.dedup();
+            if !values.is_empty() && best.as_ref().is_none_or(|b| values.len() < b.1.len()) {
+                best = Some((column, values));
+            }
+        }
+    }
+    best
+}
+
 #[pg_guard]
 unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::ScanKey, nkeys: std::ffi::c_int, orderbys: pg_sys::ScanKey, norderbys: std::ffi::c_int) {
     // SAFETY: the scan we began; the keys are copied into the descriptor's own arrays as every AM does.
@@ -3700,12 +3748,18 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         }
         let (index, st) = ((*scan).indexRelation, &mut *(*scan).opaque.cast::<ScanState>());
         // Under SERIALIZABLE: a search with an ORDER BY and no quals locks the lists it reads, once it
-        // has read them (`serial`); any other scan locks the whole index first, as Postgres does for an
-        // access method that takes no predicate locks of its own.
+        // has read them (`serial`); one with an ORDER BY under `=` or `IN` on a filter column locks
+        // the values it asks for, first; any other scan locks the whole index first, as Postgres does
+        // for an access method that takes no predicate locks of its own.
         st.reads = crate::serial::serializable().then(|| crate::serial::Reads::new(index, (*scan).heapRelation, (*scan).xs_snapshot));
         if let Some(reads) = st.reads.as_mut() {
-            if (*scan).numberOfOrderBys != 1 || (*scan).numberOfKeys > 0 || !reads.may_lock_lists() {
+            if (*scan).numberOfOrderBys != 1 || !reads.may_lock_lists() {
                 reads.lock_whole();
+            } else if (*scan).numberOfKeys > 0 {
+                match equal_values(scan, &mut st.filters) {
+                    Some((column, values)) => reads.lock_values(column, &values),
+                    None => reads.lock_whole(),
+                }
             }
         }
         // What the plan above wants of this scan, as the executor's start found it (`plan_scans`):

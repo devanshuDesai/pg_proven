@@ -3891,6 +3891,81 @@ def t_z3_serializable_dedupe():
         p.destroy()
 
 
+def t_z6_serializable_values():
+    """Z6: a serializable search under `=` or `IN` on a filter column the index holds locks a target for each value
+    (pages from 2^31 on, which pg_locks shows as int4 from -2^31 to -2^30), not lists, nor the whole index; under a
+    range (`cat < 5`), the whole index. (a) cat = 3: one value page and nothing else. (b) cat IN (3, 4): two value
+    pages. (c) cat < 5: a lock of the whole index. Two writers, each searching near row a under cat = its own value,
+    then inserting a copy of row a: (d) each in its own tenant: both commit (with the whole index locked, one fails);
+    (e) both in one tenant: one fails with 40001; (f) write skew across tenants, each inserting into the other's: one
+    fails. (g) An index created empty, which keeps its rows as vectors (no segment): a search under cat = 3 locks one
+    value page, writers in their own tenants both commit, and write skew across tenants fails. No crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat)")
+        base, a, _, _ = serial_rows()
+        next_id = iter(range(1_000_000, 2_000_000))
+        lo, hi = -(2 ** 31), -(2 ** 31) + 2 ** 30
+        c = p.connect()
+
+        def locks_of(where, table="items", index="items_ix"):
+            serial_begin(c)
+            got_rows = c.execute(f"SELECT id FROM {table} WHERE {where} ORDER BY embedding <=> %s LIMIT 10", (HalfVector(base[a]),)).fetchall()
+            got = serial_locks(c, index)
+            c.execute("COMMIT")
+            return got, len(got_rows)
+
+        (rel_a, pages_a), n_a = locks_of("cat = 3")
+        ok_a = rel_a == 0 and len(pages_a) == 1 and lo <= pages_a[0] < hi and n_a == 10
+        (rel_b, pages_b), n_b = locks_of("cat IN (3, 4)")
+        ok_b = rel_b == 0 and len(pages_b) == 2 and all(lo <= pg < hi for pg in pages_b) and n_b == 10
+        (rel_c, pages_c), _ = locks_of("cat < 5")
+        ok_c = rel_c == 1
+
+        def pair(searched, inserted, table="items"):
+            c1, c2 = p.connect(), p.connect()
+            try:
+                serial_begin(c1)
+                serial_begin(c2)
+                q = f"SELECT id FROM {table} WHERE cat = %s ORDER BY embedding <=> %s LIMIT 10"
+                c1.execute(q, (searched[0], HalfVector(base[a]))).fetchall()
+                c2.execute(q, (searched[1], HalfVector(base[a]))).fetchall()
+                ins = f"INSERT INTO {table} VALUES (%s, %s, %s)"
+                r1 = serial_try(c1, ins, (next(next_id), HalfVector(base[a]), inserted[0]))
+                r2 = serial_try(c2, ins, (next(next_id), HalfVector(base[a]), inserted[1]))
+                r1 = r1 and serial_try(c1, "COMMIT")
+                r2 = r2 and serial_try(c2, "COMMIT")
+                return [("commit" if r else "40001") for r in (r1, r2)]
+            finally:
+                c1.close()
+                c2.close()
+
+        own = pair((3, 4), (3, 4))
+        same = pair((3, 3), (3, 3))
+        skew = pair((3, 4), (4, 3))
+        # (g) an index created empty: its rows kept as vectors
+        p.sql("CREATE TABLE items_v (id int, embedding halfvec(768), cat int)")
+        p.sql("CREATE INDEX items_v_ix ON items_v USING proven (embedding halfvec_cosine_ops, cat)")
+        with p.connect() as w:
+            for i in range(200):
+                w.execute("INSERT INTO items_v VALUES (%s, %s, %s)", (i, HalfVector(base[i]), i % 10))
+        built = p.one("SELECT built_rows FROM proven_index_info('items_v_ix'::regclass)")
+        (rel_g, pages_g), n_g = locks_of("cat = 3", "items_v", "items_v_ix")
+        own_v = pair((3, 4), (3, 4), "items_v")
+        skew_v = pair((3, 4), (4, 3), "items_v")
+        c.close()
+        ok_g = built == 0 and rel_g == 0 and len(pages_g) == 1 and lo <= pages_g[0] < hi and n_g == 10 and own_v == ["commit", "commit"] and sorted(skew_v) == ["40001", "commit"]
+        ok = ok_a and ok_b and ok_c and own == ["commit", "commit"] and sorted(same) == ["40001", "commit"] and sorted(skew) == ["40001", "commit"] and ok_g and not crashed(p.log())
+        check("Z6: a serializable search under = or IN on a filter column locks its values; writers in other tenants commit, write skew fails", ok,
+              f"(a) cat = 3: relation locks {rel_a}, pages {pages_a}, rows {n_a}; (b) IN (3, 4): relation locks {rel_b}, pages {pages_b}, rows {n_b}; "
+              f"(c) cat < 5: relation locks {rel_c}, pages {len(pages_c)}; (d) own tenants: {own}; (e) one tenant: {same}; (f) skew across: {skew}; "
+              f"(g) vectors index (built rows {built}): relation locks {rel_g}, pages {pages_g}, rows {n_g}, own {own_v}, skew {skew_v}; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
 def t_z5_serializable_caught():
     """Z5: an insert's rows wait in its backend and are filed (and checked against the locks of serializable scans)
     before the next query that may read the index, as one a function runs while the INSERT goes on. A check that
