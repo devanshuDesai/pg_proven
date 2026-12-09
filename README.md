@@ -1212,6 +1212,22 @@ with an ERROR that says to REINDEX it; it does not crash the server.
 Sessions open during the update should reconnect: until they do, they keep the operator families
 they read before it, and leave a filter on an `int8` column to the executor.
 
+Between two builds of one format, an index is read both ways. `lab/vec/compat.py` (in
+open-search-bench, JOURNAL P82) ran one cluster under b3a0f16 and 4cf1a30, 46 commits apart:
+the older built indexes, the newer read them and built more, the older read all of them again,
+then `pg_upgrade --link` took the cluster to the newer. Formats 4 and 5, `vector` and `halfvec`:
+in every phase each index's exact searches matched a sequential scan, before and after inserts
+and a fold, with no REINDEX and no crash. `pg_upgrade` does not carry the cache files: a format 4
+index makes its file from its pages at its first search, and a format 5 index is left out of
+plans (the table answers) until a background worker makes its file from the table.
+
+A library does not change the catalog. The SQL functions of an install are those of the version
+it was created or updated to. Functions added later within one version are missing after only
+the library is replaced, and `ALTER EXTENSION pg_proven UPDATE` adds nothing while the version
+is the same (between b3a0f16 and 4cf1a30: `proven_verify`, `proven_check_cache` and
+`proven_recalibrate`). So each release that adds SQL objects gets a new version and an update
+script. 0.3.0 is not released yet: its install script is final only at its release.
+
 ## License
 
 MIT OR Apache-2.0.
