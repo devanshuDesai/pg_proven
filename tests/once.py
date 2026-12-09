@@ -3704,11 +3704,12 @@ def t_z1_serializable_locks_lists():
 def t_z4_serializable_groups():
     """Z4: an index of more than 1,024 lists, whose build numbers lists near each other together in groups (2,000
     lists on 20k rows; max_pred_locks_per_relation = 40). (a) A search of 8 lists locks those lists (pages below
-    2,000; with any list empty in its view) and ELSEWHERE. (b) A search of 48 lists, whose lists would pass 40 page locks, locks their groups instead
-    (pages from 2,000 on), fewer than 48, and no relation lock. (c) Far apart, searches of 8 lists: both writers
-    commit. (d) Write skew across the two: T1 searches 48 lists near row a (group locks), T2 8 lists near row b (list
-    locks); T1 inserts a copy of row b, T2 a copy of row a, which only T1's group lock covers: one fails with 40001
-    (an insert checks its list's group too). No crash."""
+    2,000; with any list empty in its view) and ELSEWHERE. (b) A search of 48 lists (more than a group's 45), whose lists
+    would pass 40 page locks, locks the groups of some instead (pages from 2,000 on), as few as bring its locks to 40,
+    and the rest of its lists (pages below 2,000); no relation lock. (c) Far apart, searches of 8 lists: both writers
+    commit. (d) Write skew across the two: T1 searches 48 lists near row a (group and list locks), T2 8 lists near row
+    b (list locks); T1 inserts a copy of row b, T2 a copy of row a, which T1's locks cover (its list's group's, for
+    the group T1 read most lists of): one fails with 40001 (an insert checks its list's group too). No crash."""
     p = Node("pri", 28999).init().start()
     p.conf("max_pred_locks_per_relation = 40")
     p.stop()
@@ -3731,7 +3732,8 @@ def t_z4_serializable_groups():
         rel_a, pages_a = locks_of(8, a)
         ok_a = rel_a == 0 and pages_a[0] == ELSEWHERE and 9 <= len(pages_a) <= 40 and all(0 <= pg < 2000 for pg in pages_a[1:])  # (and any list empty in its view)
         rel_b, pages_b = locks_of(48, a)
-        ok_b = rel_b == 0 and pages_b[0] == ELSEWHERE and 1 < len(pages_b) < 49 and all(pg >= 2000 for pg in pages_b[1:])
+        ok_b = (rel_b == 0 and pages_b[0] == ELSEWHERE and len(pages_b) <= 40 and any(pg >= 2000 for pg in pages_b[1:])
+                and any(pg < 2000 for pg in pages_b[1:]))
 
         def pair(probes1, probes2, cross):
             c1, c2 = p.connect(), p.connect()
@@ -3754,7 +3756,7 @@ def t_z4_serializable_groups():
         skew = pair(48, 8, True)
         c.close()
         ok = ok_a and ok_b and far == ["commit", "commit"] and sorted(skew) == ["40001", "commit"] and not crashed(p.log())
-        check("Z4: past 1,024 lists a serializable search locks its lists, or their groups if the lists would pass the limit; an insert checks both", ok,
+        check("Z4: past 1,024 lists a serializable search locks its lists, and the groups of some in their place if the lists would pass the limit; an insert checks both", ok,
               f"(a) 8 lists: relation locks {rel_a}, {len(pages_a)} pages {pages_a[:10]}; (b) 48 lists: relation locks {rel_b}, {len(pages_b)} pages "
               f"{pages_b[:10]}; (c) far apart: {far}; (d) write skew, groups against lists: {skew}; crashed {crashed(p.log())[:1]}")
     finally:

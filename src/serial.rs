@@ -12,8 +12,10 @@
 //! one target more, `ELSEWHERE`, for a row farther from the mean than the rows it read (every bound
 //! owes something to the farthest row). Postgres takes a lock of the whole relation in place of a
 //! transaction's page locks on it once they are more than `max_pred_locks_per_relation`; a search
-//! that would pass that with its lists locks their groups instead (`group_page`: past 1,024 lists
-//! the build numbers lists near each other together), if fewer. An insert checks the list its row
+//! that would pass that with its lists locks the groups of some of them instead (`group_page`: past
+//! 1,024 lists the build numbers lists near each other together), as few groups as bring the locks
+//! under the limit, those it read most lists of first (`pages_to_lock`): a group's lock covers lists
+//! the search did not read too, and an insert into any of them then conflicts. An insert checks the list its row
 //! is filed under and that list's group, and `ELSEWHERE` for a row farther out than the built rows
 //! (`Model::bmax`: every segment folded from them, which a search reads, keeps a bmax at least as
 //! large). Every other scan locks the whole index, as Postgres would: a search of every list (an
@@ -72,6 +74,12 @@ fn list_page(list: u32) -> pg_sys::BlockNumber {
 /// `FLAT_LISTS` lists, which are not grouped.
 fn group_page(list: u32, lists: usize) -> Option<pg_sys::BlockNumber> {
     (lists > FLAT_LISTS).then(|| (lists + list as usize / per_group(lists)) as pg_sys::BlockNumber)
+}
+
+/// The lists in the group whose lock target is `group` (from `group_page`), of `lists`.
+fn group_size(group: pg_sys::BlockNumber, lists: usize) -> usize {
+    let (per, first) = (per_group(lists), (group as usize - lists) * per_group(lists));
+    per.min(lists.saturating_sub(first))
 }
 
 /// How many page locks a transaction may hold on one relation before Postgres takes a lock of the
@@ -145,8 +153,45 @@ impl Reads {
         self.to_lock_whole = true;
     }
 
-    /// After a search: locks what it read (its lists, or their groups if fewer and the lists would
-    /// pass `page_locks_allowed`; and `ELSEWHERE`; or the whole index), then takes each row filed
+    /// The pages to lock for the lists `read` of `lists`, past what the scan holds: each list's
+    /// own; but where those would pass `page_locks_allowed` (and Postgres would lock the whole index
+    /// in their place), a group's in place of its lists', for as few groups as bring them under it.
+    /// A group's lock covers lists the search did not read, and an insert into any of them then
+    /// conflicts with it, so the groups go by the lists their lock covers past those read, for each
+    /// lock it saves: the groups the search read most of first. If even every group's lock would
+    /// pass the limit, Postgres locks the whole index.
+    fn pages_to_lock(&self, read: &[u32], lists: usize) -> Vec<pg_sys::BlockNumber> {
+        let held = |page: pg_sys::BlockNumber| self.units.contains(&page);
+        // (a list whose own lock or whose group's lock the scan holds needs no other)
+        let new: Vec<u32> = read.iter().copied().filter(|&l| !held(list_page(l)) && group_page(l, lists).is_none_or(|g| !held(g))).collect();
+        let room = page_locks_allowed().saturating_sub(self.units.len() + usize::from(!self.elsewhere));
+        if new.len() <= room || lists <= FLAT_LISTS {
+            return new.iter().map(|&l| list_page(l)).collect();
+        }
+        let mut groups: std::collections::BTreeMap<pg_sys::BlockNumber, Vec<u32>> = Default::default();
+        for &l in &new {
+            groups.entry(group_page(l, lists).expect("past FLAT_LISTS")).or_default().push(l);
+        }
+        // (a group of one list read saves no lock)
+        let (mut dense, single): (Vec<_>, Vec<_>) = groups.into_iter().partition(|(_, read)| read.len() > 1);
+        // (lists covered past those read, for each lock saved: least first)
+        let cost = |g: pg_sys::BlockNumber, r: usize| (group_size(g, lists).saturating_sub(r) as f64) / ((r - 1) as f64);
+        dense.sort_by(|(g1, r1), (g2, r2)| cost(*g1, r1.len()).total_cmp(&cost(*g2, r2.len())).then(g1.cmp(g2)));
+        let (mut count, mut pages) = (new.len(), Vec::new());
+        for (g, read) in dense {
+            if count > room {
+                count -= read.len() - 1;
+                pages.push(g);
+            } else {
+                pages.extend(read.iter().map(|&l| list_page(l)));
+            }
+        }
+        pages.extend(single.iter().flat_map(|(_, read)| read.iter().map(|&l| list_page(l))));
+        pages
+    }
+
+    /// After a search: locks what it read (its lists, or for some of them their groups:
+    /// `pages_to_lock`; and `ELSEWHERE`; or the whole index), then takes each row filed
     /// since the scan read the delta, into what it locked, as a row it read and could not see. `seg` is the segment the search read, if it had one (none: it
     /// read every row as a vector, and the whole index is locked).
     pub(crate) unsafe fn settle(&mut self, seg: Option<&Segment>) {
@@ -159,17 +204,8 @@ impl Reads {
             if !self.whole {
                 let lists = seg.map_or(0, |s| s.lists());
                 let read: Vec<u32> = self.lists.iter().enumerate().flat_map(|(w, &word)| (0..64).filter(move |b| word >> b & 1 == 1).map(move |b| (w * 64 + b) as u32)).collect();
-                // (the lists, or their groups if the lists would have Postgres lock the whole index:
-                // an insert checks both)
-                let mut pages: Vec<pg_sys::BlockNumber> = read.iter().map(|&l| list_page(l)).collect();
-                let new = pages.iter().filter(|p| !self.units.contains(p)).count() + usize::from(!self.elsewhere);
-                if self.units.len() + new > page_locks_allowed() {
-                    let groups: std::collections::BTreeSet<pg_sys::BlockNumber> = read.iter().filter_map(|&l| group_page(l, lists)).collect();
-                    if !groups.is_empty() && groups.len() < pages.len() {
-                        pages = groups.into_iter().collect();
-                    }
-                }
-                for page in pages {
+                // (lists' locks and groups': an insert checks both)
+                for page in self.pages_to_lock(&read, lists) {
                     if self.units.insert(page) {
                         pg_sys::PredicateLockPage(self.index, page, self.snapshot);
                     }
