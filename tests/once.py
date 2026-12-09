@@ -3709,7 +3709,12 @@ def t_z4_serializable_groups():
     and the rest of its lists (pages below 2,000); no relation lock. (c) Far apart, searches of 8 lists: both writers
     commit. (d) Write skew across the two: T1 searches 48 lists near row a (group and list locks), T2 8 lists near row
     b (list locks); T1 inserts a copy of row b, T2 a copy of row a, which T1's locks cover (its list's group's, for
-    the group T1 read most lists of): one fails with 40001 (an insert checks its list's group too). No crash."""
+    the group T1 read most lists of): one fails with 40001 (an insert checks its list's group too). (e) Two searches
+    of 20 lists in one transaction, near rows far apart: Postgres counts a transaction's page locks on the index, so
+    the second has only the room the first left, and locks groups to stay in it: at most 40 pages, no relation lock
+    (before searches counted the transaction's locks, 41 pages became a relation lock). (f) A search of 1,000 lists,
+    which not even every group's lock brings under 40: a lock of the whole index, and one WARNING naming the setting
+    in the log. No crash."""
     p = Node("pri", 28999).init().start()
     p.conf("max_pred_locks_per_relation = 40")
     p.stop()
@@ -3754,11 +3759,31 @@ def t_z4_serializable_groups():
 
         far = pair(8, 8, False)
         skew = pair(48, 8, True)
+        # (e) two searches in one transaction
+        serial_begin(c, 20)
+        nearest_ids(c, base[a])
+        nearest_ids(c, base[b])
+        rel_e, pages_e = serial_locks(c)
+        c.execute("COMMIT")
+        ok_e = rel_e == 0 and len(pages_e) <= 40 and any(pg >= 2000 for pg in pages_e)
+        # (f) more lists than the limit can hold in any way
+        warning = "locks the whole index: it needs more page locks"
+        before = p.log().count(warning)
+        serial_begin(c, 1000)
+        nearest_ids(c, base[a])
+        rel_f, _ = serial_locks(c)
+        c.execute("COMMIT")
+        serial_begin(c, 1000)
+        nearest_ids(c, base[b])
+        c.execute("COMMIT")
+        warned = p.log().count(warning) - before
+        ok_f = rel_f == 1 and warned == 1
         c.close()
-        ok = ok_a and ok_b and far == ["commit", "commit"] and sorted(skew) == ["40001", "commit"] and not crashed(p.log())
+        ok = ok_a and ok_b and far == ["commit", "commit"] and sorted(skew) == ["40001", "commit"] and ok_e and ok_f and not crashed(p.log())
         check("Z4: past 1,024 lists a serializable search locks its lists, and the groups of some in their place if the lists would pass the limit; an insert checks both", ok,
               f"(a) 8 lists: relation locks {rel_a}, {len(pages_a)} pages {pages_a[:10]}; (b) 48 lists: relation locks {rel_b}, {len(pages_b)} pages "
-              f"{pages_b[:10]}; (c) far apart: {far}; (d) write skew, groups against lists: {skew}; crashed {crashed(p.log())[:1]}")
+              f"{pages_b[:10]}; (c) far apart: {far}; (d) write skew, groups against lists: {skew}; (e) two searches in one transaction: relation locks "
+              f"{rel_e}, {len(pages_e)} pages, groups {sum(1 for pg in pages_e if pg >= 2000)}; (f) 1,000 lists: relation locks {rel_f}, warnings {warned}; crashed {crashed(p.log())[:1]}")
     finally:
         p.destroy()
 

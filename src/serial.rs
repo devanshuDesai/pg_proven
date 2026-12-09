@@ -106,6 +106,35 @@ fn group_size(group: pg_sys::BlockNumber, lists: usize) -> usize {
     per.min(lists.saturating_sub(first))
 }
 
+thread_local! {
+    /// The pages of each index (by its oid) this backend's transaction holds predicate locks on,
+    /// and that transaction's local id. Postgres counts the page locks a transaction holds on one
+    /// relation, not a scan's, and keeps them to the transaction's end: a later scan of the same
+    /// transaction (a second search, a rescan) need not lock a page again, and has only the room
+    /// left under the limit. A new transaction finds another id and starts empty.
+    static HELD: std::cell::RefCell<(pg_sys::LocalTransactionId, std::collections::HashMap<pg_sys::Oid, std::collections::BTreeSet<pg_sys::BlockNumber>>)> =
+        std::cell::RefCell::new((pg_sys::InvalidLocalTransactionId, Default::default()));
+    /// A warning that a search had to lock a whole index for want of room was given.
+    static WARNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This backend's transaction's local id.
+fn local_xid() -> pg_sys::LocalTransactionId {
+    // SAFETY: this backend's PGPROC, set for its life.
+    unsafe { (*pg_sys::MyProc).vxid.lxid }
+}
+
+/// The pages of `index` this backend's transaction holds predicate locks on (`HELD`).
+fn held(index: pg_sys::Oid) -> std::collections::BTreeSet<pg_sys::BlockNumber> {
+    let now = local_xid();
+    HELD.with_borrow_mut(|(xid, map)| {
+        if *xid != now {
+            (*xid, *map) = (now, Default::default());
+        }
+        map.get(&index).cloned().unwrap_or_default()
+    })
+}
+
 /// How many page locks a transaction may hold on one relation before Postgres takes a lock of the
 /// whole relation in their place (predicate.c's `MaxPredicateChildLocks`).
 fn page_locks_allowed() -> usize {
@@ -131,7 +160,8 @@ pub(crate) struct Reads {
     /// row, and on rows farther out, too (`settle`).
     some: bool,
     to_lock_whole: bool,
-    /// The lists read, a bit each, and the pages locked (lists' or groups').
+    /// The lists read, a bit each, and the pages the transaction holds locks on (lists', groups',
+    /// values' and `ELSEWHERE`), those of its earlier scans of the index too (`HELD`).
     lists: Vec<u64>,
     units: std::collections::BTreeSet<pg_sys::BlockNumber>,
     elsewhere: bool,
@@ -140,7 +170,46 @@ pub(crate) struct Reads {
 impl Reads {
     /// For a scan of `index` on `heap` under `snapshot`, in a serializable transaction.
     pub(crate) fn new(index: pg_sys::Relation, heap: pg_sys::Relation, snapshot: pg_sys::Snapshot) -> Reads {
-        Reads { index, heap, snapshot, mark: None, whole: false, values: false, some: false, to_lock_whole: false, lists: Vec::new(), units: Default::default(), elsewhere: false }
+        // SAFETY: the scan's open index.
+        let units = held(unsafe { (*index).rd_id });
+        let elsewhere = units.contains(&ELSEWHERE);
+        Reads { index, heap, snapshot, mark: None, whole: false, values: false, some: false, to_lock_whole: false, lists: Vec::new(), units, elsewhere }
+    }
+
+    /// Locks `page` of the index, unless the transaction holds it already.
+    unsafe fn lock_page(&mut self, page: pg_sys::BlockNumber) {
+        if self.units.insert(page) {
+            // SAFETY: the scan's open index and its snapshot.
+            unsafe { pg_sys::PredicateLockPage(self.index, page, self.snapshot) };
+            let (now, index) = (local_xid(), unsafe { (*self.index).rd_id });
+            HELD.with_borrow_mut(|(xid, map)| {
+                if *xid != now {
+                    (*xid, *map) = (now, Default::default());
+                }
+                map.entry(index).or_default().insert(page);
+            });
+        }
+        if page == ELSEWHERE {
+            self.elsewhere = true;
+        }
+    }
+
+    /// The search's locks would pass `page_locks_allowed`, so it locks the whole index: once in a
+    /// backend, a WARNING that names the setting.
+    fn warn_whole(&self) {
+        if WARNED.replace(true) {
+            return;
+        }
+        // SAFETY: the scan's open index; its name is a NUL-terminated NameData.
+        let name = unsafe { std::ffi::CStr::from_ptr((*(*self.index).rd_rel).relname.data.as_ptr()) }.to_string_lossy().into_owned();
+        pg_sys::panic::ErrorReport::new(
+            PgSqlErrorCode::ERRCODE_WARNING,
+            format!("proven: a serializable search of index \"{name}\" locks the whole index: it needs more page locks than the {} that max_pred_locks_per_relation allows a transaction", page_locks_allowed()),
+            pgrx::function_name!(),
+        )
+        .set_detail("Every insert into the index then conflicts with the transaction, as with an index that takes no predicate locks of its own. Given once in a session.")
+        .set_hint("Raise max_pred_locks_per_transaction (a restart; at 1024 a transaction may hold 511 page locks on one relation), or max_pred_locks_per_relation.")
+        .report(PgLogLevel::WARNING);
     }
 
     /// Locks the whole index now, before the scan reads anything of it (so nothing filed later can
@@ -160,16 +229,18 @@ impl Reads {
     /// would pass `page_locks_allowed`.
     pub(crate) unsafe fn lock_values(&mut self, column: usize, values: &[i64]) {
         let pages: std::collections::BTreeSet<pg_sys::BlockNumber> = values.iter().map(|&v| value_page(column, v)).collect();
-        if pages.is_empty() || self.units.len() + pages.len() > page_locks_allowed() {
+        let new = pages.iter().filter(|p| !self.units.contains(p)).count();
+        if pages.is_empty() || self.units.len() + new > page_locks_allowed() {
+            if !pages.is_empty() {
+                self.warn_whole();
+            }
             // SAFETY: as `lock_whole`'s.
             unsafe { self.lock_whole() };
             return;
         }
         for page in pages {
-            if self.units.insert(page) {
-                // SAFETY: the scan's open index and its snapshot.
-                unsafe { pg_sys::PredicateLockPage(self.index, page, self.snapshot) };
-            }
+            // SAFETY: the scan's open index and its snapshot.
+            unsafe { self.lock_page(page) };
         }
         self.values = true;
     }
@@ -276,30 +347,26 @@ impl Reads {
                 empty.iter().for_each(|&l| self.lists[l as usize / 64] |= 1 << (l % 64));
                 let new: Vec<pg_sys::BlockNumber> = empty.iter().map(|&l| list_page(l)).filter(|p| !self.units.contains(p)).collect();
                 if self.units.len() + new.len() + usize::from(!self.elsewhere) > page_locks_allowed() {
+                    self.warn_whole();
                     self.lock_whole();
                 } else {
                     for page in new {
-                        self.units.insert(page);
-                        pg_sys::PredicateLockPage(self.index, page, self.snapshot);
+                        self.lock_page(page);
                     }
-                    if !self.elsewhere {
-                        pg_sys::PredicateLockPage(self.index, ELSEWHERE, self.snapshot);
-                        self.elsewhere = true;
-                    }
+                    self.lock_page(ELSEWHERE);
                 }
             } else if !self.whole {
                 let lists = seg.map_or(0, |s| s.lists());
                 let read: Vec<u32> = self.lists.iter().enumerate().flat_map(|(w, &word)| (0..64).filter(move |b| word >> b & 1 == 1).map(move |b| (w * 64 + b) as u32)).collect();
                 // (lists' locks and groups': an insert checks both)
-                for page in self.pages_to_lock(&read, lists) {
-                    if self.units.insert(page) {
-                        pg_sys::PredicateLockPage(self.index, page, self.snapshot);
-                    }
+                let pages = self.pages_to_lock(&read, lists);
+                if self.units.len() + pages.len() + usize::from(!self.elsewhere) > page_locks_allowed() {
+                    self.warn_whole(); // (Postgres will lock the whole index in their place)
                 }
-                if !self.elsewhere {
-                    pg_sys::PredicateLockPage(self.index, ELSEWHERE, self.snapshot);
-                    self.elsewhere = true;
+                for page in pages {
+                    self.lock_page(page);
                 }
+                self.lock_page(ELSEWHERE);
             }
             let Some(mark) = self.mark else { return };
             // (a transaction Postgres no longer tracks reads, as one READ ONLY DEFERRABLE, records
