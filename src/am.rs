@@ -1862,8 +1862,14 @@ unsafe fn file(index: pg_sys::Relation, mut taken: Filing) {
                 if placed.is_empty() {
                     crate::serial::filed_vectors(index, &values);
                 } else {
-                    // (the built rows' bmax: the model's, which a format 5 index keeps)
-                    crate::serial::filed(index, &placed[..*at - start], lists, model.as_ref().map(|m| m.model.bmax()), &values);
+                    // (the built rows' bmax: the model's, which a format 5 index keeps; a format
+                    // 4 index's, from its built segment in the pages)
+                    let built = match &model {
+                        Some(m) => Some(m.model.bmax()),
+                        None if !meta.v5() => store::once::built_bmax(index, &meta),
+                        None => None,
+                    };
+                    crate::serial::filed(index, &placed[..*at - start], lists, built, &values);
                 }
             }
             if crate::serial::serializable() {

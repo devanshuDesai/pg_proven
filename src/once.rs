@@ -76,6 +76,30 @@ thread_local! {
     static MODELS: RefCell<HashMap<Rel, (u64, Rc<OwnedModel>)>> = RefCell::new(HashMap::new());
     /// Whether this backend has swept its database's cache directory (see `find`).
     static SWEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The built rows' bmax of each format 4 index this backend has read (see `built_bmax`).
+    static BMAX: RefCell<HashMap<Rel, (u64, Option<f64>)>> = RefCell::new(HashMap::new());
+}
+
+/// The built rows' bmax (`Model::bmax`) of a format 4 index, which keeps the whole built segment in
+/// its pages and no model apart: the segment header's word 17 (the kernel's `Segment::from_bytes`),
+/// read once per backend per build. `None` (every insert then checks `ELSEWHERE`, as before) if the
+/// header does not count the build's rows or the value is not a length. Under SERIALIZABLE an
+/// insert checks a row farther out than this against every search (`serial::filed`); without it,
+/// each insert into a format 4 index conflicted with each search beside it that read some lists.
+pub(crate) unsafe fn built_bmax(index: pg_sys::Relation, meta: &Meta) -> Option<f64> {
+    let rel = rel(index);
+    if let Some(b) = BMAX.with(|m| m.borrow().get(&rel).filter(|(g, _)| *g == meta.generation).map(|&(_, b)| b)) {
+        return b;
+    }
+    let mut bytes = Vec::new();
+    if meta.bytes >= 8 * 18 {
+        // SAFETY: the built bytes, as the metapage counts them.
+        unsafe { read_run(index, meta.seg_start(), 0, 8 * 18, &mut bytes) };
+    }
+    let word = |i: usize| bytes.get(8 * i..8 * i + 8).map(|w| u64::from_le_bytes(w.try_into().unwrap()));
+    let b = (word(1) == Some(meta.rows as u64)).then(|| word(17).map(f64::from_bits)).flatten().filter(|b| b.is_finite() && *b > 0.0);
+    BMAX.with(|m| m.borrow_mut().insert(rel, (meta.generation, b)));
+    b
 }
 
 /// The index's model, read from its pages once per backend per build.
