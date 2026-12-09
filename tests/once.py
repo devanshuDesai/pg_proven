@@ -3691,7 +3691,7 @@ def serial_rows(n=20_000):
     return base, a, b, near_a
 
 
-def t_z1_serializable_locks_lists():
+def t_z1_serializable_locks_lists(opts="", name="Z1"):
     """Z1: under SERIALIZABLE a search of some lists locks those lists, not the whole index (pgvector's HNSW and
     IVFFlat lock the whole index for every scan, so every insert beside a serializable search conflicts with it).
     20k rows, a search of 8 lists. (a) The search holds SIRead page locks on the index, one a list it used and one
@@ -3705,7 +3705,7 @@ def t_z1_serializable_locks_lists():
     extensions(p)
     try:
         load(p, n=20_000)
-        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)" + opts)
         lists = lists_of(p, "items_ix")
         base, a, b, _ = serial_rows()
         next_id = iter(range(1_000_000, 2_000_000))
@@ -3750,12 +3750,20 @@ def t_z1_serializable_locks_lists():
         c.close()
         bad, plans = exact(p, plan="index", nq=20)
         ok = ok_a and ok_b and ok_c and ok_d and ok_e and bad == 0 and plans == {"index"} and not crashed(p.log())
-        check("Z1: a serializable search of 8 lists locks those lists, not the index; far-apart writers both commit; write skew fails", ok,
+        check(f"{name}: a serializable search of 8 lists locks those lists, not the index; far-apart writers both commit; write skew fails", ok,
               f"{lists} lists; (a) relation locks {rel_a}, {len(pages_a)} pages {pages_a[:12]}; (b) far apart: {far}, locks {len(l1[1])} and "
               f"{len(l2[1])} pages, shared {shared}; (c) write skew: {skew}; (d) exact: relation locks {rel_d}, pages {len(pages_d)}; "
               f"(e) far apart, exact: {exact_far}; after: {bad} of 20 differ ({plans}); crashed {crashed(p.log())[:1]}")
     finally:
         p.destroy()
+
+
+def t_z9_serializable_format4():
+    """Z9: Z1 on a format 4 index (WITH (codes_in_pages = true)), which keeps the whole built segment in its pages and no
+    model apart: its inserts check a row against the built rows' bmax, read from the segment's header in the pages.
+    (Before, a format 4 insert had no bmax and checked the lock for rows farther out with every row: in (b) the
+    far-apart writers conflicted and one failed, as with HNSW.)"""
+    t_z1_serializable_locks_lists(" WITH (codes_in_pages = true)", "Z9")
 
 
 def t_z4_serializable_groups():
