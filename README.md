@@ -989,11 +989,19 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   |---|---|---|---|---|
   | proven, `proven.recall = 0.95` | 0.982 | 833, 951 (2 builds, one run each) | 4.9%, 5.3% | 990 |
   | proven, `proven.recall = 0.99` | 0.995 | 609 | 16.2% | 911 |
+  | proven, `codes_in_pages = true` (format 4), 0.95 | 0.983 | 852, 835 (2 runs) | 5.2%, 5.2% | 850, 783 |
   | HNSW, `ef_search = 40` (its default) | 0.912 | 183 | 68.0% | 490 |
   | HNSW, `ef_search = 200` | 0.972 | 78 | 80.7% | 338 |
 
   (The `ef_search = 40` run had the default pool and `max_pred_locks_per_relation = 511`; HNSW
-  takes one lock of the whole index whatever these are.) The share of READ COMMITTED's commits
+  takes one lock of the whole index whatever these are. The format 4 runs alternated with runs
+  of the build before pg_proven 4cf1a30, in which an insert into a format 4 index checked the
+  target for rows farther out for every row: that format keeps no model apart, and the bound of
+  the built rows came from the model. Each insert then conflicted with each search beside it:
+  267 and 287 a second, 65.6% and 65.5% failed. Now the bound comes from the header of the built
+  segment in the pages (`tests/once.py` Z9). Its READ COMMITTED runs alternated in both orders:
+  892 and 784 on the old build, 850 and 783 on the new; the second run of each pair was the
+  slower.) The share of READ COMMITTED's commits
   that SERIALIZABLE keeps separates the cost of the locks from the speed of each engine: proven
   kept 84% and 96% at recall 0.95 and 67% at 0.99; HNSW 37% at `ef_search = 40` and 23% at 200.
   The two proven runs at 0.95 came from two builds that search the same way at that recall
