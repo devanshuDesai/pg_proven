@@ -175,7 +175,7 @@ fn open_named(path: &Path, meta: &Meta) -> Option<Rc<Mapped>> {
 
 /// Removes a cache file that fails its checksum (`stat`, as it was opened: not a file published
 /// under its name since), so that the planner stops counting on it while it is made again.
-fn damaged(path: &Path, stat: &fs::Metadata) {
+pub(crate) fn damaged(path: &Path, stat: &fs::Metadata) {
     use std::os::unix::fs::MetadataExt;
     log!("proven: the cache file {} fails its checksum: it is removed, and the cache made again", path.display());
     if fs::metadata(path).is_ok_and(|now| now.ino() == stat.ino() && now.dev() == stat.dev()) {

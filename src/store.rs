@@ -337,6 +337,10 @@ pub(crate) struct Mapped {
     pub(crate) signatures: RefCell<Vec<(usize, Rc<Signatures>)>>,
     /// What the cache is, as its file's trailer says (format 5; `None` for format 4).
     pub(crate) id: Option<CacheId>,
+    /// The checksum the file's trailer gives its cache (`sealed_sum`), and the file as it was
+    /// opened: a fold checks the one before it copies the cache (`Mapped::sound`).
+    sum: u64,
+    file: (PathBuf, Option<Metadata>),
     /// Guards from `read_through` alive: while there is one, the whole map is read ahead in order.
     through: Cell<u32>,
     /// Under `proven.prefetch = auto`: searches of this map left that ask for their rows ahead (`am::waited`).
@@ -968,6 +972,7 @@ impl TempFile {
         let file = File::open(&self.path);
         fs::rename(&self.path, path)?;
         self.published = true;
+        sync_dir(path);
         if let Ok(file) = file {
             written(&file, path);
         }
@@ -1009,6 +1014,17 @@ fn trailer(sum: u64, id: Option<&CacheId>) -> Vec<u8> {
     t.extend_from_slice(&sealed_sum(sum, id).to_le_bytes());
     t.extend_from_slice(&if id.is_some() { TRAILER5 } else { TRAILER }.to_le_bytes());
     t
+}
+
+/// Syncs the directory of a file just renamed to `path`, so that its name survives an OS crash, as
+/// Postgres's `durable_rename` does. Best effort: a cache file that loses its name is folded forward
+/// from an older cache or made again from the table, so a failure is logged, not raised.
+fn sync_dir(path: &Path) {
+    if let Some(dir) = path.parent() {
+        if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
+            log!("proven: could not sync directory {}: {e}", dir.display());
+        }
+    }
 }
 
 /// Notes the cache file this backend just wrote, checksummed and named `path` (open as `file`),
@@ -1361,6 +1377,10 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
         _ => return None,
     };
     let len = map.len() - if id.is_some() { TRAILER5_LEN } else { TRAILER_LEN };
+    let stat = match &check {
+        Check::Sum(before) => Some(before.clone()),
+        Check::Own => file.metadata().ok(),
+    };
     if let Check::Sum(before) = check {
         let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
         let (name, mapped) = (path.file_name().unwrap_or_default().as_encoded_bytes(), ms(t0));
@@ -1398,7 +1418,8 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
             (std::slice::from_raw_parts(base.add(c * 8 * n).cast::<i64>(), n), std::slice::from_raw_parts(base.add(columns * 8 * n + c * 8 * words).cast::<u64>(), words))
         })
         .collect();
-    Some(Rc::new(Mapped { seg, columns, bytes, private, kept: RefCell::new(Vec::new()), signatures: RefCell::new(Vec::new()), id, through: Cell::new(0), advising: Cell::new(0), first_by_row: Cell::new(false), _map: map }))
+    let (sum, file) = (word(end), (path.to_path_buf(), stat));
+    Some(Rc::new(Mapped { seg, columns, bytes, private, kept: RefCell::new(Vec::new()), signatures: RefCell::new(Vec::new()), id, sum, file, through: Cell::new(0), advising: Cell::new(0), first_by_row: Cell::new(false), _map: map }))
 }
 
 /// The cache file `meta` names on this node, read whole from the file system now, and whether it is
@@ -1486,6 +1507,24 @@ fn advise_sections(sections: &[&[u8]], advice: libc::c_int) {
 }
 
 impl Mapped {
+    /// Whether the cache's bytes, read whole now, still have the checksum its file ends with. A
+    /// backend maps a file once, and maps one this server found sound without reading it
+    /// (`verified`): bytes that changed under the file system since are in its map. A fold copies
+    /// them, so it checks first: else it would write them to the next fold's file under a checksum
+    /// of their own, which every later check passes. A file that fails is removed and counted as
+    /// damaged, as a backend that maps it would (`once::damaged`): every backend drops its map, and
+    /// the cache is made again.
+    pub(crate) fn sound(&self) -> bool {
+        if sealed_sum(checksum_ticked(self.bytes, || pgrx::check_for_interrupts()), self.id.as_ref()) == self.sum {
+            return true;
+        }
+        match &self.file {
+            (path, Some(stat)) => once::damaged(path, stat),
+            (path, None) => log!("proven: the cache file {} fails its checksum", path.display()),
+        }
+        false
+    }
+
     /// Marks the rows' first level as read at random (`MADV_RANDOM`), or not, where the rows have
     /// sketches and a section a level (`Segment::first_level_past_sketches`; a segment that keeps
     /// rows in records names none: `read_at_random` marks the records). A search of some lists reads it only for the
@@ -1711,6 +1750,9 @@ unsafe fn make_cache(index: pg_sys::Relation, meta: &Meta, path: &Path) -> io::R
 fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], mut gone: impl FnMut(u64) -> bool, to: &Path, id: Option<CacheId>) -> io::Result<(u64, usize, f64, usize)> {
     let size = meta.record_len();
     let _through = from.read_through();
+    if !from.sound() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "the cache it folds fails its checksum (it is made again)"));
+    }
     let extra = extra_of(meta, &from.seg, records);
     let mut bits = vec![0u64; extra.rows().div_ceil(64)];
     for p in 0..extra.rows() {
@@ -2060,6 +2102,7 @@ pub(crate) fn name_cache(map: MmapMut, tmp: &Path, path: &Path, id: Option<Cache
         seal(tmp, len, id.as_ref())?; // the checksum a backend verifies when it maps the file
         let file = File::open(tmp)?;
         fs::rename(tmp, path)?;
+        sync_dir(path);
         written(&file, path);
         Ok(())
     });

@@ -3542,7 +3542,8 @@ impl ScanState {
         let mut need = if share < 1.0 { ((k as f64 / share).ceil() as usize).clamp(k, k.saturating_mul(100)) } else { k };
         // Of those, the rows that must be visible to the scan: all but the share taken for dead rows.
         let live = if self.share < 1.0 { ((k as f64 / self.share).ceil() as usize).clamp(k, k.saturating_mul(100)) } else { k };
-        let mut checks = 0;
+        // (every row the search could keep: the cache's and the delta's)
+        let rows = self.mapped.as_ref().map_or(0, |m| m.seg.rows()) + self.live.as_ref().map_or(0, |l| l.delta.len() / self.size);
         let mut hits = match &self.mapped {
             Some(m) => loop {
                 // Every list: each row dropped is dropped with proof. Some lists: by proven.tail and
@@ -3591,13 +3592,15 @@ impl ScanState {
                 // committed), the rows it dropped against them may be the nearest visible ones, and
                 // a later search could not hand them out in order: a row inserted again after its
                 // first insert aborted was missed by 3 searches in 10 at LIMIT 1. The search keeps
-                // as many more rows (four times at most), so that `live` of them are visible.
-                if tail.share < 1.0 && checks < 4 && need < k.saturating_mul(100) {
+                // as many more rows, until `live` of them are visible (at last every row of its
+                // lists, then of more lists, as above). Hidden rows can be many: with 1,000 copies of
+                // the query inserted by a transaction still open, a search that stopped after four
+                // times, at 100 rows for LIMIT 1, missed the committed copy in 1 search of 10.
+                if tail.share < 1.0 && need < rows {
                     // SAFETY: the scan's table and snapshot, open while it is.
                     let short = unsafe { short_of_visible(self.heap, self.snapshot, &hits, need, live) };
                     if short > 0 {
-                        need = (need + short).min(k.saturating_mul(100));
-                        checks += 1;
+                        need = (need + short).min(rows);
                         continue;
                     }
                 }
@@ -3632,7 +3635,6 @@ impl ScanState {
             }
         }
         cap_closing(&mut hits, need);
-        let rows = self.mapped.as_ref().map_or(0, |m| m.seg.rows()) + self.live.as_ref().map_or(0, |l| l.delta.len() / self.size);
         (self.hits, self.at, self.k, self.done) = (hits, 0, k, need >= rows);
         self.searches += 1;
     }

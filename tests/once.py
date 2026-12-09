@@ -3542,6 +3542,63 @@ def t_v1_verify_finds_damage():
     finally:
         p.destroy()
 
+def t_v3_fold_checks_its_source():
+    """V3: a fold never seals a cache whose bytes changed under the file system. A backend maps the sound cache (a
+    search); 500 rows are inserted (under the fold line); then 1 MiB in the middle of the file is inverted as in V1, its
+    modification time put back. That backend's map holds the damaged bytes, and no backend has read the file since, so
+    nothing has found the damage. proven_fold in that backend folds from its map: it must check its source's checksum
+    first, refuse with an error, and remove the file. (Before the check, the fold wrote the damaged bytes to the next
+    fold's file under a new checksum, which every later check passed.) Then: new backends' searches differ from a
+    sequential scan in 0 of 40 queries; proven_fold in a new backend folds the 500 rows in; once the cache is made
+    again, 0 of 40 differ and proven_verify finds the cache sound with 0 of 100 answers differing. No server crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    q = "SELECT \"check\", ok, detail FROM proven_verify('items_ix', 100)"
+    try:
+        load(p, n=20_000)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        c = p.connect()
+        c.execute("SET enable_seqscan = off")
+        c.execute("SELECT id FROM items ORDER BY embedding <=> (SELECT embedding FROM items WHERE id = 1) LIMIT 10").fetchall()
+        load(p, n=500, start_id=20_000, create=False)
+        m0 = info(p, "items_ix")
+        path = p.cache_files("items_ix")[-1]
+        n, size = damage_middle(path)
+        log0 = len(p.log())
+        fold_err = None
+        try:
+            c.execute("SELECT proven_fold('items_ix'::regclass)").fetchall()
+        except psycopg.Error as e:
+            fold_err = str(e)
+        m1 = info(p, "items_ix")
+        found = "fails its checksum" in p.log()[log0:]
+        removed = not path.exists()
+        c.close()
+        bad1, plans1 = exact(p, plan="index", nq=40)
+        folded = p.one("SELECT proven_fold('items_ix'::regclass)")
+        m2 = info(p, "items_ix")
+        bad2, plans2 = exact(p, plan="index", nq=40)
+        t0 = time.time()
+        while time.time() - t0 < 120 and not (p.cache_dir() / info(p, "items_ix")["cache_file"]).exists():
+            exact(p, plan="index", nq=1)
+            time.sleep(0.5)
+        bad3, plans3 = exact(p, plan="index", nq=40)
+        ver = p.sql(q)
+        ok = (m0["delta_bytes"] > m0["folded"] and fold_err is not None and "fails its checksum" in fold_err and m1["fold"] == m0["fold"]
+              and found and removed and bad1 == 0 and plans1 <= {"index", "seq"} and folded == 500 and m2["delta_bytes"] == m2["folded"]
+              and bad2 == 0 and bad3 == 0 and plans3 == {"index"} and [r[1] for r in ver] == [True, True]
+              and str(ver[1][2]).startswith("0 of 100") and not crashed(p.log()))
+        check("V3: a fold checks the checksum of the cache it folds from, and never seals damaged bytes", ok,
+              f"unfolded bytes {m0['delta_bytes'] - m0['folded']}; damaged {n} bytes of {size}; proven_fold in the mapping backend: "
+              f"{(fold_err or 'no error')[:160]!r}, fold {m0['fold']} -> {m1['fold']}, logged {found}, file removed {removed}; new backends: "
+              f"{bad1} of 40 differ ({plans1}); proven_fold in a new backend folded {folded}, fold {m2['fold']}; {bad2} of 40 differ ({plans2}); "
+              f"with the cache made again {bad3} of 40 differ ({plans3}); proven_verify {[(r[0], r[1], str(r[2])[:40]) for r in ver]}; "
+              f"crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
 def t_v2_verify_interval():
     """V2: proven.verify_interval. With proven.preload on, each database's check reads every cache file whole once an
     interval (here 2 s), with no query. A first backend maps the sound cache and finds 0 of 40 exact queries differ;
@@ -4199,6 +4256,86 @@ def t_z8_serializable_across_reindex():
             c.close()
     finally:
         p.destroy()
+
+def t_h2_many_hidden_copies():
+    """H2: many rows the search cannot see, nearest to the query, do not hide the rows it can see. For each of 10 Cohere
+    queries (not in the table) per case, a second transaction inserts rows and stays open while the search runs, then
+    rolls back. (f) 1,000 copies of the query, then a committed copy: a search of 8 lists with LIMIT 1 must find the
+    committed copy (distance 0). (g) 1,000 rows near the query (the query plus noise, each nearer than any row of the
+    table), then LIMIT 10 at the default settings: its distances must equal a sequential scan's in the same snapshot, in
+    as many queries as without the hidden rows. (h) as (g) with the rows committed, then deleted while the second
+    transaction holds a snapshot from before the delete (so the rows are not yet dead). (Before pg_proven widened
+    its search until enough rows were visible, it widened 4 times at most, to 100 rows for LIMIT 1, and (f) missed
+    1 of 10.)"""
+    p = Node("pri", 28976).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        pool = [np.asarray(q, dtype=np.float32) for q in queries(40)]
+        c, other = p.connect(), p.connect()
+        rng = np.random.default_rng(7)
+        nid = iter(range(5_000_000, 9_000_000))
+
+        def top(conn, v, k, index, probes=None):
+            conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            conn.execute(f"SET LOCAL enable_seqscan = {'off' if index else 'on'}")
+            conn.execute(f"SET LOCAL enable_indexscan = {'on' if index else 'off'}")
+            if probes:
+                conn.execute(f"SET LOCAL proven.probes = {probes}")
+            d = [round(r[0], 5) for r in conn.execute("SELECT embedding <=> %s FROM items ORDER BY embedding <=> %s LIMIT %s", (HalfVector(v), HalfVector(v), k)).fetchall()]
+            conn.execute("COMMIT")
+            return d
+
+        def near(v, n):
+            return [v + rng.normal(0, 0.002, v.shape).astype(np.float32) for _ in range(n)]
+
+        def insert(conn, vs):
+            with conn.cursor().copy("COPY items (id, embedding, cat) FROM STDIN WITH (FORMAT BINARY)") as cp:
+                cp.set_types(["int4", "halfvec", "int4"])
+                for v in vs:
+                    cp.write_row((next(nid), HalfVector(v), 0))
+
+        res = {}
+        # (f) 1,000 copies in an open transaction, then a committed copy; LIMIT 1, 8 lists
+        miss = 0
+        for v in pool[0:10]:
+            other.execute("BEGIN"); insert(other, [v] * 1000)
+            insert(c, [v])
+            d = top(c, v, 1, True, probes=8)
+            miss += not (d and d[0] < 1e-4)
+            other.execute("ROLLBACK")
+        res["f"] = f"{miss} of 10 missed"
+        ok = miss == 0
+        # (g) 1,000 near rows in an open transaction; LIMIT 10 at the defaults
+        base = sum(top(c, v, 10, True) != top(c, v, 10, False) for v in pool[10:20])
+        bad = 0
+        for v in pool[10:20]:
+            other.execute("BEGIN"); insert(other, near(v, 1000))
+            bad += top(c, v, 10, True) != top(c, v, 10, False)
+            other.execute("ROLLBACK")
+        res["g"] = f"{bad} of 10 differ (without the hidden rows {base})"
+        ok = ok and bad <= base
+        # (h) 1,000 near rows committed, then deleted under an older snapshot
+        base = sum(top(c, v, 10, True) != top(c, v, 10, False) for v in pool[20:30])
+        bad = 0
+        for v in pool[20:30]:
+            lo = next(nid)
+            insert(c, near(v, 999))
+            hi = next(nid)
+            other.execute("BEGIN ISOLATION LEVEL REPEATABLE READ"); other.execute("SELECT count(*) FROM items")
+            c.execute("DELETE FROM items WHERE id BETWEEN %s AND %s", (lo, hi))
+            bad += top(c, v, 10, True) != top(c, v, 10, False)
+            other.execute("COMMIT")
+        res["h"] = f"{bad} of 10 differ (without the hidden rows {base})"
+        ok = ok and bad <= base
+        c.close(); other.close()
+        check("H2: 1,000 rows the search cannot see, nearest to the query, do not hide the rows it can see", ok and not crashed(p.log()),
+              "; ".join(f"({k}) {m}" for k, m in res.items()) + f"; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
 
 def t_h1_hidden_copy():
     """H1: a vector's committed row is found when another row of the same vector, nearer in the index's order, is not
