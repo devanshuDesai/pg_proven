@@ -578,6 +578,21 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
     1.7 ms.
   - A standby sees neither `kill_prior_tuple` nor the primary's statistics, so it searches as
     before this change until the primary's vacuum reaches it.
+- **Rows a search cannot see.** A search of some lists drops rows without proof: those unlikely
+  to be nearer than the rows it keeps. If some of the rows it keeps nearest are not visible to the
+  query (deleted or updated and not yet vacuumed, rolled back, or not yet committed), a row it
+  dropped against them may be the nearest visible one. The search ends with a value past that row,
+  and a later search cannot hand it out in order. So a search of some lists checks that the rows it
+  keeps nearest are visible. A row on a page that the visibility map marks all-visible is visible
+  to every query, as an index-only scan takes it; any other row is looked up in the table, as the
+  executor will look it up. If some are not visible, the search keeps one more row for each row it
+  cannot see, and checks again (four times at most). In `tests/once.py` H1 (20,000 rows, a search of
+  8 lists, LIMIT 1, 20 vectors a case), a vector's committed row was missed past a copy rolled back
+  (4 of 20), past its own old version updated under an older snapshot (4), on a standby past a copy
+  rolled back (6), and past a copy not yet committed (6). Now none is missed, nor past 12 copies
+  rolled back. On 100,000 rows at `proven.recall = 0.95` and LIMIT
+  10, the check cost no time that three runs could tell apart: 259 to 274 µs a query against 265
+  to 268 before, with and without a vacuumed table (runs of one build spread from 245 to 315 µs).
 - **Smaller codes.** A row keeps codes for the leading coordinates of the index's PCA basis that
   hold all but 0.6% of the rows' variance (512 of Cohere's 768): 608 bytes a row in all, of which
   512 are codes, and one norm for the rest. `WITH (four_bit_levels = true)` (format 5 only) keeps
@@ -829,6 +844,43 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   and `EXISTS` forms alike, exact search takes 1.6 to 2.3 ms for a tenant of 13,387 rows and 0.4 to
   0.5 ms for one of 86, and `proven.recall = 0.9` finds 0.948 and 1.0; before the rewrite, the `IN`
   and `EXISTS` forms took 156 and 173 ms for exact search, and `EXISTS` found 0.571 at 0.9.
+- **SERIALIZABLE.** Postgres finds the conflicts between serializable transactions with predicate
+  locks: a scan locks what it read, and a write checks for locks on what it changes. pgvector's
+  HNSW and IVFFlat take no locks of their own, so Postgres locks the whole index for each of their
+  scans, and each insert into the index then conflicts with each serializable scan beside it.
+  pg_proven takes its own. A search of some lists, with an ORDER BY and no filter the index holds,
+  locks the lists its answer depends on: those it read, those it passed over because they held no
+  row, and one target more for rows farther out than the built rows. An insert checks the lock of
+  the list its row goes to, and that target when its row is farther out. A row filed after a
+  search read the index and before it took its locks counts as a row the search read and could not
+  see. A transaction whose check of its rows an error cut short, and a savepoint or an EXCEPTION
+  block caught, fails at COMMIT. Every other scan locks the whole index, as Postgres would: a
+  search of every list (an exact one), one under a filter the index holds, one with no ORDER BY,
+  and one on a node with no cache (which reads the table).
+
+  Postgres turns more page locks on one index than `max_pred_locks_per_relation` into a lock of
+  the whole index. By default that is 31 (half of `max_pred_locks_per_transaction`, 64, less 1),
+  and at `proven.recall = 0.95` a search of 100,000 rows reads more lists than that. Above 1,024
+  lists, lists near each other form groups (about the square root of the list count), and a
+  search that would pass the limit locks the groups of its lists instead: fewer, coarser locks,
+  so more transactions fail. **Set `max_pred_locks_per_relation` to about 512** (a reload sets
+  it). Postgres keeps predicate locks in one shared pool of `max_pred_locks_per_transaction` times
+  `max_connections` entries: if many serializable transactions search at once, raise
+  `max_pred_locks_per_transaction` too (a restart), or a search can fail with "out of shared
+  memory".
+
+  In `lab/vec/serial.py` (100,000 Cohere rows; 8 clients for 60 s; each transaction the 10
+  nearest rows to a new vector at `proven.recall = 0.95`, an INSERT of it, and COMMIT; a failed
+  transaction not retried), with `max_pred_locks_per_relation = 511`, proven committed 1,176
+  transactions a second and 8.9% of them failed with a serialization failure (SQLSTATE 40001).
+  HNSW, which locks the whole index, committed 232 a second, and 67.9% failed. At the Postgres
+  defaults, proven committed 511 a second, and 50.7% failed. At READ COMMITTED, proven committed
+  842 a second and HNSW 622. In `tests/once.py` (20,000 rows), a search of 8 lists took 9 page
+  locks and no lock of the whole index (Z1). Two writers far apart both committed (with exact
+  searches, one failed), and write skew failed, as it must (Z1, Z4). In Z3, 8 clients each made 25
+  insert-if-absent transactions over a pool of 40 vectors: no vector was inserted twice, and 3 to
+  5% of the transactions were retried, against 43 to 45% with exact searches. At READ COMMITTED,
+  3 to 7 vectors were inserted twice.
 - **Store the vectors inline.** The executor checks about a dozen candidates a query against the
   heap, and Postgres TOASTs a vector of more than about 500 floats by default, which makes each
   check a TOAST index lookup and several chunk fetches. `ALTER TABLE t ALTER COLUMN embedding SET

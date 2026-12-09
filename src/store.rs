@@ -240,6 +240,10 @@ impl Meta {
         let row = if nl == 0 { 4 * self.dim as usize } else { 8 + coded + 4 * (3 * nl + 1) + sketch + 16 };
         (16 + 8 * self.filter_columns() + row).next_multiple_of(8) + if self.v5() { 8 } else { 0 }
     }
+    /// Where the delta stands (`added_since`).
+    pub(crate) fn mark(&self) -> Mark {
+        Mark { generation: self.generation, delta_start: self.delta_start, delta_bytes: self.delta_bytes }
+    }
     /// Delta records not folded into the cache.
     pub(crate) fn unfolded(&self) -> usize {
         ((self.delta_bytes - self.folded) as usize).checked_div(self.record_len()).unwrap_or(0)
@@ -248,6 +252,34 @@ impl Meta {
     /// (`removed_since_build`).
     pub(crate) fn removed_rows(&self) -> usize {
         self.removed_since_build as usize
+    }
+}
+
+/// Where an index's delta stood when a scan read it: the build it belongs to, its first block, and
+/// its length.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Mark {
+    generation: u64,
+    delta_start: u32,
+    delta_bytes: u64,
+}
+
+/// The records filed into the delta since `mark` (a serializable scan's: `serial`), as the pages
+/// now hold them, and the metapage as it now is. `None` if the index has been given a new delta
+/// since: built anew, or, built empty, given its segment (`adopt`). Within one build the delta's
+/// pages only grow (a fold moves where the unfolded records start, not the records), and records
+/// past the metapage's length are not read.
+pub(crate) unsafe fn added_since(index: pg_sys::Relation, mark: Mark) -> Option<(Vec<u8>, Meta)> {
+    // SAFETY: one of our indexes, open.
+    unsafe {
+        let meta = read_meta(index);
+        let now = meta.mark();
+        if now.generation != mark.generation || now.delta_start != mark.delta_start || now.delta_bytes < mark.delta_bytes {
+            return None;
+        }
+        let mut out = Vec::new();
+        read_run(index, meta.delta_start, mark.delta_bytes as usize, meta.delta_bytes as usize, &mut out);
+        Some((out, meta))
     }
 }
 

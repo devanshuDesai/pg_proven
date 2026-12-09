@@ -3520,6 +3520,441 @@ def t_v2_verify_interval():
     finally:
         p.destroy()
 
+
+# ---------------------------------------------------------------------------------------------
+# SERIALIZABLE: predicate locks per list
+
+ELSEWHERE = -2  # (the "page" a search of some lists locks for rows farther out than the built rows: block 0xFFFFFFFE, which pg_locks shows as an int4)
+
+
+def serial_begin(c, probes=8):
+    c.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+    c.execute("SET LOCAL enable_seqscan = off")
+    c.execute(f"SET LOCAL proven.probes = {probes}")
+
+
+def serial_locks(c, index="items_ix"):
+    """The SIRead locks this connection's transaction holds on `index`: (relation locks, pages locked)."""
+    rows = c.execute("SELECT locktype, page FROM pg_locks WHERE pid = pg_backend_pid() AND mode = 'SIReadLock' AND relation = %s::regclass",
+                     (index,)).fetchall()
+    return sum(1 for t, _ in rows if t == "relation"), sorted(int(pg) for t, pg in rows if t == "page")
+
+
+def nearest_ids(c, v, k=10):
+    return [r[0] for r in c.execute("SELECT id FROM items ORDER BY embedding <=> %s LIMIT %s", (HalfVector(np.asarray(v, dtype=np.float32)), k)).fetchall()]
+
+
+def serial_try(c, q, args=None):
+    """Runs `q`; on a serialization failure rolls the transaction back and returns False."""
+    try:
+        c.execute(q, args)
+        return True
+    except psycopg.errors.SerializationFailure:
+        c.execute("ROLLBACK")
+        return False
+
+
+def serial_rows(n=20_000):
+    """Rows a and b of the first n Cohere rows, far apart (b is the 200th least like a), and the 20 rows nearest a."""
+    base = np.asarray(cohere(n), dtype=np.float32)
+    unit = base / np.linalg.norm(base, axis=1, keepdims=True)
+    a = 17
+    sim = unit @ unit[a]
+    b = int(np.argsort(sim)[200])
+    near_a = [int(i) for i in np.argsort(-sim)[:20]]
+    return base, a, b, near_a
+
+
+def t_z1_serializable_locks_lists():
+    """Z1: under SERIALIZABLE a search of some lists locks those lists, not the whole index (pgvector's HNSW and
+    IVFFlat lock the whole index for every scan, so every insert beside a serializable search conflicts with it).
+    20k rows, a search of 8 lists. (a) The search holds SIRead page locks on the index, one a list it used and one
+    for rows farther out than the built rows, at most 31 (more would become a relation lock), and no relation lock.
+    (b) T1 searches near row a and T2 near row b, far apart; T1 inserts a copy of row a and T2 one of row b: both
+    commit, and their locks share only the one for rows farther out and those of lists that hold no row. (c) Write skew: the same, but each inserts a
+    copy of the row the other searched near: one fails with 40001. (d) An exact search (proven.probes = 0) locks the
+    whole index, as before. (e) (b) again with exact searches: one fails (what such transactions met before). After:
+    0 of 20 exact queries differ. No crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        lists = lists_of(p, "items_ix")
+        base, a, b, _ = serial_rows()
+        next_id = iter(range(1_000_000, 2_000_000))
+
+        def pair(probes, cross):
+            c1, c2 = p.connect(), p.connect()
+            try:
+                serial_begin(c1, probes)
+                serial_begin(c2, probes)
+                nearest_ids(c1, base[a])
+                nearest_ids(c2, base[b])
+                l1, l2 = serial_locks(c1), serial_locks(c2)
+                ins = "INSERT INTO items VALUES (%s, %s, 0)"
+                r1 = serial_try(c1, ins, (next(next_id), HalfVector(base[b if cross else a])))
+                r2 = serial_try(c2, ins, (next(next_id), HalfVector(base[a if cross else b])))
+                r1 = r1 and serial_try(c1, "COMMIT")
+                r2 = r2 and serial_try(c2, "COMMIT")
+                return l1, l2, [("commit" if r else "40001") for r in (r1, r2)]
+            finally:
+                c1.close()
+                c2.close()
+
+        c = p.connect()
+        serial_begin(c)
+        nearest_ids(c, base[a])
+        rel_a, pages_a = serial_locks(c)
+        c.execute("COMMIT")
+        ok_a = rel_a == 0 and 9 <= len(pages_a) <= 31 and ELSEWHERE in pages_a
+        l1, l2, far = pair(8, False)
+        shared = sorted(set(l1[1]) & set(l2[1]))
+        # (both also lock the lists empty in their view, which every such search does)
+        ok_b = far == ["commit", "commit"] and l1[0] == l2[0] == 0 and ELSEWHERE in shared and len(shared) < min(len(l1[1]), len(l2[1]))
+        _, _, skew = pair(8, True)
+        ok_c = sorted(skew) == ["40001", "commit"]
+        serial_begin(c, 0)
+        nearest_ids(c, base[a])
+        rel_d, pages_d = serial_locks(c)
+        c.execute("COMMIT")
+        ok_d = rel_d == 1 and pages_d == []
+        _, _, exact_far = pair(0, False)
+        ok_e = sorted(exact_far) == ["40001", "commit"]
+        c.close()
+        bad, plans = exact(p, plan="index", nq=20)
+        ok = ok_a and ok_b and ok_c and ok_d and ok_e and bad == 0 and plans == {"index"} and not crashed(p.log())
+        check("Z1: a serializable search of 8 lists locks those lists, not the index; far-apart writers both commit; write skew fails", ok,
+              f"{lists} lists; (a) relation locks {rel_a}, {len(pages_a)} pages {pages_a[:12]}; (b) far apart: {far}, locks {len(l1[1])} and "
+              f"{len(l2[1])} pages, shared {shared}; (c) write skew: {skew}; (d) exact: relation locks {rel_d}, pages {len(pages_d)}; "
+              f"(e) far apart, exact: {exact_far}; after: {bad} of 20 differ ({plans}); crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
+def t_z4_serializable_groups():
+    """Z4: an index of more than 1,024 lists, whose build numbers lists near each other together in groups (2,000
+    lists on 20k rows; max_pred_locks_per_relation = 40). (a) A search of 8 lists locks those lists (pages below
+    2,000; with any list empty in its view) and ELSEWHERE. (b) A search of 48 lists, whose lists would pass 40 page locks, locks their groups instead
+    (pages from 2,000 on), fewer than 48, and no relation lock. (c) Far apart, searches of 8 lists: both writers
+    commit. (d) Write skew across the two: T1 searches 48 lists near row a (group locks), T2 8 lists near row b (list
+    locks); T1 inserts a copy of row b, T2 a copy of row a, which only T1's group lock covers: one fails with 40001
+    (an insert checks its list's group too). No crash."""
+    p = Node("pri", 28999).init().start()
+    p.conf("max_pred_locks_per_relation = 40")
+    p.stop()
+    p.start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops) WITH (lists = 2000)")
+        base, a, b, _ = serial_rows()
+        next_id = iter(range(1_000_000, 2_000_000))
+        c = p.connect()
+
+        def locks_of(probes, row):
+            serial_begin(c, probes)
+            nearest_ids(c, base[row])
+            got = serial_locks(c)
+            c.execute("COMMIT")
+            return got
+
+        rel_a, pages_a = locks_of(8, a)
+        ok_a = rel_a == 0 and pages_a[0] == ELSEWHERE and 9 <= len(pages_a) <= 40 and all(0 <= pg < 2000 for pg in pages_a[1:])  # (and any list empty in its view)
+        rel_b, pages_b = locks_of(48, a)
+        ok_b = rel_b == 0 and pages_b[0] == ELSEWHERE and 1 < len(pages_b) < 49 and all(pg >= 2000 for pg in pages_b[1:])
+
+        def pair(probes1, probes2, cross):
+            c1, c2 = p.connect(), p.connect()
+            try:
+                serial_begin(c1, probes1)
+                serial_begin(c2, probes2)
+                nearest_ids(c1, base[a])
+                nearest_ids(c2, base[b])
+                ins = "INSERT INTO items VALUES (%s, %s, 0)"
+                r1 = serial_try(c1, ins, (next(next_id), HalfVector(base[b if cross else a])))
+                r2 = serial_try(c2, ins, (next(next_id), HalfVector(base[a if cross else b])))
+                r1 = r1 and serial_try(c1, "COMMIT")
+                r2 = r2 and serial_try(c2, "COMMIT")
+                return [("commit" if r else "40001") for r in (r1, r2)]
+            finally:
+                c1.close()
+                c2.close()
+
+        far = pair(8, 8, False)
+        skew = pair(48, 8, True)
+        c.close()
+        ok = ok_a and ok_b and far == ["commit", "commit"] and sorted(skew) == ["40001", "commit"] and not crashed(p.log())
+        check("Z4: past 1,024 lists a serializable search locks its lists, or their groups if the lists would pass the limit; an insert checks both", ok,
+              f"(a) 8 lists: relation locks {rel_a}, {len(pages_a)} pages {pages_a[:10]}; (b) 48 lists: relation locks {rel_b}, {len(pages_b)} pages "
+              f"{pages_b[:10]}; (c) far apart: {far}; (d) write skew, groups against lists: {skew}; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+def t_z2_serializable_window():
+    """Z2: a search reads the rows filed since the last fold when its scan begins, and learns which lists it read only
+    once it has searched, so it locks them after: a row filed into one of them in between finds no lock. The scan then
+    reads the rows filed since it began and takes each one in a list it read as a row it could not see (a conflict
+    out with its inserting transaction). T2 searches near row b. T1 searches near row a, held by the test hook
+    proven_pause_serial after its search and before its locks; meanwhile T2 files copies of the 20 rows nearest a
+    (into the lists T1 read). T1 then locks, and inserts a copy of row b (where T2 searched). One of the two must fail
+    with 40001 (without the check, both commit). Again with T2's rows filed under a SAVEPOINT (whose xid is a
+    subtransaction's, which the check must take to its top transaction's). No crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        base, a, b, near_a = serial_rows()
+        out = {}
+        for case, first in (("plain", 2_000_000), ("savepoint", 3_000_000)):
+            c1, c2 = p.connect(), p.connect()
+            try:
+                serial_begin(c2)
+                nearest_ids(c2, base[b])
+                log0 = len(p.log())
+                p.flag("proven_pause_serial")
+                serial_begin(c1)
+                got = {}
+                th = threading.Thread(target=lambda: got.setdefault("ids", nearest_ids(c1, base[a])))
+                th.start()
+                paused = p.wait_log("pauses before it locks", timeout=30, after=log0)
+                if case == "savepoint":
+                    c2.execute("SAVEPOINT s")
+                for i, r in enumerate(near_a):
+                    c2.execute("INSERT INTO items VALUES (%s, %s, 0)", (first + i, HalfVector(base[r])))
+                if case == "savepoint":
+                    c2.execute("RELEASE SAVEPOINT s")
+                p.flag("proven_pause_serial", False)
+                th.join(60)
+                held = serial_locks(c1)
+                r1 = serial_try(c1, "INSERT INTO items VALUES (%s, %s, 0)", (first + 100, HalfVector(base[b])))
+                r2 = serial_try(c2, "COMMIT")
+                r1 = r1 and serial_try(c1, "COMMIT")
+                out[case] = (paused, len(got.get("ids", [])), held, ["commit" if r else "40001" for r in (r1, r2)])
+            finally:
+                p.flag("proven_pause_serial", False)
+                c1.close()
+                c2.close()
+        ok = all(o[0] and o[1] == 10 and o[2][0] == 0 and sorted(o[3]) == ["40001", "commit"] for o in out.values()) and not crashed(p.log())
+        check("Z2: rows filed between a serializable search's read and its locks are taken as read (a conflict out), also from a subtransaction", ok,
+              "; ".join(f"{k}: paused {o[0]}, T1 got {o[1]} rows, its locks {o[2][0]} relation and {len(o[2][1])} pages, outcome (T1, T2) {o[3]}"
+                        for k, o in out.items()) + f"; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.flag("proven_pause_serial", False)
+        p.destroy()
+
+
+def t_z3_serializable_dedupe():
+    """Z3: insert-if-absent under concurrency. 8 clients take vectors at random from a pool of 40 (Cohere queries,
+    not in the table) 25 times each; for each, a transaction searches for the nearest row and inserts the vector
+    unless an equal one is there (a 5 ms pause between, to widen the race), retried on 40001. Under SERIALIZABLE
+    with a search of 8 lists: each pooled vector drawn is in the table exactly once. Under READ COMMITTED (the
+    control): duplicates. Also how many transactions were retried, with searches of 8 lists (per-list locks) and of
+    every list (proven.probes = 0, whole-index locks, as HNSW's every scan). No crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        pool = [np.asarray(q, dtype=np.float32) for q in queries(40)]
+
+        def run(level, probes):
+            load(p, n=20_000)
+            p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+            ids, lock = iter(range(5_000_000, 6_000_000)), threading.Lock()
+            stats = {"done": 0, "retries": 0, "inserted": 0, "errors": []}
+            drawn = set()
+
+            def client(w):
+                rng = np.random.default_rng(w)
+                c = p.connect()
+                try:
+                    for _ in range(25):
+                        j = int(rng.integers(len(pool)))
+                        with lock:
+                            drawn.add(j)
+                        v = HalfVector(pool[j])
+                        while True:
+                            try:
+                                c.execute(f"BEGIN ISOLATION LEVEL {level}")
+                                c.execute("SET LOCAL enable_seqscan = off")
+                                c.execute(f"SET LOCAL proven.probes = {probes}")
+                                d = c.execute("SELECT embedding <=> %s FROM items ORDER BY embedding <=> %s LIMIT 1", (v, v)).fetchone()[0]
+                                c.execute("SELECT pg_sleep(0.005)")
+                                if d > 1e-4:
+                                    with lock:
+                                        new = next(ids)
+                                    c.execute("INSERT INTO items VALUES (%s, %s, 0)", (new, v))
+                                c.execute("COMMIT")
+                                with lock:
+                                    stats["done"] += 1
+                                    stats["inserted"] += d > 1e-4
+                                break
+                            except psycopg.errors.SerializationFailure:
+                                c.execute("ROLLBACK")
+                                with lock:
+                                    stats["retries"] += 1
+                except Exception as e:
+                    stats["errors"].append(f"{type(e).__name__}: {str(e)[:120]}")
+                finally:
+                    c.close()
+
+            ts = [threading.Thread(target=client, args=(w,)) for w in range(8)]
+            [t.start() for t in ts]
+            [t.join(600) for t in ts]
+            copies = [p.one("SELECT count(*) FROM items WHERE embedding <=> %s < 1e-4", HalfVector(pool[j])) for j in sorted(drawn)]
+            p.sql("DROP TABLE items")
+            return {**stats, "drawn": len(drawn), "dups": sum(max(0, k - 1) for k in copies), "missing": sum(k == 0 for k in copies)}
+
+        lists = run("SERIALIZABLE", 8)
+        whole = run("SERIALIZABLE", 0)
+        rc = run("READ COMMITTED", 8)
+        share = lambda s: s["retries"] / max(1, s["done"] + s["retries"])
+        ok = (all(s["done"] == 200 and not s["errors"] and s["dups"] == 0 and s["missing"] == 0 for s in (lists, whole)) and rc["dups"] > 0
+              and not crashed(p.log()))
+        check("Z3: insert-if-absent under SERIALIZABLE makes no duplicates (READ COMMITTED does); retries with per-list locks against whole-index", ok,
+              "; ".join(f"{name}: {s['done']} done, {s['inserted']} inserted for {s['drawn']} vectors drawn, {s['dups']} duplicates, {s['missing']} missing, "
+                        f"{s['retries']} retried ({share(s):.0%} of tries), errors {s['errors'][:1]}"
+                        for name, s in (("serializable, 8 lists", lists), ("serializable, every list", whole), ("read committed", rc)))
+              + f"; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
+def t_z5_serializable_caught():
+    """Z5: an insert's rows wait in its backend and are filed (and checked against the locks of serializable scans)
+    before the next query that may read the index, as one a function runs while the INSERT goes on. A check that
+    fails there, under a function's EXCEPTION block that catches it, leaves rows of the INSERT filed and not
+    checked: Postgres records the conflict only when the transaction can go on, so none is kept. Such a
+    transaction must fail at COMMIT. T1 reads a row of table b, which T3 then updates and commits (T1 -> T3). T2
+    searches near row a. T1 inserts a copy of row a and then a copy of row b, whose value calls a function that
+    searches near row b and returns 1 if that fails with 40001: the search files the copy of a, whose check finds
+    T2's lock (T2 -> T1 -> T3: T1 the pivot). T1 then commits: 40001 (without the fix, it commits). T2 commits.
+    Control: the same without T3's update, where nothing fails and both commit. No crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        p.sql("CREATE TABLE b (k int PRIMARY KEY, v int); INSERT INTO b VALUES (1, 0)")
+        p.sql("""CREATE FUNCTION probe(q halfvec) RETURNS int LANGUAGE plpgsql AS $$
+                 BEGIN
+                   PERFORM id FROM items ORDER BY embedding <=> q LIMIT 10;
+                   RETURN 0;
+                 EXCEPTION WHEN serialization_failure THEN
+                   RETURN 1;
+                 END $$""")
+        base, a, b, _ = serial_rows()
+        out = {}
+        for case, first in (("pivot", 7_000_000), ("control", 7_100_000)):
+            c1, c2, c3 = p.connect(), p.connect(), p.connect()
+            try:
+                serial_begin(c1)
+                c1.execute("SELECT v FROM b WHERE k = 1").fetchall()
+                if case == "pivot":
+                    c3.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+                    c3.execute("UPDATE b SET v = v + 1 WHERE k = 1")
+                    c3.execute("COMMIT")
+                serial_begin(c2)
+                nearest_ids(c2, base[a])
+                # (the second row's cat is what probe returned)
+                caught = [r[0] for r in c1.execute(
+                    "INSERT INTO items SELECT i, e, CASE WHEN i = %s THEN probe(%s) ELSE 0 END FROM (VALUES (%s, %s), (%s, %s)) v (i, e) RETURNING cat",
+                    (first + 1, HalfVector(base[b]), first, HalfVector(base[a]), first + 1, HalfVector(base[b]))).fetchall()]
+                r1 = serial_try(c1, "COMMIT")
+                r2 = serial_try(c2, "COMMIT")
+                out[case] = (caught, ["commit" if r else "40001" for r in (r1, r2)])
+            finally:
+                c1.close()
+                c2.close()
+                c3.close()
+        ok = (out["pivot"] == ([0, 1], ["40001", "commit"]) and out["control"] == ([0, 0], ["commit", "commit"]) and not crashed(p.log()))
+        check("Z5: a transaction whose rows' check failed under an EXCEPTION block that caught it fails at COMMIT", ok,
+              "; ".join(f"{k}: probe returned {o[0]}, outcome (T1, T2) {o[1]}" for k, o in out.items()) + f"; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+# ---------------------------------------------------------------------------------------------
+# Rows the scan cannot see
+
+def t_h1_hidden_copy():
+    """H1: a vector's committed row is found when another row of the same vector, nearer in the index's order, is not
+    visible to the search. For each of 20 Cohere queries (not in the table) per case: (a) a copy inserted and rolled
+    back, then the committed copy; (b) a committed copy updated (its id, which a btree indexes, so not HOT) while
+    another transaction holds an older snapshot, so the old version is not yet dead; (c) as (a) on the primary, the
+    search on a standby with the cache (a standby never marks rows dead); (d) a copy inserted by a transaction still open, then the
+    committed copy; (e) 12 copies inserted and rolled back, then the committed copy. A search of 8 lists with LIMIT 1
+    finds the committed copy (distance 0) every time. (Before the fix, a search that kept only the first copy closed
+    with that copy's bound and a later one skipped the other: 1 to 3 searches in 10 missed in (a), (b) and (d).)"""
+    p = Node("pri", 28976).init().start()
+    extensions(p)
+    load(p, n=20_000)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    p.sql("CREATE INDEX items_id ON items (id)")
+    s = Node("sby", 28977).standby_of(p, cache=True).start()  # (with the cache: without it, a standby's scans read the table, exactly)
+    s.caught_up(p)
+    try:
+        pool = [HalfVector(np.asarray(q, dtype=np.float32)) for q in queries(100)]
+        c, other = p.connect(), p.connect()
+        nid = iter(range(5_000_000, 6_000_000))
+
+        def finds(node_conn, v):
+            node_conn.execute("BEGIN")
+            node_conn.execute("SET LOCAL enable_seqscan = off")
+            node_conn.execute("SET LOCAL proven.probes = 8")
+            d = node_conn.execute("SELECT embedding <=> %s FROM items ORDER BY embedding <=> %s LIMIT 1", (v, v)).fetchone()[0]
+            node_conn.execute("COMMIT")
+            return d < 1e-4
+
+        missed = {}
+        # (a) rolled back, then committed
+        missed["a"] = 0
+        for v in pool[0:20]:
+            c.execute("BEGIN"); c.execute("INSERT INTO items VALUES (%s, %s, 0)", (next(nid), v)); c.execute("ROLLBACK")
+            c.execute("INSERT INTO items VALUES (%s, %s, 0)", (next(nid), v))
+            missed["a"] += not finds(c, v)
+        # (b) updated under an older snapshot
+        missed["b"] = 0
+        for v in pool[20:40]:
+            i = next(nid)
+            c.execute("INSERT INTO items VALUES (%s, %s, 0)", (i, v))
+            other.execute("BEGIN ISOLATION LEVEL REPEATABLE READ"); other.execute("SELECT count(*) FROM items WHERE id = %s", (i,))
+            c.execute("UPDATE items SET id = %s WHERE id = %s", (next(nid), i))
+            missed["b"] += not finds(c, v)
+            other.execute("COMMIT")
+        # (c) rolled back then committed on the primary, searched on the standby
+        for v in pool[40:60]:
+            c.execute("BEGIN"); c.execute("INSERT INTO items VALUES (%s, %s, 0)", (next(nid), v)); c.execute("ROLLBACK")
+            c.execute("INSERT INTO items VALUES (%s, %s, 0)", (next(nid), v))
+        s.caught_up(p)
+        sc = s.connect()
+        missed["c"] = sum(not finds(sc, v) for v in pool[40:60])
+        sc.close()
+        # (d) a copy of a transaction still open, then the committed copy
+        missed["d"] = 0
+        for v in pool[60:80]:
+            other.execute("BEGIN"); other.execute("INSERT INTO items VALUES (%s, %s, 0)", (next(nid), v))
+            c.execute("INSERT INTO items VALUES (%s, %s, 0)", (next(nid), v))
+            missed["d"] += not finds(c, v)
+            other.execute("ROLLBACK")
+        # (e) 12 copies rolled back, then committed
+        missed["e"] = 0
+        for v in pool[80:100]:
+            c.execute("BEGIN")
+            for _ in range(12):
+                c.execute("INSERT INTO items VALUES (%s, %s, 0)", (next(nid), v))
+            c.execute("ROLLBACK")
+            c.execute("INSERT INTO items VALUES (%s, %s, 0)", (next(nid), v))
+            missed["e"] += not finds(c, v)
+        c.close(); other.close()
+        check("H1: a committed row is found past a copy the search cannot see (rolled back, updated under an older snapshot, "
+              "on a standby, not yet committed)", all(m == 0 for m in missed.values()) and not crashed(p.log()) and not crashed(s.log()),
+              "; ".join(f"({k}) {m} of 20 missed" for k, m in missed.items()) + f"; crashed {(crashed(p.log()) or crashed(s.log()))[:1]}")
+    finally:
+        s.destroy()
+        p.destroy()
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":

@@ -28,6 +28,7 @@ pub(crate) fn proven_handler(_fcinfo: pg_sys::FunctionCallInfo) -> PgBox<pg_sys:
     am.amcanmulticol = true; // the vector, then columns to filter on
     am.amoptionalkey = true; // a scan needs no quals, only an ORDER BY
     am.amsearcharray = true; // a filter column's IN list or = ANY(array) is answered in the index
+    am.ampredlocks = true; // under SERIALIZABLE a scan locks what it read, and an insert checks it (`serial`)
     am.amkeytype = pg_sys::InvalidOid;
 
     am.ambuild = Some(ambuild);
@@ -1623,6 +1624,12 @@ const BATCH: usize = 32;
 
 thread_local! {
     static WAITING: std::cell::RefCell<Vec<Waiting>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Under SERIALIZABLE, rows this transaction filed and did not check against the locks of the
+    /// scans that read where they go (`serial::filed`): an error came between, and a savepoint
+    /// caught it. Postgres records a conflict only once it is sure the transaction can go on, so
+    /// a check the error cut short may have found one and kept nothing. Such a transaction fails
+    /// at commit, as one that conflicts.
+    static UNCHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Rows taken from `WAITING` to be filed, of which the first `filed` are: the rest go back to wait
@@ -1755,7 +1762,9 @@ unsafe fn file(index: pg_sys::Relation, mut taken: Filing) {
             0 => (None, None),
             _ if meta.v5() => {
                 let m = store::once::find(index, meta, store::once::Find::Named);
-                let model = m.is_none().then(|| store::once::model(index, meta));
+                // (and under SERIALIZABLE the model all the same, for the built rows' bmax:
+                // `serial::filed`; read once per backend per build)
+                let model = (m.is_none() || crate::serial::serializable()).then(|| store::once::model(index, meta));
                 (m, model)
             }
             _ => (store::mapped(index, meta), None),
@@ -1766,8 +1775,10 @@ unsafe fn file(index: pg_sys::Relation, mut taken: Filing) {
         let Filing { waiting: Waiting { rows, .. }, filed: at } = &mut taken;
         let rows: &Vec<WaitingRow> = rows;
         while *at < rows.len() {
-            let rest = &rows[*at..];
+            let (rest, start) = (&rows[*at..], *at);
             let mut records: Vec<Vec<u8>> = rest.iter().map(|r| r.header.clone()).collect();
+            // (each encoded row's list and |row - mean|, and the model's lists, for `serial::filed`)
+            let (mut placed, lists): (Vec<(u32, f32)>, usize) = (Vec::new(), mapped.as_ref().map(|m| m.seg.lists()).or(model.as_ref().map(|m| m.model.lists())).unwrap_or(0));
             match mapped.as_ref().map(|m| m.seg.dims()).or(model.as_ref().map(|m| m.model.dims())) {
                 Some(dims) => {
                     let m2 = meta.norm_bound * meta.norm_bound;
@@ -1798,6 +1809,7 @@ unsafe fn file(index: pg_sys::Relation, mut taken: Filing) {
                             ereport!(ERROR, PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "proven: cannot index a vector that is not finite or lies more than 1e12 from the others");
                         };
                         store::encoded_record(record, row);
+                        placed.push((row.list, row.norm));
                     }
                 }
                 None => {
@@ -1820,11 +1832,27 @@ unsafe fn file(index: pg_sys::Relation, mut taken: Filing) {
                     record[at..].copy_from_slice(&store::once::vector_hash(meta.hash_key, &r.vector).to_le_bytes());
                 }
             }
+            // (an error between the append and the check, which a savepoint can catch, leaves rows a
+            // scan can read unchecked: the transaction cannot then commit, `UNCHECKED`)
+            let unchecked = crate::serial::serializable() && UNCHECKED.replace(true);
             for (record, r) in records.iter().zip(rest) {
                 match store::append(index, record, r.vector.len(), meta.generation) {
                     Some(m) => (now, appended, *at) = (m, appended + 1, *at + 1),
                     None => break,
                 }
+            }
+            // Under SERIALIZABLE, the rows filed (now in the delta, where a scan finds them) are
+            // checked against the locks of scans that read where they go (`serial`).
+            if *at > start {
+                if placed.is_empty() {
+                    crate::serial::filed_vectors(index);
+                } else {
+                    // (the built rows' bmax: the model's, which a format 5 index keeps)
+                    crate::serial::filed(index, &placed[..*at - start], lists, model.as_ref().map(|m| m.model.bmax()));
+                }
+            }
+            if crate::serial::serializable() {
+                UNCHECKED.set(unchecked);
             }
             if *at < rows.len() {
                 // The index was given a segment since it was read (`grow`): the rest are made again.
@@ -2038,9 +2066,20 @@ unsafe fn limit_of(state: *mut pg_sys::LimitState) -> f64 {
 #[pg_guard]
 unsafe extern "C-unwind" fn waiting_xact(event: pg_sys::XactEvent::Type, _arg: *mut std::ffi::c_void) {
     match event {
-        pg_sys::XactEvent::XACT_EVENT_PRE_COMMIT | pg_sys::XactEvent::XACT_EVENT_PRE_PREPARE => file_all_waiting(),
+        pg_sys::XactEvent::XACT_EVENT_PRE_COMMIT | pg_sys::XactEvent::XACT_EVENT_PRE_PREPARE => {
+            file_all_waiting();
+            if UNCHECKED.get() {
+                ereport!(
+                    ERROR,
+                    PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
+                    "could not serialize access due to read/write dependencies among transactions",
+                    "proven: an error interrupted the check of rows this transaction filed. The transaction might succeed if retried."
+                );
+            }
+        }
         pg_sys::XactEvent::XACT_EVENT_ABORT | pg_sys::XactEvent::XACT_EVENT_PARALLEL_ABORT => {
             WAITING.with(|w| w.try_borrow_mut().map(|mut w| w.clear()).ok());
+            UNCHECKED.set(false);
         }
         _ => {}
     }
@@ -3302,6 +3341,11 @@ struct ScanState {
     table: Option<(pg_sys::Relation, pg_sys::Snapshot)>,
     /// Did a rescan of this scan wait for the cache in vain? Later ones then only look.
     waited: bool,
+    /// In a serializable transaction, what the scan has read and locked (`serial`).
+    reads: Option<crate::serial::Reads>,
+    /// The scan's table and snapshot, which `short_of_visible` checks rows against (null: none).
+    heap: pg_sys::Relation,
+    snapshot: pg_sys::Snapshot,
 }
 
 impl ScanState {
@@ -3477,7 +3521,10 @@ impl ScanState {
         // A search that came up short would need another, whose rows nearer than those handed out
         // could not be handed out in order.
         let share = self.share * self.alive;
-        let need = if share < 1.0 { ((k as f64 / share).ceil() as usize).clamp(k, k.saturating_mul(100)) } else { k };
+        let mut need = if share < 1.0 { ((k as f64 / share).ceil() as usize).clamp(k, k.saturating_mul(100)) } else { k };
+        // Of those, the rows that must be visible to the scan: all but the share taken for dead rows.
+        let live = if self.share < 1.0 { ((k as f64 / self.share).ceil() as usize).clamp(k, k.saturating_mul(100)) } else { k };
+        let mut checks = 0;
         let mut hits = match &self.mapped {
             Some(m) => loop {
                 // Every list: each row dropped is dropped with proof. Some lists: by proven.tail and
@@ -3500,6 +3547,9 @@ impl ScanState {
                 let faults = major_faults();
                 let hits = m.seg.search_also(&self.query, need, probes, self.tol, self.include.as_deref(), tail, &also, &mut self.scratch);
                 self.scratch.advise = None; // (the scan's other searches, of every list, never ask)
+                if let Some(reads) = self.reads.as_mut() {
+                    reads.note(self.scratch.lists_used(), m.seg.lists());
+                }
                 if some {
                     waited(m, major_faults() - faults);
                 }
@@ -3517,11 +3567,35 @@ impl ScanState {
                     self.probes = probes;
                     continue;
                 }
+                // A search that drops rows without proof drops those unlikely to be nearer than the
+                // rows it keeps. If some of the rows it keeps nearest are not visible to the scan
+                // (deleted or updated, not yet vacuumed; a transaction's that aborted or has not
+                // committed), the rows it dropped against them may be the nearest visible ones, and
+                // a later search could not hand them out in order: a row inserted again after its
+                // first insert aborted was missed by 3 searches in 10 at LIMIT 1. The search keeps
+                // as many more rows (four times at most), so that `live` of them are visible.
+                if tail.share < 1.0 && checks < 4 && need < k.saturating_mul(100) {
+                    // SAFETY: the scan's table and snapshot, open while it is.
+                    let short = unsafe { short_of_visible(self.heap, self.snapshot, &hits, need, live) };
+                    if short > 0 {
+                        need = (need + short).min(k.saturating_mul(100));
+                        checks += 1;
+                        continue;
+                    }
+                }
                 break hits;
             },
             None => Vec::new(),
         };
         let delta = self.delta_hits();
+        if let Some(reads) = self.reads.as_mut() {
+            // (what it read locked, and rows filed since it read the delta taken as read: `serial`)
+            if self.mapped.is_none() {
+                reads.read_all(); // (every row of an index of vectors, which `delta_hits` measures)
+            }
+            // SAFETY: the scan's index, table and snapshot, open while it is.
+            unsafe { reads.settle(self.mapped.as_ref().map(|m| &m.seg)) };
+        }
         if !delta.is_empty() {
             hits.extend(delta);
             hits.sort_unstable_by(|a, b| (a.lower, a.id).partial_cmp(&(b.lower, b.id)).unwrap());
@@ -3598,6 +3672,9 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             dim: 0,
             table: None,
             waited: false,
+            reads: None,
+            heap: std::ptr::null_mut(),
+            snapshot: std::ptr::null_mut(),
         };
         (*scan).opaque = PgMemoryContexts::CurrentMemoryContext.leak_and_drop_on_delete(state).cast();
         if norderbys > 0 {
@@ -3621,6 +3698,15 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             std::ptr::copy(orderbys, (*scan).orderByData, norderbys as usize);
         }
         let (index, st) = ((*scan).indexRelation, &mut *(*scan).opaque.cast::<ScanState>());
+        // Under SERIALIZABLE: a search with an ORDER BY and no quals locks the lists it reads, once it
+        // has read them (`serial`); any other scan locks the whole index first, as Postgres does for an
+        // access method that takes no predicate locks of its own.
+        st.reads = crate::serial::serializable().then(|| crate::serial::Reads::new(index, (*scan).heapRelation, (*scan).xs_snapshot));
+        if let Some(reads) = st.reads.as_mut() {
+            if (*scan).numberOfOrderBys != 1 || (*scan).numberOfKeys > 0 || !reads.may_lock_lists() {
+                reads.lock_whole();
+            }
+        }
         // What the plan above wants of this scan, as the executor's start found it (`plan_scans`):
         // kept for the scan's later rescans.
         if !orderbys.is_null() {
@@ -3645,6 +3731,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         (st.active, st.mapped, st.live, st.include, st.k, st.at, st.done, st.last) = (false, None, None, None, 0, 0, true, f64::NEG_INFINITY);
         (st.searches, st.guessed, st.matching, st.table, st.share) = (0, false, None, None, 1.0);
         st.alive = live_share((*scan).heapRelation);
+        (st.heap, st.snapshot) = ((*scan).heapRelation, (*scan).xs_snapshot);
         (st.before, st.handed, st.dead) = (f64::NEG_INFINITY, 0, 0);
         st.asked.clear();
         st.added.clear();
@@ -3663,7 +3750,16 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         }
         let mut meta = store::read_meta(index);
         if meta.dim == 0 {
-            return; // nothing indexed yet
+            // Nothing indexed yet. A serializable scan has read that: it locks the whole index and
+            // reads the metapage again (a row filed before the lock is then seen, as the index's
+            // first row; one filed after is checked against the lock).
+            if let Some(reads) = st.reads.as_mut() {
+                reads.lock_whole();
+                meta = store::read_meta(index);
+            }
+            if meta.dim == 0 {
+                return;
+            }
         }
         let dim = meta.dim as usize;
         st.dim = dim;
@@ -3755,6 +3851,10 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             // (a rescan, as of a nested loop's inner side, does not wait again once a wait ran out)
             mapped = crate::rebuild::wait_for_cache(index, &mut meta, !mvcc, !st.waited);
             if mapped.is_none() {
+                // (the table is read, under the snapshot: its scan locks it whole, and so is the index)
+                if let Some(reads) = st.reads.as_mut() {
+                    reads.lock_whole();
+                }
                 st.waited = true;
                 debug1!("proven: index {} has no cache on this node yet: the scan reads the table", (*index).rd_id.to_u32());
                 st.table = Some((index, snapshot));
@@ -3764,6 +3864,9 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
                 }
                 return;
             }
+        }
+        if let Some(reads) = st.reads.as_mut() {
+            reads.reading(&meta);
         }
         let live = store::live(index, &meta, mapped.as_deref());
         st.size = meta.record_len();
@@ -3936,6 +4039,50 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
             st.search(k, st.probes);
             pgrx::check_for_interrupts();
         }
+    }
+}
+
+/// How many of the `need` rows of `hits` with the smallest upper bounds are not visible to the
+/// scan's snapshot, if fewer than `live` of them are (0 once `live` are). Every one counts, not
+/// only as many as `live` lacks: the next search can find as many hidden rows again, tied with
+/// the visible ones, so the search widens by all of them each time. A row (of a set: the set's
+/// row, once, at its nearest member) on a page the visibility map has all-visible is visible to
+/// every snapshot (as an index-only scan takes it), and is not read; any other is looked up in the
+/// table, as the executor will. 0 without a table or an MVCC snapshot.
+unsafe fn short_of_visible(heap: pg_sys::Relation, snapshot: pg_sys::Snapshot, hits: &[proven::Hit], need: usize, live: usize) -> usize {
+    // SAFETY: the caller's open table and registered snapshot.
+    unsafe {
+        if heap.is_null() || snapshot.is_null() || (*snapshot).snapshot_type != pg_sys::SnapshotType::SNAPSHOT_MVCC || need == 0 {
+            return 0;
+        }
+        let mut top: Vec<(f64, u64)> = hits.iter().filter(|h| h.upper.is_finite()).map(|h| (h.upper, h.id)).collect();
+        // (a set's members share its row: the nearest stands for it)
+        top.sort_unstable_by(|a, b| a.1.cmp(&b.1).then(a.0.total_cmp(&b.0)));
+        top.dedup_by_key(|h| h.1);
+        if top.len() > need {
+            top.select_nth_unstable_by(need - 1, |a, b| a.0.total_cmp(&b.0));
+            top.truncate(need);
+        }
+        let mut vm = pg_sys::InvalidBuffer as pg_sys::Buffer;
+        let (mut visible, mut not) = (0, 0);
+        for &(_, id) in &top {
+            if visible >= live {
+                break;
+            }
+            let mut tid = unpack(id);
+            let mut all_dead = false;
+            if u32::from(pg_sys::visibilitymap_get_status(heap, (id >> 16) as pg_sys::BlockNumber, &mut vm)) & pg_sys::VISIBILITYMAP_ALL_VISIBLE != 0
+                || pg_sys::table_index_fetch_tuple_check(heap, &mut tid, snapshot, &mut all_dead)
+            {
+                visible += 1;
+            } else {
+                not += 1;
+            }
+        }
+        if vm != pg_sys::InvalidBuffer as pg_sys::Buffer {
+            pg_sys::ReleaseBuffer(vm);
+        }
+        if visible >= live { 0 } else { not }
     }
 }
 

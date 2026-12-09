@@ -18,6 +18,7 @@ mod policy;
 mod preload;
 mod rebuild;
 mod reindex;
+mod serial;
 mod store;
 mod verified;
 mod vquery;

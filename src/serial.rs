@@ -1,0 +1,307 @@
+//! Serializable transactions: what a scan of a proven index locks, and what an insert checks.
+//!
+//! Postgres finds the conflicts between serializable transactions through predicate locks: a scan
+//! locks what it read (SIREAD), and a write checks for such locks on what it changes. An access
+//! method that takes none of its own (`ampredlocks` false, as pgvector's HNSW and IVFFlat) has
+//! Postgres lock its whole index for each scan, and every insert into it then conflicts with every
+//! scan beside it: on a table that is searched and written at once, most serializable transactions
+//! fail and are retried.
+//!
+//! proven locks less. A search of some lists under no filter locks the lists its answer depends on
+//! (`Scratch::lists_used`: those it read, and those it passed over because they held no row), and
+//! one target more, `ELSEWHERE`, for a row farther from the mean than the rows it read (every bound
+//! owes something to the farthest row). Postgres takes a lock of the whole relation in place of a
+//! transaction's page locks on it once they are more than `max_pred_locks_per_relation`; a search
+//! that would pass that with its lists locks their groups instead (`group_page`: past 1,024 lists
+//! the build numbers lists near each other together), if fewer. An insert checks the list its row
+//! is filed under and that list's group, and `ELSEWHERE` for a row farther out than the built rows
+//! (`Model::bmax`: every segment folded from them, which a search reads, keeps a bmax at least as
+//! large). Every other scan locks the whole index, as Postgres would: a search of every list (an
+//! exact one), one under a filter, one with no ORDER BY, and one on a node with no cache (which
+//! reads the table).
+//!
+//! The scan and the insert need not see the index alike: a fold (which drops dead rows, and so
+//! can empty a list, and takes in rows filed since) may have reached one and not the other. So the
+//! scan names what its own view depends on (its empty lists included), and the insert tests its row
+//! only against what holds for every view of the build (`Model::bmax`).
+//!
+//! A search learns which lists it reads only as it reads them, so it locks them after. It read the
+//! delta (the rows filed since the last fold) before that, when the scan began (`Mark`). A row filed
+//! in between was checked by its insert before the lock was there, so the scan looks at the rows
+//! filed since its mark (`settle`): each one in a list it read (or that `ELSEWHERE` covers, or any,
+//! for a scan that locks the whole index) counts as a row it read and could not see, as Postgres
+//! counts a heap tuple its snapshot does not see (`CheckForSerializableConflictOut` with the row's
+//! inserting transaction). An insert files its row first and checks after (`filed`): a scan that
+//! locks before that check is found by it, and one that locks after finds the row in the delta.
+//!
+//! A row's list depends on the index's model, which only a new build changes: a REINDEX (whose
+//! locks Postgres moves to the table) or a new index (`REINDEX CONCURRENTLY`, as the rebuild worker
+//! runs; Postgres moves the old index's locks to the table when it drops it).
+
+use crate::store;
+use pgrx::prelude::*;
+use pgrx::PgSqlErrorCode;
+use proven::Segment;
+
+/// Is the transaction serializable (and so taking predicate locks)?
+pub(crate) fn serializable() -> bool {
+    // SAFETY: a backend global.
+    unsafe { pg_sys::XactIsoLevel == pg_sys::XACT_SERIALIZABLE as i32 }
+}
+
+/// Up to this many lists the build numbers them as k-means leaves them, with nothing near each
+/// other numbered together (the kernel's `FLAT_LISTS`): no groups.
+const FLAT_LISTS: usize = 1024;
+
+/// The lock target for what a search's answer can depend on outside the lists it read: a "page"
+/// number no group takes (Postgres's largest block number).
+pub(crate) const ELSEWHERE: pg_sys::BlockNumber = pg_sys::MaxBlockNumber;
+
+/// The lists of a group: past `FLAT_LISTS` the build splits the rows into about sqrt(lists) groups
+/// and numbers each group's lists together, so a group of about that many lists in a row.
+fn per_group(lists: usize) -> usize {
+    lists.div_ceil(((lists as f64).sqrt().round() as usize).max(1))
+}
+
+/// The lock target (a "page" of the index) of list `list`: its number.
+fn list_page(list: u32) -> pg_sys::BlockNumber {
+    list
+}
+
+/// The lock target of the group of list `list` of `lists`: pages from `lists` on. None up to
+/// `FLAT_LISTS` lists, which are not grouped.
+fn group_page(list: u32, lists: usize) -> Option<pg_sys::BlockNumber> {
+    (lists > FLAT_LISTS).then(|| (lists + list as usize / per_group(lists)) as pg_sys::BlockNumber)
+}
+
+/// How many page locks a transaction may hold on one relation before Postgres takes a lock of the
+/// whole relation in their place (predicate.c's `MaxPredicateChildLocks`).
+fn page_locks_allowed() -> usize {
+    // SAFETY: backend globals (GUCs).
+    let (per_relation, per_xact) = unsafe { (pg_sys::max_predicate_locks_per_relation, pg_sys::max_predicate_locks_per_xact) };
+    let n = if per_relation < 0 { per_xact / -per_relation - 1 } else { per_relation };
+    n.max(0) as usize
+}
+
+/// What a serializable scan has read and locked.
+pub(crate) struct Reads {
+    index: pg_sys::Relation,
+    heap: pg_sys::Relation,
+    snapshot: pg_sys::Snapshot,
+    /// The delta as the scan read it, if it read it before it locked what it read.
+    mark: Option<store::Mark>,
+    /// The whole index is locked; or is to be, at the next `settle`.
+    whole: bool,
+    to_lock_whole: bool,
+    /// The lists read, a bit each, and the pages locked (lists' or groups').
+    lists: Vec<u64>,
+    units: std::collections::BTreeSet<pg_sys::BlockNumber>,
+    elsewhere: bool,
+}
+
+impl Reads {
+    /// For a scan of `index` on `heap` under `snapshot`, in a serializable transaction.
+    pub(crate) fn new(index: pg_sys::Relation, heap: pg_sys::Relation, snapshot: pg_sys::Snapshot) -> Reads {
+        Reads { index, heap, snapshot, mark: None, whole: false, to_lock_whole: false, lists: Vec::new(), units: Default::default(), elsewhere: false }
+    }
+
+    /// Locks the whole index now, before the scan reads anything of it (so nothing filed later can
+    /// be missed).
+    pub(crate) unsafe fn lock_whole(&mut self) {
+        if !self.whole {
+            // SAFETY: the scan's open index and its snapshot.
+            unsafe { pg_sys::PredicateLockRelation(self.index, self.snapshot) };
+            self.whole = true;
+        }
+    }
+
+    /// Can this scan lock less than the whole index? Not without the table, whose tuples a row
+    /// filed meanwhile is checked against (`settle`).
+    pub(crate) fn may_lock_lists(&self) -> bool {
+        !self.heap.is_null()
+    }
+
+    /// The scan reads the delta as `meta` has it, and locks what it read after.
+    pub(crate) fn reading(&mut self, meta: &store::Meta) {
+        if !self.whole && self.mark.is_none() {
+            self.mark = Some(meta.mark());
+        }
+    }
+
+    /// A search's answer depends on the lists `read` of `lists` (`Scratch::lists_used`; `None`: on
+    /// every list, or on what cannot be named by list).
+    pub(crate) fn note(&mut self, read: Option<&[u32]>, lists: usize) {
+        match read {
+            Some(read) if !self.whole => {
+                self.lists.resize(self.lists.len().max(lists.div_ceil(64)), 0);
+                read.iter().for_each(|&l| self.lists[l as usize / 64] |= 1 << (l % 64));
+            }
+            _ => self.to_lock_whole = true,
+        }
+    }
+
+    /// The search read everything of the index: the whole index is to be locked.
+    pub(crate) fn read_all(&mut self) {
+        self.to_lock_whole = true;
+    }
+
+    /// After a search: locks what it read (its lists, or their groups if fewer and the lists would
+    /// pass `page_locks_allowed`; and `ELSEWHERE`; or the whole index), then takes each row filed
+    /// since the scan read the delta, into what it locked, as a row it read and could not see. `seg` is the segment the search read, if it had one (none: it
+    /// read every row as a vector, and the whole index is locked).
+    pub(crate) unsafe fn settle(&mut self, seg: Option<&Segment>) {
+        // SAFETY: the scan's open index, table and snapshot.
+        unsafe {
+            pause();
+            if self.to_lock_whole || seg.is_none() {
+                self.lock_whole();
+            }
+            if !self.whole {
+                let lists = seg.map_or(0, |s| s.lists());
+                let read: Vec<u32> = self.lists.iter().enumerate().flat_map(|(w, &word)| (0..64).filter(move |b| word >> b & 1 == 1).map(move |b| (w * 64 + b) as u32)).collect();
+                // (the lists, or their groups if the lists would have Postgres lock the whole index:
+                // an insert checks both)
+                let mut pages: Vec<pg_sys::BlockNumber> = read.iter().map(|&l| list_page(l)).collect();
+                let new = pages.iter().filter(|p| !self.units.contains(p)).count() + usize::from(!self.elsewhere);
+                if self.units.len() + new > page_locks_allowed() {
+                    let groups: std::collections::BTreeSet<pg_sys::BlockNumber> = read.iter().filter_map(|&l| group_page(l, lists)).collect();
+                    if !groups.is_empty() && groups.len() < pages.len() {
+                        pages = groups.into_iter().collect();
+                    }
+                }
+                for page in pages {
+                    if self.units.insert(page) {
+                        pg_sys::PredicateLockPage(self.index, page, self.snapshot);
+                    }
+                }
+                if !self.elsewhere {
+                    pg_sys::PredicateLockPage(self.index, ELSEWHERE, self.snapshot);
+                    self.elsewhere = true;
+                }
+            }
+            let Some(mark) = self.mark else { return };
+            // (a transaction Postgres no longer tracks reads, as one READ ONLY DEFERRABLE, records
+            // no conflict and need not fail)
+            if self.heap.is_null() || !pg_sys::CheckForSerializableConflictOutNeeded(self.heap, self.snapshot) {
+                return;
+            }
+            let Some((added, now)) = store::added_since(self.index, mark) else {
+                // The index was given a new delta since (built anew, or an index built empty given its
+                // segment): what the scan read cannot be told from what it did not.
+                ereport!(
+                    ERROR,
+                    PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
+                    "could not serialize access due to read/write dependencies among transactions",
+                    "proven: the index was rebuilt while a serializable scan read it. The transaction might succeed if retried."
+                );
+            };
+            // (a record's list and length follow its ctid, NULL bits and filter values)
+            let (size, at) = (now.record_len(), 16 + 8 * now.filter_columns());
+            for record in added.chunks_exact(size) {
+                let id = store::word(record, 0);
+                if id == store::GONE {
+                    continue; // (vacuum's mark that a row was removed, not a row)
+                }
+                let relevant = self.whole
+                    || seg.is_none_or(|seg| {
+                        let list = u32::from_le_bytes(record[at..at + 4].try_into().unwrap());
+                        let norm = f32::from_le_bytes(record[at + 4..at + 8].try_into().unwrap());
+                        let used = self.lists.get(list as usize / 64).is_some_and(|w| w >> (list % 64) & 1 == 1);
+                        // (farther out than the rows the search read: their bmax is at least the segment's)
+                        used || list as usize >= seg.lists() || norm as f64 > seg.bmax()
+                    });
+                if relevant {
+                    conflict_out(self.heap, id, self.snapshot);
+                }
+            }
+        }
+    }
+}
+
+/// For tests: while the file `proven_pause_serial` is in the data directory, a serializable scan
+/// waits after a search, before it locks what the search read (the window `settle` closes).
+unsafe fn pause() {
+    // SAFETY: the data directory's path, set at startup.
+    let dir = unsafe { std::ffi::CStr::from_ptr(pg_sys::DataDir) }.to_string_lossy().into_owned();
+    let path = std::path::Path::new(&dir).join("proven_pause_serial");
+    if !path.exists() {
+        return;
+    }
+    log!("proven: a serializable scan pauses before it locks what it read");
+    while path.exists() {
+        // SAFETY: the backend's latch.
+        unsafe {
+            pg_sys::WaitLatch(pg_sys::MyLatch, (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH) as i32, 50, pg_sys::PG_WAIT_EXTENSION);
+            pg_sys::ResetLatch(pg_sys::MyLatch);
+        }
+        pgrx::check_for_interrupts();
+    }
+}
+
+/// The scan read the row whose ctid is `id` without seeing it: a rw-conflict out with the
+/// transaction that inserted it, if that is serializable and the scan's snapshot does not see it,
+/// as for a heap tuple the scan read (`CheckForSerializableConflictOut`). A row whose tuple is gone
+/// (pruned: its insert aborted) or is the scan's own transaction's changes nothing.
+unsafe fn conflict_out(heap: pg_sys::Relation, id: u64, snapshot: pg_sys::Snapshot) {
+    let (block, offset) = ((id >> 16) as pg_sys::BlockNumber, id as u16);
+    // SAFETY: the scan's open table; the page is read under a share lock, and its line pointer and
+    // tuple header only within the page.
+    unsafe {
+        if block >= pg_sys::RelationGetNumberOfBlocksInFork(heap, pg_sys::ForkNumber::MAIN_FORKNUM) {
+            return;
+        }
+        let buf = pg_sys::ReadBufferExtended(heap, pg_sys::ForkNumber::MAIN_FORKNUM, block, pg_sys::ReadBufferMode::RBM_NORMAL, std::ptr::null_mut());
+        pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_SHARE as i32);
+        let page = pg_sys::BufferGetPage(buf);
+        let mut xmin = pg_sys::TransactionId::INVALID;
+        if offset >= 1 && offset <= pg_sys::PageGetMaxOffsetNumber(page) {
+            let item = pg_sys::PageGetItemId(page, offset);
+            if (*item).lp_flags() == pg_sys::LP_NORMAL && (*item).lp_len() as usize >= std::mem::size_of::<pg_sys::HeapTupleHeaderData>() {
+                let tuple = pg_sys::PageGetItem(page, item).cast::<pg_sys::HeapTupleHeaderData>();
+                xmin = (*tuple).t_choice.t_heap.t_xmin;
+            }
+        }
+        pg_sys::UnlockReleaseBuffer(buf);
+        // (as the heap does for a tuple it read: an xid older than every one the snapshot could miss
+        // is no conflict, and a subtransaction's is its top transaction's)
+        if xmin < pg_sys::TransactionId::FIRST_NORMAL || pg_sys::TransactionIdPrecedes(xmin, pg_sys::TransactionXmin) || pg_sys::TransactionIdIsCurrentTransactionId(xmin) {
+            return;
+        }
+        let top = pg_sys::SubTransGetTopmostTransaction(xmin);
+        if !pg_sys::TransactionIdPrecedes(top, pg_sys::TransactionXmin) {
+            pg_sys::CheckForSerializableConflictOut(heap, top, snapshot);
+        }
+    }
+}
+
+/// An insert filed rows into `index` (they are in its delta now, where any scan finds them): checks
+/// for the locks of serializable scans whose answer depends on where they go. `rows` are the rows'
+/// (list, |row - mean|); `lists` the lists the model has; `built` the built rows' bmax
+/// (`Model::bmax`), if the index keeps its model (format 5): a row farther out, or any row without
+/// it, can change any search (`ELSEWHERE`).
+pub(crate) unsafe fn filed(index: pg_sys::Relation, rows: &[(u32, f32)], lists: usize, built: Option<f64>) {
+    if !serializable() || rows.is_empty() {
+        return;
+    }
+    // SAFETY: an open index of ours, written by this transaction.
+    unsafe {
+        let mut targets: std::collections::BTreeSet<pg_sys::BlockNumber> = rows.iter().map(|&(list, _)| list_page(list)).collect();
+        targets.extend(rows.iter().filter_map(|&(list, _)| group_page(list, lists)));
+        if rows.iter().any(|&(list, norm)| list as usize >= lists || built.is_none_or(|b| norm as f64 > b)) {
+            targets.insert(ELSEWHERE);
+        }
+        // (each check also checks the whole index's locks)
+        for target in targets {
+            pg_sys::CheckForSerializableConflictIn(index, std::ptr::null_mut(), target);
+        }
+    }
+}
+
+/// An insert filed rows kept as vectors (an index with no segment, which every scan locks whole):
+/// checks for the locks on the whole index.
+pub(crate) unsafe fn filed_vectors(index: pg_sys::Relation) {
+    if serializable() {
+        // SAFETY: an open index of ours, written by this transaction.
+        unsafe { pg_sys::CheckForSerializableConflictIn(index, std::ptr::null_mut(), pg_sys::InvalidBlockNumber) };
+    }
+}
