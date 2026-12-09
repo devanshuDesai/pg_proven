@@ -876,32 +876,47 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
 
   Postgres turns more page locks on one index than `max_pred_locks_per_relation` into a lock of
   the whole index. By default that is 31 (half of `max_pred_locks_per_transaction`, 64, less 1),
-  and at `proven.recall = 0.95` a search of 100,000 rows reads more lists than that. Above 1,024
-  lists, lists near each other form groups (about the square root of the list count), and a
-  search that would pass the limit locks the groups of its lists instead: fewer, coarser locks,
-  so more transactions fail. **Set `max_pred_locks_per_relation` to about 512** (a reload sets
-  it). Postgres keeps predicate locks in one shared pool of `max_pred_locks_per_transaction` times
-  `max_connections` entries: if many serializable transactions search at once, raise
-  `max_pred_locks_per_transaction` too (a restart), or a search can fail with "out of shared
-  memory".
+  and a search at `proven.recall = 0.95` reads more lists than that: 256 of 4,687 on 300,000 rows.
+  Above 1,024 lists, lists near each other form groups (about the square root of the list count).
+  A search whose lists would pass the limit locks the groups of some of them in their place: as
+  few groups as bring its locks under the limit, first the groups it read most lists of. A group's
+  lock covers lists the search did not read, and an insert into any of them conflicts with it.
+  **Set `max_pred_locks_per_transaction` to 1024** (a restart). The limit on one index is then 511,
+  and Postgres's shared pool of predicate locks (`max_pred_locks_per_transaction` times
+  `max_connections` entries) has room for many such searches at once. A raised
+  `max_pred_locks_per_relation` with the default pool is not enough: at 511, with 8 clients on
+  300,000 rows, 81 of about 54,700 transactions failed with "out of shared memory".
 
-  In `lab/vec/serial.py` (100,000 Cohere rows; 8 clients for 60 s; each transaction the 10
-  nearest rows to one of the last 10,000 rows of the data at `proven.recall = 0.95`, an INSERT of
-  another new row, and COMMIT; a failed transaction not retried), with
-  `max_pred_locks_per_transaction = 1024`, proven committed 1,008 transactions a second and 8.9%
-  of them failed with a serialization failure (SQLSTATE 40001). HNSW, which locks the whole index,
-  run next with the same settings at its default `ef_search` (40), committed 232 a second, and
-  67.9% failed. The recall of neither was measured. With `max_pred_locks_per_relation = 511` and
-  the default pool, in a separate run, proven committed 1,176 a second and 8.9% failed. At the
-  Postgres defaults, proven committed 511 a second, and 50.7% failed. At READ COMMITTED, proven
-  committed 842 a second and HNSW 622: proven's rate was higher under SERIALIZABLE, and we have
-  not found why. These are 100,000 rows at recall 0.95: at 1M rows, recall 0.99 reads 512 to
-  1,024 lists, more than 511, and a search then locks groups (not measured). In `tests/once.py` (20,000 rows), a search of 8 lists took 9 page
-  locks and no lock of the whole index (Z1). Two writers far apart both committed (with exact
-  searches, one failed), and write skew failed, as it must (Z1, Z4). In Z3, 8 clients each made 25
-  insert-if-absent transactions over a pool of 40 vectors: no vector was inserted twice, and 3 to
-  5% of the transactions were retried, against 43 to 45% with exact searches. At READ COMMITTED,
-  3 to 7 vectors were inserted twice.
+  In `lab/vec/serial.py` (300,000 Cohere rows; 8 clients for 60 s; each transaction the 10 nearest
+  rows to one of the last 10,000 rows of the data, an INSERT of another new row, and COMMIT; a
+  failed transaction not retried; after each run, recall@10 against a sequential scan of the table
+  as it then was), with `max_pred_locks_per_transaction = 1024`:
+
+  | Index and setting | Recall@10 | SERIALIZABLE: commits/s | Failed (40001) | READ COMMITTED: commits/s |
+  |---|---|---|---|---|
+  | proven, `proven.recall = 0.95` | 0.982 | 833, 951 (2 runs) | 4.9%, 5.3% | 990 |
+  | proven, `proven.recall = 0.99` | 0.995 | 609 | 16.2% | 911 |
+  | HNSW, `ef_search = 40` (its default) | 0.912 | 183 | 68.0% | 490 |
+  | HNSW, `ef_search = 200` | 0.972 | 78 | 80.7% | 338 |
+
+  (The `ef_search = 40` run had the default pool and `max_pred_locks_per_relation = 511`; HNSW
+  takes one lock of the whole index whatever these are.) At recall 0.95 a search locked its 256
+  lists, 5.5% of the index. At recall 0.99 it reads 512, one more than the limit leaves room for.
+  The build before this one locked the group of every list it read: 50.7 groups a search, 74.7% of
+  the lists, and 357 transactions a second committed with 58.3% failed. Now it locks one group and
+  462 lists, 10.9% of the lists. With a pool of 2,048 (no groups at all) the result was the same:
+  585 a second, 15.9% failed. At the Postgres defaults (pool 64) and recall 0.95, 86% of the
+  searches held a lock of the whole index, and proven committed 304 a second with 61.7% failed:
+  above HNSW at its default `ef_search`, at a higher recall; still, set the pool. The locks cost search
+  time: under SERIALIZABLE the median search took 3.4 to 3.9 ms at recall 0.95 and 5.6 ms at 0.99,
+  against 3.0 and 3.6 ms at READ COMMITTED. Not measured: 1,000,000 rows (15,625 lists), where a
+  search at recall 0.99 reads more lists than 511 and locks more groups. In `tests/once.py`
+  (20,000 rows), a search of 8 lists took 9 page locks and no lock of the whole index (Z1). Two
+  writers far apart both committed (with exact searches, one failed), and write skew failed, as it
+  must (Z1, Z4). A search of 48 lists under a limit of 40 took 37 locks, of lists and of groups
+  (Z4). In Z3, 8 clients each made 25 insert-if-absent transactions over a pool of 40 vectors: no
+  vector was inserted twice, and 3 to 5% of the transactions were retried, against 43 to 45% with
+  exact searches. At READ COMMITTED, 3 to 7 vectors were inserted twice.
 - **Store the vectors inline.** The executor checks about a dozen candidates a query against the
   heap, and Postgres TOASTs a vector of more than about 500 floats by default, which makes each
   check a TOAST index lookup and several chunk fetches. `ALTER TABLE t ALTER COLUMN embedding SET
