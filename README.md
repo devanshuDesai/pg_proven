@@ -914,11 +914,21 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   one transaction after Postgres's check and before the index stores the row, while a second
   searches for the same vector and inserts it if absent; then each commits. This forces the
   schedule: it shows that the fault exists, not how often it occurs. Both transactions committed
-  and the vector had two rows in every trial: HNSW 12, IVFFlat 6, VectorChord 6. With pg_proven,
-  held before it filed the row or between filing and its own check, one transaction failed with
-  40001 and the vector had one row in each of 12 trials. The fix is small: Postgres could check
-  again after the index's insert returns, or such an index could repeat the check at the end of
-  its insert. Neither needs locks of its own.
+  and the vector had two rows in every trial: HNSW 12, IVFFlat 6, VectorChord 6. Held instead
+  before Postgres's check (a control), one transaction failed with 40001 in each of 18 trials, so
+  the window between the check and the store is the cause. With pg_proven, held before it filed
+  the row or between filing and its own check, one transaction failed with 40001 and the vector
+  had one row in each of 12 trials. gdb's backtrace of each hold point is in the log. Under load
+  (`lab/vec/serial.py MODE=absent`: 300,000 rows of Cohere 1M, 8 clients for 60 s, each vector
+  handed to two clients in a row, a failed transaction run again until it commits), HNSW under
+  SERIALIZABLE made about 1,000 duplicate rows a minute on one table (8% of the rows it
+  inserted), and about 2,800 on one partition per tenant (100 tenants; 12%); VectorChord made 31
+  to 38 a minute, IVFFlat 0 or 1. About 95% of HNSW's, and all of VectorChord's, came from two
+  transactions whose snapshots did not see each other and which both committed; the rest from a
+  search that missed a copy already committed. pg_proven and an exact scan made none (open-search-
+  bench JOURNAL P78). The fix is small: Postgres could check again after the index's insert
+  returns, or such an index could repeat the check at the end of its insert. Neither needs locks
+  of its own.
 
   Postgres turns more page locks on one index than `max_pred_locks_per_relation` into a lock of
   the whole index. By default that is 31 (half of `max_pred_locks_per_transaction`, 64, less 1),
@@ -978,7 +988,15 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   must (Z1, Z4). A search of 48 lists under a limit of 40 took 37 locks, of lists and of groups
   (Z4). In Z3, 8 clients each made 25 insert-if-absent transactions over a pool of 40 vectors: no
   vector was inserted twice, and 3 to 5% of the transactions were retried, against 43 to 45% with
-  exact searches. At READ COMMITTED, 3 to 7 vectors were inserted twice.
+  exact searches. At READ COMMITTED, 3 to 7 vectors were inserted twice. A transaction that fails
+  and runs again leaves a dead copy of its vector for each failed attempt. Before pg_proven
+  200fb4f, a search for that vector counted each copy as a dead row, widened to four times its
+  lists after 3 of them and again after 3 more, until it read every list and locked the whole
+  index: under load (300,000 rows, 8 clients, each vector handed to two clients in a row), 5 to 7
+  transactions were still retrying after 60 s, one for 24 s. Copies at one distance now count
+  once. In Z7, after 12 copies were inserted and rolled back, a serializable search for the vector
+  took 9 page locks (the build before: a lock of the whole index); under the same load, no
+  transaction was retrying for more than 46 ms at the stop, and 610 and 647 committed a second.
 
   With tenants (the same run on a table with a column `tenant`, the row's id mod 100, so 100
   tenants of 3,000 rows; each transaction picks a tenant at random, searches with `WHERE tenant =
