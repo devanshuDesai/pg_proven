@@ -867,12 +867,19 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   pg_proven takes its own. A search of some lists, with an ORDER BY and no filter the index holds,
   locks the lists its answer depends on: those it read, those it passed over because they held no
   row, and one target more for rows farther out than the built rows. An insert checks the lock of
-  the list its row goes to, and that target when its row is farther out. A row filed after a
-  search read the index and before it took its locks counts as a row the search read and could not
-  see. A transaction whose check of its rows an error cut short, and a savepoint or an EXCEPTION
-  block caught, fails at COMMIT. Every other scan locks the whole index, as Postgres would: a
-  search of every list (an exact one), one under a filter the index holds, one with no ORDER BY,
-  and one on a node with no cache (which reads the table).
+  the list its row goes to, and that target when its row is farther out. A search with an ORDER BY
+  under `=` or `IN` on a filter column the index holds (an integer, date, timestamp, boolean, uuid
+  or text column) locks those values instead, before it reads, exact or not: one lock a value,
+  whatever lists it reads. An insert checks the lock of each value its row holds. (Each lock is a
+  target numbered from a hash of the column and the value, so two values can share a target: an
+  extra conflict, never a missed one. With `=` or `IN` on two columns, the search locks the values
+  of the one with fewer.) A row filed after a search read the index and before it took its locks
+  counts as a row the search read and could not see. A transaction whose check of its rows an
+  error cut short, and a savepoint or an EXCEPTION block caught, fails at COMMIT. Every other scan
+  locks the whole index, as Postgres would: a search of every list (an exact one) with no such
+  filter, one under any other filter the index holds (a range, or an array column), one under `IN`
+  of more values than the limit below, one with no ORDER BY, and one on a node with no cache (which
+  reads the table).
 
   Postgres turns more page locks on one index than `max_pred_locks_per_relation` into a lock of
   the whole index. By default that is 31 (half of `max_pred_locks_per_transaction`, 64, less 1),
@@ -917,6 +924,25 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   (Z4). In Z3, 8 clients each made 25 insert-if-absent transactions over a pool of 40 vectors: no
   vector was inserted twice, and 3 to 5% of the transactions were retried, against 43 to 45% with
   exact searches. At READ COMMITTED, 3 to 7 vectors were inserted twice.
+
+  With tenants (the same run on a table with a column `tenant`, the row's id mod 100, so 100
+  tenants of 3,000 rows; each transaction picks a tenant at random, searches with `WHERE tenant =
+  t`, and inserts its new row into tenant t; proven has `tenant` in the index as a filter column):
+
+  | Index and setting | Recall@10 | SERIALIZABLE: commits/s | Failed (40001) | READ COMMITTED: commits/s |
+  |---|---|---|---|---|
+  | proven, `proven.recall = 0.95`: a lock of the tenant | 0.976 | 911 | 3.1% | 1,025 |
+  | proven, the build before this one: a lock of the whole index | 0.974 | 208 | 76.0% | |
+  | HNSW, `ef_search = 40`, `hnsw.iterative_scan = relaxed_order` | 0.938 | 22 | 84.2% | 130 |
+  | b-tree on `tenant`, no vector index (exact: the planner sorts the tenant's rows) | 1.000 | 122 | 78.0% | 553 |
+
+  Two transactions in one tenant at once can each change what the other searched, so SERIALIZABLE
+  must fail one of them, whatever the index; with 8 clients and 100 tenants, some do meet. The
+  b-tree's bitmap heap scan locks each row it reads, and Postgres turns that many row locks into a
+  lock of the whole table. In Z6 (`tests/once.py`), a search under `cat = 3` took one lock, and
+  `cat IN (3, 4)` two; `cat < 5` locked the whole index. Two writers in their own tenants both
+  committed, two in one tenant did not, and write skew across two tenants failed, as it must; the
+  same held for an index created empty.
 - **Store the vectors inline.** The executor checks about a dozen candidates a query against the
   heap, and Postgres TOASTs a vector of more than about 500 floats by default, which makes each
   check a TOAST index lookup and several chunk fetches. `ALTER TABLE t ALTER COLUMN embedding SET
