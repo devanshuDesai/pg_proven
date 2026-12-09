@@ -924,8 +924,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   searches held a lock of the whole index, and proven committed 304 a second with 61.7% failed:
   above HNSW at its default `ef_search`, at a higher recall; still, set the pool. The locks cost search
   time: under SERIALIZABLE the median search took 3.4 to 3.9 ms at recall 0.95 and 5.6 ms at 0.99,
-  against 3.0 and 3.6 ms at READ COMMITTED. Not measured: 1,000,000 rows (15,625 lists), where a
-  search at recall 0.99 reads more lists than 511 and locks more groups. In `tests/once.py`
+  against 3.0 and 3.6 ms at READ COMMITTED. On 850,000 rows (13,281 lists; the same run, the
+  disk too small for 1,000,000 with their WAL), at recall 0.95 (0.973) a search locked its 256
+  lists, 1.9% of the index: 911 commits a second and 1.0% failed (READ COMMITTED: 1,199). At 0.99
+  (0.994) it locked 485 lists and 13 groups, 14.6% of the index, and never the whole index: 472 a
+  second and 20.5% failed. In `tests/once.py`
   (20,000 rows), a search of 8 lists took 9 page locks and no lock of the whole index (Z1). Two
   writers far apart both committed (with exact searches, one failed), and write skew failed, as it
   must (Z1, Z4). A search of 48 lists under a limit of 40 took 37 locks, of lists and of groups
@@ -956,6 +959,25 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   it must; the same held for an index created empty. Two writers in their own tenants that each
   inserted a row farther out than every built row: one failed with searches of 8 lists (both
   committed before those searches locked that target), and both committed with exact searches.
+
+  Harder cases of the same tenant run, on the build of the table above:
+
+  | Case | Index | Recall@10 | SERIALIZABLE: commits/s | Failed (40001) | Retries a commit | p99 ms | READ COMMITTED: commits/s |
+  |---|---|---|---|---|---|---|---|
+  | Tenants of unequal size (a) | proven | 0.980 | 753 | 14.2% | | 22 | 925 |
+  | | HNSW | 0.906 | 44 | 72.1% | | 59 | 152 |
+  | | b-tree, exact | 1.000 | 44 | 63.2% | | 76 | 118 |
+  | (a), and a failed transaction retried until it commits | proven | 0.983 | 616 | 22.5% | 0.29 | 49 | |
+  | | HNSW | 0.908 | 20 | 78.0% | 3.5 | 5,842 | |
+  | | b-tree, exact | 1.000 | 19 | 69.3% | 2.3 | 8,789 | |
+  | 32 clients (on 4 CPUs) | proven | 0.972 | 510 | 8.7% | | 110 | 561 |
+  | | HNSW | 0.935 | 7 | 94.7% | | 264 | 118 |
+
+  (a): tenant t has weight 1 / (t + 1), for its rows and its transactions alike: the largest
+  tenant holds about 19% of the rows and gets 19% of the transactions, the smallest 0.2%. More
+  transactions then meet in one tenant, and more must fail, whatever the index. With retries,
+  commits/s counts transactions finished, and the p99 runs from a transaction's first attempt to
+  its COMMIT. With 32 clients on 4 CPUs each engine ran slower than with 8, at READ COMMITTED too.
 - **Store the vectors inline.** The executor checks about a dozen candidates a query against the
   heap, and Postgres TOASTs a vector of more than about 500 floats by default, which makes each
   check a TOAST index lookup and several chunk fetches. `ALTER TABLE t ALTER COLUMN embedding SET
