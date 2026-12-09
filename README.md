@@ -862,10 +862,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   and `EXISTS` forms took 156 and 173 ms for exact search, and `EXISTS` found 0.571 at 0.9.
 - **SERIALIZABLE.** Postgres finds the conflicts between serializable transactions with predicate
   locks: a scan locks what it read, and a write checks for locks on what it changes. pgvector's
-  HNSW and IVFFlat, and VectorChord, take no locks of their own, so Postgres locks the whole index
-  for each of their scans, and each insert into the index then conflicts with each serializable
-  scan beside it, except a scan that begins while the insert runs (see "Indexes with no locks of
-  their own" below). pg_proven takes its own. A search of some lists, with an ORDER BY and no filter the index holds,
+  HNSW and IVFFlat, and VectorChord, take no predicate locks of their own, so Postgres locks the
+  whole index for each of their scans. An insert into the index then conflicts with each
+  serializable scan that took its lock before Postgres checked the insert, and with a later scan
+  only if that scan returns the new row (see "Postgres misses a conflict" below). pg_proven takes
+  its own. A search of some lists, with an ORDER BY and no filter the index holds,
   locks the lists its answer depends on: those it read, those it passed over because they held no
   row, and one target more for rows farther out than the built rows. An insert checks the lock of
   the list its row goes to, and that target when its row is farther out. A search with an ORDER BY
@@ -896,21 +897,28 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   the graph. An exact search does not depend on such rows. No test in `tests/once.py` runs a
   rebuild (REINDEX, or pg_proven's automatic one) beside serializable writers.
 
-  **Indexes with no locks of their own miss a conflict.** For an index that takes no predicate
-  locks of its own (pgvector's HNSW and IVFFlat, VectorChord's vchordrq), Postgres checks an
-  INSERT for other transactions' locks on the index in `index_insert`, before the index stores the
-  new entry (`src/backend/access/index/indexam.c`). A search that begins between the check and the
-  store does not find the entry, so it records no conflict, and the check did not find the
-  search's lock. Two transactions that each search for a vector and insert it if absent then
-  record one conflict of the two that SERIALIZABLE needs to fail one of them, and both commit.
-  pg_proven checks after it files the row, where every search finds it. In `lab/vec/ssi_hold.py`
-  (20,000 rows), gdb holds one transaction inside its INSERT of a new vector while a second
-  transaction searches for the same vector and inserts it if absent; then each commits. With HNSW
-  (pgvector 0.8.7), IVFFlat and VectorChord (commit 0768657), both transactions committed and the
-  vector had two rows in each of 24 trials. With pg_proven, held before it filed the row or
-  between filing and its check, one transaction failed with 40001 and the vector had one row in
-  each of 12 trials. (Postgres could check after the index stores the entry, or such an index
-  could take its own locks and check after it stores the entry, as pg_proven does.)
+  **Postgres misses a conflict for an index with no predicate locks of its own.** The fault is in
+  Postgres, not in one index. It affects each index method that sets `ampredlocks` to false:
+  pgvector 0.8.7's HNSW and IVFFlat, VectorChord's vchordrq and vchordg (commit 0768657), and in
+  Postgres itself SP-GiST, BRIN and `contrib/bloom`. Postgres locks the whole index when such a
+  scan begins. It checks an INSERT against those locks in `index_insert`, before it calls the
+  index's insert, and holds no lock until the new entry can be found
+  (`src/backend/access/index/indexam.c`). A serializable search that begins after the check and
+  does not return the new entry records no conflict, and the check did not see its lock. (For
+  HNSW, the window lasts until the new element is linked into the graph.) Two transactions that
+  each search for a vector and insert it if absent can then both commit, a result that no serial
+  order gives. pg_proven checks after it files the row. A search that took its locks before that
+  check is found by the check. A search that takes its locks after it either read the row, or
+  reads again the rows filed since it began and records a conflict with each one in what it
+  locked (`tests/once.py` Z2). In open-search-bench `lab/vec/ssi_hold.py` (20,000 rows), gdb holds
+  one transaction after Postgres's check and before the index stores the row, while a second
+  searches for the same vector and inserts it if absent; then each commits. This forces the
+  schedule: it shows that the fault exists, not how often it occurs. Both transactions committed
+  and the vector had two rows in every trial: HNSW 12, IVFFlat 6, VectorChord 6. With pg_proven,
+  held before it filed the row or between filing and its own check, one transaction failed with
+  40001 and the vector had one row in each of 12 trials. The fix is small: Postgres could check
+  again after the index's insert returns, or such an index could repeat the check at the end of
+  its insert. Neither needs locks of its own.
 
   Postgres turns more page locks on one index than `max_pred_locks_per_relation` into a lock of
   the whole index. By default that is 31 (half of `max_pred_locks_per_transaction`, 64, less 1),
