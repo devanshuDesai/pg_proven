@@ -181,6 +181,8 @@ fn damaged(path: &Path, stat: &fs::Metadata) {
     if fs::metadata(path).is_ok_and(|now| now.ino() == stat.ino() && now.dev() == stat.dev()) {
         let _ = fs::remove_file(path);
     }
+    // (and every backend that has it mapped drops its map before its next search)
+    crate::verified::damaged(stat);
 }
 
 /// The files that may hold a cache of the index's build `generation`, in every root: (path, fold,
@@ -232,6 +234,7 @@ pub(crate) unsafe fn find(index: pg_sys::Relation, meta: &mut Meta, how: Find) -
     if meta.bytes == 0 {
         return None;
     }
+    drop_maps_after_damage();
     let rel = rel(index);
     let key = (meta.generation, meta.fold);
     if let Some(m) = MAPPED.with(|m| m.borrow().get(&rel).filter(|(k, ..)| *k == key).map(|(.., m)| m.clone())).filter(|m| m.id.is_some_and(|id| id.nonce == meta.fold_nonce)) {

@@ -249,7 +249,9 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   without changing it, as its caller (who needs SELECT on the table). It returns a row for each of
   two checks; `ok` is NULL for a check it could not make, and `detail` says why. 'cache file' reads
   from disk the whole cache file the metapage names on this node, and checks it against the
-  checksum it ends with and the cache its trailer names; it makes and removes no file. 'exact
+  checksum it ends with and the cache its trailer names; it makes and removes no file, but a file
+  that fails is counted as damaged in shared memory, and every backend checks that count before
+  each search. 'exact
   answers' takes `queries` rows of the table at random (100 by default) and uses each row's vector
   as a query: through this backend's own map, the index's exact top `k` (10) must have the same
   distances, in the same order, as a sequential scan's in the same snapshot, with no row twice
@@ -258,13 +260,15 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   not search a cache file that fails. Where the index's first key is an expression, or the index
   has a predicate, only the table's owner may run 'exact answers' (or `proven_calibrate`): they
   can call the owner's functions, which would run as the caller (a superuser too), where Postgres
-  runs them as the owner when it builds the index. If the cache file fails, run `REINDEX INDEX
-  CONCURRENTLY`: a new backend that searches finds the damage, removes the file and makes the
-  cache again, but a backend that mapped the file keeps its map until the next fold (in
-  `tests/once.py` V1, after 1 MiB of a 13 MB file was damaged, 41 to 43 of 100 exact queries
-  in such a backend were wrong until the REINDEX). Postgres's page checksums do not cover the
-  cache file, and a server reads it whole only when it first maps it; so run `proven_verify` on
-  a schedule (with pg_cron, say), as one runs amcheck. Each fold names its
+  runs them as the owner when it builds the index. If the cache file fails, every backend drops its
+  map of it before its next search, maps it again and reads it whole, removes it and has the
+  cache made again from the table, as after a lost cache file (searches read the table
+  meanwhile). Before this, a backend that had mapped the file kept its map until the next fold:
+  in `tests/once.py` V1, after 1 MiB of a 13 MB file was damaged, 41 to 43 of 100 exact queries
+  in such a backend were wrong until a REINDEX. A damage that any backend finds, when it maps the
+  file, now reaches the others the same way. Postgres's page checksums do not cover the cache
+  file, and a server reads it whole only when it first maps it; so run `proven_verify` on a
+  schedule (with pg_cron, say), as one runs amcheck. Each fold names its
   file by a number it draws and logs with the metapage, so a file that a fold left and that the
   pages do not name (the fold's WAL record lost in a crash, its timeline left by `pg_rewind` or a
   restore) is never taken for the cache of a fold done again, nor folded forward from: a file is

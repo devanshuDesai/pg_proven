@@ -3390,16 +3390,20 @@ def t_d1_no_room():
 
 
 def t_v1_verify_finds_damage():
-    """V1: proven_verify finds a cache file whose bytes changed under the file system after the server found it sound.
-    A first backend maps the sound cache, and proven_verify there finds it sound with 0 of 100 queries differing. Then
-    1 MiB in the middle of the file is inverted through a second mapping, and its modification time put back.
-    proven_verify must find that the checksum fails, in the first backend (whose map holds the damaged bytes) and in a
-    new one, which reads the file from disk but neither removes it nor makes one; it does not search a damaged cache.
-    A new backend that searches finds the damage when it maps the file, removes it and makes the cache again: no
-    query differs (the planner reads the table while the cache is made again). In the first backend, proven_verify then
-    finds the new file sound; its answers check, which searches through that backend's own map of the damaged file
-    (kept until the next fold), is recorded. After REINDEX INDEX CONCURRENTLY, both checks pass in the first
-    backend and no query differs. No server crash."""
+    """V1: proven_verify finds a cache file whose bytes changed under the file system after the server found it sound,
+    and a damage found by any backend reaches the backends that mapped the file before it. A first backend maps the
+    sound cache, and proven_verify there finds it sound with 0 of 100 queries differing. Then 1 MiB in the middle of
+    the file is inverted through a second mapping, and its modification time put back. proven_verify must find that
+    the checksum fails, in the first backend (whose map holds the damaged bytes) and in a new one, which reads the file
+    from disk but neither removes it nor makes one; it does not search a damaged cache. A new backend that searches
+    finds the damage when it maps the file, removes it and makes the cache again: no query differs (the planner reads
+    the table while the cache is made again). In the first backend, proven_verify then finds the new file sound, and its
+    answers check, which searches through that backend's maps, finds 0 of 100 differ: the damage that proven_verify
+    counted made the backend drop its map of the damaged file. Round 2: the new file is damaged the same way, and this
+    time only a new backend's search finds it (no proven_verify): the first backend's next answers check finds 0 of
+    100 differ again. (Before the count, a backend that mapped a file kept its map until the next fold: 41 to 43 of
+    100 differed.) After REINDEX INDEX CONCURRENTLY, both checks pass in the first backend and no query differs. No
+    server crash."""
     p = Node("pri", 28999).init().start()
     extensions(p)
     q = "SELECT \"check\", ok, detail FROM proven_verify('items_ix', 100)"
@@ -3408,17 +3412,22 @@ def t_v1_verify_finds_damage():
         p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
         c = p.connect()
         before = c.execute(q).fetchall()
+
+        def damage(path):
+            st = os.stat(path)
+            size = st.st_size
+            with open(path, "r+b") as f:
+                m = mmap.mmap(f.fileno(), 0)
+                at = (size // 2) & ~4095
+                n = min(1 << 20, size - at - 4096)
+                m[at:at + n] = bytes(b ^ 0xFF for b in m[at:at + n])
+                m.flush()
+                m.close()
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+            return n, size
+
         path = p.cache_files("items_ix")[-1]
-        st = os.stat(path)
-        size = st.st_size
-        with open(path, "r+b") as f:
-            m = mmap.mmap(f.fileno(), 0)
-            at = (size // 2) & ~4095
-            n = min(1 << 20, size - at - 4096)
-            m[at:at + n] = bytes(b ^ 0xFF for b in m[at:at + n])
-            m.flush()
-            m.close()
-        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        n, size = damage(path)
         after = c.execute(q).fetchall()
         fresh = p.sql(q)
         kept = path.exists()
@@ -3426,6 +3435,15 @@ def t_v1_verify_finds_damage():
         bad1, plans1 = exact(p, plan="index", nq=40)
         remade = "fails its checksum" in p.log()[log0:]
         old_map = c.execute(q).fetchall()
+        # Round 2: the file the first round made, damaged too; a new backend's search finds it, then the first
+        # backend, which has that file mapped, checks its answers.
+        path2 = p.cache_files("items_ix")[-1]
+        damage(path2)
+        log1 = len(p.log())
+        bad2, plans2 = exact(p, plan="index", nq=40)
+        remade2 = "fails its checksum" in p.log()[log1:]
+        old_map2 = c.execute(q).fetchall()
+        dropped = p.log()[log0:].count("this backend drops its")
         c.close()
         p.sql("REINDEX INDEX CONCURRENTLY items_ix")
         c = p.connect()
@@ -3437,13 +3455,18 @@ def t_v1_verify_finds_damage():
         ok = (of(before, "cache file") == [True] and of(before, "exact answers") == [True] and detail(before, "exact answers").startswith("0 of 100")
               and of(after, "cache file") == [False] and of(after, "exact answers") == [None] and "the cache file is damaged" in detail(after, "exact answers")
               and of(fresh, "cache file") == [False] and kept and bad1 == 0 and plans1 <= {"index", "seq"} and remade
-              and of(old_map, "cache file") == [True] and [r[1] for r in fixed] == [True, True] and bad == 0 and plans == {"index"}
+              and of(old_map, "cache file") == [True] and of(old_map, "exact answers") == [True] and detail(old_map, "exact answers").startswith("0 of 100")
+              and bad2 == 0 and plans2 <= {"index", "seq"} and remade2
+              and of(old_map2, "exact answers") == [True] and detail(old_map2, "exact answers").startswith("0 of 100") and dropped >= 2
+              and [r[1] for r in fixed] == [True, True] and bad == 0 and plans == {"index"}
               and not crashed(p.log()))
         check("V1: proven_verify finds a cache file damaged under the file system, in a backend that maps it and in a new one; "
               "a new search remakes it; REINDEX makes it sound for all", ok,
               f"before: {[(r[0], r[1]) for r in before]}; damaged {n} bytes of {size}: in the mapping backend {[(r[0], r[1]) for r in after]}, "
               f"in a new one {[(r[0], r[1]) for r in fresh]}, file kept {kept}; a new search: {bad1} of 40 differ ({plans1}), remade {remade}; "
               f"the mapping backend then: {[(r[0], r[1]) for r in old_map]} ({detail(old_map, 'exact answers')[:110]}); "
+              f"round 2 (found by a search): {bad2} of 40 differ ({plans2}), remade {remade2}, the mapping backend then "
+              f"{[(r[0], r[1]) for r in old_map2]} ({detail(old_map2, 'exact answers')[:60]}); maps dropped {dropped} times; "
               f"after REINDEX {[(r[0], r[1]) for r in fixed]}, {bad} of 40 differ ({plans}); crashed {crashed(p.log())[:1]}")
     finally:
         p.destroy()

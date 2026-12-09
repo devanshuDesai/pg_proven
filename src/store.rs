@@ -633,6 +633,32 @@ thread_local! {
     static LIVE: RefCell<HashMap<Rel, (Key, Ident, Rc<Live>)>> = RefCell::new(HashMap::new());
 }
 
+thread_local! {
+    /// The count of damaged cache files (`verified::damage_count`) as this backend last saw it.
+    static DAMAGE_SEEN: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Drops every map and delta this backend holds if a backend of this server has found a cache file
+/// damaged since this one last looked (one atomic read in shared memory, before each use of a map):
+/// a backend never reads a file it has mapped again, so without this it would search a damaged
+/// file's bytes until the next fold. Its next search maps each file again, without reading it if
+/// this server noted it sound, and whole if not: the damaged file's note is gone, so its read finds
+/// the damage, removes the file, and has the cache made again. (A scan open holds its own map.)
+pub(crate) fn drop_maps_after_damage() {
+    let now = verified::damage_count();
+    if DAMAGE_SEEN.get() == now {
+        return;
+    }
+    let dropped = MAPPED.with(|m| m.try_borrow_mut().map(|mut m| std::mem::take(&mut *m).len()).ok());
+    let live = LIVE.with(|m| m.try_borrow_mut().map(|mut m| m.clear()).ok());
+    if let (Some(n), Some(())) = (dropped, live) {
+        DAMAGE_SEEN.set(now);
+        if n > 0 {
+            log!("proven: a cache file was found damaged: this backend drops its {n} map(s) and maps them again");
+        }
+    }
+}
+
 fn rel(index: pg_sys::Relation) -> Rel {
     // SAFETY: an open relation's locator.
     let l = unsafe { (*index).rd_locator };
@@ -1345,18 +1371,24 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
 
 /// The cache file `meta` names on this node, read whole from the file system now, and whether it is
 /// sound: it ends with a trailer, says it is the cache `meta` names (format 5), and has the checksum
-/// it ends with. It neither makes nor removes a file, as `mapped` would. `None` where no root holds
-/// the file. A backend maps a file this server found sound once without reading it again
-/// (`verified`), and keeps it mapped; so bytes that change under the file system later (bad media
-/// or memory, a write to the device) are found only by this, until each backend that maps the
-/// file has ended.
+/// it ends with. `None` where no root holds the file. A backend maps a file this server found sound
+/// once without reading it again (`verified`), and keeps it mapped; so bytes that change under the
+/// file system later (bad media or memory, a write to the device) are found only by a read like
+/// this one. It neither makes nor removes a file, as `mapped` would; but a file that fails is counted
+/// as damaged (`verified::damaged`), so that every backend drops its map at its next search and,
+/// mapping the file again, reads it whole, removes it and has the cache made again.
 pub(crate) fn check_file(index: pg_sys::Relation, meta: &Meta) -> Option<(String, i64, bool)> {
     let path = roots().iter().map(|root| meta_path(root, index, meta)).find(|p| p.is_file())?;
     let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
     let file = File::open(&path).ok()?;
-    let len = file.metadata().ok()?.len();
+    let stat = file.metadata().ok()?;
+    let len = stat.len();
+    let damaged = |name: String| {
+        verified::damaged(&stat);
+        Some((name, len as i64, false))
+    };
     if len < TRAILER_LEN as u64 {
-        return Some((name, len as i64, false));
+        return damaged(name);
     }
     // SAFETY: a read-only map of a file that is only ever replaced by rename, never rewritten.
     let map = unsafe { Mmap::map(&file) }.unwrap_or_else(|e| error!("proven: could not map {}: {e}", path.display()));
@@ -1369,14 +1401,17 @@ pub(crate) fn check_file(index: pg_sys::Relation, meta: &Meta) -> Option<(String
             let at = map.len() - TRAILER5_LEN;
             Some(CacheId { generation: word(at), fold: word(at + 8), nonce: word(at + 16), rows: word(at + 24), folded: word(at + 32) })
         }
-        _ => return Some((name, len as i64, false)),
+        _ => return damaged(name),
     };
     if id.is_some_and(|id| !id.names(&meta.cache_id(0))) {
-        return Some((name, len as i64, false));
+        return damaged(name);
     }
     let body = map.len() - if id.is_some() { TRAILER5_LEN } else { TRAILER_LEN };
     let sum = sealed_sum(checksum_ticked(&map[..body], || pgrx::check_for_interrupts()), id.as_ref());
-    Some((name, len as i64, sum == word(end)))
+    if sum != word(end) {
+        return damaged(name);
+    }
+    Some((name, len as i64, true))
 }
 
 /// Tells the system that the sections a search reads a row at a time (each level past the first, and
@@ -1493,6 +1528,7 @@ fn open_verified(path: &Path, meta: &Meta) -> Option<Rc<Mapped>> {
 /// or with one of another length or that fails its checksum, makes it again from the pages first;
 /// that can move `meta` on to a later fold (it is then the metapage as read later).
 pub(crate) unsafe fn mapped(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>> {
+    drop_maps_after_damage();
     if meta.v5() {
         // SAFETY: as below.
         return unsafe { once::find(index, meta, once::Find::Forward) };
@@ -1544,8 +1580,11 @@ unsafe fn rebuild(index: pg_sys::Relation, meta: &mut Meta) -> Rc<Mapped> {
         // (a file of that name that failed the check is damaged: no backend should map it; a
         // parallel worker leaves it to be replaced by the rename below)
         if !parallel_worker() {
-            for path in paths.iter().filter(|path| fs::remove_file(path).is_ok()) {
-                log!("proven: the cache file {} has not the length or the checksum it should: it is made again from the index's pages", path.display());
+            for (path, stat) in paths.iter().filter_map(|path| fs::metadata(path).ok().map(|s| (path, s))) {
+                if fs::remove_file(path).is_ok() {
+                    log!("proven: the cache file {} has not the length or the checksum it should: it is made again from the index's pages", path.display());
+                    verified::damaged(&stat);
+                }
             }
         }
         // In the first root that takes it (a RAM file system that is full, say, passes it on).

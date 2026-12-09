@@ -271,9 +271,9 @@ CREATE FUNCTION proven_check_cache("index" oid) RETURNS TABLE (cache_file text, 
 -- 'cache file': reads the whole cache file that this node's searches read, and checks it against
 --   the checksum it ends with. A server reads each file whole once, when a backend first maps
 --   it, and then trusts it: bytes that change under the file system later (bad media or memory,
---   a write to the device) are found only here. If it fails, REINDEX INDEX CONCURRENTLY the index.
---   (Removing the file has new backends make the cache again, but a backend that mapped the file
---   keeps its map until the next fold.)
+--   a write to the device) are found only by a read like this one. If it fails, every backend
+--   drops its map of the file before its next search, maps it again, reads it whole, removes it
+--   and has the cache made again from the table (searches read the table meanwhile).
 -- 'exact answers': takes `queries` rows of the table at random and uses each row's vector as a
 --   query. For each, it compares the index's exact top k (proven.recall = 1) with a sequential
 --   scan's in the same snapshot: the distances must be the same, in order, with no row twice. A
@@ -311,7 +311,8 @@ BEGIN
             USING ERRCODE = 'wrong_object_type';
     END IF;
 
-    -- The file on disk, read whole; nothing is made or removed.
+    -- The file on disk, read whole. Nothing is made or removed here: a file that fails is counted
+    -- as damaged, and each backend's next search drops its map and finds the damage.
     "check" := 'cache file';
     SELECT * INTO f FROM @extschema@.proven_check_cache("index");
     IF NOT FOUND THEN
@@ -322,7 +323,8 @@ BEGIN
         sound := f.sound;
         detail := CASE WHEN f.sound THEN format('%s: read whole (%s bytes); it has the checksum it ends with', f.cache_file, f.bytes)
                   ELSE format('%s fails the checksum it ends with, or does not say it is the cache the index names: its bytes changed under the file system, '
-                              'and searches of backends that map it can give wrong rows. REINDEX INDEX CONCURRENTLY %s makes a new one', f.cache_file, "index") END;
+                              'so every backend drops its map of it before its next search, which removes the file and has the cache made again from the table '
+                              '(searches read the table meanwhile)', f.cache_file) END;
     END IF;
     RETURN NEXT;
 
