@@ -1005,7 +1005,13 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   transactions were still retrying after 60 s, one for 24 s. Copies at one distance now count
   once. In Z7, after 12 copies were inserted and rolled back, a serializable search for the vector
   took 9 page locks (the build before: a lock of the whole index); under the same load, no
-  transaction was retrying for more than 46 ms at the stop, and 610 and 647 committed a second.
+  transaction was retrying for more than 46 ms at the stop, and 610 and 647 committed a second. A
+  rebuild keeps the checks. During REINDEX CONCURRENTLY (by hand, or the automatic rebuild, which
+  runs it), a search reads whichever index is valid when it plans, and an insert files its row in
+  both indexes until Postgres marks the old one dead, so it meets the locks of searches of either.
+  Postgres then moves the old index's locks to the table (`index_concurrently_set_dead`). In Z8 a
+  transaction that searched the old index and one that searched the new index each inserted the
+  same vector: one failed with 40001, and the vector had one row (4 runs in 4).
 
   With tenants (the same run on a table with a column `tenant`, the row's id mod 100, so 100
   tenants of 3,000 rows; each transaction picks a tenant at random, searches with `WHERE tenant =

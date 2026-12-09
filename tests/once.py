@@ -4116,6 +4116,90 @@ def t_z7_serializable_dead_copies():
         p.destroy()
 
 
+def t_z8_serializable_across_reindex():
+    """Z8: SERIALIZABLE across REINDEX CONCURRENTLY. T0 (REPEATABLE READ) holds a snapshot, so REINDEX INDEX
+    CONCURRENTLY, once it has built and validated the new index, waits for it ('waiting for old snapshots'). T1
+    (SERIALIZABLE) then searches for a vector not in the table: it reads the old index, the only valid one, and locks
+    lists of it. T0 commits: REINDEX swaps the indexes and waits for T1 ('waiting for readers before marking dead').
+    T2 (SERIALIZABLE) searches for the vector: it reads the new index and locks lists of that. T2 inserts the vector
+    and commits; then T1 inserts it and commits. An insert files its row in both indexes until the old one is marked
+    dead, so each insert meets the other's locks: one of the two fails with 40001, and the vector has one row. Then
+    REINDEX finishes and leaves one index. No crash."""
+    p = Node("pri", 28998).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        old = p.sql("SELECT 'items_ix'::regclass::oid")[0][0]
+        v = np.asarray(cohere(20_001)[20_000], dtype=np.float32)
+        c0, c1, c2, r = p.connect(), p.connect(), p.connect(), p.connect()
+        mon = p.connect()
+
+        def phase():
+            row = mon.execute("SELECT phase FROM pg_stat_progress_create_index WHERE relid = 'items'::regclass").fetchone()
+            return row[0] if row else None
+
+        def wait_phase(want, timeout=60):
+            t0 = time.time()
+            while time.time() - t0 < timeout:
+                if phase() == want:
+                    return True
+                time.sleep(0.05)
+            return False
+
+        err = []
+
+        def reindex():
+            try:
+                r.execute("REINDEX INDEX CONCURRENTLY items_ix")
+            except Exception as e:  # noqa: BLE001 (reported by the check)
+                err.append(repr(e))
+
+        c0.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        c0.execute("SELECT count(*) FROM pg_class")
+        t = threading.Thread(target=reindex)
+        t.start()
+        try:
+            at_snap = wait_phase("waiting for old snapshots")
+            new = mon.execute("SELECT oid FROM pg_class WHERE relname = 'items_ix_ccnew'").fetchone()
+            new = new[0] if new else None
+            serial_begin(c1, 8)
+            seen1 = any(i >= 2_000_000 for i in nearest_ids(c1, v))
+            locks1_old = serial_locks(c1, str(old))
+            locks1_new = serial_locks(c1, str(new)) if new else None
+            c0.execute("COMMIT")
+            at_dead = wait_phase("waiting for readers before marking dead")
+            serial_begin(c2, 8)
+            seen2 = any(i >= 2_000_000 for i in nearest_ids(c2, v))
+            locks2_old = serial_locks(c2, str(old))
+            locks2_new = serial_locks(c2, str(new)) if new else None
+            r2 = serial_try(c2, "INSERT INTO items VALUES (2000002, %s, 0)", (HalfVector(v),))
+            r2 = r2 and serial_try(c2, "COMMIT")
+            r1 = serial_try(c1, "INSERT INTO items VALUES (2000001, %s, 0)", (HalfVector(v),))
+            r1 = r1 and serial_try(c1, "COMMIT")
+        finally:
+            for c in (c0, c1, c2):
+                if not c.closed and c.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+                    c.execute("ROLLBACK")
+            t.join(120)
+        rows = p.sql("SELECT count(*) FROM items WHERE id >= 2000000")[0][0]
+        indexes = [x[0] for x in p.sql("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = 'items'::regclass")]
+        outcome = [("commit" if x else "40001") for x in (r1, r2)]
+        # T1 locked lists of the old index (no lock of the whole of it), T2 of the new one
+        read_old = locks1_old[0] == 0 and len(locks1_old[1]) > 0 and (locks1_new is None or len(locks1_new[1]) == 0)
+        read_new = locks2_new is not None and locks2_new[0] == 0 and len(locks2_new[1]) > 0 and len(locks2_old[1]) == 0
+        ok = (at_snap and at_dead and read_old and read_new and seen1 is False and seen2 is False
+              and sorted(outcome) == ["40001", "commit"] and rows == 1 and not err and not t.is_alive()
+              and indexes == ["items_ix"] and not crashed(p.log()))
+        check("Z8: two insert-if-absent transactions across REINDEX CONCURRENTLY, one on each index: one fails, one row", ok,
+              f"phases reached {at_snap}, {at_dead}; T1 locks old {locks1_old[0]} rel + {len(locks1_old[1])} pages, new {locks1_new and (locks1_new[0], len(locks1_new[1]))}; "
+              f"T2 locks new {locks2_new and (locks2_new[0], len(locks2_new[1]))} (rel, pages), old {len(locks2_old[1])} pages; seen {seen1}, {seen2}; "
+              f"outcome T1 {outcome[0]}, T2 {outcome[1]}; rows {rows}; reindex error {err}; indexes {indexes}; crashed {crashed(p.log())[:1]}")
+        for c in (c0, c1, c2, r, mon):
+            c.close()
+    finally:
+        p.destroy()
+
 def t_h1_hidden_copy():
     """H1: a vector's committed row is found when another row of the same vector, nearer in the index's order, is not
     visible to the search. For each of 20 Cohere queries (not in the table) per case: (a) a copy inserted and rolled
