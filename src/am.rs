@@ -4152,6 +4152,14 @@ BEGIN
     IF NOT pg_has_role(tbl_owner, 'USAGE') THEN
         RAISE EXCEPTION 'proven_calibrate: must be owner of table %', tbl USING ERRCODE = 'insufficient_privilege';
     END IF;
+    -- An expression (the first key, which the queries compute) or a predicate can call functions of
+    -- the table's owner, and would run as the caller: a superuser or a member of the owner's role
+    -- may have rights the owner has not.
+    IF (SELECT x.indkey[0] = 0 OR x.indpred IS NOT NULL FROM pg_index x WHERE x.indexrelid = "index")
+       AND tbl_owner IS DISTINCT FROM (SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user) THEN
+        RAISE EXCEPTION 'proven_calibrate: the first key of index % is an expression, or it has a predicate, which can call functions of the owner of table %; they would run as you, so only the owner may calibrate it', "index", tbl
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
     IF NOT valid THEN
         RAISE EXCEPTION 'proven_calibrate: index % is not valid (a CREATE INDEX CONCURRENTLY or REINDEX that did not finish)', "index"
             USING ERRCODE = 'object_not_in_prerequisite_state';
@@ -4308,6 +4316,166 @@ $$;
 "#,
     name = "proven_recalibrate",
     requires = ["proven_calibrate"]
+);
+
+/// The cache file this node's searches of the index read, read whole from the file system now and
+/// checked against the checksum it ends with (`store::check_file`): its name, its bytes (the
+/// trailer's with them), and whether it is sound. No row where this node has no cache of the index
+/// yet. `proven_verify` calls it.
+#[pg_extern(volatile, parallel_safe)]
+fn proven_check_cache(index: pg_sys::Oid) -> TableIterator<'static, (name!(cache_file, String), name!(bytes, i64), name!(sound, bool))> {
+    let rows = with_index(index, |rel| {
+        // SAFETY: one of our indexes, open.
+        let meta = unsafe { store::read_meta(rel) };
+        store::check_file(rel, &meta).into_iter().collect::<Vec<_>>()
+    });
+    TableIterator::new(rows)
+}
+
+extension_sql!(
+    r#"
+-- Checks an index, as amcheck checks a b-tree, without changing it. It runs as its caller, who
+-- needs SELECT on the table, and returns a row for each check:
+-- 'cache file': reads the whole cache file that this node's searches read, and checks it against
+--   the checksum it ends with. A server reads each file whole once, when a backend first maps
+--   it, and then trusts it: bytes that change under the file system later (bad media or memory,
+--   a write to the device) are found only here. If it fails, REINDEX INDEX CONCURRENTLY the index.
+--   (Removing the file has new backends make the cache again, but a backend that mapped the file
+--   keeps its map until the next fold.)
+-- 'exact answers': takes `queries` rows of the table at random and uses each row's vector as a
+--   query. For each, it compares the index's exact top k (proven.recall = 1) with a sequential
+--   scan's in the same snapshot: the distances must be the same, in order, with no row twice. A
+--   row is its own nearest, so its own vector is the query that a damaged code of the row fails.
+CREATE FUNCTION proven_verify("index" regclass, queries int DEFAULT 100, k int DEFAULT 10)
+RETURNS TABLE ("check" text, ok bool, detail text) VOLATILE LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+SET proven.recall = 1
+SET proven.probes = 0
+SET enable_indexscan = on
+SET enable_seqscan = off
+SET enable_bitmapscan = off
+AS $$
+DECLARE
+    tbl regclass; idxname text; am name; kind "char"; valid bool; expr text; pred text; op text; tuples float8; pages int;
+    own_code bool; is_owner bool; sound bool; why text; typ text;
+    f record; v record; r record; q text; s text; plan text; n int := 0; bad int := 0; first_bad text;
+    t0 timestamptz := clock_timestamp();
+BEGIN
+    IF queries IS NULL OR k IS NULL OR queries < 0 OR k < 1 OR k > 1000 THEN
+        RAISE EXCEPTION 'proven_verify: queries must be 0 or more, and k from 1 to 1000' USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+    SELECT x.indrelid::regclass, c.relname::text, a.amname, c.relkind, x.indisvalid, pg_get_indexdef(x.indexrelid, 1, true),
+           pg_get_expr(x.indpred, x.indrelid, true), c.reltuples, t.relpages, x.indkey[0] = 0 OR x.indpred IS NOT NULL,
+           t.relowner = (SELECT o.oid FROM pg_roles o WHERE o.rolname = current_user)
+      INTO tbl, idxname, am, kind, valid, expr, pred, tuples, pages, own_code, is_owner
+      FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid JOIN pg_am a ON a.oid = c.relam
+      JOIN pg_class t ON t.oid = x.indrelid
+     WHERE x.indexrelid = "index";
+    IF tbl IS NULL OR am IS DISTINCT FROM 'proven' THEN
+        RAISE EXCEPTION 'proven_verify: % is not a proven index', "index" USING ERRCODE = 'wrong_object_type';
+    END IF;
+    IF kind = 'I' THEN
+        RAISE EXCEPTION 'proven_verify: % is the index of a partitioned table: verify the index of each partition', "index"
+            USING ERRCODE = 'wrong_object_type';
+    END IF;
+
+    -- The file on disk, read whole; nothing is made or removed.
+    "check" := 'cache file';
+    SELECT * INTO f FROM @extschema@.proven_check_cache("index");
+    IF NOT FOUND THEN
+        ok := NULL;
+        detail := 'not checked: this node has no cache file of the index (searches read the table until a background worker makes it)';
+    ELSE
+        ok := f.sound;
+        sound := f.sound;
+        detail := CASE WHEN f.sound THEN format('%s: read whole (%s bytes); it has the checksum it ends with', f.cache_file, f.bytes)
+                  ELSE format('%s fails the checksum it ends with, or does not say it is the cache the index names: its bytes changed under the file system, '
+                              'and searches of backends that map it can give wrong rows. REINDEX INDEX CONCURRENTLY %s makes a new one', f.cache_file, "index") END;
+    END IF;
+    RETURN NEXT;
+
+    "check" := 'exact answers';
+    ok := NULL;
+    SELECT format('OPERATOR(%I.%s)', n.nspname, o.oprname), format_type(ia.atttypid, ia.atttypmod) INTO op, typ
+      FROM pg_index x JOIN pg_opclass oc ON oc.oid = x.indclass[0]
+      JOIN pg_amop ao ON ao.amopfamily = oc.opcfamily AND ao.amoppurpose = 'o' AND ao.amoplefttype = oc.opcintype AND ao.amoprighttype = oc.opcintype
+      JOIN pg_operator o ON o.oid = ao.amopopr JOIN pg_namespace n ON n.oid = o.oprnamespace
+      JOIN pg_attribute ia ON ia.attrelid = x.indexrelid AND ia.attnum = 1
+     WHERE x.indexrelid = "index" ORDER BY ao.amopstrategy LIMIT 1;
+    IF op IS NULL THEN
+        why := 'the index''s first column has no distance to order by between two of its values';
+    ELSIF queries = 0 THEN
+        why := 'queries => 0';
+    ELSIF NOT valid THEN
+        why := format('%s is not valid (a CREATE INDEX CONCURRENTLY or REINDEX that did not finish)', "index");
+    ELSIF sound IS FALSE THEN
+        why := 'the cache file is damaged (above)';
+    -- An expression (the first key, which the queries below compute) or a predicate can call
+    -- functions of the table's owner. Postgres runs them as the owner when it builds or rebuilds
+    -- the index; this function cannot, and so runs them only for the owner.
+    ELSIF own_code AND NOT is_owner THEN
+        why := format('the index''s first key is an expression, or it has a predicate, which can call functions of the owner of %s; they would run as you, '
+                      'so only the owner may check it', tbl);
+    END IF;
+    IF why IS NOT NULL THEN
+        detail := 'not checked: ' || why;
+        RETURN NEXT;
+        RETURN;
+    END IF;
+    -- The index's top k and a sequential scan's (ordered by the distance plus 0, which no index
+    -- gives), in one statement, and so in one snapshot. The scan leaves out the rows the index does
+    -- not hold: a NULL, and a distance that is not a number (a zero vector under cosine). Each query
+    -- comes as text, cast to the index's key type (its typmod with it, so a bit(n) keeps its length):
+    -- PL/pgSQL keeps the plan of `v.vec` with the type of the first call's record.
+    q := format($q$
+        WITH i AS MATERIALIZED (SELECT ctid AS row_id, (%1$s) %2$s $1::%6$s AS dist FROM ONLY %3$s%4$s
+                                ORDER BY (%1$s) %2$s $1::%6$s LIMIT %5$s),
+             s AS MATERIALIZED (SELECT dist FROM (SELECT (%1$s) %2$s $1::%6$s AS dist FROM ONLY %3$s%4$s) d
+                                WHERE dist <> 'NaN' ORDER BY dist + 0 LIMIT %5$s)
+        SELECT ARRAY(SELECT dist FROM i) AS by_index, ARRAY(SELECT dist FROM s ORDER BY dist) AS by_scan,
+               (SELECT count(DISTINCT row_id) FROM i) AS distinct_rows$q$,
+        expr, op, tbl, coalesce(' WHERE ' || pred, ''), k, typ);
+    -- The queries: rows of the table, at random; from a large table, rows of a sample of its pages
+    -- (64 pages or more, and pages enough for 4 times the rows wanted, as the index's count says).
+    s := format('SELECT (%s)::text AS vec FROM ONLY %s%s WHERE (%s) IS NOT NULL%s ORDER BY random() LIMIT %s',
+                expr, tbl,
+                CASE WHEN tuples > 8.0 * queries AND pages > 640
+                     THEN format(' TABLESAMPLE SYSTEM (%s)', greatest(400.0 * queries / tuples, 6400.0 / pages)) ELSE '' END,
+                expr, coalesce(' AND (' || pred || ')', ''), queries);
+    BEGIN
+        FOR v IN EXECUTE s LOOP
+            IF n = 0 THEN
+                EXECUTE 'EXPLAIN (FORMAT JSON, COSTS OFF) ' || q USING v.vec INTO plan;
+                IF position(format('"Index Name": %s', to_json(idxname)) IN plan) = 0 THEN
+                    detail := format('not checked: the planner did not choose %s for the top %s (on a node with no cache of it yet, '
+                                     'it prices the index out; or another index on the column costs less)', "index", k);
+                    RETURN NEXT;
+                    RETURN;
+                END IF;
+            END IF;
+            EXECUTE q USING v.vec INTO r;
+            n := n + 1;
+            IF r.by_index IS DISTINCT FROM r.by_scan OR r.distinct_rows <> cardinality(r.by_index) THEN
+                bad := bad + 1;
+                first_bad := coalesce(first_bad, format('index %s, scan %s', r.by_index, r.by_scan));
+            END IF;
+        END LOOP;
+    EXCEPTION WHEN OTHERS THEN
+        ok := false;
+        detail := format('the check stopped with an error after %s queries: %s (SQLSTATE %s)', n, SQLERRM, SQLSTATE);
+        RETURN NEXT;
+        RETURN;
+    END;
+    ok := CASE WHEN n > 0 THEN bad = 0 END;
+    detail := format('%s of %s queries (rows of the table, at random) differ from a sequential scan in the same snapshot (top %s; %s ms)',
+                     bad, n, k, round(extract(epoch FROM clock_timestamp() - t0) * 1000))
+              || coalesce('; the first: ' || first_bad, '');
+    RETURN NEXT;
+END
+$$;
+"#,
+    name = "proven_verify",
+    requires = [proven_check_cache]
 );
 
 /// What the index's metapage says: its format (4: codes in pages, as 0.2.0; 5: codes in the cache

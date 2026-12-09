@@ -243,7 +243,28 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   through the file system since it was noted (written, truncated, replaced) has other times and is
   read whole again; bytes that change under the file system without its knowing (bad media) are not
   looked for again until the server restarts, as a backend that has the file mapped never looks for
-  them. Each fold names its
+  them, unless `proven_verify` runs.
+
+  `SELECT * FROM proven_verify('items_embedding_idx')` checks an index as amcheck checks a b-tree,
+  without changing it, as its caller (who needs SELECT on the table). It returns a row for each of
+  two checks; `ok` is NULL for a check it could not make, and `detail` says why. 'cache file' reads
+  from disk the whole cache file the metapage names on this node, and checks it against the
+  checksum it ends with and the cache its trailer names; it makes and removes no file. 'exact
+  answers' takes `queries` rows of the table at random (100 by default) and uses each row's vector
+  as a query: through this backend's own map, the index's exact top `k` (10) must have the same
+  distances, in the same order, as a sequential scan's in the same snapshot, with no row twice
+  (the scan leaves out the rows the index does not hold: NULLs, and zero vectors under cosine). A
+  row is its own nearest, so a damaged code of a row fails the query made of its vector. It does
+  not search a cache file that fails. Where the index's first key is an expression, or the index
+  has a predicate, only the table's owner may run 'exact answers' (or `proven_calibrate`): they
+  can call the owner's functions, which would run as the caller (a superuser too), where Postgres
+  runs them as the owner when it builds the index. If the cache file fails, run `REINDEX INDEX
+  CONCURRENTLY`: a new backend that searches finds the damage, removes the file and makes the
+  cache again, but a backend that mapped the file keeps its map until the next fold (in
+  `tests/once.py` V1, after 1 MiB of a 13 MB file was damaged, 41 to 43 of 100 exact queries
+  in such a backend were wrong until the REINDEX). Postgres's page checksums do not cover the
+  cache file, and a server reads it whole only when it first maps it; so run `proven_verify` on
+  a schedule (with pg_cron, say), as one runs amcheck. Each fold names its
   file by a number it draws and logs with the metapage, so a file that a fold left and that the
   pages do not name (the fold's WAL record lost in a crash, its timeline left by `pg_rewind` or a
   restore) is never taken for the cache of a fold done again, nor folded forward from: a file is
@@ -513,8 +534,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   After a stop, the worker drops the invalid index the REINDEX left (named after the index with
   `_ccnew` or `_ccold`), and tries again 1, 2 and 4 minutes later (a load that ends with a manual
   `VACUUM` or `ANALYZE` cancels the rebuild under way). After a fourth failure, the index waits
-  an hour for a fold to try it again. It passes over indexes of temporary tables and indexes
-  whose `lists` the user named, and does not start unless the disk has room for a second cache.
+  an hour for a fold to try it again. It passes over indexes of temporary tables, and does not
+  start unless the disk has room for a second cache. An index whose `lists` the user named is not
+  rebuilt for its growth (the rebuild would keep that number of lists), but is rebuilt, with the
+  same `lists`, when vacuum has removed as many rows as its build had, or when rows unlike the
+  build's crowd its lists `proven.reindex_growth` times past what the index's growth explains.
   The rebuilt index keeps its name but has a new OID, as after any `REINDEX CONCURRENTLY`;
   standbys replay it as they replay any REINDEX, and make its cache from their own copy of the
   table: a standby under load serves sequential scans meanwhile (see `codes_in_pages`). A server that stops during a rebuild leaves the invalid index until that index's next
@@ -678,7 +702,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   warning, and `proven.recall` reads the build's table (`tests/once.py` A11). After a `REINDEX`
   of your own, call it yourself. The samples are yours to keep current: a table of recent
   queries, say. Only the table's owner may calibrate, since the table changes what every
-  role's searches find (MAINTAIN is not enough); it needs a format 5 index that is not of sets
+  role's searches find (MAINTAIN is not enough; and where the index's first key is an expression
+  or the index has a predicate, the owner itself, not a superuser or another member of its role); it needs a format 5 index that is not of sets
   (the build of an index of sets measures no list counts, so `proven.recall` searches every list
   of it), and stops with an error if the planner chooses another index for the column and
   operator. It takes no lock beyond its queries': if the index is built again while it measures (a

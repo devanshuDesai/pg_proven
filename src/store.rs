@@ -838,10 +838,18 @@ fn reserve(file: &File, len: usize) -> io::Result<()> {
 /// (each step a bijection of the lane, so no damage cancels out by accident), then the tail and
 /// the length. Not cryptographic: it catches a damaged, truncated or stale file.
 fn checksum(bytes: &[u8]) -> u64 {
+    checksum_ticked(bytes, || {})
+}
+
+/// `checksum`, calling `tick` every 32 MB (where a long read must answer a cancel).
+fn checksum_ticked(bytes: &[u8], mut tick: impl FnMut()) -> u64 {
     const K: [u64; 4] = [0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9, 0xD6E8_FEB8_6659_FD93];
     let mut h = K;
     let mut chunks = bytes.chunks_exact(32);
-    for c in &mut chunks {
+    for (n, c) in (&mut chunks).enumerate() {
+        if n & ((1 << 20) - 1) == 0 {
+            tick();
+        }
         for (i, lane) in h.iter_mut().enumerate() {
             let w = u64::from_le_bytes(c[8 * i..8 * i + 8].try_into().unwrap());
             *lane = (*lane ^ w).wrapping_mul(K[(i + 1) % 4]).rotate_left(29);
@@ -1333,6 +1341,42 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
         })
         .collect();
     Some(Rc::new(Mapped { seg, columns, bytes, private, kept: RefCell::new(Vec::new()), signatures: RefCell::new(Vec::new()), id, through: Cell::new(0), advising: Cell::new(0), first_by_row: Cell::new(false), _map: map }))
+}
+
+/// The cache file `meta` names on this node, read whole from the file system now, and whether it is
+/// sound: it ends with a trailer, says it is the cache `meta` names (format 5), and has the checksum
+/// it ends with. It neither makes nor removes a file, as `mapped` would. `None` where no root holds
+/// the file. A backend maps a file this server found sound once without reading it again
+/// (`verified`), and keeps it mapped; so bytes that change under the file system later (bad media
+/// or memory, a write to the device) are found only by this, until each backend that maps the
+/// file has ended.
+pub(crate) fn check_file(index: pg_sys::Relation, meta: &Meta) -> Option<(String, i64, bool)> {
+    let path = roots().iter().map(|root| meta_path(root, index, meta)).find(|p| p.is_file())?;
+    let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+    let file = File::open(&path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len < TRAILER_LEN as u64 {
+        return Some((name, len as i64, false));
+    }
+    // SAFETY: a read-only map of a file that is only ever replaced by rename, never rewritten.
+    let map = unsafe { Mmap::map(&file) }.unwrap_or_else(|e| error!("proven: could not map {}: {e}", path.display()));
+    let _ = map.advise(memmap2::Advice::Sequential);
+    let end = map.len() - 16;
+    let word = |at: usize| u64::from_le_bytes(map[at..at + 8].try_into().unwrap());
+    let id = match word(end + 8) {
+        TRAILER => None,
+        TRAILER5 if map.len() >= TRAILER5_LEN => {
+            let at = map.len() - TRAILER5_LEN;
+            Some(CacheId { generation: word(at), fold: word(at + 8), nonce: word(at + 16), rows: word(at + 24), folded: word(at + 32) })
+        }
+        _ => return Some((name, len as i64, false)),
+    };
+    if id.is_some_and(|id| !id.names(&meta.cache_id(0))) {
+        return Some((name, len as i64, false));
+    }
+    let body = map.len() - if id.is_some() { TRAILER5_LEN } else { TRAILER_LEN };
+    let sum = sealed_sum(checksum_ticked(&map[..body], || pgrx::check_for_interrupts()), id.as_ref());
+    Some((name, len as i64, sum == word(end)))
 }
 
 /// Tells the system that the sections a search reads a row at a time (each level past the first, and

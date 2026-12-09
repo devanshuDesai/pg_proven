@@ -61,7 +61,10 @@
 //! it drops such leftovers of an earlier try, and checks that the file system holds room for a
 //! second cache. While it holds the table, autovacuum passes over that table, as it passes over a
 //! table under a REINDEX by hand; an autovacuum to prevent wraparound waits for it and cancels it.
-//! It passes over indexes of temporary tables, indexes whose `lists` the user named, and standbys.
+//! It passes over indexes of temporary tables and standbys. An index whose `lists` the user named is
+//! not rebuilt for its growth, since a rebuild keeps that number of lists; it is rebuilt, with the
+//! same `lists`, when vacuum has removed as many rows as its build had, or when rows unlike the
+//! build's crowd its lists `proven.reindex_growth` times past what the index's growth explains.
 
 use crate::rebuild::catalog_search_path;
 use crate::store;
@@ -176,30 +179,34 @@ fn rows_of(meta: &store::Meta) -> (usize, usize) {
 }
 
 /// Whether the rows the last fold measured went to lists `g` times as long, for them, as the
-/// build's lists are for its rows, with an eighth of the build's rows added since it.
-fn crowded(meta: &store::Meta, g: f64) -> bool {
+/// build's lists are for its rows, with an eighth of the build's rows added since it. For lists the
+/// user `named`, which a rebuild keeps, `g` times as long as the index's growth alone makes them:
+/// where rows are added as the build's were, list lengths grow as the index does, and a rebuild
+/// with as many lists would make them no shorter.
+fn crowded(meta: &store::Meta, g: f64, named: bool) -> bool {
     let (now, built) = rows_of(meta);
-    meta.build_crowd > 0.0 && meta.fold_crowd as f64 >= g * meta.build_crowd as f64 && 8 * (now - built) >= built
+    let grown = if named { now as f64 / built.max(1) as f64 } else { 1.0 };
+    meta.build_crowd > 0.0 && meta.fold_crowd as f64 >= g * grown * meta.build_crowd as f64 && 8 * (now - built) >= built
 }
 
-/// Whether `index`, whose metapage is `meta`, has outgrown its lists, or vacuum has removed as many
-/// rows from it as its build had, or rows unlike the build's crowd a few of its lists (`crowded`),
-/// and may be rebuilt here.
+/// Whether `index`, whose metapage is `meta`, has outgrown its lists (unless the user named them), or
+/// vacuum has removed as many rows from it as its build had, or rows unlike the build's crowd a few
+/// of its lists (`crowded`), and may be rebuilt here.
 unsafe fn outgrown(index: pg_sys::Relation, meta: &store::Meta) -> bool {
     let g = growth();
     let (now, built) = rows_of(meta);
     // SAFETY: an open index of ours; plain reads of the backend's state.
     unsafe {
+        let named = crate::am::lists_option(index) != 0;
         g > 0.0
             && meta.levels > 0
             && built > 0
-            && (now as f64 >= g * built as f64 || meta.removed_rows() >= built || crowded(meta, g))
+            && ((now as f64 >= g * built as f64 && !named) || meta.removed_rows() >= built || crowded(meta, g, named))
             && !pg_sys::IsBinaryUpgrade
             && !pg_sys::RecoveryInProgress()
             && (*(*index).rd_rel).relpersistence != pg_sys::RELPERSISTENCE_TEMP as std::ffi::c_char
             && (*(*index).rd_index).indisvalid
             && (*(*index).rd_index).indisready
-            && crate::am::lists_option(index) == 0
     }
 }
 
@@ -825,7 +832,7 @@ unsafe fn look(oid: pg_sys::Oid) -> Option<Target> {
                     rows,
                     built,
                     removed: meta.removed_rows(),
-                    crowded: crowded(&meta, growth()).then(|| meta.fold_crowd as f64 / meta.build_crowd as f64),
+                    crowded: crowded(&meta, growth(), crate::am::lists_option(rel) != 0).then(|| meta.fold_crowd as f64 / meta.build_crowd as f64),
                     free,
                     cache,
                 }

@@ -8,7 +8,7 @@ removed at the end. Data: Cohere 100k (768 d) and 1M (for the larger tests).
 
 Usage: .venv/bin/python -I tests/once.py [test ...]   (default: all)
 """
-import os, re, shutil, subprocess, sys, threading, time
+import mmap, os, re, shutil, subprocess, sys, threading, time
 from pathlib import Path
 
 import numpy as np
@@ -1862,6 +1862,70 @@ def t_b2_pitr_folds_forward():
         shutil.rmtree(arch, ignore_errors=True)
 
 
+def dir_bytes(d):
+    return sum(f.stat().st_size for f in Path(d).rglob("*") if f.is_file())
+
+
+def t_b4_incremental_backup():
+    """B4: an incremental backup (Postgres 17 and later) across folds. A full backup; then 600 rows inserted and folded
+    in two folds, and 1,000 rows deleted and vacuumed (a fold that removes them); then an incremental backup on the
+    full backup's manifest, and pg_combinebackup makes a data directory of the two. The restored node must hold the
+    rows of the primary and answer exactly through the index, at the primary's fold. Recorded: the full and the
+    incremental backup's sizes, and the cache files the incremental one holds (they are not relation files, so it
+    copies each whole)."""
+    work = ROOT / "once-b4"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir()
+    if AS:
+        shutil.chown(work, "vecbench")
+    n = Node("p", 28973).init(conf="summarize_wal = on").start()
+    r = Node("b4r", 28972)
+    try:
+        extensions(n)
+        load(n, n=20_000)
+        n.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+        n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        full, incr = work / "full", work / "incr"
+        n.pg("pg_basebackup", "-h", "localhost", "-p", n.port, "-U", "bench", "-D", full, "-X", "stream", "-c", "fast")
+        for k in range(2):
+            more_rows(n, 300, 100_000 + 300 * k, 30_000 + 300 * k)
+            n.sql("SELECT proven_fold('items_ix'::regclass)")
+        n.sql("DELETE FROM items WHERE id < 1000")
+        n.sql("VACUUM items")
+        meta = info(n, "items_ix")
+        n.pg("pg_basebackup", "-h", "localhost", "-p", n.port, "-U", "bench", "-D", incr, "-X", "stream", "-c", "fast",
+             "--incremental", full / "backup_manifest")
+        oid = n.one("SELECT 'items_ix'::regclass::oid")
+        caches = sorted((f.name, f.stat().st_size >> 10) for f in (incr / "pg_proven").rglob(f"{oid}-*") if f.is_file())
+        cache_now = sum(f.stat().st_size for f in n.cache_files("items_ix")[-1:])
+        sizes = (dir_bytes(full) >> 20, dir_bytes(incr) >> 20, cache_now >> 20)
+        n.stop()
+        r.destroy()
+        Node.made.add(r)
+        r.dir.mkdir(mode=0o700)
+        if AS:
+            shutil.chown(r.dir, "vecbench")
+        n.pg("pg_combinebackup", full, incr, "-o", r.dir)
+        (r.dir / "server.log").unlink(missing_ok=True)
+        r.conf(f"port = {r.port}\nunix_socket_directories = '{r.dir}'")
+        r.start()
+        up(r)
+        restored = info(r, "items_ix")
+        rows = r.one("SELECT count(*) FROM items")
+        bad, plans = exact(r, plan="index", nq=40)
+        log = r.log()
+        how = "made again from the table" if "again from the table" in log else "forward" if "forward from fold" in log else "as backed up"
+        ok = (rows == 20_000 + 600 - 1_000 and restored["fold"] == meta["fold"] and restored["generation"] == meta["generation"]
+              and bad == 0 and plans == {"index"} and not crashed(log))
+        check("B4: an incremental backup across folds, combined, restores the index at the primary's fold, exact", ok,
+              f"{rows} rows; fold {restored['fold']} of {meta['fold']}; cache {how}; {bad} of 40 differ ({plans}); backups: full {sizes[0]} MB, "
+              f"incremental {sizes[1]} MB, the cache now {sizes[2]} MB; cache files in the incremental: {caches}")
+    finally:
+        r.destroy()
+        n.destroy()
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def t_b3_pg_upgrade():
     """B3: pg_upgrade of a cluster with a format 4 and a format 5 index (each with rows inserted and folded since its
     build): both answer exactly afterwards, the format 5 one after its cache is made from the table."""
@@ -2705,8 +2769,10 @@ def t_a2_gives_way():
 
 
 def t_a3_not_rebuilt():
-    """A3: no rebuild for an index whose lists the user named (WITH (lists = 50)), for an index of a temporary table,
-    or with proven.reindex_growth = 0; an index with neither, beside them, is rebuilt at proven.reindex_growth = 2."""
+    """A3: no rebuild for the growth of an index whose lists the user named (WITH (lists = 50)), for an index of a
+    temporary table, or with proven.reindex_growth = 0; an index with neither, beside them, is rebuilt at
+    proven.reindex_growth = 2. The named index is rebuilt, with its 50 lists, once vacuum has removed as many rows as
+    its build had (20,000), and then answers exactly."""
     p = Node("pri", 28984).init(conf="proven.reindex_growth = 0").start()
     extensions(p)
     for table, opts in (("named", " WITH (lists = 50)"), ("plain", "")):
@@ -2740,9 +2806,29 @@ def t_a3_not_rebuilt():
     p.sql("SELECT proven_fold('plain_ix'::regclass)")
     time.sleep(3)
     n1 = p.log()[log_start:].count("rebuilt it with REINDEX")
-    ok = rebuilt_plain and not named and not temp and temp_rows == 50_000 and n1 == n0 == 1
-    check("A3: not for user-named lists, a temporary table, or proven.reindex_growth = 0; a plain index beside them is",
-          ok, f"plain rebuilt {rebuilt_plain}; named {named}; temporary {temp} ({temp_rows} rows); rebuilds before and after setting 0: {n0}, {n1}")
+    # On again: the named index's removed rows reach its build's, so it is rebuilt, keeping its lists.
+    p.sql("ALTER SYSTEM SET proven.reindex_growth = 2")
+    p.sql("SELECT pg_reload_conf()")
+    time.sleep(1)
+    oid0 = p.one("SELECT 'named_ix'::regclass::oid")
+    lists0 = lists_of(p, "named_ix")
+    log2 = len(p.log())
+    p.sql("DELETE FROM named WHERE id < 25000")
+    p.sql("VACUUM named")
+    removed = p.wait_log('"public.named_ix" held', timeout=120, after=log2) and p.wait_log("rebuilt it with REINDEX", timeout=120, after=log2)
+    oid1 = p.one("SELECT 'named_ix'::regclass::oid")
+    lists1 = lists_of(p, "named_ix")
+    opts = p.one("SELECT reloptions::text FROM pg_class WHERE oid = 'named_ix'::regclass")
+    bad, plans = exact(p, table="named", plan="index", nq=20)
+    left = leftovers(p, table="named")
+    ok = (rebuilt_plain and not named and not temp and temp_rows == 50_000 and n1 == n0 == 1
+          and removed and oid1 != oid0 and lists0 == lists1 and "lists=50" in (opts or "") and bad == 0 and plans == {"index"}
+          and not left and not crashed(p.log()[log_start:]))
+    check("A3: not for user-named lists' growth, a temporary table, or proven.reindex_growth = 0; a plain index beside them is; "
+          "the named index is once vacuum removed its build's rows",
+          ok, f"plain rebuilt {rebuilt_plain}; named {named}; temporary {temp} ({temp_rows} rows); rebuilds before and after setting 0: {n0}, {n1}; "
+              f"named after 25,000 removed: rebuilt {bool(removed)}, oid changed {oid1 != oid0}, recall table to {lists0} then {lists1} lists ({opts}); "
+              f"{bad} of 20 differ; plans {plans}; leftovers {left}")
     p.destroy()
 
 
@@ -3291,6 +3377,66 @@ def t_d1_no_room():
         shutil.rmtree(vol, ignore_errors=True)
         shutil.rmtree(wal, ignore_errors=True)
 
+
+
+def t_v1_verify_finds_damage():
+    """V1: proven_verify finds a cache file whose bytes changed under the file system after the server found it sound.
+    A first backend maps the sound cache, and proven_verify there finds it sound with 0 of 100 queries differing. Then
+    1 MiB in the middle of the file is inverted through a second mapping, and its modification time put back.
+    proven_verify must find that the checksum fails, in the first backend (whose map holds the damaged bytes) and in a
+    new one, which reads the file from disk but neither removes it nor makes one; it does not search a damaged cache.
+    A new backend that searches finds the damage when it maps the file, removes it and makes the cache again: no
+    query differs (the planner reads the table while the cache is made again). In the first backend, proven_verify then
+    finds the new file sound; its answers check, which searches through that backend's own map of the damaged file
+    (kept until the next fold), is recorded. After REINDEX INDEX CONCURRENTLY, both checks pass in the first
+    backend and no query differs. No server crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    q = "SELECT \"check\", ok, detail FROM proven_verify('items_ix', 100)"
+    try:
+        load(p, n=20_000)
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        c = p.connect()
+        before = c.execute(q).fetchall()
+        path = p.cache_files("items_ix")[-1]
+        st = os.stat(path)
+        size = st.st_size
+        with open(path, "r+b") as f:
+            m = mmap.mmap(f.fileno(), 0)
+            at = (size // 2) & ~4095
+            n = min(1 << 20, size - at - 4096)
+            m[at:at + n] = bytes(b ^ 0xFF for b in m[at:at + n])
+            m.flush()
+            m.close()
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        after = c.execute(q).fetchall()
+        fresh = p.sql(q)
+        kept = path.exists()
+        log0 = len(p.log())
+        bad1, plans1 = exact(p, plan="index", nq=40)
+        remade = "fails its checksum" in p.log()[log0:]
+        old_map = c.execute(q).fetchall()
+        c.close()
+        p.sql("REINDEX INDEX CONCURRENTLY items_ix")
+        c = p.connect()
+        fixed = c.execute(q).fetchall()
+        c.close()
+        bad, plans = exact(p, plan="index", nq=40)
+        of = lambda rows, what: [r[1] for r in rows if r[0] == what]
+        detail = lambda rows, what: [r[2] for r in rows if r[0] == what][0]
+        ok = (of(before, "cache file") == [True] and of(before, "exact answers") == [True] and detail(before, "exact answers").startswith("0 of 100")
+              and of(after, "cache file") == [False] and of(after, "exact answers") == [None] and "the cache file is damaged" in detail(after, "exact answers")
+              and of(fresh, "cache file") == [False] and kept and bad1 == 0 and plans1 <= {"index", "seq"} and remade
+              and of(old_map, "cache file") == [True] and [r[1] for r in fixed] == [True, True] and bad == 0 and plans == {"index"}
+              and not crashed(p.log()))
+        check("V1: proven_verify finds a cache file damaged under the file system, in a backend that maps it and in a new one; "
+              "a new search remakes it; REINDEX makes it sound for all", ok,
+              f"before: {[(r[0], r[1]) for r in before]}; damaged {n} bytes of {size}: in the mapping backend {[(r[0], r[1]) for r in after]}, "
+              f"in a new one {[(r[0], r[1]) for r in fresh]}, file kept {kept}; a new search: {bad1} of 40 differ ({plans1}), remade {remade}; "
+              f"the mapping backend then: {[(r[0], r[1]) for r in old_map]} ({detail(old_map, 'exact answers')[:110]}); "
+              f"after REINDEX {[(r[0], r[1]) for r in fixed]}, {bad} of 40 differ ({plans}); crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
 
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 

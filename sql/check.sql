@@ -2297,7 +2297,64 @@ SELECT pg_temp.cal_refused(format($$SELECT proven_set_calibration('proven_cal_l2
 SELECT pg_temp.cal_refused($$SELECT * FROM proven_calibrate('proven_cal_l2', ARRAY(SELECT q FROM proven_cal_q), 0)$$, 'k must be at least 1') AS refused;
 SELECT pg_temp.cal_refused($$SELECT * FROM proven_calibrate('proven_cal', ARRAY(SELECT q FROM proven_cal_q))$$, 'is not an index') AS refused;
 SELECT pg_temp.cal_refused($$SELECT * FROM proven_calibrate('proven_cal_set_l2', ARRAY(SELECT q FROM proven_cal_q))$$, 'sets of vectors') AS refused;
+-- proven_verify: each index's cache file, read whole, has the checksum it ends with, and exact
+-- answers through the index (with a filter column too) match
+-- a sequential scan in one snapshot. The index of sets of vectors has no distance to order by; a
+-- b-tree is not a proven index.
+CREATE FUNCTION pg_temp.verified(idx regclass, want_answers bool) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r record; out text := ''; want bool;
+BEGIN
+  FOR r IN SELECT * FROM proven_verify(idx, 60) LOOP
+    want := CASE WHEN r."check" = 'cache file' OR want_answers THEN true END;
+    IF r.ok IS DISTINCT FROM want OR r.ok IS NULL AND r.detail NOT LIKE 'not checked: the index''s first column has no distance%' THEN
+      RAISE EXCEPTION 'proven_verify(%): % gave % (%)', idx, r."check", r.ok, r.detail;
+    END IF;
+    out := out || format('%s: %s; ', r."check", coalesce(r.ok::text, 'not checked'));
+  END LOOP;
+  RETURN idx::text || ': ' || out;
+END $$;
+SELECT pg_temp.verified('proven_cal_l2', true) AS verified;
+SELECT pg_temp.verified('proven_cal_cos', true) AS verified;
+SELECT pg_temp.verified('proven_cal_set_l2', false) AS verified;
+SELECT pg_temp.check(ok AND detail ~ '^0 of 60 queries', 'proven_verify asks 60 queries of a small table, and none differs') AS verified
+  FROM proven_verify('proven_cal_l2', 60) WHERE "check" = 'exact answers';
+CREATE INDEX proven_cal_btree ON proven_cal (id);
+SELECT pg_temp.cal_refused($$SELECT * FROM proven_verify('proven_cal_btree')$$, 'is not a proven index') AS refused;
+SELECT pg_temp.cal_refused($$SELECT * FROM proven_verify('proven_cal_l2', -1)$$, 'queries must be 0 or more') AS refused;
+DROP INDEX proven_cal_btree;
 DROP TABLE proven_cal_set;
+-- An index whose first key is an expression, with a predicate: checked for the table's owner, not
+-- for another role (a superuser too), which would run the owner's functions as itself;
+-- proven_calibrate refuses that role too. A filter column's expression is not run, so an index
+-- whose first key is a column is checked for any role that may read the table.
+CREATE INDEX proven_ver_half ON proven_cal USING proven ((embedding::halfvec(64)) halfvec_l2_ops) WHERE id % 2 = 0;
+SELECT pg_temp.verified('proven_ver_half', true) AS verified;
+ALTER TABLE proven_cal OWNER TO proven_cal_owner;
+SELECT pg_temp.check(ok IS NULL AND detail LIKE '%only the owner may check it', 'proven_verify does not run the owner''s expression as another role') AS refused
+  FROM proven_verify('proven_ver_half', 20) WHERE "check" = 'exact answers';
+SELECT pg_temp.cal_refused($$SELECT * FROM proven_calibrate('proven_ver_half', ARRAY(SELECT q FROM proven_cal_q))$$, 'only the owner may calibrate it') AS refused;
+SELECT pg_temp.verified('proven_cal_l2', true) AS verified;
+SET ROLE proven_cal_owner;
+SELECT pg_temp.verified('proven_ver_half', true) AS verified;
+RESET ROLE;
+ALTER TABLE proven_cal OWNER TO CURRENT_USER;
+DROP INDEX proven_ver_half;
+-- Rows the index does not hold (NULL, and zero vectors under cosine, whose distance is not a
+-- number) are left out of the sequential scan too: every row as a query (the zero vectors among
+-- them), and k past the rows the index holds. Bit vectors under Hamming distance (whole values as
+-- queries, ties at the k-th distance).
+CREATE TABLE proven_ver_z AS SELECT i AS id, CASE WHEN i % 50 = 0 THEN NULL WHEN i % 50 = 1 THEN array_fill(0, ARRAY[64])::vector(64)
+  ELSE pg_temp.vec(i) END AS embedding FROM generate_series(1, 600) i;
+CREATE INDEX proven_ver_z_cos ON proven_ver_z USING proven (embedding vector_cosine_ops);
+SELECT pg_temp.check(ok AND detail ~ '^0 of 588 queries', 'proven_verify: zero vectors and NULLs under cosine, each row a query') AS verified
+  FROM proven_verify('proven_ver_z_cos', 600) WHERE "check" = 'exact answers';
+SELECT pg_temp.check(ok AND detail ~ '^0 of 60 queries', 'proven_verify: k = 1000, past the 576 rows the index holds') AS verified
+  FROM proven_verify('proven_ver_z_cos', 60, 1000) WHERE "check" = 'exact answers';
+CREATE TABLE proven_ver_bits AS SELECT i AS id, pg_temp.bits(i) AS embedding FROM generate_series(1, 600) i;
+CREATE INDEX proven_ver_bits_ix ON proven_ver_bits USING proven (embedding bit_hamming_ops);
+SELECT pg_temp.verified('proven_ver_bits_ix', true) AS verified;
+SELECT pg_temp.cal_refused($$SELECT * FROM proven_verify('proven_ver_bits_ix', NULL)$$, 'queries must be 0 or more') AS refused;
+DROP TABLE proven_ver_z, proven_ver_bits;
 -- An index that is not valid (a REINDEX CONCURRENTLY swapped it for a new one, and drops it once
 -- the queries that read it end) is refused, by proven_calibrate before it measures and by
 -- proven_set_calibration when it stores.
