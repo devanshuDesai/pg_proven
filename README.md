@@ -87,11 +87,16 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   standby is ready as soon as a REINDEX replays. Format 5 suits most: its cost is the time a node
   without a cache takes to make one, during which queries use a sequential scan. Those scans also
   take the CPU the rebuild needs. On a standby of 300,000 rows (Cohere, 768 d, 4 cores), the cache
-  was ready 4.2 s after a REINDEX replayed with 2 queries a second, but 27 s after it with 100
-  queries a second. Meanwhile queries waited up to 24 s behind the sequential scans. With
-  `codes_in_pages`, the cache was ready 0.2 s after the REINDEX replayed, and one second had a p99
-  of 0.48 s. For standbys that serve many queries, use `codes_in_pages`, or set
-  `proven.reindex_growth = 0` (below) and REINDEX at a quiet hour. The option is taken at CREATE
+  was ready 4.2 s after a REINDEX replayed with 2 queries a second, but 27 to 32 s after it with
+  100 queries a second: the rebuild took 29.5 to 31.7 s, against 3.3 to 3.6 s with the CPU to
+  itself. Meanwhile queries waited up to 26 s behind the sequential scans, and 30 to 34 seconds
+  had a p99 over 50 ms. With `proven.rebuild_wait = '30s'` on the standby, new queries take the
+  index and wait for the cache instead (see Rebuilds): the cache was ready 3.2 to 3.6 s after the
+  REINDEX replayed, and 4 to 5 seconds had a p99 over 50 ms; with a 1 s `statement_timeout`,
+  12 of about 5,300 queries timed out in each of two runs (none with 30 s). With `codes_in_pages`, the cache was ready 0.2 s
+  after the REINDEX replayed, and one second had a p99 of 0.48 s. For standbys that serve many
+  queries, set `proven.rebuild_wait`, or use `codes_in_pages`, or set `proven.reindex_growth = 0`
+  (below) and REINDEX at a quiet hour. The option is taken at CREATE
   INDEX and REINDEX; both formats answer exactly.
 - **Rebuilds.** A node with no cache of a format 5 index's build makes one from the table, in a
   background worker: one per index, started by the first index scan that needs it or by
@@ -130,7 +135,7 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   sequential scan in one process (on 1,000,000 Cohere rows, 0.87 s against 0.72 s: each row is
   measured in f64 in one pass of eight lanes, and halves are read with the CPU's F16C
   instruction where it has it); the first pass prepares for 1,000 rows, and each rescan (a nested loop's inner side)
-  waits for the cache only once. That is for
+  waits for the cache only once. At 0, that is only for
   plans made before (a prepared statement's generic plan). The first scan that finds the cache
   gone makes the node's backends plan the table's statements again (a relcache invalidation, as
   ANALYZE sends), so such a plan reads the table once, and its next execution takes the
@@ -140,7 +145,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   the index's build (nor a file to fold forward from), the planner prices the index out (as a
   disabled path, which loses even to a sequential scan that `enable_seqscan = off` disables) and
   starts the worker, so new queries take the exact sequential scan until the cache is made (on
-  100,000 rows: a sequential scan, then an index scan 1.8 s later). A cache file that fails its
+  100,000 rows: a sequential scan, then an index scan 1.8 s later). With `proven.rebuild_wait`
+  above 0 and the worker under way, the planner keeps the index: new queries wait for the cache,
+  and leave the CPU to the worker (see `codes_in_pages` above for numbers under load). After a
+  failed rebuild, it prices the index out again, as a wait would be for nothing. It is 0 by
+  default because a wait costs a lightly loaded node: a sequential scan of 1,000,000 rows answers
+  in under a second, and a rebuild at 10M rows takes minutes. A cache file that fails its
   checksum is removed when a scan finds it so, and the planner stops counting on it. Inserts, updates and deletes never wait for a rebuild or fail for want of a
   cache; vacuum writes its verdict to the pages without a cache, and waits for the fold lock only
   while a rebuild publishes. A rebuild needs disk for the cache once, or twice when rows were
