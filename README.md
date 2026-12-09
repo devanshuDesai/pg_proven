@@ -939,13 +939,15 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
 
   | Index and setting | Recall@10 | SERIALIZABLE: commits/s | Failed (40001) | READ COMMITTED: commits/s |
   |---|---|---|---|---|
-  | proven, `proven.recall = 0.95`: a lock of the tenant | 0.976 | 911 | 3.1% | 1,025 |
+  | proven, `proven.recall = 0.95`: a lock of the tenant and the target for rows farther out | 0.973 | 878 | 3.2% | 1,025 |
   | proven, the build before this one: a lock of the whole index | 0.974 | 208 | 76.0% | |
   | HNSW, `ef_search = 40`, `hnsw.iterative_scan = relaxed_order` | 0.938 | 22 | 84.2% | 130 |
   | b-tree on `tenant`, no vector index (exact: the planner sorts the tenant's rows) | 1.000 | 122 | 78.0% | 553 |
 
-  Two transactions in one tenant at once can each change what the other searched, so SERIALIZABLE
-  must fail one of them, whatever the index; with 8 clients and 100 tenants, some do meet. The
+  (A build that locked only the tenant, and not the target for rows farther out, gave 911 and
+  3.1%; no list there held no row.) Two transactions in one tenant at once can each change what
+  the other searched, so SERIALIZABLE must fail one of them, whatever the index; with 8 clients and
+  100 tenants, some do meet. The
   b-tree's bitmap heap scan locks each row it reads, and Postgres turns that many row locks into a
   lock of the whole table. In Z6 (`tests/once.py`), a search of 8 lists under `cat = 3` took one
   value lock and the target for rows farther out, and `cat IN (3, 4)` two value locks and that
