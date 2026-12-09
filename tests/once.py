@@ -991,7 +991,16 @@ def t_f4_vacuum_without_cache():
                     c.execute("SELECT id FROM items ORDER BY embedding <=> (SELECT embedding FROM items WHERE id = 1) LIMIT 1").fetchall()
             t = threading.Thread(target=query)
             t.start()
-            time.sleep(0.1)
+            # (until the query holds the fold lock, page 0 of the index, that VACUUM waits for: a fixed 0.1 s lost
+            # the race on a build with assertions, where a new backend starts slower)
+            held = False
+            with n.connect() as w:
+                for _ in range(2000):
+                    held = w.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'page' AND relation = 'items_ix'::regclass "
+                                     "AND page = 0 AND granted AND pid <> pg_backend_pid()").fetchone()[0] > 0
+                    if held or not t.is_alive():
+                        break
+                    time.sleep(0.005)
         else:
             n.flag("proven_pause_after_read")
             n.sql("SELECT proven_rebuild('items_ix'::regclass, false)")
@@ -1007,7 +1016,8 @@ def t_f4_vacuum_without_cache():
         took = time.time() - t0
         if codes:
             t.join()
-            check("F4 fails on today's layout (codes_in_pages): VACUUM waits for the copy from the pages", err != "", f"{err or 'completed'} in {took:.1f} s")
+            check("F4 fails on today's layout (codes_in_pages): VACUUM waits for the copy from the pages", held and err != "",
+                  f"{err or 'completed'} in {took:.1f} s; the query held the fold lock: {held}")
             continue
         fold_after_vacuum = info(n, "items_ix")["fold"]
         n.flag("proven_pause_after_read", False)
