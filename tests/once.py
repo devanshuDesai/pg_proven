@@ -4067,6 +4067,55 @@ def t_z5_serializable_caught():
 # ---------------------------------------------------------------------------------------------
 # Rows the scan cannot see
 
+def t_z7_serializable_dead_copies():
+    """Z7: insert-if-absent, retried. A vector not in the table is inserted and rolled back 12 times (an attempt that
+    failed with 40001, tried again), so the index holds 12 dead copies of it at one distance (autovacuum off). (a) A
+    serializable search of 8 lists for it (LIMIT 10) hands out 10 live rows, none a copy, and locks its lists: at
+    most 31 pages, no lock of the whole index. (Before dead copies at one bound counted once, the executor's reports
+    of 3 dead rows widened the search to 32 lists, then 128, then every list, and the search locked the whole index.)
+    (b) Two transactions each search for the vector and insert it, then commit: one fails with 40001, and the vector
+    has one row. No crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        v = np.asarray(cohere(20_001)[20_000], dtype=np.float32)
+        c = p.connect()
+        for i in range(12):
+            c.execute("BEGIN")
+            c.execute("INSERT INTO items VALUES (%s, %s, 0)", (1_000_000 + i, HalfVector(v)))
+            c.execute("ROLLBACK")
+        serial_begin(c, 8)
+        ids = nearest_ids(c, v)
+        rel_a, pages_a = serial_locks(c)
+        c.execute("COMMIT")
+        ok_a = len(ids) == 10 and max(ids) < 1_000_000 and rel_a == 0 and 1 <= len(pages_a) <= 31
+        c1, c2 = p.connect(), p.connect()
+        try:
+            serial_begin(c1, 8)
+            serial_begin(c2, 8)
+            seen = [any(i >= 2_000_000 for i in nearest_ids(x, v)) for x in (c1, c2)]
+            r1 = serial_try(c1, "INSERT INTO items VALUES (2000001, %s, 0)", (HalfVector(v),))
+            r2 = serial_try(c2, "INSERT INTO items VALUES (2000002, %s, 0)", (HalfVector(v),))
+            r1 = r1 and serial_try(c1, "COMMIT")
+            r2 = r2 and serial_try(c2, "COMMIT")
+        finally:
+            c1.close()
+            c2.close()
+        rows = p.sql("SELECT count(*) FROM items WHERE id >= 2000000")[0][0]
+        outcome = [("commit" if r else "40001") for r in (r1, r2)]
+        ok_b = seen == [False, False] and sorted(outcome) == ["40001", "commit"] and rows == 1
+        c.close()
+        ok = ok_a and ok_b and not crashed(p.log())
+        check("Z7: dead copies of a vector (insert-if-absent retried) do not widen a serializable search to the whole index", ok,
+              f"(a) {len(ids)} rows, copies among them {sum(i >= 1_000_000 for i in ids)}, relation locks {rel_a}, {len(pages_a)} pages; "
+              f"(b) copy seen {seen}, outcome {outcome}, rows {rows}; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
 def t_h1_hidden_copy():
     """H1: a vector's committed row is found when another row of the same vector, nearer in the index's order, is not
     visible to the search. For each of 20 Cohere queries (not in the table) per case: (a) a copy inserted and rolled

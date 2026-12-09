@@ -3342,7 +3342,9 @@ struct ScanState {
     last: f64, // the last ORDER BY value handed out; they never go down
     before: f64, // `last` before the row handed out last (if that row was dead, the executor never saw its value)
     handed: usize, // rows handed out from the last search (with an ORDER BY)
-    dead: usize, // of those, rows the executor found dead to every transaction (`kill_prior_tuple`)
+    dead: usize, // of those, rows the executor found dead to every transaction (`kill_prior_tuple`), copies at one value counted once
+    dead_at: f64, // the bound of the dead row counted last (NaN: none)
+    handed_at: f64, // the bound of the row handed out last, before `last` was raised to it
     searches: usize, // made by this scan so far
     levels: usize,   // how the delta's rows are kept: 0 as vectors, else encoded (see store::Meta)
     added: Vec<Option<Vec<u64>>>, // per batch of encoded delta rows, a bit per row a search may return (None: all of them)
@@ -3518,7 +3520,7 @@ impl ScanState {
 
     /// Searches for `k` rows: the segment by its bounds, the delta exactly, merged nearest lower bound first.
     fn search(&mut self, k: usize, mut probes: usize) {
-        (self.handed, self.dead) = (0, 0);
+        (self.handed, self.dead, self.dead_at) = (0, 0, f64::NAN);
         if let Some((index, snapshot)) = self.table {
             // (each pass reads the whole table; keeping a thousand rows costs little beside that,
             // and saves the passes a larger LIMIT than the planner saw would take)
@@ -3678,6 +3680,8 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             before: f64::NEG_INFINITY,
             handed: 0,
             dead: 0,
+            dead_at: f64::NAN,
+            handed_at: f64::NAN,
             searches: 0,
             guessed: false,
             levels: 0,
@@ -3788,7 +3792,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         (st.searches, st.guessed, st.matching, st.table, st.share) = (0, false, None, None, 1.0);
         st.alive = live_share((*scan).heapRelation);
         (st.heap, st.snapshot) = ((*scan).heapRelation, (*scan).xs_snapshot);
-        (st.before, st.handed, st.dead) = (f64::NEG_INFINITY, 0, 0);
+        (st.before, st.handed, st.dead, st.dead_at) = (f64::NEG_INFINITY, 0, 0, f64::NAN);
         st.asked.clear();
         st.added.clear();
         st.hits.clear();
@@ -3986,10 +3990,17 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
         // The row handed out last was dead to every transaction: deleted, and not yet removed by
         // vacuum (whose fold drops it from the cache). The executor read it from the heap and saw
         // neither the row nor its ORDER BY value, so the bound goes back to what it was before it,
-        // and later searches may hand out rows nearer than that row.
+        // and later searches may hand out rows nearer than that row. A dead row at the bound of the
+        // dead row counted last counts once with it: copies of one vector (an insert that aborted,
+        // tried again and again by an application that inserts a vector if it is absent) lie in one
+        // list, and a search of more lists finds them again; counted apart, they widened the search
+        // to every list, and under SERIALIZABLE its locks to the whole index.
         if (*scan).kill_prior_tuple && st.handed > 0 {
+            if st.handed_at.to_bits() != st.dead_at.to_bits() {
+                st.dead += 1;
+                st.dead_at = st.handed_at;
+            }
             st.last = st.before;
-            st.dead += 1;
         }
         loop {
             // Most rows this search handed out were dead: its lists are full of rows deleted
@@ -4026,6 +4037,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 }
                 st.before = st.last;
                 st.last = st.last.max(lower);
+                st.handed_at = lower;
                 st.handed += 1;
                 st.given += 1;
                 (*scan).xs_heaptid = unpack(h.id);
