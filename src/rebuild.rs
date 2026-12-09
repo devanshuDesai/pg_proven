@@ -485,6 +485,9 @@ struct Found {
     truncated: u64,
     pruned: u64,
     mismatched: u64,
+    /// Seconds spent reading the table, waiting for the encoding threads, finishing the encoding
+    /// (and writing the file out), and sealing and folding it.
+    secs: [f64; 4],
 }
 
 /// The rebuild worker's entry point: `arg` is its slot.
@@ -525,12 +528,16 @@ pub extern "C-unwind" fn proven_rebuild_main(arg: pg_sys::Datum) {
     let outcome = unsafe { rebuild(t, i, pg_sys::Oid::from(oid), generation) };
     match outcome {
         Outcome::Made(rows, found) => log!(
-            "proven: made the cache of index {oid} again from the table in {:.1} s: {rows} rows ({} read; {} left out as past the table's end, {} as pruned; {} whose vector did not match)",
+            "proven: made the cache of index {oid} again from the table in {:.1} s: {rows} rows ({} read; {} left out as past the table's end, {} as pruned; {} whose vector did not match); {:.1} s reading the table, {:.1} s waiting for the encoding, {:.1} s finishing it, {:.1} s writing the cache",
             t0.elapsed().as_secs_f64(),
             found.read,
             found.truncated,
             found.pruned,
-            found.mismatched
+            found.mismatched,
+            found.secs[0],
+            found.secs[1],
+            found.secs[2],
+            found.secs[3]
         ),
         Outcome::Found => log!("proven: the cache of index {oid} was there (or folded forward) when its rebuild began: the table was not read"),
         Outcome::Gone(why) => log!("proven: the rebuild of index {oid} stopped: {why}"),
@@ -837,48 +844,62 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
         let (seg_part, _) = map.split_at_mut(seg_len);
         let r = model.model.reencoder(&ids, seg_part).unwrap_or_else(|e| error!("proven: {e}"));
         let r = std::thread::scope(|s| {
-            let mut busy: Option<std::thread::ScopedJoinHandle<'_, (proven::Reencoder<'_>, std::io::Result<()>)>> = None;
+            type Encoding<'a> = (proven::Reencoder<'a>, std::io::Result<()>, Vec<f32>);
+            let mut busy: Option<std::thread::ScopedJoinHandle<'_, Encoding<'_>>> = None;
             let mut idle = Some(r);
             let mut done = 0u64;
+            // (the floats of a chunk read and of one encoded meanwhile: two buffers, used in turn)
+            let mut spare: Vec<Vec<f32>> = Vec::new();
             for group in order.chunks(per_chunk) {
+                let clock = std::time::Instant::now();
                 // SAFETY: a chunk in a transaction of its own (tried again after a recovery conflict).
-                let Some((places, floats)) = (unsafe { retrying(|| read_chunk(oid, &ids, &hashes, group, &reader, d, &meta, &mut found)) }) else {
+                let Some((places, floats)) = (unsafe { retrying(|| read_chunk(oid, &ids, &hashes, group, &reader, d, &meta, &mut found, spare.pop().unwrap_or_default())) }) else {
                     stopped = true;
                     break;
                 };
+                found.secs[0] += clock.elapsed().as_secs_f64();
+                let clock = std::time::Instant::now();
                 if let Some(h) = busy.take() {
-                    let (back, res) = h.join().unwrap_or_else(|_| error!("proven: a rebuild's encoding thread failed"));
+                    let (back, res, floats) = h.join().unwrap_or_else(|_| error!("proven: a rebuild's encoding thread failed"));
                     res.unwrap_or_else(|e| error!("proven: could not encode the rows again: {e}"));
                     idle = Some(back);
+                    spare.push(floats);
                 }
+                found.secs[1] += clock.elapsed().as_secs_f64();
                 let mut enc = idle.take().expect("the encoder");
                 let rows = Chunk { floats, d, reader: &reader };
                 let pool = &pool;
                 busy = Some(store::quiet(|| {
                     s.spawn(move || {
                         let res = pool.install(|| enc.add(&places, &rows));
-                        (enc, res)
+                        (enc, res, rows.floats)
                     })
                 }));
                 done += group.len() as u64;
                 set_phase(t, i, 1, done);
                 pgrx::check_for_interrupts();
             }
+            let clock = std::time::Instant::now();
             if let Some(h) = busy.take() {
-                let (back, res) = h.join().unwrap_or_else(|_| error!("proven: a rebuild's encoding thread failed"));
+                let (back, res, _) = h.join().unwrap_or_else(|_| error!("proven: a rebuild's encoding thread failed"));
                 res.unwrap_or_else(|e| error!("proven: could not encode the rows again: {e}"));
                 idle = Some(back);
             }
+            found.secs[1] += clock.elapsed().as_secs_f64();
             idle.expect("the encoder")
         });
         if stopped {
             return Outcome::Gone("the index was dropped or built again while its rebuild read the table".to_owned());
         }
         let present = r.present().to_vec();
+        let clock = std::time::Instant::now();
         pool.install(|| r.finish()).unwrap_or_else(|e| error!("proven: could not encode the rows again: {e}"));
+        found.secs[2] = clock.elapsed().as_secs_f64();
         present
     };
+    let clock = std::time::Instant::now();
     map.flush().unwrap_or_else(|e| error!("proven: could not write a rebuild's file: {e}"));
+    found.secs[2] += clock.elapsed().as_secs_f64();
     drop(map);
     set_phase(t, i, 2, order.len() as u64);
     // SAFETY: a test's pause point.
@@ -923,6 +944,7 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
     let kept = keep.iter().map(|w| w.count_ones() as usize).sum::<usize>();
     // SAFETY: a test's pause point.
     unsafe { pause("writing") };
+    let clock = std::time::Instant::now();
     let written = once::seal_as(&tmp, total, &now, n).and_then(|_| {
         if kept == n && now.fold() == 0 && now.folded == 0 {
             // (every built row, at the build's own fold: the build's file, byte for byte)
@@ -943,6 +965,7 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
         Err(last.unwrap_or_else(|| std::io::Error::other("no cache directory")))
     });
     let (file, file_root) = written.unwrap_or_else(|e| error!("proven: could not write the rebuilt cache: {e}"));
+    found.secs[3] = clock.elapsed().as_secs_f64();
     let file = std::cell::RefCell::new(Some(file));
     // SAFETY: as above.
     let rows = unsafe {
@@ -981,13 +1004,19 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
 /// Reads the rows at `group` (places, sorted by ctid) in the current transaction: for each, the
 /// vector of the first member of its HOT chain whose hash is the row's. Returns the places found
 /// and their floats; `None` if the index is gone or was built again (a REINDEX, replayed on a
-/// standby too), whose rebuild must not wait for this one to read the rest of the table.
+/// standby too), whose rebuild must not wait for this one to read the rest of the table. The
+/// floats go in `floats` (emptied first): a buffer used before, whose pages are already the
+/// process's, as a new one's are not until each is first written.
 #[allow(clippy::too_many_arguments)]
-unsafe fn read_chunk(oid: pg_sys::Oid, ids: &[u64], hashes: &[u64], group: &[u32], reader: &RowReader, d: usize, meta: &Meta, found: &mut Found) -> Option<(Vec<u32>, Vec<f32>)> {
-    let (mut places, mut floats) = (Vec::with_capacity(group.len()), Vec::with_capacity(group.len() * d));
-    // SAFETY: the table and index opened and closed here; buffers pinned and locked one at a time
-    // and released before the next; tuples copied out under the buffer's lock; the expression
-    // state freed here (and with the transaction should anything fail).
+unsafe fn read_chunk(oid: pg_sys::Oid, ids: &[u64], hashes: &[u64], group: &[u32], reader: &RowReader, d: usize, meta: &Meta, found: &mut Found, mut floats: Vec<f32>) -> Option<(Vec<u32>, Vec<f32>)> {
+    let mut places = Vec::with_capacity(group.len());
+    floats.clear();
+    floats.reserve(group.len() * d);
+    // SAFETY: the table and index opened and closed here; each block pinned by the read stream
+    // (in this transaction's resource owner, never a subtransaction's), locked for one row at a
+    // time and unlocked before the row's vectors are read, and released when the rows move past
+    // it; tuples copied out under the buffer's lock; the stream and the expression state ended
+    // here (and with the transaction should anything fail).
     unsafe {
         let Some((heap, index)) = open(oid) else { return None };
         if store::read_meta(index).generation != meta.generation {
@@ -1007,6 +1036,16 @@ unsafe fn read_chunk(oid: pg_sys::Oid, ids: &[u64], hashes: &[u64], group: &[u32
         let slot = pg_sys::MakeSingleTupleTableSlot((*heap).rd_att, &pg_sys::TTSOpsHeapTuple);
         (*econtext).ecxt_scantuple = slot;
         let strategy = pg_sys::GetAccessStrategy(pg_sys::BufferAccessStrategyType::BAS_BULKREAD);
+        // The chunk's blocks in the order its rows are on them (by ctid), read by a stream that
+        // reads ahead of the rows and combines neighbouring blocks into one read: a table not in
+        // memory is read about as fast as the disk reads in sequence, not a block at a time.
+        let mut wanted: Vec<u32> = group.iter().map(|&p| (ids[p as usize] >> 16) as u32).filter(|&b| b < blocks).collect();
+        wanted.dedup();
+        let mut next = BlockList { blocks: wanted.as_ptr(), len: wanted.len(), at: 0 };
+        let flags = (pg_sys::READ_STREAM_MAINTENANCE | pg_sys::READ_STREAM_FULL) as i32;
+        let stream = pg_sys::read_stream_begin_relation(flags, strategy, heap, pg_sys::ForkNumber::MAIN_FORKNUM, Some(next_block), (&raw mut next).cast(), 0);
+        // (the block the stream gave last, pinned until the rows move past it)
+        let mut pinned: Option<(u32, pg_sys::Buffer)> = None;
         let mut values = [pg_sys::Datum::from(0); pg_sys::INDEX_MAX_KEYS as usize];
         let mut isnull = [false; pg_sys::INDEX_MAX_KEYS as usize];
         let mut at = 0;
@@ -1023,11 +1062,24 @@ unsafe fn read_chunk(oid: pg_sys::Oid, ids: &[u64], hashes: &[u64], group: &[u32
                 found.truncated += same.len() as u64;
                 continue;
             }
+            let buf = match pinned {
+                Some((b, buf)) if b == block => buf,
+                _ => {
+                    if let Some((_, buf)) = pinned.take() {
+                        pg_sys::ReleaseBuffer(buf);
+                    }
+                    let buf = pg_sys::read_stream_next_buffer(stream, std::ptr::null_mut());
+                    if buf == pg_sys::InvalidBuffer as pg_sys::Buffer || pg_sys::BufferGetBlockNumber(buf) != block {
+                        error!("proven: a rebuild's read of the table did not get block {block}");
+                    }
+                    pinned = Some((block, buf));
+                    buf
+                }
+            };
             let old = pg_sys::MemoryContextSwitchTo((*econtext).ecxt_per_tuple_memory);
             // The chain's members, copied out under the buffer's share lock, with whether each is
             // visible to the snapshot.
             let mut members: Vec<(pg_sys::HeapTuple, bool)> = Vec::new();
-            let buf = pg_sys::ReadBufferExtended(heap, pg_sys::ForkNumber::MAIN_FORKNUM, block, pg_sys::ReadBufferMode::RBM_NORMAL, strategy);
             pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_SHARE as i32);
             let page = pg_sys::BufferGetPage(buf);
             let offset = ctid as u16;
@@ -1041,7 +1093,7 @@ unsafe fn read_chunk(oid: pg_sys::Oid, ids: &[u64], hashes: &[u64], group: &[u32
                     members.push((pg_sys::heap_copytuple(&mut tuple), visible));
                 }
             }
-            pg_sys::UnlockReleaseBuffer(buf);
+            pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_UNLOCK as i32);
             // Each member's vectors, as the build read them, read when first needed.
             let mut vectors: Vec<Option<Vec<Vec<f32>>>> = vec![None; members.len()];
             let mut read_member = |m: usize, vectors: &mut Vec<Option<Vec<Vec<f32>>>>| {
@@ -1104,6 +1156,10 @@ unsafe fn read_chunk(oid: pg_sys::Oid, ids: &[u64], hashes: &[u64], group: &[u32
             pg_sys::MemoryContextSwitchTo(old);
             pg_sys::MemoryContextReset((*econtext).ecxt_per_tuple_memory);
         }
+        if let Some((_, buf)) = pinned {
+            pg_sys::ReleaseBuffer(buf);
+        }
+        pg_sys::read_stream_end(stream);
         pg_sys::ExecDropSingleTupleTableSlot(slot);
         pg_sys::FreeExecutorState(estate);
         pg_sys::FreeAccessStrategy(strategy);
@@ -1111,6 +1167,27 @@ unsafe fn read_chunk(oid: pg_sys::Oid, ids: &[u64], hashes: &[u64], group: &[u32
         close(heap, index);
     }
     Some((places, floats))
+}
+
+/// The blocks a chunk's read stream gives, in turn (`next_block`).
+struct BlockList {
+    blocks: *const u32,
+    len: usize,
+    at: usize,
+}
+
+/// A read stream's next block: the next of its `BlockList`, then none.
+unsafe extern "C-unwind" fn next_block(_stream: *mut pg_sys::ReadStream, list: *mut std::ffi::c_void, _per_buffer: *mut std::ffi::c_void) -> pg_sys::BlockNumber {
+    // SAFETY: the stream's private data is the chunk's `BlockList`, alive until the stream ends.
+    let list = unsafe { &mut *list.cast::<BlockList>() };
+    if list.at < list.len {
+        // SAFETY: below the list's length.
+        let b = unsafe { *list.blocks.add(list.at) };
+        list.at += 1;
+        b
+    } else {
+        pg_sys::InvalidBlockNumber
+    }
 }
 
 /// The user and security context a rebuild evaluates an index's expressions in: the table's owner,

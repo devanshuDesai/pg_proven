@@ -15,7 +15,7 @@ CREATE INDEX ON items USING proven (embedding vector_cosine_ops, tenant_id, crea
 
 SELECT id FROM items ORDER BY embedding <=> $1 LIMIT 10;                     -- exact
 SELECT id FROM items WHERE tenant_id = 7 ORDER BY embedding <=> $1 LIMIT 10; -- exact, filtered in the index
-SET proven.recall = 0.95;   -- about 95% of the true nearest, faster
+SET proven.recall = 0.95;   -- a target: about 95% of the true 10 nearest, on queries like the rows; faster
 SET proven.probes = 128;    -- or name the number of lists to search (there is one for every 64 rows)
 SET proven.hedge = 0.5;     -- with proven.probes: the executor checks a few more rows and fewer neighbours are missed (default 0.4)
 SET proven.tail = 0.35;     -- with proven.probes: drops more rows a list, so search more of them; a shorter tail below 0.98 recall (default 0.5; 1 for the top recall)
@@ -101,7 +101,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   each row's HOT chain the version whose vector has the hash the pages keep for the row, and
   encodes the rows with the model in the pages, by the build's own encoding, on
   `proven.rebuild_threads` threads (default `max_parallel_maintenance_workers + 1`) while it reads
-  the next chunk. So the cache holds the vectors the index was built from, and exact answers stay
+  the next chunk. It reads a chunk's blocks through a read stream, which reads ahead of the rows
+  and joins neighbouring blocks into one read. So the cache holds the vectors the index was built from, and exact answers stay
   exact. Rows that are gone (dead, pruned, or past the end of a table that vacuum truncated) are
   left out. Then, under the index's fold lock, it reads the dead-row bits again (a row that vacuum
   marked meanwhile, whose ctid may since hold another row, is left out too) and the rows inserted
@@ -109,7 +110,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   is the build's file byte for byte. A row none of whose versions has the vector its hash names
   (the table and the index disagree) is logged as a WARNING, and its visible version is indexed.
   On 100,000 Cohere rows (halfvec(768)) a rebuild took 2.7 s, on 50,000 `vector(1536)` rows kept
-  in TOAST 3.5 s. It needs a free `max_worker_processes` slot, and connects as the bootstrap
+  in TOAST 3.5 s. On 1,000,000 Cohere rows with 4 cores it takes 11.2 to 12.5 s with the table in
+  the operating system's page cache and 11.7 to 12.4 s without (before this version: 13.6 to
+  15.6 s and 14.3 to 14.8 s). Most of that time is the encoding: it turns each row with the
+  model's basis in f64, as the build did, so that the cache has the build's bytes. The log line of
+  each rebuild gives the seconds it spent reading the table, waiting for the encoding, finishing
+  it and writing the cache. It needs a free `max_worker_processes` slot, and connects as the bootstrap
   superuser in the index's database, and evaluates the index's expressions as the table's owner
   (with a restricted search_path, as REINDEX does), so a function in one runs with its owner's rights. A rebuild that fails (an error, a cancel, a full disk) leaves
   no file, and the next scan that needs it starts another once a pause has passed that doubles
@@ -870,12 +876,17 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   memory".
 
   In `lab/vec/serial.py` (100,000 Cohere rows; 8 clients for 60 s; each transaction the 10
-  nearest rows to a new vector at `proven.recall = 0.95`, an INSERT of it, and COMMIT; a failed
-  transaction not retried), with `max_pred_locks_per_relation = 511`, proven committed 1,176
-  transactions a second and 8.9% of them failed with a serialization failure (SQLSTATE 40001).
-  HNSW, which locks the whole index, committed 232 a second, and 67.9% failed. At the Postgres
-  defaults, proven committed 511 a second, and 50.7% failed. At READ COMMITTED, proven committed
-  842 a second and HNSW 622. In `tests/once.py` (20,000 rows), a search of 8 lists took 9 page
+  nearest rows to one of the last 10,000 rows of the data at `proven.recall = 0.95`, an INSERT of
+  another new row, and COMMIT; a failed transaction not retried), with
+  `max_pred_locks_per_transaction = 1024`, proven committed 1,008 transactions a second and 8.9%
+  of them failed with a serialization failure (SQLSTATE 40001). HNSW, which locks the whole index,
+  run next with the same settings at its default `ef_search` (40), committed 232 a second, and
+  67.9% failed. The recall of neither was measured. With `max_pred_locks_per_relation = 511` and
+  the default pool, in a separate run, proven committed 1,176 a second and 8.9% failed. At the
+  Postgres defaults, proven committed 511 a second, and 50.7% failed. At READ COMMITTED, proven
+  committed 842 a second and HNSW 622: proven's rate was higher under SERIALIZABLE, and we have
+  not found why. These are 100,000 rows at recall 0.95: at 1M rows, recall 0.99 reads 512 to
+  1,024 lists, more than 511, and a search then locks groups (not measured). In `tests/once.py` (20,000 rows), a search of 8 lists took 9 page
   locks and no lock of the whole index (Z1). Two writers far apart both committed (with exact
   searches, one failed), and write skew failed, as it must (Z1, Z4). In Z3, 8 clients each made 25
   insert-if-absent transactions over a pool of 40 vectors: no vector was inserted twice, and 3 to
