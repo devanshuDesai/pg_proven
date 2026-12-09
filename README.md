@@ -155,6 +155,14 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   took 1.9 to 2.1 s with the 7.1 GB cache on c2d7438, and 1.75 to 1.98 s with a 6.3 GB
   `four_bit_levels` cache on the build before; with `proven.preload` on c2d7438, 0.36 s), and on a
   standby it folds an older cache forward to the current fold.
+- **`proven.verify_interval`** (a day by default; 0 never; read on reload): with `proven.preload`
+  on, a database's check reads each cache file whole once an interval, as `proven_verify` does. A
+  server otherwise reads a file whole only when it first maps it. A file that fails is counted as
+  damaged, so every backend drops its map of it before its next search, and the check removes it
+  and starts its rebuild from the table. In `tests/once.py` V2, with the interval at 2 s and no
+  query, a damaged file was found 2 s after the damage and made again 1 s later, and a backend
+  that had it mapped then found the exact rows (0 of 40 queries differ). The check holds its database connection while it reads: 1 to 2 s for a 7.1 GB file
+  in memory.
 - **When the cache is not all in memory.** The cache file is mapped, so the system keeps in memory
   the pages that searches read, and reads the others from disk when a search needs them. A search
   reads the sketches of the lists it probes in runs, and the system reads those ahead. Past the
@@ -267,8 +275,9 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   in `tests/once.py` V1, after 1 MiB of a 13 MB file was damaged, 41 to 43 of 100 exact queries
   in such a backend were wrong until a REINDEX. A damage that any backend finds, when it maps the
   file, now reaches the others the same way. Postgres's page checksums do not cover the cache
-  file, and a server reads it whole only when it first maps it; so run `proven_verify` on a
-  schedule (with pg_cron, say), as one runs amcheck. Each fold names its
+  file, and a server reads it whole only when it first maps it; so with `proven.preload` on, a
+  check reads each file whole every `proven.verify_interval` (a day by default), and without it,
+  run `proven_verify` on a schedule (with pg_cron, say), as one runs amcheck. Each fold names its
   file by a number it draws and logs with the metapage, so a file that a fold left and that the
   pages do not name (the fold's WAL record lost in a crash, its timeline left by `pg_rewind` or a
   restore) is never taken for the cache of a fold done again, nor folded forward from: a file is

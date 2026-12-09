@@ -212,6 +212,23 @@ pub(crate) unsafe fn cache_ready(index: pg_sys::Relation) -> bool {
     false
 }
 
+/// For a check that found no cache to map after all, as a scan that finds none does (`wait`):
+/// forgets the note of `have` and starts the rebuild. A file that failed its checksum is removed by
+/// the map that read it, and the note of the cache it was would otherwise keep `cache_ready` true,
+/// with no file. False for an index with no segment, format 4 (whose map makes its cache from the
+/// pages) and one with a file to fold forward from.
+pub(crate) unsafe fn lost(index: pg_sys::Relation) -> bool {
+    // SAFETY: an open index of ours.
+    let meta = unsafe { store::read_meta(index) };
+    if !meta.v5() || meta.bytes == 0 || once::has_cache_file(index, &meta) {
+        return false;
+    }
+    forget(index);
+    // SAFETY: as above.
+    unsafe { request(index, &meta) };
+    true
+}
+
 /// Has this node noted a cache of `index` (`have`) that gives the cache `meta` names without
 /// reading the table: of the same file and build, at `meta`'s fold or one in its history? (A miss
 /// means: look. A note of a fold the history no longer holds, after more folds than it keeps, or

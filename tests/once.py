@@ -3389,6 +3389,22 @@ def t_d1_no_room():
 
 
 
+def damage_middle(path):
+    """Inverts up to 1 MiB in the middle of a cache file through a second mapping, and puts its modification time back;
+    returns the bytes changed and the file's length."""
+    st = os.stat(path)
+    size = st.st_size
+    with open(path, "r+b") as f:
+        m = mmap.mmap(f.fileno(), 0)
+        at = (size // 2) & ~4095
+        n = min(1 << 20, size - at - 4096)
+        m[at:at + n] = bytes(b ^ 0xFF for b in m[at:at + n])
+        m.flush()
+        m.close()
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    return n, size
+
+
 def t_v1_verify_finds_damage():
     """V1: proven_verify finds a cache file whose bytes changed under the file system after the server found it sound,
     and a damage found by any backend reaches the backends that mapped the file before it. A first backend maps the
@@ -3412,22 +3428,8 @@ def t_v1_verify_finds_damage():
         p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
         c = p.connect()
         before = c.execute(q).fetchall()
-
-        def damage(path):
-            st = os.stat(path)
-            size = st.st_size
-            with open(path, "r+b") as f:
-                m = mmap.mmap(f.fileno(), 0)
-                at = (size // 2) & ~4095
-                n = min(1 << 20, size - at - 4096)
-                m[at:at + n] = bytes(b ^ 0xFF for b in m[at:at + n])
-                m.flush()
-                m.close()
-            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
-            return n, size
-
         path = p.cache_files("items_ix")[-1]
-        n, size = damage(path)
+        n, size = damage_middle(path)
         after = c.execute(q).fetchall()
         fresh = p.sql(q)
         kept = path.exists()
@@ -3438,7 +3440,7 @@ def t_v1_verify_finds_damage():
         # Round 2: the file the first round made, damaged too; a new backend's search finds it, then the first
         # backend, which has that file mapped, checks its answers.
         path2 = p.cache_files("items_ix")[-1]
-        damage(path2)
+        damage_middle(path2)
         log1 = len(p.log())
         bad2, plans2 = exact(p, plan="index", nq=40)
         remade2 = "fails its checksum" in p.log()[log1:]
@@ -3468,6 +3470,53 @@ def t_v1_verify_finds_damage():
               f"round 2 (found by a search): {bad2} of 40 differ ({plans2}), remade {remade2}, the mapping backend then "
               f"{[(r[0], r[1]) for r in old_map2]} ({detail(old_map2, 'exact answers')[:60]}); maps dropped {dropped} times; "
               f"after REINDEX {[(r[0], r[1]) for r in fixed]}, {bad} of 40 differ ({plans}); crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+def t_v2_verify_interval():
+    """V2: proven.verify_interval. With proven.preload on, each database's check reads every cache file whole once an
+    interval (here 2 s), with no query. A first backend maps the sound cache and finds 0 of 40 exact queries differ;
+    then 1 MiB of the file is damaged as in V1, and no query runs. The check must log the damage (a WARNING, and
+    "1 damaged" in its count) within 60 s; the cache must be made again (a file with another inode); and the first
+    backend's next 40 exact queries, through its own maps, must find 0 differ, after it drops its maps. Set to 0 and
+    reloaded, no check reads the files for 8 s. No server crash."""
+    p = Node("pri", 28999).init(preload=True, conf="proven.preload = on\nproven.verify_interval = 2\n").start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        c = p.connect()
+        bad0, _ = exact(p, plan="index", nq=40, conn=c)
+        sound = p.wait_log("proven: verify: read the cache files of 1 index(es) of database", timeout=60)
+        path = p.cache_files("items_ix")[-1]
+        log0 = len(p.log())
+        n, size = damage_middle(path)
+        t0 = time.time()
+        found = p.wait_log("1 damaged", timeout=60, after=log0)
+        took = time.time() - t0
+        warned = "fails its checksum" in p.log()[log0:]
+        # (made again from the same rows, the file has the same bytes, and maybe the same inode number: so made
+        # again is a file at the cache's name that passes its checksum, once the damaged one was removed)
+        removed = p.wait_log("it is removed, and the cache made again", timeout=60, after=log0)
+        remade = False
+        while removed and time.time() - t0 < 180 and not remade:
+            remade = p.sql("SELECT sound FROM proven_check_cache('items_ix'::regclass)") == [(True,)]
+            time.sleep(0.5)
+        took_remade = time.time() - t0
+        bad1, plans1 = exact(p, plan="index", nq=40, conn=c)
+        dropped = "this backend drops its" in p.log()[log0:]
+        p.sql("ALTER SYSTEM SET proven.verify_interval = 0")
+        p.sql("SELECT pg_reload_conf()")
+        time.sleep(3)
+        log1 = len(p.log())
+        time.sleep(8)
+        quiet = "proven: verify:" not in p.log()[log1:]
+        c.close()
+        ok = bad0 == 0 and sound and found and warned and removed and remade and bad1 == 0 and plans1 <= {"index", "seq"} and dropped and quiet and not crashed(p.log())
+        check("V2: proven.verify_interval finds a damaged cache file with no query; every backend drops its map; the cache is made again", ok,
+              f"before: {bad0} of 40 differ; a check found it sound {sound}; damaged {n} bytes of {size}: found {found} in {took:.1f} s "
+              f"(warning {warned}); removed {removed}, made again {remade} in {took_remade:.1f} s; the first backend then: {bad1} of 40 differ ({plans1}), dropped its maps {dropped}; "
+              f"at 0, no check in 8 s {quiet}; crashed {crashed(p.log())[:1]}")
     finally:
         p.destroy()
 

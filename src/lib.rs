@@ -299,6 +299,16 @@ pub extern "C-unwind" fn _PG_init() {
         GucContext::Userset,
         GucFlags::UNIT_MS,
     );
+    GucRegistry::define_int_guc(
+        c"proven.verify_interval",
+        c"How often the preload launcher reads each proven index's cache file on this node whole and checks it against its checksum; 0 never.",
+        c"With proven.preload on, each database's check reads every cache file whole once an interval, as proven_verify's 'cache file' check does. A file that fails is counted as damaged: every backend drops its map of it before its next search, and the check removes the file and starts its rebuild from the table. A server reads a file whole only when it first maps it, so without this, bytes that change under the file system later are found only by proven_verify. At 10M rows of 768 dimensions a file is 7.1 GB, read in 1 to 2 s when it is in memory.",
+        &preload::VERIFY_INTERVAL,
+        0,
+        i32::MAX,
+        GucContext::Sighup,
+        GucFlags::UNIT_S,
+    );
     GucRegistry::define_bool_guc(
         c"proven.background_fold",
         c"Whether the insert that brings an index's unfolded rows to the fold line has a background worker fold them, instead of folding them itself.",

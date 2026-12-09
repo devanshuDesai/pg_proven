@@ -11,6 +11,11 @@
 //! lists the proven indexes and, for each with no cache on this node and none to fold forward
 //! from, starts its rebuild (`rebuild::cache_ready`), as a query would. It holds its connection
 //! for milliseconds, so it does not keep `DROP DATABASE` or `CREATE DATABASE` waiting for long.
+//!
+//! Every `proven.verify_interval` (a day by default; not at startup, when the first map of each file
+//! reads it whole), a database's check also reads each cache file whole first, as `proven_verify`
+//! does (`store::check_file`), and holds its connection that long (1 to 2 s for a file of 7.1 GB
+//! in memory). A file that fails is counted as damaged, so every backend drops its map of it.
 
 use pgrx::bgworkers::{BackgroundWorker, BackgroundWorkerBuilder, BgWorkerStartTime, DynamicBackgroundWorker, SignalWakeFlags};
 use pgrx::guc::GucSetting;
@@ -20,6 +25,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// Is the launcher started (with the server: pg_proven in `shared_preload_libraries`)?
 pub(crate) static PRELOAD: GucSetting<bool> = GucSetting::<bool>::new(false);
+/// `proven.verify_interval`, in seconds: how often each database's check reads every cache file
+/// whole (0: never).
+pub(crate) static VERIFY_INTERVAL: GucSetting<i32> = GucSetting::<i32>::new(86_400);
+/// The bit of a check's argument that asks it to read every cache file whole (`verify`).
+const VERIFY: u64 = 1 << 32;
 
 /// After a database's directory changes: checks this many seconds later.
 const AGAIN: [u64; 6] = [0, 1, 3, 7, 15, 30];
@@ -52,13 +62,13 @@ fn databases() -> Vec<(u32, SystemTime)> {
         .collect()
 }
 
-/// Starts a check of database `db`.
-fn start_check(db: u32) -> Option<DynamicBackgroundWorker> {
+/// Starts a check of database `db` (`verify`: one that reads every cache file whole first).
+fn start_check(db: u32, verify: bool) -> Option<DynamicBackgroundWorker> {
     BackgroundWorkerBuilder::new(&format!("proven preload check of database {db}"))
         .set_type("proven preload check")
         .set_function("proven_preload_check")
         .set_library("pg_proven")
-        .set_argument(Some(pg_sys::Datum::from(db)))
+        .set_argument(Some(pg_sys::Datum::from(db as u64 | if verify { VERIFY } else { 0 })))
         .enable_spi_access()
         .set_start_time(BgWorkerStartTime::ConsistentState)
         .set_restart_time(None)
@@ -74,6 +84,9 @@ pub extern "C-unwind" fn proven_preload_launcher(_arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM);
     log!("proven: the preload launcher started");
     let (mut seen, mut due, mut running) = (HashMap::<u32, SystemTime>::new(), HashMap::<u32, Vec<Instant>>::new(), HashMap::<u32, DynamicBackgroundWorker>::new());
+    // (when each database's files are next read whole: not at startup, when the first map of each
+    // reads it whole anyway, as a restart forgets which files the server found sound)
+    let mut verify_at = HashMap::<u32, Instant>::new();
     let mut all_at = Instant::now();
     loop {
         let now = Instant::now();
@@ -89,6 +102,15 @@ pub extern "C-unwind" fn proven_preload_launcher(_arg: pg_sys::Datum) {
         }
         seen.retain(|db, _| dbs.iter().any(|d| d.0 == *db));
         due.retain(|db, _| seen.contains_key(db));
+        let every = Duration::from_secs(VERIFY_INTERVAL.get().max(0) as u64);
+        for &(db, _) in &dbs {
+            let at = *verify_at.entry(db).or_insert(now + every);
+            let times = due.entry(db).or_default();
+            if !every.is_zero() && at <= now && !times.first().is_some_and(|&t| t <= now) {
+                times.insert(0, now);
+            }
+        }
+        verify_at.retain(|db, _| seen.contains_key(db));
         for (&db, times) in due.iter_mut() {
             if !times.first().is_some_and(|&t| t <= now) {
                 continue;
@@ -97,9 +119,13 @@ pub extern "C-unwind" fn proven_preload_launcher(_arg: pg_sys::Datum) {
             let busy = running.get(&db).is_some_and(|h| matches!(h.pid(), Ok(_) | Err(pgrx::bgworkers::BackgroundWorkerStatus::NotYetStarted)));
             if !busy {
                 times.retain(|&t| t > now);
-                match start_check(db) {
+                let verify = !every.is_zero() && verify_at.get(&db).is_some_and(|&t| t <= now);
+                match start_check(db, verify) {
                     Some(h) => {
                         running.insert(db, h);
+                        if verify {
+                            verify_at.insert(db, now + every);
+                        }
                     }
                     None => debug1!("proven: no worker slot for a preload check of database {db} (max_worker_processes)"),
                 }
@@ -119,7 +145,7 @@ pub extern "C-unwind" fn proven_preload_launcher(_arg: pg_sys::Datum) {
 #[pg_guard]
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
-    let db = arg.value() as u32;
+    let (db, verify) = (arg.value() as u64 as u32, arg.value() as u64 & VERIFY != 0);
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM);
     // SAFETY: a worker connects once, to the database it was started for (as the bootstrap
     // superuser: it reads the catalog and the indexes' metapages only).
@@ -137,7 +163,7 @@ pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
         .ok()
         .flatten()
         .unwrap_or_default();
-        let (mut started, mut read) = (0, 0);
+        let (mut started, mut read, mut sound, mut damaged) = (0, 0, 0, 0);
         for oid in oids {
             // Each index in a subtransaction of its own: an ERROR on one (its file gone meanwhile)
             // passes it over, not the indexes after it.
@@ -145,15 +171,28 @@ pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
             let done = unsafe { crate::rebuild::in_subtransaction("a preload check could not look at an index", || {
                 let rel = pg_sys::try_index_open(pg_sys::Oid::from(oid as u32), pg_sys::AccessShareLock as pg_sys::LOCKMODE);
                 if rel.is_null() {
-                    return (0, 0);
+                    return (0, 0, 0, 0);
                 }
-                let (mut started, mut read) = (0, 0);
+                let (mut started, mut read, mut sound, mut damaged) = (0, 0, 0, 0);
                 if pg_sys::RelationGetNumberOfBlocksInFork(rel, pg_sys::ForkNumber::MAIN_FORKNUM) == 0 {
                     // (not built yet: CREATE INDEX CONCURRENTLY between its first two transactions,
                     // or replaying them. Its metapage would be read past the file's end.)
                 } else if !crate::rebuild::cache_ready(rel) {
                     started += 1;
                 } else {
+                    // Every interval: the file read whole, as `proven_verify` reads it. One that fails
+                    // is counted as damaged (every backend drops its map before its next search, and
+                    // the mapping below reads it whole, removes it and starts its rebuild).
+                    if verify {
+                        match crate::store::check_file(rel, &crate::store::read_meta(rel)) {
+                            Some((_, _, true)) => sound += 1,
+                            Some((name, _, false)) => {
+                                warning!("proven: the cache file {name} of index {oid} fails its checksum: every backend drops its map of it, and the cache is made again from the table");
+                                damaged += 1;
+                            }
+                            None => {}
+                        }
+                    }
                     // A cache this node has: mapped once here, as a query's first scan maps it, so
                     // that this run of the server has read it whole and noted it (a new connection's
                     // first query then maps it without reading it: 1.7 s at Cohere 10M), and so that
@@ -164,23 +203,26 @@ pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
                     let mapped = crate::rebuild::in_subtransaction("a preload check could not map an index's cache", || crate::store::mapped(rel, &mut meta).is_some());
                     match mapped {
                         Some(true) if fresh => read += 1,
-                        Some(false) if !crate::rebuild::cache_ready(rel) => started += 1,
+                        Some(false) if crate::rebuild::lost(rel) => started += 1,
                         _ => {}
                     }
                 }
                 pg_sys::index_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
-                (started, read)
+                (started, read, sound, damaged)
             }) };
-            if let Some((s, r)) = done {
-                (started, read) = (started + s, read + r);
+            if let Some((s, r, ok, bad)) = done {
+                (started, read, sound, damaged) = (started + s, read + r, sound + ok, damaged + bad);
             }
         }
         // The caches of files that are gone (a REINDEX, TRUNCATE or DROP replayed: a standby's
         // transactions run no `at_commit`), also after a restart.
         crate::store::sweep_this_database();
-        (started, read)
+        (started, read, sound, damaged)
     });
-    let (started, read) = started;
+    let (started, read, sound, damaged) = started;
+    if verify {
+        log!("proven: verify: read the cache files of {} index(es) of database {db} whole: {sound} sound, {damaged} damaged", sound + damaged);
+    }
     if started > 0 {
         log!("proven: preload: {started} index(es) of database {db} have no cache on this node: their rebuilds are started");
     }
