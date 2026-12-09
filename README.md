@@ -2,8 +2,11 @@
 
 A Postgres index access method for pgvector columns on the [`proven`](https://github.com/devanshuDesai/proven)
 kernel, whose answers come with bounds. With the default settings an index scan is meant to
-return the rows `ORDER BY embedding <-> $1 LIMIT k` returns without an index, and did on every
-query tested, much faster than the sequential scan; a setting trades some of them for speed. (NULL
+return the rows `ORDER BY embedding <-> $1 LIMIT k` returns without an index, and on the current
+build with a sound cache file did on every query tested, much faster than the sequential scan; a
+setting trades some of them for speed. Earlier builds returned wrong rows in cases now fixed and
+tested: an array filter with `@>`, a crash between a fold's two writes, and a damaged cache file
+(open-search-bench JOURNAL P53, P71 and P80, and REPORT "It is not crash safe"). (NULL
 vectors and, under cosine, zero vectors are not indexed, so a LIMIT larger than the indexed rows
 returns fewer; rows at equal distance may come back in another order.) Measurements, and what it
 does worse than other indexes, are in the benchmark repository's [`research/vec/REPORT.md`](https://github.com/devanshuDesai/open-search-bench/blob/main/research/vec/REPORT.md) (private for now).
@@ -290,8 +293,14 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   meanwhile). Before this, a backend that had mapped the file kept its map until the next fold:
   in `tests/once.py` V1, after 1 MiB of a 13 MB file was damaged, 41 to 43 of 100 exact queries
   in such a backend were wrong until a REINDEX. A damage that any backend finds, when it maps the
-  file, now reaches the others the same way. Postgres's page checksums do not cover the cache
-  file, and a server reads it whole only when it first maps it; so with `proven.preload` on, a
+  file, now reaches the others the same way. A fold reads the cache it folds from whole and checks
+  its checksum before it writes the next fold's file, and fails if it does not match (pg_proven
+  181abd9, `tests/once.py` V3). Before, a fold in a backend that had mapped a file damaged since
+  copied the damaged bytes into the next file under a new checksum, which every later check
+  passed: in V3, 41 of 100 exact answers were then wrong. The check costs a fold one more read of
+  the cache: about 1.4 s at Cohere 10M (7.1 GB at 5 GB/s from memory, our estimate; not timed in a
+  fold). Postgres's page checksums do not cover the cache file, and a server reads it whole only
+  when it first maps it and when it folds it; so with `proven.preload` on, a
   check reads each file whole every `proven.verify_interval` (a day by default), and without it,
   run `proven_verify` on a schedule (with pg_cron, say), as one runs amcheck. Each fold names its
   file by a number it draws and logs with the metapage, so a file that a fold left and that the
@@ -300,6 +309,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   the cache of the (build, fold, number) its trailer names, and only a fold in the metapage's
   history (its last 128) is folded forward from. The WAL that moves the metapage on is flushed
   before older files are removed, so a crash never leaves the metapage naming a removed file.
+  A cache file is synced before it gets its name, and its directory after (since pg_proven
+  181abd9), as Postgres's `durable_rename` does, so the name survives an OS crash; a file that
+  loses its name all the same is folded forward from an older cache or made again from the table.
+  No test here crashes the OS or cuts the power: the crash tests stop Postgres with
+  `pg_ctl -m immediate` or kill it, and the OS keeps its page cache.
   `proven.cache_dir` (set in
   `postgresql.conf`) puts the cache files in another directory, under one of this cluster's own:
   on a RAM-backed file system (`proven.cache_dir = '/dev/shm/pg_proven'`) the index takes no disk
@@ -602,7 +616,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   keeps nearest are visible. A row on a page that the visibility map marks all-visible is visible
   to every query, as an index-only scan takes it; any other row is looked up in the table, as the
   executor will look it up. If some are not visible, the search keeps one more row for each row it
-  cannot see, and checks again (four times at most). In `tests/once.py` H1 (20,000 rows, a search of
+  cannot see, and checks again, until enough rows are visible (at last every row of its lists, then
+  of more lists). Up to pg_proven 181abd9 it checked four times at most, to 100 rows for LIMIT 1:
+  in `tests/once.py` H2, with 1,000 copies of the query inserted by a transaction still open, a
+  search missed the committed copy in 1 of 10 queries; now in 0 of 10, and 1,000 hidden rows near
+  the query (rolled back, or deleted under an older snapshot) change no LIMIT 10 answer at the
+  defaults. In `tests/once.py` H1 (20,000 rows, a search of
   8 lists, LIMIT 1, 20 vectors a case), a vector's committed row was missed past a copy rolled back
   (4 of 20), past its own old version updated under an older snapshot (4), on a standby past a copy
   rolled back (6), and past a copy not yet committed (6). Now none is missed, nor past 12 copies
@@ -900,7 +919,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   **Postgres misses a conflict for an index with no predicate locks of its own.** The fault is in
   Postgres, not in one index. It affects each index method that sets `ampredlocks` to false:
   pgvector 0.8.7's HNSW and IVFFlat, VectorChord's vchordrq and vchordg (commit 0768657), and in
-  Postgres itself SP-GiST, BRIN and `contrib/bloom`. Postgres locks the whole index when such a
+  Postgres itself SP-GiST, BRIN and `contrib/bloom`. We saw the missed conflict with HNSW, IVFFlat
+  and vchordrq; for the others we infer it from their code. Postgres locks the whole index when such a
   scan begins. It checks an INSERT against those locks in `index_insert`, before it calls the
   index's insert, and holds no lock until the new entry can be found
   (`src/backend/access/index/indexam.c`). A serializable search that begins after the check and
@@ -940,7 +960,9 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   lock covers lists the search did not read, and an insert into any of them conflicts with it.
   **Set `max_pred_locks_per_transaction` to 1024** (a restart). The limit on one index is then 511,
   and Postgres's shared pool of predicate locks (`max_pred_locks_per_transaction` times
-  `max_connections` entries) has room for many such searches at once. A raised
+  `max_connections` entries) has room for such searches in many transactions at once. One
+  transaction has room on one index for one search at recall 0.95 (257 locks of 511); for more,
+  see below. A raised
   `max_pred_locks_per_relation` with the default pool is not enough: at 511, with 8 clients on
   300,000 rows, 81 of about 54,700 transactions failed with "out of shared memory". Postgres
   counts a transaction's page locks on an index across all its scans, and pg_proven counts them the
