@@ -73,6 +73,9 @@ use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, Ordering::Relaxed};
 
 /// The growth at which an index is rebuilt: its rows over the rows its build had (0: never).
 pub(crate) static REINDEX_GROWTH: GucSetting<f64> = GucSetting::<f64>::new(4.0);
+/// How long the worker measures a rebuilt index's recall table on its `calibrate_with` query, in
+/// milliseconds (0: no limit).
+pub(crate) static RECALIBRATE_TIMEOUT: GucSetting<i32> = GucSetting::<i32>::new(30 * 60 * 1000);
 
 const SLOTS: usize = 16;
 const NAME: &CStr = c"pg_proven reindexes 1";
@@ -357,8 +360,9 @@ pub extern "C-unwind" fn proven_reindex_main(arg: pg_sys::Datum) {
     }
     let oid = pg_sys::Oid::from(oid);
     let mut last = None;
+    let mut measure = None;
     // SAFETY: a connected worker, outside a transaction.
-    let mut done = unsafe { attempt(oid, &mut last) };
+    let mut done = unsafe { attempt(oid, &mut last, &mut measure) };
     for minutes in AGAIN {
         if done {
             break;
@@ -367,7 +371,7 @@ pub extern "C-unwind" fn proven_reindex_main(arg: pg_sys::Datum) {
         // SAFETY: a connected worker, outside a transaction.
         unsafe {
             pause(minutes * 60_000);
-            done = attempt(oid, &mut last);
+            done = attempt(oid, &mut last, &mut measure);
         }
     }
     if !done {
@@ -381,6 +385,11 @@ pub extern "C-unwind" fn proven_reindex_main(arg: pg_sys::Datum) {
             s.pid.store(0, Relaxed);
         }
     });
+    // (with the slot free, so that no other index's rebuild waits for the measurement)
+    if let Some((target, calibrated)) = measure {
+        // SAFETY: a connected worker, outside a transaction.
+        unsafe { after_rebuild(&target, calibrated) };
+    }
 }
 
 /// The settings autovacuum's workers override, overridden here too, so that what a database or
@@ -477,6 +486,7 @@ unsafe fn yield_as_autovacuum() {
 
 /// What the worker needs of the index, read in a transaction of its own. Names are kept as the
 /// catalog's bytes, which need not be UTF-8.
+#[derive(Clone)]
 struct Target {
     schema: CString,
     name: CString,
@@ -513,8 +523,10 @@ impl Target {
 /// that has outgrown its lists, and drops what a REINDEX that stopped left. Whether there is
 /// nothing to try again (done, or no longer needed). `last` is the index as an earlier try found
 /// it: if that try's REINDEX swapped the new index in and then stopped, `oid` is now the old index
-/// (invalid), and only the leftovers remain to drop.
-unsafe fn attempt(oid: pg_sys::Oid, last: &mut Option<Target>) -> bool {
+/// (invalid), and only the leftovers remain to drop. A REINDEX that swapped the new index in, done
+/// or stopped after, puts the index and the queries of its old calibration (`rebuild`) in
+/// `measure`, for `after_rebuild`.
+unsafe fn attempt(oid: pg_sys::Oid, last: &mut Option<Target>, measure: &mut Option<(Target, u32)>) -> bool {
     // SAFETY: a connected worker, outside a transaction.
     unsafe {
         // (a cancel that came while the worker held nothing was for a statement no longer running)
@@ -534,14 +546,17 @@ unsafe fn attempt(oid: pg_sys::Oid, last: &mut Option<Target>) -> bool {
             return clean;
         };
         let rels = [target.table, oid];
-        let mut rebuilt = None;
+        let mut tried = None;
         let done = hold(&rels, &target) && drop_leftovers(&target) && holding(&rels) && room(&target) && {
-            rebuilt = rebuild(&target, oid);
-            rebuilt.is_some()
+            let (rebuilt, calibrated) = rebuild(&target, oid);
+            tried = Some(calibrated);
+            rebuilt
         };
         release(&rels);
-        if let Some(calibrated) = rebuilt {
-            after_rebuild(&target, calibrated);
+        if let Some(calibrated) = tried {
+            if done || swapped(&target, oid) {
+                *measure = Some((target.clone(), calibrated));
+            }
         }
         if !done {
             let table = [target.table];
@@ -568,9 +583,10 @@ fn room(target: &Target) -> bool {
     target.free >= need
 }
 
-/// The REINDEX itself, of the index the target names if that is still `oid`. If it was done, how
-/// many queries a table `proven_calibrate` stored for the old index was measured on (0: none).
-unsafe fn rebuild(target: &Target, oid: pg_sys::Oid) -> Option<u32> {
+/// The REINDEX itself, of the index the target names if that is still `oid`. Whether it was done,
+/// and how many queries a table `proven_calibrate` stored for the old index was measured on (0:
+/// none).
+unsafe fn rebuild(target: &Target, oid: pg_sys::Oid) -> (bool, u32) {
     let t0 = std::time::Instant::now();
     // How many queries a table `proven_calibrate` stored was measured on (0: none stored), read
     // with the index held, so that no calibration stored after the read goes unreported.
@@ -597,7 +613,24 @@ unsafe fn rebuild(target: &Target, oid: pg_sys::Oid) -> Option<u32> {
             t0.elapsed().as_secs_f64()
         );
     }
-    done.then(|| calibrated.get())
+    (done, calibrated.get())
+}
+
+/// Whether a REINDEX of `oid` that stopped had swapped the new index in first: the index's name,
+/// in its schema, names another index now.
+unsafe fn swapped(target: &Target, oid: pg_sys::Oid) -> bool {
+    let now = Cell::new(pg_sys::InvalidOid);
+    // SAFETY: a connected worker, outside a transaction, holding nothing.
+    let looked = unsafe {
+        top_level("a look at a stopped REINDEX's index", true, || {
+            now.set(pg_sys::get_relname_relid(target.name.as_ptr(), target.namespace));
+        })
+    };
+    let swapped = looked && now.get() != pg_sys::InvalidOid && now.get() != oid;
+    if swapped {
+        log!("proven: the REINDEX of index \"{}\" stopped after it put the new index in place of the old", target.shown());
+    }
+    swapped
 }
 
 /// After a rebuild, with nothing held: other lists need other measurements, so the new index has
@@ -605,63 +638,100 @@ unsafe fn rebuild(target: &Target, oid: pg_sys::Oid) -> Option<u32> {
 /// carries the option over), `proven_recalibrate` measures the table again on that query's rows,
 /// run as the table's owner, the role this worker is; if not, and the old index had a table
 /// `proven_calibrate` stored (`calibrated` queries), a warning says the rebuild cleared it.
+///
+/// The measurement runs as Postgres runs an index's expressions in maintenance (ANALYZE, REINDEX):
+/// in a security-restricted operation, here also in a read-only transaction, so that the query
+/// can neither change the session nor write a table; and it stops after
+/// `proven.recalibrate_timeout`. Each way it does not measure is logged.
 unsafe fn after_rebuild(target: &Target, calibrated: u32) {
+    enum Found {
+        Measured(i32),
+        NoOption,
+        Skipped(&'static str),
+    }
     let t0 = std::time::Instant::now();
-    let with = Cell::new(false);
-    let measured = Cell::new(0i32);
+    let found = RefCell::new(None);
+    let limit = RECALIBRATE_TIMEOUT.get();
     // SAFETY: a connected worker, outside a transaction, holding nothing.
     let done = unsafe {
         top_level("the measurement of a rebuilt index's recall table on its calibrate_with query", true, || {
-            let oid = named(&target.schema, &target.name);
-            if oid == pg_sys::InvalidOid {
-                return;
-            }
-            let found = Spi::connect_mut(|c| {
-                // (every name in pg_catalog or the extension's schema, as the worker's search_path has it)
-                let mut schema = None;
-                for r in c.select(
-                    "SELECT pg_catalog.quote_ident(n.nspname::pg_catalog.text) FROM pg_catalog.pg_class i
-                     CROSS JOIN LATERAL pg_catalog.pg_options_to_table(i.reloptions) o, pg_catalog.pg_extension e
-                     JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) e.extnamespace
-                     WHERE i.oid OPERATOR(pg_catalog.=) $1 AND o.option_name OPERATOR(pg_catalog.=) 'calibrate_with'
-                       AND e.extname OPERATOR(pg_catalog.=) 'pg_proven'",
-                    None,
-                    &[oid.into()],
-                )? {
-                    schema = r.get::<String>(1)?;
-                }
-                let Some(schema) = schema else { return Ok::<_, pgrx::spi::SpiError>(None) };
-                let mut queries = None;
-                let sql = format!("SELECT c.queries FROM {schema}.proven_recalibrate($1) r JOIN {schema}.proven_calibration($1) c USING (lists) LIMIT 1");
-                for r in c.update(sql.as_str(), None, &[oid.into()])? {
-                    queries = r.get::<i32>(1)?;
-                }
-                Ok(Some(queries.unwrap_or(0)))
-            });
-            match found {
-                Ok(Some(n)) => {
-                    with.set(true);
-                    measured.set(n);
-                }
-                Ok(None) => {}
+            pg_sys::XactReadOnly = true;
+            let (mut user, mut context) = (pg_sys::InvalidOid, 0);
+            pg_sys::GetUserIdAndSecContext(&mut user, &mut context);
+            pg_sys::SetUserIdAndSecContext(user, context | pg_sys::SECURITY_RESTRICTED_OPERATION as i32);
+            // (the index of that name in the index's schema, if it is still a valid proven index
+            // of the table: a rename or a drop since the rebuild leaves nothing to measure)
+            let oid = pg_sys::get_relname_relid(target.name.as_ptr(), target.namespace);
+            let result = if oid == pg_sys::InvalidOid {
+                Ok(Found::Skipped("no index of its schema has its name now"))
+            } else {
+                Spi::connect_mut(|c| {
+                    let mut row = None;
+                    for r in c.select(
+                        "SELECT x.indrelid OPERATOR(pg_catalog.=) $2 AND x.indisvalid
+                                AND i.relam OPERATOR(pg_catalog.=) (SELECT a.oid FROM pg_catalog.pg_am a WHERE a.amname OPERATOR(pg_catalog.=) 'proven'),
+                            EXISTS (SELECT FROM pg_catalog.pg_options_to_table(i.reloptions) o WHERE o.option_name OPERATOR(pg_catalog.=) 'calibrate_with'),
+                            (SELECT pg_catalog.quote_ident(n.nspname::pg_catalog.text) FROM pg_catalog.pg_extension e
+                             JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) e.extnamespace
+                             WHERE e.extname OPERATOR(pg_catalog.=) 'pg_proven')
+                         FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class i ON i.oid OPERATOR(pg_catalog.=) x.indexrelid
+                         WHERE x.indexrelid OPERATOR(pg_catalog.=) $1",
+                        None,
+                        &[oid.into(), target.table.into()],
+                    )? {
+                        row = Some((r.get::<bool>(1)?.unwrap_or(false), r.get::<bool>(2)?.unwrap_or(false), r.get::<String>(3)?));
+                    }
+                    let schema = match row {
+                        Some((true, true, Some(schema))) => schema,
+                        Some((true, false, _)) => return Ok(Found::NoOption),
+                        Some((true, true, None)) => return Ok(Found::Skipped("pg_proven's schema was not found")),
+                        _ => return Ok(Found::Skipped("the index of its name is not a valid proven index of its table now")),
+                    };
+                    if limit > 0 {
+                        pg_sys::enable_timeout_after(pg_sys::TimeoutId::STATEMENT_TIMEOUT, limit);
+                    }
+                    // (two statements: the second reads the table the first stored)
+                    c.update(&format!("SELECT pg_catalog.count(*) FROM {schema}.proven_recalibrate($1)"), None, &[oid.into()])?;
+                    let mut queries = 0;
+                    for r in c.select(&format!("SELECT c.queries FROM {schema}.proven_calibration($1) c LIMIT 1"), None, &[oid.into()])? {
+                        queries = r.get::<i32>(1)?.unwrap_or(0);
+                    }
+                    Ok::<_, pgrx::spi::SpiError>(Found::Measured(queries))
+                })
+            };
+            pg_sys::disable_timeout(pg_sys::TimeoutId::STATEMENT_TIMEOUT, false);
+            match result {
+                Ok(f) => *found.borrow_mut() = Some(f),
                 Err(e) => error!("{e}"),
             }
+            pg_sys::SetUserIdAndSecContext(user, context);
         })
     };
-    if with.get() {
-        log!(
+    // SAFETY: the worker's own timer (an error in the measurement leaves it set).
+    unsafe { pg_sys::disable_timeout(pg_sys::TimeoutId::STATEMENT_TIMEOUT, false) };
+    let cleared = || {
+        if calibrated > 0 {
+            warning!(
+                "proven: the rebuild of index \"{}\" cleared the table proven_calibrate measured on {} queries; proven.recall reads the build's table until proven_calibrate runs again (an index's calibrate_with option has the rebuild measure it again)",
+                target.shown(),
+                calibrated
+            );
+        }
+    };
+    match found.into_inner() {
+        Some(Found::Measured(n)) => log!(
             "proven: measured the recall table of index \"{}\" again on {} queries of its calibrate_with query in {:.1} s",
             target.shown(),
-            measured.get(),
+            n,
             t0.elapsed().as_secs_f64()
-        );
-    } else if calibrated > 0 {
-        warning!(
-            "proven: the rebuild of index \"{}\" cleared the table proven_calibrate measured on {} queries{}; proven.recall reads the build's table until proven_calibrate runs again (an index's calibrate_with option has the rebuild measure it again)",
-            target.shown(),
-            calibrated,
-            if done { "" } else { ", and measuring it again stopped" }
-        );
+        ),
+        Some(Found::NoOption) => cleared(),
+        Some(Found::Skipped(why)) => log!("proven: the recall table of rebuilt index \"{}\" was not measured again: {why}", target.shown()),
+        None if !done => warning!(
+            "proven: the measurement of the recall table of rebuilt index \"{}\" stopped (see the log line before); proven.recall reads the build's table until proven_recalibrate runs again",
+            target.shown()
+        ),
+        None => {}
     }
 }
 

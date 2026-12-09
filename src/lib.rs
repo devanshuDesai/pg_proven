@@ -111,6 +111,35 @@ pub(crate) fn measured(d: usize) -> proven::Tail {
 }
 /// Rows the first search of a scan aims for; 0 takes the query's LIMIT as the planner saw it.
 pub(crate) static K: GucSetting<i32> = GucSetting::<i32>::new(0);
+/// The check of a `calibrate_with` option as it is set (CREATE INDEX, ALTER INDEX, a restore):
+/// one SELECT (or VALUES) statement with no semicolon and no INTO, so that `proven_recalibrate`
+/// can run it as a subquery. A syntax error is raised as the parser raises it.
+#[pg_guard]
+unsafe extern "C-unwind" fn check_calibrate_with(value: *const std::ffi::c_char) {
+    if value.is_null() {
+        return;
+    }
+    // SAFETY: the option's text, in the caller's transaction; the parse tree is read, not kept.
+    let one_select = unsafe {
+        let parsed = pg_sys::raw_parser(value, pg_sys::RawParseMode::RAW_PARSE_DEFAULT);
+        !parsed.is_null() && (*parsed).length == 1 && {
+            let raw = (*(*parsed).elements).ptr_value.cast::<pg_sys::RawStmt>();
+            let stmt = (*raw).stmt;
+            // (stmt_len is 0 for a statement that runs to the end of the text, with no semicolon)
+            (*raw).stmt_len == 0
+                && !stmt.is_null()
+                && (*stmt).type_ == pg_sys::NodeTag::T_SelectStmt
+                && (*stmt.cast::<pg_sys::SelectStmt>()).intoClause.is_null()
+        }
+    };
+    if !one_select {
+        ereport!(
+            ERROR,
+            PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+            "calibrate_with must be one SELECT statement, with no semicolon and no INTO"
+        );
+    }
+}
 /// A directory for the indexes' cache files other than `$PGDATA/pg_proven` (see `store::roots`).
 pub(crate) static CACHE_DIR: GucSetting<Option<std::ffi::CString>> = GucSetting::<Option<std::ffi::CString>>::new(None);
 /// Are cache files under `$PGDATA` put where base backups and pg_rewind copy them (see `store::roots`)?
@@ -298,6 +327,16 @@ pub extern "C-unwind" fn _PG_init() {
         GucContext::Sighup,
         GucFlags::default(),
     );
+    GucRegistry::define_int_guc(
+        c"proven.recalibrate_timeout",
+        c"How long the automatic rebuild's worker may measure a rebuilt index's recall table on its calibrate_with query before it stops (0: no limit).",
+        c"After a rebuild, the worker runs proven_recalibrate on an index that has the calibrate_with option: the option's query, then for each of its rows an exact search and a search of each list count. It does this after it lets go of the rebuild's slot, so no other index waits for it, but a long measurement holds a transaction open. When it stops, the server's log says so, and proven.recall reads the build's table until proven_recalibrate runs again.",
+        &reindex::RECALIBRATE_TIMEOUT,
+        0,
+        i32::MAX,
+        GucContext::Suset,
+        GucFlags::UNIT_MS,
+    );
     GucRegistry::define_string_guc(
         c"proven.inject_fault",
         c"For tests: makes a proven operation fail at the named point.",
@@ -387,9 +426,9 @@ pub extern "C-unwind" fn _PG_init() {
         pg_sys::add_string_reloption(
             RELOPT_KIND as pg_sys::bits32,
             c"calibrate_with".as_ptr(),
-            c"A query whose rows (one column of the indexed type) are a sample of the index's real queries: proven_recalibrate measures the recall table proven.recall reads on them, as proven_calibrate does, and the automatic rebuild calls it after each rebuild, as the table's owner, so that a calibrated table outlives the rebuild. Names in it are looked up in \"$user\", public".as_ptr(),
+            c"One SELECT, with no semicolon, whose rows (one column of the indexed type, at most 10,000) are a sample of the index's real queries: proven_recalibrate measures the recall table proven.recall reads on them, as proven_calibrate does, and the automatic rebuild calls it after each rebuild, as the table's owner, so that a calibrated table outlives the rebuild. It runs with the search_path pg_catalog, pg_temp: qualify its names with their schemas".as_ptr(),
             std::ptr::null(),
-            None,
+            Some(check_calibrate_with),
             pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE,
         );
         pg_sys::add_int_reloption(

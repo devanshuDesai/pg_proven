@@ -2205,7 +2205,10 @@ SELECT pg_temp.check(count(*) = 0, 'REINDEX clears the stored table') AS calibra
 -- calibrate_with names a query whose rows are sample queries: proven_recalibrate measures the table
 -- on them, as proven_calibrate does, for calibrate_k (10 if not set), so a table can be measured
 -- again after a REINDEX (the automatic rebuild calls it; once.py A10). REINDEX CONCURRENTLY keeps
--- the option. Only the table's owner itself may call it: it runs the owner's query as the caller.
+-- the option. Only the table's owner itself may call it: it runs the owner's query as the caller,
+-- with the search_path pg_catalog, pg_temp (so the query names its tables with their schemas), and
+-- only in a session whose user may SET ROLE to the owner. The option must be one SELECT with no
+-- semicolon, and its rows at most 10,000.
 CREATE FUNCTION pg_temp.cal_refused(call text, want text) RETURNS text LANGUAGE plpgsql AS $$
 BEGIN
   EXECUTE call;
@@ -2218,6 +2221,18 @@ END $$;
 CREATE TABLE proven_cal_sample AS SELECT i, q FROM proven_cal_q;
 SELECT pg_temp.cal_refused($$SELECT * FROM proven_recalibrate('proven_cal_l2')$$, 'no calibrate_with option') AS refused;
 ALTER INDEX proven_cal_l2 SET (calibrate_with = 'SELECT q FROM proven_cal_sample ORDER BY i');
+SELECT pg_temp.cal_refused($$SELECT * FROM proven_recalibrate('proven_cal_l2')$$, 'does not exist') AS refused;
+SELECT pg_temp.cal_refused($$ALTER INDEX proven_cal_l2 SET (calibrate_with = 'SELECT q FROM public.proven_cal_sample; SELECT 1')$$, 'one SELECT statement') AS refused;
+SELECT pg_temp.cal_refused($$ALTER INDEX proven_cal_l2 SET (calibrate_with = 'SELECT q FROM public.proven_cal_sample;')$$, 'one SELECT statement') AS refused;
+SELECT pg_temp.cal_refused($$ALTER INDEX proven_cal_l2 SET (calibrate_with = 'DELETE FROM public.proven_cal_sample RETURNING q')$$, 'one SELECT statement') AS refused;
+SELECT pg_temp.cal_refused($$ALTER INDEX proven_cal_l2 SET (calibrate_with = 'SELECT q INTO public.proven_cal_x FROM public.proven_cal_sample')$$, 'one SELECT statement') AS refused;
+SELECT pg_temp.cal_refused($$ALTER INDEX proven_cal_l2 SET (calibrate_with = 'SELECT q FROM public.proven_cal_sample) s(q)) AS a, (SELECT 1')$$, 'syntax error') AS refused;
+SELECT pg_temp.cal_refused($$CREATE INDEX proven_cal_bad ON proven_cal USING proven (embedding vector_l2_ops) WITH (calibrate_with = 'SELECT 1; SELECT 2')$$, 'one SELECT statement') AS refused;
+ALTER INDEX proven_cal_l2 SET (calibrate_with = 'SELECT q FROM public.proven_cal_sample, generate_series(1, 400)');
+SELECT pg_temp.cal_refused($$SELECT * FROM proven_recalibrate('proven_cal_l2')$$, 'more than 10000 rows') AS refused;
+ALTER INDEX proven_cal_l2 SET (calibrate_with = 'SELECT q FROM public.proven_cal_sample ORDER BY i -- a comment');
+SELECT pg_temp.check(count(*) > 0, 'a comment at the end of the query is no harm') AS calibrated FROM proven_recalibrate('proven_cal_l2');
+ALTER INDEX proven_cal_l2 SET (calibrate_with = 'SELECT q FROM public.proven_cal_sample ORDER BY i');
 CREATE TEMP TABLE proven_recal_got AS SELECT * FROM proven_recalibrate('proven_cal_l2');
 CREATE TEMP TABLE proven_recal_ref AS SELECT * FROM proven_calibrate('proven_cal_l2', ARRAY(SELECT q FROM proven_cal_q ORDER BY i));
 SELECT pg_temp.check(count(*) > 0 AND count(*) = (SELECT count(*) FROM proven_recal_ref) AND bool_and(abs(g.recall - r.recall) < 1e-6 AND abs(g.mean - r.mean) < 1e-6),
@@ -2241,6 +2256,14 @@ SELECT pg_temp.cal_refused($$SELECT * FROM proven_recalibrate('proven_cal_l2')$$
 SET ROLE proven_cal_owner;
 SELECT pg_temp.check(count(*) > 0, 'the owner itself may') AS calibrated FROM proven_recalibrate('proven_cal_l2');
 RESET ROLE;
+CREATE ROLE proven_cal_caller;
+CREATE FUNCTION public.proven_cal_definer() RETURNS bigint LANGUAGE sql SECURITY DEFINER SET search_path = public
+  AS $$ SELECT count(*) FROM proven_recalibrate('public.proven_cal_l2') $$;
+ALTER FUNCTION public.proven_cal_definer() OWNER TO proven_cal_owner;
+SET SESSION AUTHORIZATION proven_cal_caller;
+SELECT pg_temp.cal_refused($$SELECT public.proven_cal_definer()$$, 'whose user may SET ROLE to the owner') AS refused;
+RESET SESSION AUTHORIZATION;
+DROP FUNCTION public.proven_cal_definer();
 ALTER TABLE proven_cal OWNER TO CURRENT_USER;
 SELECT pg_temp.check(count(*) = 0, 'an empty array clears what it stored') AS calibrated FROM proven_calibrate('proven_cal_l2', '{}'::vector[]);
 -- An index on an expression is calibrated through that expression. An index of sets is refused:
@@ -2299,7 +2322,7 @@ SELECT pg_temp.cal_refused($$SELECT * FROM proven_recalibrate('proven_cal_l2')$$
 RESET ROLE;
 SELECT pg_temp.check(count(*) = 0, 'a refused calibration stores nothing') AS calibrated FROM proven_calibration('proven_cal_l2'::regclass);
 DROP TABLE proven_cal, proven_cal_q, proven_cal_got, proven_cal_sample, proven_recal_got, proven_recal_ref;
-DROP ROLE proven_cal_reader, proven_cal_maintainer, proven_cal_owner;
+DROP ROLE proven_cal_reader, proven_cal_maintainer, proven_cal_owner, proven_cal_caller;
 -- Rows deleted together and not yet vacuumed (a topic or a tenant removed): the cache keeps them
 -- until vacuum's fold, and a search near them hands them out first. The executor finds them dead
 -- to every transaction (kill_prior_tuple): the scan lets their ORDER BY values go, and when most

@@ -205,26 +205,31 @@ END
 $$;
 
 -- Measures the index's recall table again, as proven_calibrate does, on the rows of the query its
--- calibrate_with option holds (ALTER INDEX ... SET (calibrate_with = 'SELECT q FROM samples')), for
--- the k its calibrate_k option holds (10 if not set). The query must return one column of the
--- indexed type; it runs as the caller, with names looked up in "$user", public, so only the table's
--- owner itself may call this (not a member of the owning role, nor a superuser: the owner wrote the
--- query). The automatic rebuild calls it, as the owner, after it rebuilds an index that has the
--- option, so a calibrated table outlives the rebuild; after a REINDEX of your own, call it yourself.
+-- calibrate_with option holds (ALTER INDEX ... SET (calibrate_with = 'SELECT q FROM public.samples')),
+-- for the k its calibrate_k option holds (10 if not set). The query must return one column of the
+-- indexed type, at most 10,000 rows. It runs as the caller with the search_path pg_catalog, pg_temp,
+-- as Postgres runs an index's expressions, so qualify its tables and functions with their schemas.
+-- Only the table's owner itself may call this (not a member of the owning role, nor a superuser:
+-- the owner wrote the query), and only in a session whose user may SET ROLE to the owner (not
+-- through a SECURITY DEFINER function another role calls). The automatic rebuild calls it, as the
+-- owner, after it rebuilds an index that has the option, so a calibrated table outlives the
+-- rebuild; it runs the query read-only, as a security-restricted operation, and stops it after
+-- proven.recalibrate_timeout. After a REINDEX of your own, call it yourself.
 CREATE FUNCTION proven_recalibrate("index" regclass)
 RETURNS TABLE (lists int, recall real, mean real) VOLATILE LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
-    tbl regclass; tbl_owner oid; src text; k int;
+    tbl regclass; tbl_owner oid; src text; k int; sample record;
 BEGIN
     SELECT x.indrelid::regclass, c.relowner INTO tbl, tbl_owner
       FROM pg_index x JOIN pg_class c ON c.oid = x.indrelid WHERE x.indexrelid = "index";
     IF tbl IS NULL THEN
         RAISE EXCEPTION 'proven_recalibrate: % is not an index', "index" USING ERRCODE = 'wrong_object_type';
     END IF;
-    IF tbl_owner IS DISTINCT FROM (SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user) THEN
-        RAISE EXCEPTION 'proven_recalibrate: only the owner of table % may call it (it runs the index''s calibrate_with query as its caller)', tbl
+    IF tbl_owner IS DISTINCT FROM (SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user)
+       OR NOT pg_has_role(session_user, tbl_owner, 'SET') THEN
+        RAISE EXCEPTION 'proven_recalibrate: only the owner of table % may call it, in a session whose user may SET ROLE to the owner (it runs the index''s calibrate_with query as its caller)', tbl
             USING ERRCODE = 'insufficient_privilege';
     END IF;
     SELECT max(o.option_value) FILTER (WHERE o.option_name = 'calibrate_with'),
@@ -234,11 +239,16 @@ BEGIN
     IF src IS NULL THEN
         RAISE EXCEPTION 'proven_recalibrate: index % has no calibrate_with option', "index"
             USING ERRCODE = 'object_not_in_prerequisite_state',
-                  HINT = 'ALTER INDEX ... SET (calibrate_with = ''SELECT q FROM samples'') names the queries to measure on.';
+                  HINT = 'ALTER INDEX ... SET (calibrate_with = ''SELECT q FROM public.samples'') names the queries to measure on.';
     END IF;
-    -- (this function's SET clause restores the search_path when it returns)
-    PERFORM set_config('search_path', '"$user", public', true);
-    RETURN QUERY EXECUTE format('SELECT * FROM @extschema@.proven_calibrate($1, ARRAY(SELECT s.q FROM (%s) s(q)), $2)', src)
-        USING "index", coalesce(k, 10);
+    -- (the option was checked as it was set to be one SELECT with no semicolon; the line break
+    -- ends a comment at its end)
+    EXECUTE format(E'SELECT ARRAY(SELECT s.q FROM (%s\n) s(q) LIMIT 10001) AS a', src) INTO sample;
+    IF cardinality(sample.a) > 10000 THEN
+        RAISE EXCEPTION 'proven_recalibrate: the calibrate_with query of index % returns more than 10000 rows', "index"
+            USING ERRCODE = 'program_limit_exceeded',
+                  HINT = 'A sample of 100 to a few thousand queries is enough; proven_calibrate''s margin wants 100 or more.';
+    END IF;
+    RETURN QUERY SELECT * FROM @extschema@.proven_calibrate("index", sample.a, coalesce(k, 10));
 END
 $$;

@@ -3092,7 +3092,7 @@ def t_a10_recalibrated():
     p.sql("ALTER TABLE items OWNER TO app")
     p.sql("ALTER TABLE samples OWNER TO app")
     p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
-    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops) WITH (calibrate_with = 'SELECT embedding FROM samples ORDER BY id')")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops) WITH (calibrate_with = 'SELECT embedding FROM public.samples ORDER BY id')")
     with p.connect() as c:
         c.execute("SET ROLE app")
         first = c.execute("SELECT count(*) FROM proven_recalibrate('items_ix')").fetchone()[0]
@@ -3110,12 +3110,80 @@ def t_a10_recalibrated():
     bad, plans = exact(p, plan="index", nq=20)
     bad_new, plans_new = exact(p, plan="index", qs=queries(20) @ turn.T)
     ok = (first > 0 and stored0 == 200 and rebuilt and measured and oid1 != oid0 and count > 0 and n == 200 and k == 10
-          and "cleared the table" not in text and bad == bad_new == 0 and plans == plans_new == {"index"}
+          and line and "on 200 queries" in line[-1] and "cleared the table" not in text and bad == bad_new == 0 and plans == plans_new == {"index"}
           and not leftovers(p) and not crashed(text))
     check("A10: calibrate_with: after the automatic rebuild the worker measures the recall table again, as the table's owner",
           ok, f"calibrated by the owner on {stored0} queries ({first} counts); rebuilt {bool(rebuilt)}; "
               f"{line[-1].split('proven: ')[-1][:160] if line else 'not measured again'}; stored after: {count} counts on {n} queries, k {k}; "
               f"cleared warning {'cleared the table' in text}; {bad} + {bad_new} differ; plans {plans} {plans_new}")
+    p.destroy()
+
+
+def t_a11_recalibrate_limits():
+    """A11: the worker measures a rebuilt index's recall table as Postgres runs index expressions in maintenance, and
+    with nothing held. Three tables of a role that cannot log in, each with an index of 10,000 rows and 10,000 more
+    rows (twice its build, proven.reindex_growth 2), and proven.recalibrate_timeout 6 s. Each index's calibrate_with
+    query does what the worker must not let it: w's calls a function that inserts a row (the owner's own call by hand
+    does insert it), t's a function that sets the session's role, s's sleeps 10 s. After each rebuild the
+    measurement stops, for a read-only transaction, a security-restricted operation and the timeout, and the log
+    says so with a warning; nothing was inserted, and the index keeps the build's table (no stored one). t is
+    folded while s's worker sleeps, and is rebuilt before s's measurement stops: the worker let go of its slot
+    first. Exact answers match the sequential scan."""
+    p = Node("pri", 28998).init(conf="proven.reindex_growth = 0\nproven.recalibrate_timeout = '6s'").start()
+    extensions(p)
+    p.sql("CREATE ROLE app NOLOGIN")
+    vectors = cohere(20_000)
+    load(p, table="samples", n=100, vectors=queries(100))
+    p.sql("CREATE TABLE public.notes (x int)")
+    p.sql("CREATE FUNCTION public.note() RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN INSERT INTO public.notes VALUES (1); RETURN true; END $$")
+    p.sql("CREATE FUNCTION public.become() RETURNS boolean LANGUAGE plpgsql AS "
+          "$$ BEGIN PERFORM pg_catalog.set_config('role', 'app', false); RETURN true; END $$")
+    for o in ("TABLE public.samples", "TABLE public.notes", "FUNCTION public.note()", "FUNCTION public.become()"):
+        p.sql(f"ALTER {o} OWNER TO app")
+    sources = {"w": "SELECT embedding FROM public.samples WHERE public.note()",
+               "t": "SELECT embedding FROM public.samples WHERE public.become()",
+               "s": "SELECT embedding FROM public.samples, pg_catalog.pg_sleep(10)"}
+    for table, source in sources.items():
+        load(p, table=table, n=10_000, vectors=vectors[:10_000])
+        p.sql(f"ALTER TABLE {table} OWNER TO app")
+        p.sql(f"ALTER TABLE {table} SET (autovacuum_enabled = false)")
+        p.sql(f"CREATE INDEX {table}_ix ON {table} USING proven (embedding halfvec_cosine_ops) WITH (calibrate_with = '{source.replace(chr(39), chr(39) * 2)}')")
+        load(p, table=table, n=10_000, start_id=10_000, create=False, vectors=vectors[10_000:])
+    with p.connect() as c:
+        c.execute("SET ROLE app")
+        by_hand = c.execute("SELECT count(*) FROM proven_recalibrate('w_ix')").fetchone()[0]
+    notes0 = p.one("SELECT count(*) FROM public.notes")
+    p.sql("ALTER SYSTEM SET proven.reindex_growth = 2")
+    p.sql("SELECT pg_reload_conf()")
+    time.sleep(1)
+    log0 = len(p.log())
+    p.sql("SELECT proven_fold('w_ix'::regclass)")
+    w_warned = p.wait_log('rebuilt index "public.w_ix" stopped', timeout=120, after=log0)
+    log1 = len(p.log())
+    p.sql("SELECT proven_fold('s_ix'::regclass)")
+    s_rebuilt = p.wait_log('"public.s_ix" held', timeout=120, after=log1)
+    time.sleep(0.5)
+    p.sql("SELECT proven_fold('t_ix'::regclass)")
+    t_warned = p.wait_log('rebuilt index "public.t_ix" stopped', timeout=120, after=log1)
+    s_warned = p.wait_log('rebuilt index "public.s_ix" stopped', timeout=60, after=log1)
+    text = p.log()[log0:]
+    after = p.log()[log1:]
+    stops = [l.split("query stopped ")[-1] for l in text.splitlines() if "calibrate_with query stopped" in l]
+    t_held, s_stop = after.find('"public.t_ix" held'), after.find("statement timeout")
+    notes1 = p.one("SELECT count(*) FROM public.notes")
+    stored = {tb: p.one(f"SELECT count(*) FROM proven_calibration('{tb}_ix'::regclass)") for tb in sources}
+    built = {tb: info(p, f"{tb}_ix")["built_rows"] for tb in sources}
+    bad = sum(exact(p, table=tb, plan="index", nq=10)[0] for tb in sources)
+    ok = (by_hand > 0 and notes0 > 0 and w_warned and s_rebuilt and t_warned and s_warned
+          and any("read-only transaction" in s for s in stops) and any("security-restricted operation" in s for s in stops)
+          and any("statement timeout" in s for s in stops) and 0 <= t_held < s_stop and notes1 == notes0
+          and all(v == 0 for v in stored.values()) and all(v == 20_000 for v in built.values())
+          and bad == 0 and not any(leftovers(p, tb) for tb in sources) and not crashed(text))
+    check("A11: the worker's measurement is read-only, security-restricted, stopped at proven.recalibrate_timeout, and holds no slot",
+          ok, f"owner by hand: {by_hand} counts, {notes0} notes; warned w {w_warned}, t {t_warned}, s {s_warned}; s rebuilt {s_rebuilt}; "
+              f"stops: {stops}; t rebuilt before s stopped: {0 <= t_held < s_stop}; leftovers {[leftovers(p, tb) for tb in sources]}; "
+              f"crash lines {crashed(text)[:2]}; "
+              f"notes after {notes1}; stored {stored}; built {built}; {bad} of 30 differ")
     p.destroy()
 
 

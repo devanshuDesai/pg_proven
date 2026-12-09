@@ -660,15 +660,22 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   that builds the index. Inserts and folds keep it, but what each count finds after a large load
   was not measured: calibrate again after one. An empty array clears it. To have a table measured
   again after a rebuild, name a query whose rows are sample queries in the index's
-  `calibrate_with` option: `ALTER INDEX idx SET (calibrate_with = 'SELECT q FROM samples')`
+  `calibrate_with` option: `ALTER INDEX idx SET (calibrate_with = 'SELECT q FROM public.samples')`
   (and `calibrate_k` for a k other than 10). `SELECT * FROM proven_recalibrate('idx')` then
   calibrates on that query's rows, and after each automatic rebuild the worker calls it, as the
   table's owner, and logs how many queries it measured and how long that took (`tests/once.py`
-  A10: 200 queries, 1.4 s on 50,000 rows); until it finishes, `proven.recall` reads the build's
+  A10: 200 queries, 1.1 s on 50,000 rows); until it finishes, `proven.recall` reads the build's
   table. A rebuild of an index without the option that had a calibrated table logs a warning that
-  it cleared it. `REINDEX CONCURRENTLY` and `pg_dump` keep the option. The query runs as its
-  caller, with names looked up in `"$user", public`, so only the table's owner itself may call
-  `proven_recalibrate`: not a superuser, nor another member of the owning role. After a `REINDEX`
+  it cleared it. `REINDEX CONCURRENTLY` and `pg_dump` keep the option. The option must be one
+  `SELECT` with no semicolon, and its rows at most 10,000. The query runs as its caller, with the
+  `search_path` `pg_catalog, pg_temp`, so name each table and function in it with its schema.
+  Only the table's owner itself may call `proven_recalibrate` (not a superuser, nor another member
+  of the owning role), in a session whose user may `SET ROLE` to the owner. The worker runs it as
+  Postgres runs index expressions in maintenance, in a security-restricted operation, and also
+  in a read-only transaction; it does so after it frees its rebuild slot, so no other index's
+  rebuild waits, and stops after `proven.recalibrate_timeout` (30 minutes by default). A query
+  that writes, changes the session or runs too long stops the measurement: the log says so with a
+  warning, and `proven.recall` reads the build's table (`tests/once.py` A11). After a `REINDEX`
   of your own, call it yourself. The samples are yours to keep current: a table of recent
   queries, say. Only the table's owner may calibrate, since the table changes what every
   role's searches find (MAINTAIN is not enough); it needs a format 5 index that is not of sets
