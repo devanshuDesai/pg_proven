@@ -3564,7 +3564,7 @@ impl ScanState {
                 let hits = m.seg.search_also(&self.query, need, probes, self.tol, self.include.as_deref(), tail, &also, &mut self.scratch);
                 self.scratch.advise = None; // (the scan's other searches, of every list, never ask)
                 if let Some(reads) = self.reads.as_mut() {
-                    reads.note(self.scratch.lists_used(), m.seg.lists());
+                    reads.note(self.scratch.lists_used(), m.seg.lists(), some);
                 }
                 if some {
                     waited(m, major_faults() - faults);
@@ -3749,7 +3749,8 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         let (index, st) = ((*scan).indexRelation, &mut *(*scan).opaque.cast::<ScanState>());
         // Under SERIALIZABLE: a search with an ORDER BY and no quals locks the lists it reads, once it
         // has read them (`serial`); one with an ORDER BY under `=` or `IN` on a filter column locks
-        // the values it asks for, first; any other scan locks the whole index first, as Postgres does
+        // the values it asks for, first (and, if it reads some lists, those that hold no row and
+        // rows farther out, after); any other scan locks the whole index first, as Postgres does
         // for an access method that takes no predicate locks of its own.
         st.reads = crate::serial::serializable().then(|| crate::serial::Reads::new(index, (*scan).heapRelation, (*scan).xs_snapshot));
         if let Some(reads) = st.reads.as_mut() {

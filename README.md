@@ -869,17 +869,25 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   row, and one target more for rows farther out than the built rows. An insert checks the lock of
   the list its row goes to, and that target when its row is farther out. A search with an ORDER BY
   under `=` or `IN` on a filter column the index holds (an integer, date, timestamp, boolean, uuid
-  or text column) locks those values instead, before it reads, exact or not: one lock a value,
-  whatever lists it reads. An insert checks the lock of each value its row holds. (Each lock is a
-  target numbered from a hash of the column and the value, so two values can share a target: an
-  extra conflict, never a missed one. With `=` or `IN` on two columns, the search locks the values
-  of the one with fewer.) A row filed after a search read the index and before it took its locks
-  counts as a row the search read and could not see. A transaction whose check of its rows an
-  error cut short, and a savepoint or an EXCEPTION block caught, fails at COMMIT. Every other scan
-  locks the whole index, as Postgres would: a search of every list (an exact one) with no such
-  filter, one under any other filter the index holds (a range, or an array column), one under `IN`
-  of more values than the limit below, one with no ORDER BY, and one on a node with no cache (which
-  reads the table).
+  or text column) locks those values in place of the lists it reads, before it reads: one lock a
+  value. An insert checks the lock of each value its row holds. (Each lock is a target numbered
+  from a hash of the column and the value, so two values can share a target: an extra conflict,
+  never a missed one. With `=` or `IN` on two columns, the search locks the values of the one with
+  fewer.) Rows of other values still count for a search of some lists: one added to a list that
+  held no row, or farther out, can change which lists it reads or its bounds. So such a search also
+  locks the lists that hold no row and the target for rows farther out; an exact search needs
+  neither. A row filed after a search read the index and before it took its locks counts as a row
+  the search read and could not see. A transaction whose check of its rows an error cut short, and
+  a savepoint or an EXCEPTION block caught, fails at COMMIT. Every other scan locks the whole index,
+  as Postgres would: a search of every list (an exact one) with no such filter, one under any other
+  filter the index holds (a range, or an array column), one under `IN` of more values than the
+  limit below, one with no ORDER BY, and one on a node with no cache (which reads the table).
+
+  What the locks do not cover: a search of some lists also counts rows it cannot see, those of
+  transactions that had not committed when it began. A row farther out than every other, or the
+  only row of its list, moves its bounds or which lists it reads, whether the search can see the
+  row or not; no conflict is recorded for it. An HNSW search is the same: it walks the graph
+  through rows it cannot see. An exact search does not depend on such rows.
 
   Postgres turns more page locks on one index than `max_pred_locks_per_relation` into a lock of
   the whole index. By default that is 31 (half of `max_pred_locks_per_transaction`, 64, less 1),
@@ -939,10 +947,13 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   Two transactions in one tenant at once can each change what the other searched, so SERIALIZABLE
   must fail one of them, whatever the index; with 8 clients and 100 tenants, some do meet. The
   b-tree's bitmap heap scan locks each row it reads, and Postgres turns that many row locks into a
-  lock of the whole table. In Z6 (`tests/once.py`), a search under `cat = 3` took one lock, and
-  `cat IN (3, 4)` two; `cat < 5` locked the whole index. Two writers in their own tenants both
-  committed, two in one tenant did not, and write skew across two tenants failed, as it must; the
-  same held for an index created empty.
+  lock of the whole table. In Z6 (`tests/once.py`), a search of 8 lists under `cat = 3` took one
+  value lock and the target for rows farther out, and `cat IN (3, 4)` two value locks and that
+  target (no list there held no row); `cat < 5` locked the whole index. Two writers in their own
+  tenants both committed, two in one tenant did not, and write skew across two tenants failed, as
+  it must; the same held for an index created empty. Two writers in their own tenants that each
+  inserted a row farther out than every built row: one failed with searches of 8 lists (both
+  committed before those searches locked that target), and both committed with exact searches.
 - **Store the vectors inline.** The executor checks about a dozen candidates a query against the
   heap, and Postgres TOASTs a vector of more than about 500 floats by default, which makes each
   check a TOAST index lookup and several chunk fetches. `ALTER TABLE t ALTER COLUMN embedding SET

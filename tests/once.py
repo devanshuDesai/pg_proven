@@ -3893,13 +3893,19 @@ def t_z3_serializable_dedupe():
 
 def t_z6_serializable_values():
     """Z6: a serializable search under `=` or `IN` on a filter column the index holds locks a target for each value
-    (pages from 2^31 on, which pg_locks shows as int4 from -2^31 to -2^30), not lists, nor the whole index; under a
-    range (`cat < 5`), the whole index. (a) cat = 3: one value page and nothing else. (b) cat IN (3, 4): two value
-    pages. (c) cat < 5: a lock of the whole index. Two writers, each searching near row a under cat = its own value,
+    (pages from 2^31 on, which pg_locks shows as int4 from -2^31 to -2^30), not the lists it read, nor the whole index;
+    a search of some lists (these read 8) also the lists that hold no row and ELSEWHERE, for rows of any value that
+    can move which lists it reads or its bounds; under a range (`cat < 5`), the whole index. (a) cat = 3: one value
+    page, ELSEWHERE, and no other page but lists that hold no row. (b) cat IN (3, 4): two value pages, the same
+    others. (c) cat < 5: a lock of the whole index. Two writers, each searching near row a under cat = its own value,
     then inserting a copy of row a: (d) each in its own tenant: both commit (with the whole index locked, one fails);
     (e) both in one tenant: one fails with 40001; (f) write skew across tenants, each inserting into the other's: one
     fails. (g) An index created empty, which keeps its rows as vectors (no segment): a search under cat = 3 locks one
-    value page, writers in their own tenants both commit, and write skew across tenants fails. No crash."""
+    value page, writers in their own tenants both commit, and write skew across tenants fails. (h) Two writers, each
+    searching its own tenant (8 lists), then inserting into its own tenant a row farther from the mean than every
+    built row (which moves the bounds of every search of some lists): one fails (before the searches locked
+    ELSEWHERE, both committed). (i) The same with exact searches (every list), whose answers such a row cannot move:
+    both commit. No crash."""
     p = Node("pri", 28999).init().start()
     extensions(p)
     try:
@@ -3917,24 +3923,31 @@ def t_z6_serializable_values():
             c.execute("COMMIT")
             return got, len(got_rows)
 
+        def split(pages):
+            """(value pages, ELSEWHERE held, any other page that is not a list's)"""
+            return [pg for pg in pages if lo <= pg < hi], ELSEWHERE in pages, [pg for pg in pages if not (lo <= pg < hi or pg == ELSEWHERE or 0 <= pg < 2 ** 31)]
+
         (rel_a, pages_a), n_a = locks_of("cat = 3")
-        ok_a = rel_a == 0 and len(pages_a) == 1 and lo <= pages_a[0] < hi and n_a == 10
+        va, ea, xa = split(pages_a)
+        ok_a = rel_a == 0 and len(va) == 1 and ea and not xa and n_a == 10
         (rel_b, pages_b), n_b = locks_of("cat IN (3, 4)")
-        ok_b = rel_b == 0 and len(pages_b) == 2 and all(lo <= pg < hi for pg in pages_b) and n_b == 10
+        vb, eb, xb = split(pages_b)
+        ok_b = rel_b == 0 and len(vb) == 2 and eb and not xb and n_b == 10
         (rel_c, pages_c), _ = locks_of("cat < 5")
         ok_c = rel_c == 1
 
-        def pair(searched, inserted, table="items"):
+        def pair(searched, inserted, table="items", vec=None, probes=8):
             c1, c2 = p.connect(), p.connect()
             try:
-                serial_begin(c1)
-                serial_begin(c2)
+                serial_begin(c1, probes)
+                serial_begin(c2, probes)
                 q = f"SELECT id FROM {table} WHERE cat = %s ORDER BY embedding <=> %s LIMIT 10"
                 c1.execute(q, (searched[0], HalfVector(base[a]))).fetchall()
                 c2.execute(q, (searched[1], HalfVector(base[a]))).fetchall()
                 ins = f"INSERT INTO {table} VALUES (%s, %s, %s)"
-                r1 = serial_try(c1, ins, (next(next_id), HalfVector(base[a]), inserted[0]))
-                r2 = serial_try(c2, ins, (next(next_id), HalfVector(base[a]), inserted[1]))
+                v = HalfVector(base[a] if vec is None else vec)
+                r1 = serial_try(c1, ins, (next(next_id), v, inserted[0]))
+                r2 = serial_try(c2, ins, (next(next_id), v, inserted[1]))
                 r1 = r1 and serial_try(c1, "COMMIT")
                 r2 = r2 and serial_try(c2, "COMMIT")
                 return [("commit" if r else "40001") for r in (r1, r2)]
@@ -3945,6 +3958,11 @@ def t_z6_serializable_values():
         own = pair((3, 4), (3, 4))
         same = pair((3, 3), (3, 3))
         skew = pair((3, 4), (4, 3))
+        # (h), (i): a row opposite the rows' mean direction, farther from their mean than any of them (cosine: unit rows)
+        unit = base / np.linalg.norm(base, axis=1, keepdims=True)
+        far = (-unit.mean(axis=0) / np.linalg.norm(unit.mean(axis=0))).astype(np.float32)
+        far_some = pair((3, 4), (3, 4), vec=far)
+        far_exact = pair((3, 4), (3, 4), vec=far, probes=0)
         # (g) an index created empty: its rows kept as vectors
         p.sql("CREATE TABLE items_v (id int, embedding halfvec(768), cat int)")
         p.sql("CREATE INDEX items_v_ix ON items_v USING proven (embedding halfvec_cosine_ops, cat)")
@@ -3957,11 +3975,13 @@ def t_z6_serializable_values():
         skew_v = pair((3, 4), (4, 3), "items_v")
         c.close()
         ok_g = built == 0 and rel_g == 0 and len(pages_g) == 1 and lo <= pages_g[0] < hi and n_g == 10 and own_v == ["commit", "commit"] and sorted(skew_v) == ["40001", "commit"]
-        ok = ok_a and ok_b and ok_c and own == ["commit", "commit"] and sorted(same) == ["40001", "commit"] and sorted(skew) == ["40001", "commit"] and ok_g and not crashed(p.log())
+        ok_h = sorted(far_some) == ["40001", "commit"] and far_exact == ["commit", "commit"]
+        ok = ok_a and ok_b and ok_c and own == ["commit", "commit"] and sorted(same) == ["40001", "commit"] and sorted(skew) == ["40001", "commit"] and ok_g and ok_h and not crashed(p.log())
         check("Z6: a serializable search under = or IN on a filter column locks its values; writers in other tenants commit, write skew fails", ok,
               f"(a) cat = 3: relation locks {rel_a}, pages {pages_a}, rows {n_a}; (b) IN (3, 4): relation locks {rel_b}, pages {pages_b}, rows {n_b}; "
               f"(c) cat < 5: relation locks {rel_c}, pages {len(pages_c)}; (d) own tenants: {own}; (e) one tenant: {same}; (f) skew across: {skew}; "
-              f"(g) vectors index (built rows {built}): relation locks {rel_g}, pages {pages_g}, rows {n_g}, own {own_v}, skew {skew_v}; crashed {crashed(p.log())[:1]}")
+              f"(g) vectors index (built rows {built}): relation locks {rel_g}, pages {pages_g}, rows {n_g}, own {own_v}, skew {skew_v}; "
+              f"(h) far rows, 8 lists: {far_some}; (i) exact: {far_exact}; crashed {crashed(p.log())[:1]}")
     finally:
         p.destroy()
 

@@ -20,8 +20,12 @@
 //! (`Model::bmax`: every segment folded from them, which a search reads, keeps a bmax at least as
 //! large). A search under `=` or `IN` on a filter column the index holds (an integer, date, uuid or
 //! text one, not an array) reads no row with another value: it locks a target for each value it
-//! asks for (`value_page`), before it reads anything, in place of lists; an insert checks the
-//! targets of its row's filter values too. Every other scan locks the whole index, as Postgres
+//! asks for (`value_page`), before it reads anything, in place of the lists it reads; an insert
+//! checks the targets of its row's filter values too. Rows with other values still count, as for
+//! any search of some lists: a row added to a list that held none moves that list among the
+//! nearest (and the share of lists read), and one farther out moves every bound. So a search of
+//! some lists under values also locks, after it read, the lists that hold no row in its segment,
+//! and `ELSEWHERE`; a search of every list (an exact one) needs neither. Every other scan locks the whole index, as Postgres
 //! would: a search of every list (an exact one) under no such filter, one under other filters, one
 //! with no ORDER BY, and one on a node with no cache (which reads the table).
 //!
@@ -120,9 +124,12 @@ pub(crate) struct Reads {
     mark: Option<store::Mark>,
     /// The whole index is locked; or is to be, at the next `settle`.
     whole: bool,
-    /// The values of a filter column the scan reads only rows of are locked (`lock_values`): what
-    /// it reads needs no other lock.
+    /// The values of a filter column the scan reads only rows of are locked (`lock_values`): the
+    /// rows it reads need no other lock.
     values: bool,
+    /// A search under values read some lists, not all (`note`): it depends on which lists hold no
+    /// row, and on rows farther out, too (`settle`).
+    some: bool,
     to_lock_whole: bool,
     /// The lists read, a bit each, and the pages locked (lists' or groups').
     lists: Vec<u64>,
@@ -133,7 +140,7 @@ pub(crate) struct Reads {
 impl Reads {
     /// For a scan of `index` on `heap` under `snapshot`, in a serializable transaction.
     pub(crate) fn new(index: pg_sys::Relation, heap: pg_sys::Relation, snapshot: pg_sys::Snapshot) -> Reads {
-        Reads { index, heap, snapshot, mark: None, whole: false, values: false, to_lock_whole: false, lists: Vec::new(), units: Default::default(), elsewhere: false }
+        Reads { index, heap, snapshot, mark: None, whole: false, values: false, some: false, to_lock_whole: false, lists: Vec::new(), units: Default::default(), elsewhere: false }
     }
 
     /// Locks the whole index now, before the scan reads anything of it (so nothing filed later can
@@ -173,18 +180,22 @@ impl Reads {
         !self.heap.is_null()
     }
 
-    /// The scan reads the delta as `meta` has it, and locks what it read after.
+    /// The scan reads the delta as `meta` has it, and locks what it read after (under values: the
+    /// lists that hold no row, and `ELSEWHERE`, if it reads some lists).
     pub(crate) fn reading(&mut self, meta: &store::Meta) {
-        if !self.whole && !self.values && self.mark.is_none() {
+        if !self.whole && self.mark.is_none() {
             self.mark = Some(meta.mark());
         }
     }
 
     /// A search's answer depends on the lists `read` of `lists` (`Scratch::lists_used`; `None`: on
-    /// every list, or on what cannot be named by list).
-    pub(crate) fn note(&mut self, read: Option<&[u32]>, lists: usize) {
+    /// every list, or on what cannot be named by list). `some`: it read some lists, not all.
+    pub(crate) fn note(&mut self, read: Option<&[u32]>, lists: usize, some: bool) {
         if self.values {
-            return; // (its values' locks cover whatever lists it read)
+            // (its values' locks cover the rows of whatever lists it read; the lists that hold no
+            // row, and rows farther out, are locked in `settle`)
+            self.some |= some;
+            return;
         }
         match read {
             Some(read) if !self.whole => {
@@ -242,18 +253,41 @@ impl Reads {
     /// After a search: locks what it read (its lists, or for some of them their groups:
     /// `pages_to_lock`; and `ELSEWHERE`; or the whole index), then takes each row filed
     /// since the scan read the delta, into what it locked, as a row it read and could not see. `seg` is the segment the search read, if it had one (none: it
-    /// read every row as a vector, and the whole index is locked).
+    /// read every row as a vector, and the whole index is locked). Under values (`lock_values`,
+    /// taken before the scan read anything) a search of every list locks nothing more; one of some
+    /// lists locks the lists that hold no row in `seg` (a list with rows only among those added
+    /// since is ranked as any other, and is locked as well: a conflict that need not be) and
+    /// `ELSEWHERE`, or the whole index if they would pass `page_locks_allowed`.
     pub(crate) unsafe fn settle(&mut self, seg: Option<&Segment>) {
         // SAFETY: the scan's open index, table and snapshot.
         unsafe {
             pause();
-            if self.values {
-                return; // (locked before the scan read anything)
+            if self.values && (!self.some || self.whole) {
+                return;
             }
-            if self.to_lock_whole || seg.is_none() {
+            if !self.values && (self.to_lock_whole || seg.is_none()) {
                 self.lock_whole();
             }
-            if !self.whole {
+            if self.values && !self.whole {
+                let Some(seg) = seg else { return }; // (no segment: no lists, every row read)
+                let off = seg.off();
+                let empty: Vec<u32> = (0..seg.lists()).filter(|&l| off[l] == off[l + 1]).map(|l| l as u32).collect();
+                self.lists.resize(self.lists.len().max(seg.lists().div_ceil(64)), 0);
+                empty.iter().for_each(|&l| self.lists[l as usize / 64] |= 1 << (l % 64));
+                let new: Vec<pg_sys::BlockNumber> = empty.iter().map(|&l| list_page(l)).filter(|p| !self.units.contains(p)).collect();
+                if self.units.len() + new.len() + usize::from(!self.elsewhere) > page_locks_allowed() {
+                    self.lock_whole();
+                } else {
+                    for page in new {
+                        self.units.insert(page);
+                        pg_sys::PredicateLockPage(self.index, page, self.snapshot);
+                    }
+                    if !self.elsewhere {
+                        pg_sys::PredicateLockPage(self.index, ELSEWHERE, self.snapshot);
+                        self.elsewhere = true;
+                    }
+                }
+            } else if !self.whole {
                 let lists = seg.map_or(0, |s| s.lists());
                 let read: Vec<u32> = self.lists.iter().enumerate().flat_map(|(w, &word)| (0..64).filter(move |b| word >> b & 1 == 1).map(move |b| (w * 64 + b) as u32)).collect();
                 // (lists' locks and groups': an insert checks both)
