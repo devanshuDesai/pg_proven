@@ -914,7 +914,10 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   index: the same approximate search in one snapshot can give another answer after one of these.
   An HNSW search is the same: it walks the graph through rows it cannot see, and VACUUM changes
   the graph. An exact search does not depend on such rows. No test in `tests/once.py` runs a
-  rebuild (REINDEX, or pg_proven's automatic one) beside serializable writers.
+  rebuild (REINDEX, or pg_proven's automatic one) beside serializable writers. In open-search-bench
+  `lab/vec/serial.py` (300,000 rows, 8 clients), a REINDEX CONCURRENTLY 20 s into 90 s of them
+  took 41.4 s, and 741 transactions a second committed with 4.9% failed and no other error
+  (JOURNAL P81); pg_proven's automatic rebuild was not run there.
 
   **Postgres misses a conflict for an index with no predicate locks of its own.** The fault is in
   Postgres, not in one index. It affects each index method that sets `ampredlocks` to false:
@@ -1001,7 +1004,9 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   267 and 287 a second, 65.6% and 65.5% failed. Now the bound comes from the header of the built
   segment in the pages (`tests/once.py` Z9). Its READ COMMITTED runs alternated in both orders:
   892 and 784 on the old build, 850 and 783 on the new; the second run of each pair was the
-  slower.) The share of READ COMMITTED's commits
+  slower.) With each new row near its transaction's own query (`MODE=near`, so that it lands in
+  the lists that searches read; JOURNAL P81, one run each): proven 632 a second with 8.5% failed
+  (READ COMMITTED 621), HNSW 194 with 69.4% failed (547). The share of READ COMMITTED's commits
   that SERIALIZABLE keeps separates the cost of the locks from the speed of each engine: proven
   kept 84% and 96% at recall 0.95 and 67% at 0.99; HNSW 37% at `ef_search = 40` and 23% at 200.
   The two proven runs at 0.95 came from two builds that search the same way at that recall
