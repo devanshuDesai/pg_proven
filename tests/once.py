@@ -1125,6 +1125,75 @@ def t_q1_no_cache_seq_scan():
     n.destroy()
 
 
+def t_q1b_wait_plans_index():
+    """Q1b: with proven.rebuild_wait above 0, a query planned while the rebuild is under way takes the index, and
+    its scan waits for the cache (leaving the CPU to the rebuild); at 0 the same query takes a sequential scan.
+    The rows are a sequential scan's. Once the rebuild has failed, a query planned with the wait set takes the
+    sequential scan again: it would wait for nothing."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=100_000)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    q = HalfVector(queries(1)[0])
+    sql = "SELECT id, embedding <=> %s AS d FROM items ORDER BY embedding <=> %s LIMIT 10"
+    lose_cache(n, "items_ix")
+    n.flag("proven_slow_chunks")  # (a rebuild of some seconds)
+    log0 = len(n.log())
+    plain = plan_of(n, sql, q, q)  # (rebuild_wait 0; the planner's look starts the rebuild)
+    time.sleep(0.5)
+    state = n.one("SELECT state FROM proven_rebuilds WHERE index = 'items_ix'::regclass")
+    a = n.connect()
+    a.execute("SET proven.rebuild_wait = '600s'")
+    waiting = plan_of(n, sql, q, q, conn=a)
+    out = {}
+
+    def run():
+        t0 = time.time()
+        out["rows"] = a.execute(sql, (q, q)).fetchall()
+        out["took"] = time.time() - t0
+
+    th = threading.Thread(target=run)
+    th.start()
+    time.sleep(1.5)
+    still = th.is_alive()  # (the scan waits while the rebuild is held)
+    n.flag("proven_slow_chunks", False)
+    th.join(timeout=300)
+    made(n, log0)
+    with n.connect() as c:
+        c.execute("SET enable_indexscan = off")
+        c.execute("SET enable_bitmapscan = off")
+        want = c.execute(sql, (q, q)).fetchall()
+    got = out.get("rows", [])
+    same = [r[0] for r in got] == [r[0] for r in want] and [r[1] for r in got] == [r[1] for r in want]
+    check("Q1b: rebuild_wait 0 plans a sequential scan; above 0 the index, whose scan waits for the rebuild and returns a sequential scan's rows",
+          plain == "seq" and state == "running" and waiting == "index" and still and same,
+          f"plans {plain} / {waiting}; rebuild {state}; waiting at 1.5 s: {still}; took {out.get('took', 0):.1f} s; same rows: {same}")
+    # A rebuild that failed (cancelled, as in R8): within its backoff a query planned with the wait set takes the
+    # sequential scan.
+    a.close()
+    lose_cache(n, "items_ix")
+    n.flag("proven_pause_before_fold")
+    log0 = len(n.log())
+    n.sql("SELECT proven_rebuild('items_ix'::regclass, false)")
+    paused = n.wait_log("pauses at before_fold", after=log0)
+    pid = n.one("SELECT pid FROM proven_rebuilds WHERE state = 'running'")
+    n.one("SELECT pg_cancel_backend(%s)", pid)
+    t0 = time.time()
+    fstate = None
+    while time.time() - t0 < 1.5 and fstate != "failed":
+        fstate = n.one("SELECT state FROM proven_rebuilds WHERE index = 'items_ix'::regclass")
+        time.sleep(0.05)
+    a = n.connect()
+    a.execute("SET proven.rebuild_wait = '600s'")
+    failed_plan = plan_of(n, sql, q, q, conn=a)  # (within the 2 s backoff: the slot stays failed)
+    a.close()
+    n.flag("proven_pause_before_fold", False)
+    n.one("SELECT proven_rebuild('items_ix'::regclass)")
+    check("Q1b: after a failed rebuild, a query planned with rebuild_wait set takes the sequential scan",
+          bool(paused) and fstate == "failed" and failed_plan == "seq", f"rebuild {fstate}; plan {failed_plan}")
+    n.destroy()
+
+
 def t_q2_planned_scans_wait():
     """Q2: generic plans made while the cache was there, run once it is gone and while the worker makes it again:
     with proven.rebuild_wait at its default (0) each answers at once from a pass over the table, with the rows a

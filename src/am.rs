@@ -2181,9 +2181,10 @@ unsafe extern "C-unwind" fn amcostestimate(
         let rows = (*info).tuples.max(1.0);
         // A format 5 index on a node with no cache of its build (and none to fold forward from)
         // is priced out while a worker makes it from the table: the planner takes the exact
-        // sequential scan meanwhile, rather than a scan that would wait (proven.rebuild_wait).
+        // sequential scan meanwhile. With proven.rebuild_wait above 0 and the rebuild under way,
+        // it is not: the scan waits for the cache, and leaves the CPU to the rebuild.
         let rel = pg_sys::index_open((*info).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
-        let ready = crate::rebuild::cache_ready(rel);
+        let ready = crate::rebuild::cache_ready(rel) || crate::rebuild::scan_waits(rel);
         pg_sys::index_close(rel, pg_sys::NoLock as pg_sys::LOCKMODE);
         let price_out = move |startup: *mut pg_sys::Cost, total: *mut pg_sys::Cost| {
             if !ready {

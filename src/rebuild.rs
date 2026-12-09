@@ -212,6 +212,27 @@ pub(crate) unsafe fn cache_ready(index: pg_sys::Relation) -> bool {
     false
 }
 
+/// For the planner, on a node with no cache of `index` (`cache_ready` false): will a scan wait for
+/// it? Yes with `proven.rebuild_wait` above 0 and a rebuild of the index's build starting or under
+/// way (not one that failed, nor none for want of a slot). The planner then keeps the index: its
+/// scans wait for the cache, and leave the CPU to the rebuild, which the sequential scans of many
+/// clients would otherwise take (a standby under load after a REINDEX: 300,000 rows made in
+/// 29.5 s, against about 4 s with the CPU free).
+pub(crate) unsafe fn scan_waits(index: pg_sys::Relation) -> bool {
+    if REBUILD_WAIT.get() <= 0 {
+        return false;
+    }
+    let Some(t) = shared() else { return false };
+    // SAFETY: an open index of ours.
+    let meta = unsafe { store::read_meta(index) };
+    let (db, oid, generation) = (my_db(), oid_of(index), meta.generation);
+    locked(t, || {
+        t.slots.iter().any(|s| {
+            s.db.load(Relaxed) == db && s.index.load(Relaxed) == oid && s.generation.load(Relaxed) == generation && matches!(s.state.load(Relaxed), STARTING | RUNNING | DONE)
+        })
+    })
+}
+
 /// For a check that found no cache to map after all, as a scan that finds none does (`wait`):
 /// forgets the note of `have` and starts the rebuild. A file that failed its checksum is removed by
 /// the map that read it, and the note of the cache it was would otherwise keep `cache_ready` true,
