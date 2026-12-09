@@ -947,7 +947,16 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   same way: a search reuses the locks its transaction holds on the index and counts only new ones
   (Z4 (e): two searches in one transaction held 35 page locks, no lock of the whole index). A
   search that would pass the limit even with groups locks the whole index, and logs a WARNING,
-  once a session, that names the setting to raise (Z4 (f)).
+  once a session, that names the setting to raise (Z4 (f)). A transaction that searches one index
+  more than once needs room for every search: allow about two locks for each list each search
+  reads, as Postgres allows a transaction half the pool on one relation. Postgres can promote page
+  locks only to a lock of the whole index, so a later search cannot give back an earlier one's.
+  With three searches and an insert a transaction (300,000 rows, recall 0.95, 256 lists a search,
+  8 clients), a pool of 1024 left no room for the third search, which locked the whole index: 198
+  and 251 commits a second with 50% failed. With 2048, no search locked the whole index: 321 and
+  308 with 22% failed. HNSW, which locks the whole index for each scan, committed 75 and 76 with
+  82% failed. Each 1024 of the pool costs about 34 MB of shared memory at 100 connections
+  (`shared_memory_size`: 183 MB at 1024, 217 at 2048, 287 at 4096; open-search-bench JOURNAL P79).
 
   In `lab/vec/serial.py` (300,000 Cohere rows; 8 clients for 60 s; each transaction the 10 nearest
   rows to one of the last 10,000 rows of the data, an INSERT of another new row, and COMMIT; a
