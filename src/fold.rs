@@ -255,7 +255,7 @@ pub extern "C-unwind" fn proven_fold_main(arg: pg_sys::Datum) {
                 if pg_sys::ConditionalLockPage(rel, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) {
                     let mut meta = store::read_meta(rel);
                     let unfolded = meta.unfolded();
-                    let line = store::mapped(rel, &mut meta).map(|m| crate::am::fold_line(m.seg.rows()));
+                    let line = store::mapped_for_fold(rel, &mut meta).map(|m| crate::am::fold_line(m.seg.rows()));
                     if line.is_some_and(|line| meta.unfolded() >= line) {
                         store::fold(rel, None);
                         folded = Some(unfolded);

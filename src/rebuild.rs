@@ -797,6 +797,17 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
             } else if once::find(index, &mut meta, once::Find::Forward).is_some() {
                 Ok(None)
             } else {
+                // The cache's filter columns are the pages' own (`once::built_columns`): checked
+                // first, against the sums the build wrote with them, before the table is read.
+                // Columns that differ would make every cache made from them damaged, removed and
+                // made again: the pages are damaged, and the ERROR says so (a FAILED rebuild,
+                // tried again after its backoff, reads the pages again, not the table).
+                let columns = once::built_columns(index, &meta);
+                if meta.built_column_sums() {
+                    if let Err(what) = store::check_column_bytes(&columns, meta.filter_columns(), meta.rows()) {
+                        error!("proven: the index's pages are damaged: {what} (REINDEX it)");
+                    }
+                }
                 let model = once::model(index, &meta);
                 let (ids, hashes) = once::built_rows(index, &meta);
                 let reader = RowReader::of(index, meta.norm_bound);
@@ -804,7 +815,7 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
                 if reader.kernel_dims(d) != model.model.dims() || ids.len() != model.model.rows() {
                     error!("proven: the index's model does not fit its rows (REINDEX it)");
                 }
-                Ok(Some(Plan { dead: once::dead_bits(index, &meta), columns: once::built_columns(index, &meta), meta, model, ids, hashes, reader, d }))
+                Ok(Some(Plan { dead: once::dead_bits(index, &meta), columns, meta, model, ids, hashes, reader, d }))
             };
             close(heap, index);
             r
@@ -978,7 +989,11 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
                 Ok(_) => return Ok((fin, r)),
                 Err(e) => {
                     log!("proven: could not write a rebuilt cache to {}: {e}", fin.display());
+                    let stop = store::source_damaged(&e); // (the same bytes in any directory)
                     last = Some(e);
+                    if stop {
+                        break;
+                    }
                 }
             }
             pgrx::check_for_interrupts();

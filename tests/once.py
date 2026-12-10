@@ -3807,10 +3807,12 @@ def damage_column(path, what="values", columns=1):
     """Damages the first filter column of a cache file through a second mapping, and puts its modification time back:
     `what` "values" flips bit 0 of each value that is 3 among 4,096 values in the middle of the column (each becomes 2,
     a value the column holds); "NULL bits" sets 4,096 of its NULL bits in the middle (64 words), so those rows look
-    NULL. The columns end the cache, before the trailer (56 bytes in format 5, 16 in format 4): n values a column (n,
-    the segment's rows: word 1 of its header), then ceil(n / 64) words of NULL bits a column, then in a PROVEN07 file
-    256 bytes of sums a column (none in PROVEN06). Returns the values changed (or the rows that now look NULL) and the
-    file's first 8 bytes."""
+    NULL; "zeroed" zeroes the whole column, its NULL bits and its sums, as a lost write or a discarded range would
+    (with one filter column: one range, from its first value to its last sum), so every row reads as a non-NULL 0.
+    The columns end the cache, before the trailer (56 bytes in format 5, 16 in format 4): n values a column (n, the
+    segment's rows: word 1 of its header), then ceil(n / 64) words of NULL bits a column, then in a PROVEN07 file of
+    this build 256 bytes of sums a column (none in PROVEN06). Returns the values changed (or the rows that now look
+    NULL, or the rows zeroed) and the file's first 8 bytes."""
     st = os.stat(path)
     with open(path, "r+b") as f:
         m = mmap.mmap(f.fileno(), 0)
@@ -3821,7 +3823,11 @@ def damage_column(path, what="values", columns=1):
         end = len(m) - trailer - (256 * columns if magic == b"PROVEN07" else 0)
         values, nulls = end - 8 * columns * (n + words), end - 8 * columns * words
         changed = 0
-        if what == "values":
+        if what == "zeroed":
+            assert columns == 1
+            m[values:len(m) - trailer] = bytes(len(m) - trailer - values)
+            changed = n
+        elif what == "values":
             first = values + 8 * (n // 2 - 2048)
             for at in range(first, first + 8 * 4096, 8):
                 if struct.unpack_from("<q", m, at)[0] == 3:
@@ -3850,7 +3856,9 @@ def t_v9_filter_columns_checked():
     removed (logged); a new backend answers both right. Again for format 5 with 4,096 of the column's NULL bits set
     instead (those rows look NULL). The control, an index WITH (read_checks = false) and the same damage (values, then
     NULL bits): the mapping backend's count must be wrong and its searches differ (it uses what it read: rows go
-    missing), with no WARNING; a new backend reads the file whole as it maps it, and answers right. Then `==>` with a
+    missing), with no WARNING; a new backend reads the file whole as it maps it, and answers right. Again for format 5
+    with the whole column, its NULL bits and its sums zeroed (every row reads as a non-NULL 0, and sums that started
+    from 0 would match): found as damage; without read checks the answers are wrong. Then `==>` with a
     filter: an index of sets of vectors (as V6's) with cat a filter column, format 5, the same damage to its values
     after a backend mapped it (12 queries WHERE cat = 4): its 12 queries `faces ==> vquery(..) AND cat = 3` by an index
     scan must match a sequential scan's, with the WARNING and the file removed, and a new backend's too; without read
@@ -3888,8 +3896,10 @@ def t_v9_filter_columns_checked():
 
         out = []
         for fmt, opts, what in (("5", "", "values"), ("4", " WITH (codes_in_pages = true)", "values"), ("5", "", "NULL bits"),
+                                ("5", "", "zeroed"),
                                 ("5 without read checks", " WITH (read_checks = false)", "values"),
-                                ("5 without read checks", " WITH (read_checks = false)", "NULL bits")):
+                                ("5 without read checks", " WITH (read_checks = false)", "NULL bits"),
+                                ("5 without read checks", " WITH (read_checks = false)", "zeroed")):
             for scan in ("bitmap", "ordered"):
                 p.sql("DROP INDEX IF EXISTS items_ix")
                 p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat){opts}")
@@ -3905,7 +3915,7 @@ def t_v9_filter_columns_checked():
                     got1, plan1 = nearest(c)
                     right1 = got1 == 0
                 log = p.log()[log0:]
-                warned = f"read damaged bytes (the {what} of filter column 0" in log
+                warned = f"read damaged bytes (the {'values' if what == 'zeroed' else what} of filter column 0" in log
                 removed = "it is removed" in log
                 c.close()
                 with p.connect() as c2:
@@ -3961,7 +3971,7 @@ def t_v9_filter_columns_checked():
                   and o["removed"] and o["new"] for o in checked)
               and all(o["before"] and o["magic"] == "PROVEN06" and o["changed"] > 0 and not o["right1"] and o["plan1"] == "index"
                       and not o["warned"] and o["new"] for o in control)
-              and len(checked) == 7 and len(control) == 5 and want[0] > 0 and min(len(w or []) for w in swant) > 0 and not crashed(p.log()))
+              and len(checked) == 9 and len(control) == 7 and want[0] > 0 and min(len(w or []) for w in swant) > 0 and not crashed(p.log()))
         got = lambda o: o["got1"] if o["scan"] == "bitmap" else f"{o['got1']} of {20 if o['scan'] == 'ordered' else len(asks)} differ"
         new = lambda o: f"{o['new_got'][0]} of {len(asks)} differ" if o["scan"] == "==>" else f"{o['new_got'][0]}, {o['new_got'][1]} of 20 differ"
         check("V9: a scan that reads damaged filter column values or NULL bits answers from the table, warns, and has the "
@@ -3975,72 +3985,186 @@ def t_v9_filter_columns_checked():
         p.destroy()
 
 
-def t_v10_columns_without_sums_refused():
+def t_v10_columns_without_sums_read():
     """V10: an index that a build between the read checks and the column sums wrote (798c198 to 9ed966d, never
-    released: PROVEN07, filter columns, no sums after them, in its caches and in its pages) is refused with an ERROR
-    that says to REINDEX it, not read as damaged at every search (which would remove the file, make it again from the
-    pages or the table with the same columns, and read the table each time). Such a build is made here with
-    proven.inject_fault = 'build_without_column_sums', for format 5 and format 4: a bitmap scan WHERE cat = 3 in a
-    new backend with the file in place must fail with that ERROR; again once the file is removed (format 4 makes it
-    from its pages; format 5 has no cache, and a plan that takes the index must fail the same way, while one that
-    does not answers right from the table); never a WARNING of damaged bytes. After REINDEX, right by the index. The
-    control: the same fault WITH (read_checks = false) builds PROVEN06, whose layout never had sums: right throughout,
-    no ERROR. No server crash."""
+    released: PROVEN07 with filter columns and no sums after them, in its caches and in its pages) is read as it is:
+    its filter columns unchecked, as a PROVEN06 index's are (the kernel still checks the rest), never taken for damaged.
+    Such an index is made here with proven.inject_fault = 'build_without_column_sums', for format 5 and format 4 (its
+    built bytes end with the columns alone: format 5's metapage says so). In new backends, a bitmap count WHERE
+    cat = 3 and 20 exact searches WHERE cat = 3 by an index scan answer as a sequential scan: after the build; after
+    500 rows inserted and folded (proven_fold: the fold's file is PROVEN07); after rows deleted and VACUUM; and after
+    the cache files are removed (format 4 makes the cache from its pages; format 5 from the table, waited for with
+    proven.rebuild_wait). No WARNING or ERROR of damage, nor of REINDEX. After REINDEX (without the fault) the cache
+    has column sums: values damaged through a second mapping (as V9) are found, and the scan answers right. No crash."""
     p = Node("pri", 28999).init().start()
     extensions(p)
     q = "SELECT count(*), sum(id) FROM items WHERE cat = 3"
+    q4 = "SELECT count(*), sum(id) FROM items WHERE cat = 4"
+    ordered = "SELECT id, embedding <=> %s AS dist FROM items WHERE cat = 3 ORDER BY embedding <=> %s LIMIT 10"
+    noise = ("read damaged bytes", "do not match their checksum", "REINDEX it", "is damaged", "fails its checksum", "were damaged")
     try:
-        load(p, n=10_000)
-        p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
-        with p.connect() as c:
-            c.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
-            want = c.execute(q).fetchone()
+        qs = [HalfVector(v) for v in queries(20)]
 
-        def run():
+        def truth():
+            with p.connect() as c:
+                c.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+                return c.execute(q).fetchone(), [[r[1] for r in c.execute(ordered, (v, v)).fetchall()] for v in qs]
+
+        def by_index(want):
+            """In a new backend: (the bitmap count, how many of the 20 searches differ from `want`'s, both plans the
+            index's)."""
+            with p.connect() as c:
+                with c.transaction():
+                    c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = on; "
+                              "SET LOCAL proven.rebuild_wait = '600s'")
+                    plan1 = "Bitmap Index Scan on items_ix" in "\n".join(r[0] for r in c.execute("EXPLAIN " + q).fetchall())
+                    got = c.execute(q).fetchone()
+                with c.transaction():
+                    c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_indexscan = on; "
+                              "SET LOCAL proven.rebuild_wait = '600s'")
+                    plan2 = "Index Scan using items_ix" in "\n".join(r[0] for r in c.execute("EXPLAIN " + ordered, (qs[0], qs[0])).fetchall())
+                    bad = sum([r[1] for r in c.execute(ordered, (v, v)).fetchall()] != t for v, t in zip(qs, want[1]))
+            return dict(right=got == want[0] and bad == 0, got=got, bad=bad, index=plan1 and plan2)
+
+        def magic():
+            files = p.cache_files("items_ix")
+            return files[-1].read_bytes()[:8].decode(errors="replace") if files else None
+
+        out = []
+        for fmt, opts in (("5", ""), ("4", " WITH (codes_in_pages = true)")):
+            p.sql("DROP INDEX IF EXISTS items_ix")
+            p.sql("DROP TABLE IF EXISTS items")
+            load(p, n=10_000)
+            p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
+            log0 = len(p.log())
+            with p.connect() as c:
+                c.execute("SET proven.inject_fault = 'build_without_column_sums'")
+                c.execute(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat){opts}")
+            o = dict(fmt=fmt, built=magic())
+            if fmt == "5":
+                i = info(p, "items_ix")
+                # (one filter column: its values and NULL bits end the built bytes, with no sums after them)
+                o["no_sums"] = i["built_bytes"] - i["model_bytes"] - 16 * i["built_rows"] == 8 * (i["built_rows"] + -(-i["built_rows"] // 64))
+            steps = {"built": by_index(truth())}
+            p.sql("INSERT INTO items SELECT id + 10000, embedding, (id * 7) % 10 FROM items WHERE id < 500")
+            p.sql("SELECT proven_fold('items_ix'::regclass)")
+            o["folded"] = magic()
+            steps["inserted and folded"] = by_index(truth())
+            p.sql("DELETE FROM items WHERE id % 7 = 0")
+            p.sql("VACUUM items")
+            steps["deleted and vacuumed"] = by_index(truth())
+            for f in p.cache_files("items_ix"):
+                f.unlink()
+            steps["cache removed"] = by_index(truth())
+            o["remade"] = magic()
+            log = p.log()[log0:]
+            o["noise"] = [n for n in noise if n in log]
+            p.sql("REINDEX INDEX items_ix")
+            want = truth()
+            steps["reindexed"] = by_index(want)
+            # (column sums after the REINDEX: damage to the values is found)
+            log1 = len(p.log())
+            c = p.connect()
+            with c.transaction():
+                c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = on")
+                c.execute(q4).fetchone()
+            path = p.cache_files("items_ix")[-1]
+            o["probe_changed"], o["reindexed_magic"] = damage_column(path)
+            with c.transaction():
+                c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = on")
+                o["probe_right"] = c.execute(q).fetchone() == want[0]
+            c.close()
+            o["probe_warned"] = "read damaged bytes (the values of filter column 0" in p.log()[log1:]
+            o["steps"] = steps
+            out.append(o)
+        ok = (all(o["built"] == "PROVEN07" and o["folded"] == "PROVEN07" and o["remade"] == "PROVEN07" and o.get("no_sums", True)
+                  and all(s["right"] and s["index"] for s in o["steps"].values()) and not o["noise"]
+                  and o["reindexed_magic"] == b"PROVEN07" and o["probe_changed"] > 0 and o["probe_right"] and o["probe_warned"] for o in out)
+              and not crashed(p.log()))
+        check("V10: an index whose build wrote PROVEN07 caches without column sums reads them as such: right after its build, "
+              "a fold, VACUUM and a lost cache (formats 5 and 4), with no word of damage; REINDEX gives it column sums", ok,
+              "; ".join(f"format {o['fmt']}: built {o['built']}" + (f" without sums {o['no_sums']}" if "no_sums" in o else "")
+                        + f", folded {o['folded']}, remade {o['remade']}; "
+                        + ", ".join(f"{k}: {'right' if s['right'] else (s['got'], s['bad'])}{'' if s['index'] else ' (not the index)'}" for k, s in o["steps"].items())
+                        + f"; damage or REINDEX in the log {o['noise']}; after REINDEX damage found {o['probe_warned']}, "
+                        f"answer right {o['probe_right']} ({o['probe_changed']} damaged)" for o in out)
+              + f"; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
+def t_v11_damaged_page_columns():
+    """V11: an index whose pages hold filter columns that do not match the sums its build wrote with them (damaged
+    pages; made here with proven.inject_fault = 'build_damaged_column_sums': one bit of the first sum off, in the
+    cache and in the pages) is not made again and again from them. Format 4: a new backend's bitmap count WHERE cat = 3
+    finds the cache file's column damaged (it warns, the file is removed, it answers from the table); the next, in a
+    new backend, makes the cache from the pages, checks their columns before it uses or publishes it, and raises an
+    ERROR that says the pages are damaged and to REINDEX it, as does the one after; a DELETE and VACUUM still run (a
+    WARNING says why no cache is written). Format 5: the same first scan; the next answers right from the table
+    (no ERROR), and the worker that would make the cache from the table checks the pages' columns first and fails with
+    that ERROR without reading the table; VACUUM runs. After REINDEX both answer right by the index. No crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    q = "SELECT count(*), sum(id) FROM items WHERE cat = 3"
+    damaged = "the index's pages are damaged: the values of filter column 0"
+    try:
+        def truth():
+            with p.connect() as c:
+                c.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+                return c.execute(q).fetchone()
+
+        def bitmap():
             """A bitmap scan WHERE cat = 3 in a new backend: (its answer, or its error's first line; the plan)."""
             with p.connect() as c:
                 try:
                     with c.transaction():
                         c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = on")
                         plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + q).fetchall())
-                        plan = "index" if "Bitmap Index Scan on items_ix" in plan else "other"
-                        return c.execute(q).fetchone(), plan
+                        return c.execute(q).fetchone(), ("index" if "Bitmap Index Scan on items_ix" in plan else "other")
                 except psycopg.Error as e:
                     return str(e).splitlines()[0], "error"
 
-        refused = lambda r: isinstance(r[0], str) and "REINDEX it" in r[0] and "filter columns" in r[0]
         out = []
-        for fmt, opts in (("5", ""), ("4", " WITH (codes_in_pages = true)"), ("5 without read checks", " WITH (read_checks = false)")):
+        for fmt, opts in (("4", " WITH (codes_in_pages = true)"), ("5", "")):
             p.sql("DROP INDEX IF EXISTS items_ix")
+            load(p, n=10_000)
+            p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
+            want = truth()
             log0 = len(p.log())
             with p.connect() as c:
-                c.execute("SET proven.inject_fault = 'build_without_column_sums'")
+                c.execute("SET proven.inject_fault = 'build_damaged_column_sums'")
                 c.execute(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat){opts}")
-            files = p.cache_files("items_ix")
-            magic = files[-1].read_bytes()[:8].decode(errors="replace") if files else None
-            present = run()
-            for f in p.cache_files("items_ix"):
-                f.unlink()
-            missing = run()
-            again = run()
+            o = dict(fmt=fmt, first=bitmap())
+            o["first_warned"] = "read damaged bytes (the values of filter column 0" in p.log()[log0:]
+            o["second"], o["third"] = bitmap(), bitmap()
+            if fmt == "5":
+                for _ in range(120):  # (the worker the planner started fails within its first transaction)
+                    if damaged in p.log()[log0:]:
+                        break
+                    time.sleep(0.5)
+            p.sql("DELETE FROM items WHERE id % 7 = 0")
+            try:
+                p.sql("VACUUM items")
+                o["vacuum"] = "ran"
+            except psycopg.Error as e:
+                o["vacuum"] = str(e).splitlines()[0]
             log = p.log()[log0:]
+            o["logged"] = damaged in log and "REINDEX it" in log
+            o["table_read"] = "making the cache of index" in log
             p.sql("REINDEX INDEX items_ix")
-            reindexed = run()
-            out.append(dict(fmt=fmt, magic=magic, present=present, missing=missing, again=again, reindexed=reindexed,
-                            damage_warned="read damaged bytes" in log or "do not match their checksum" in log))
-        checked, control = out[:2], out[2]
-        ok = (all(o["magic"] == "PROVEN07" and refused(o["present"])
-                  and all(refused(r) or (r[0] == want and r[1] == "other") for r in (o["missing"], o["again"]))
-                  and not o["damage_warned"] and o["reindexed"] == (want, "index") for o in checked)
-              and control["magic"] == "PROVEN06" and not control["damage_warned"]
-              and all(control[k] == (want, "index") for k in ("present", "reindexed"))
-              and all(control[k][0] == want for k in ("missing", "again"))
-              and want[0] > 0 and not crashed(p.log()))
-        check("V10: an index whose build wrote PROVEN07 caches without column sums is refused with an ERROR to REINDEX it "
-              "(formats 5 and 4; with the file and without); read_checks = false, the control, answers", ok,
-              f"want {want}; " + "; ".join(f"format {o['fmt']} ({o['magic']}): with its file {o['present']}, without "
-                                            f"{o['missing']}, again {o['again']}, after REINDEX {o['reindexed']}, warned of damage "
-                                            f"{o['damage_warned']}" for o in out) + f"; crashed {crashed(p.log())[:1]}")
+            o["reindexed"] = bitmap() == (truth(), "index")
+            out.append(o)
+        refused = lambda r: isinstance(r[0], str) and damaged in r[0] and "REINDEX it" in r[0]
+        f4, f5 = out
+        ok = (all(o["first"] == (want, "index") and o["first_warned"] and o["vacuum"] == "ran" and o["logged"] and o["reindexed"] for o in out)
+              and refused(f4["second"]) and refused(f4["third"])
+              and f5["second"][0] == want and f5["third"][0] == want and not f5["table_read"] and not crashed(p.log()))
+        check("V11: an index whose pages' filter columns do not match their sums is not made again from them: format 4 "
+              "raises an ERROR to REINDEX it, format 5's rebuild fails so before reading the table; VACUUM runs", ok,
+              f"want {want}; " + "; ".join(f"format {o['fmt']}: first scan {o['first']} warned {o['first_warned']}, then {o['second']}, "
+                                            f"{o['third']}; VACUUM {o['vacuum']}; the ERROR logged {o['logged']}, the table read "
+                                            f"for a cache {o['table_read']}; right after REINDEX {o['reindexed']}" for o in out)
+              + f"; crashed {crashed(p.log())[:1]}")
     finally:
         p.destroy()
 

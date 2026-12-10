@@ -1398,6 +1398,11 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     }
     if sums_len > 0 {
         store::write_column_sums(values, nulls, sums, filter_columns, n);
+        // (proven.inject_fault = 'build_damaged_column_sums': a sum that does not match its column,
+        // in the cache and in the pages, as damaged pages would give, for the test of that)
+        if crate::fault("build_damaged_column_sums") {
+            sums[0] ^= 1;
+        }
     }
     drop(seg);
     Ok(Made { map, tmp, path, generation, segment_bytes, shape, recall, filtered, order, crowd })
@@ -2931,7 +2936,7 @@ fn true_share(quals: &[Qual], mapped: &store::Mapped, kept: usize) -> Result<f64
             kept as f64
         } else {
             let col = mapped.columns[q.column];
-            let mut sum = store::ColumnSum::default();
+            let mut sum = col.values_sum();
             let mut kept = 0.0;
             for (chunk, null) in col.values.chunks(64).zip(col.nulls) {
                 if col.sums.is_some() {
@@ -2939,9 +2944,7 @@ fn true_share(quals: &[Qual], mapped: &store::Mapped, kept: usize) -> Result<f64
                 }
                 kept += (chunk.iter().enumerate().fold(0u64, |w, (i, &v)| w | (q.passes(v) as u64) << i) & !null).count_ones() as f64;
             }
-            if col.sums.is_some() {
-                col.check(q.column, &sum, &store::ColumnSum::of_bits(col.nulls))?;
-            }
+            col.check(&sum)?;
             kept
         };
         if kept == 0.0 || mean == 0.0 {
@@ -2975,7 +2978,7 @@ fn signatures(mapped: &store::Mapped, column: usize) -> Result<std::rc::Rc<store
     }
     let col = mapped.columns[column];
     let mut s = store::Signatures { rows: 0, set: [0; 65], bits: [0; 64] };
-    let mut sum = store::ColumnSum::default();
+    let mut sum = col.values_sum();
     for (chunk, null) in col.values.chunks(64).zip(col.nulls) {
         if col.sums.is_some() {
             sum.add(chunk);
@@ -2990,9 +2993,7 @@ fn signatures(mapped: &store::Mapped, column: usize) -> Result<std::rc::Rc<store
             }
         }
     }
-    if col.sums.is_some() {
-        col.check(column, &sum, &store::ColumnSum::of_bits(col.nulls))?;
-    }
+    col.check(&sum)?;
     let s = std::rc::Rc::new(s);
     made.push((column, s.clone()));
     Ok(s)
@@ -3014,7 +3015,7 @@ fn kept_bits<const SUMS: bool>(quals: &[Qual], columns: &[store::Column], words:
     for q in quals {
         let col = columns[q.column];
         let (values, nulls) = (col.values, col.nulls);
-        let mut sum = store::ColumnSum::default();
+        let mut sum = col.values_sum();
         // One loop per comparison, so each compiles to a vector compare over the column; the sum
         // reads each chunk of 64 values again while it is in the cache (the pass is memory-bound).
         macro_rules! keep {
@@ -3051,8 +3052,8 @@ fn kept_bits<const SUMS: bool>(quals: &[Qual], columns: &[store::Column], words:
             _ => keep!(v, q.passes(v)),
         }
         if SUMS {
-            // (the NULL bits, 1/64 of the values' bytes, summed apart: still in the cache)
-            col.check(q.column, &sum, &store::ColumnSum::of_bits(nulls))?;
+            // (the NULL bits, 1/64 of the values' bytes, summed apart by `check`: still in the cache)
+            col.check(&sum)?;
         }
     }
     Ok(bits)

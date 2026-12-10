@@ -190,7 +190,7 @@ fn durable() {
 }
 
 /// The filter columns as the pages keep them (as a cache of the built segment has them after it,
-/// with their sums where the segment keeps read checks).
+/// with their sums where the build wrote them: `Meta::built_column_sums`).
 pub(crate) unsafe fn built_columns(index: pg_sys::Relation, meta: &Meta) -> Vec<u8> {
     let at = meta.model_bytes as usize + 16 * meta.rows as usize;
     let mut out = Vec::new();
@@ -398,7 +398,13 @@ unsafe fn fold_forward(index: pg_sys::Relation, meta: &Meta, from: &Mapped, id: 
                 let m = map_cache(&path, meta, &file, Check::Own, false).ok_or_else(|| io::Error::other("a cache file just written does not read back"))?;
                 return Ok((path, m));
             }
-            Err(e) => failed = Some(io::Error::new(e.kind(), format!("could not write cache file {}: {e}", path.display()))),
+            Err(e) => {
+                let stop = source_damaged(&e); // (the same bytes in any directory)
+                failed = Some(io::Error::new(e.kind(), format!("could not write cache file {}: {e}", path.display())));
+                if stop {
+                    break;
+                }
+            }
         }
         pgrx::check_for_interrupts();
     }
