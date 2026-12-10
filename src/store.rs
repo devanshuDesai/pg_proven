@@ -1423,12 +1423,31 @@ fn in_catalog((oid, spc, number): Ident) -> bool {
 /// transaction that creates an index or gives it a new file (CREATE INDEX, REINDEX, TRUNCATE, SET
 /// TABLESPACE) holds a lock on it until it ends, before which other transactions do not see the
 /// change in the catalog: a file the catalog does not account for is taken for gone only if the
-/// index's lock is free, and the catalog still does not once it is taken.
+/// index's lock is free, and the catalog still does not once it is taken. A file that this
+/// backend's own transaction has made the catalog leave behind (a DROP INDEX, REINDEX, TRUNCATE or
+/// SET TABLESPACE not yet committed: each holds the index's ACCESS EXCLUSIVE lock) is alive too: a
+/// rollback brings it back, and a commit removes it (`at_commit`). Before, the first map of another
+/// cache in such a transaction (which sweeps) removed it, and after a rollback the index served
+/// sequential scans until its cache was made again (tests/once.py X3). Not as the transaction
+/// commits (`at_commit`, which removes what it dropped, holding the same locks).
 fn alive(id: Ident) -> bool {
     if in_catalog(id) {
         return true;
     }
     let oid = pg_sys::Oid::from(id.0);
+    let tag = pg_sys::LOCKTAG {
+        // SAFETY: set before any transaction of a process connected to a database.
+        locktag_field1: u32::from(unsafe { pg_sys::MyDatabaseId }),
+        locktag_field2: id.0,
+        locktag_field3: 0,
+        locktag_field4: 0,
+        locktag_type: pg_sys::LockTagType::LOCKTAG_RELATION as u8,
+        locktag_lockmethodid: pg_sys::DEFAULT_LOCKMETHOD as u8,
+    };
+    // SAFETY: the backend's own lock table.
+    if !COMMITTING.with(|c| c.get()) && unsafe { pg_sys::LockHeldByMe(&tag, pg_sys::AccessExclusiveLock as pg_sys::LOCKMODE, false) } {
+        return true;
+    }
     // SAFETY: a lock on an oid, taken without waiting and let go of at once; taking it reads the
     // invalidations that came meanwhile, so the catalog is looked at again as of now.
     unsafe {
@@ -2537,7 +2556,30 @@ fn exists(oid: u32) -> bool {
 }
 
 /// As the transaction is about to commit (or prepare), with the catalog as it will commit it.
+thread_local! {
+    /// Set while `at_commit` runs: what the committing transaction dropped or gave a new file is
+    /// gone then, though it still holds the index's lock (`alive`).
+    static COMMITTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sets `COMMITTING` until dropped (on every return of `at_commit`, and on an ERROR's unwinding).
+struct Committing;
+
+impl Committing {
+    fn new() -> Committing {
+        COMMITTING.with(|c| c.set(true));
+        Committing
+    }
+}
+
+impl Drop for Committing {
+    fn drop(&mut self) {
+        COMMITTING.with(|c| c.set(false));
+    }
+}
+
 fn at_commit() {
+    let _committing = Committing::new();
     let Some((changed, databases, suspects, sweep_all, generations)) = pending(|p| {
         p.late = true;
         let mut changed = std::mem::take(&mut p.carried);

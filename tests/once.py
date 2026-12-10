@@ -4927,6 +4927,48 @@ def t_h1_hidden_copy():
         p.destroy()
 
 
+def t_x3_rolled_back_change_keeps_cache():
+    """X3: a transaction that drops an index (or REINDEXes it, or TRUNCATEs its table) and then maps another index's
+    cache, its backend's first (which sweeps the caches of indexes that are gone), and rolls back, leaves the first
+    index's cache file where it was: no rebuild from the table follows, and its searches take the index at once. Before,
+    the sweep saw the transaction's own uncommitted change as the index gone and removed the file. A DROP that commits
+    still removes it."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        load(p, table="items2", n=5_000)
+        p.sql("CREATE INDEX a_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        p.sql("CREATE INDEX b_ix ON items2 USING proven (embedding halfvec_cosine_ops)")
+        exact(p, plan="index", nq=2)
+        exact(p, table="items2", plan="index", nq=2)
+        q = p.one("SELECT embedding FROM items2 WHERE id = 7")
+        out = []
+        for stmt in ("DROP INDEX a_ix", "REINDEX INDEX a_ix", "TRUNCATE items"):
+            before = [(f.name, f.stat().st_ino) for f in p.cache_files("a_ix")]
+            remade = p.log().count("again from the table")
+            with p.connect(autocommit=False) as c:  # a new backend: its first map sweeps
+                c.execute(stmt)
+                c.execute("SET LOCAL enable_seqscan = off")
+                c.execute("SELECT id FROM items2 ORDER BY embedding <=> %s LIMIT 1", (q,)).fetchall()
+                c.rollback()
+            after = [(f.name, f.stat().st_ino) for f in p.cache_files("a_ix")]
+            bad, plans = exact(p, plan="index", nq=20)
+            out.append((stmt, before, after, p.log().count("again from the table") - remade, bad, plans))
+        with p.connect(autocommit=False) as c:
+            c.execute("DROP INDEX a_ix")
+            c.execute("SET LOCAL enable_seqscan = off")
+            c.execute("SELECT id FROM items2 ORDER BY embedding <=> %s LIMIT 1", (q,)).fetchall()
+            c.commit()
+        oid_files = [f for f in p.cache_dir().glob("*.seg") if f.name.split("-")[0] == str(p._last[("a_ix", "postgres")][0])]
+        ok = all(b and b == a and r == 0 and bad == 0 and plans == {"index"} for _, b, a, r, bad, plans in out) and not oid_files and not crashed(p.log())
+        check("X3: a rolled-back DROP, REINDEX or TRUNCATE leaves the index's cache file in place (no rebuild); a committed DROP removes it", ok,
+              "; ".join(f"{s}: files kept {b == a and bool(b)}, rebuilds {r}, {bad} of 20 differ ({plans})" for s, b, a, r, bad, plans in out)
+              + f"; after a committed DROP, files left {len(oid_files)}; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":
