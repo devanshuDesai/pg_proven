@@ -1208,7 +1208,9 @@ struct Made {
 
 /// Builds a segment over `rows` (as the kernel indexes them: lifted, under inner product), row i
 /// named `ids[i]`, into a new cache file of the index, then each filter column after it in the
-/// segment's row order, `filter(c, r)` being the value of row `r` (in `ids`' order) in column `c`.
+/// segment's row order, `filter(c, r)` being the value of row `r` (in `ids`' order) in column `c`,
+/// then (with read checks) the columns' sums (`store::ColumnSum`): the pages of either format keep
+/// them with the columns, so every cache made again from the pages or the table has them.
 /// Measures recall, unless the rows are members of sets. What CREATE INDEX and an index built
 /// empty, once it has enough rows, both do. Why not, if the kernel refuses the rows or its build
 /// fails, having made nothing (and left no file).
@@ -1259,6 +1261,11 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     (o.metric, o.cancel) = (metric, Some(stop.clone()));
     let words = n.div_ceil(64);
+    // With read checks (PROVEN07), the filter columns' sums follow them (`store::ColumnSum`). The
+    // kernel keeps read checks where rows lie in records, as every build here asks, but not in a
+    // segment without sketches (WITH (sketch_dims) under 16): room for them is made where the build
+    // asks for checks, and given back once the segment's magic says it has none.
+    let mut sums_len = store::column_sums_len(o.checks, filter_columns);
     let places_ids: Vec<u64> = (0..n as u64).collect();
     let mut segment_bytes = 0;
     if progress {
@@ -1286,7 +1293,7 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
                 segment_bytes = len.next_multiple_of(8);
                 let mut failed = None;
                 for (i, (_, tmp)) in places.iter().enumerate() {
-                    match store::create_mapped(tmp, segment_bytes + filter_columns * 8 * (n + words)) {
+                    match store::create_mapped(tmp, segment_bytes + filter_columns * 8 * (n + words) + sums_len) {
                         Ok(map) => {
                             chosen = i;
                             return Ok(map);
@@ -1312,6 +1319,10 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     }
     let mut map = built?;
     let (path, tmp) = places.into_iter().nth(chosen).expect("the place the build took");
+    if sums_len > 0 && !store::sums_columns(&map[..]) {
+        sums_len = 0;
+        map = store::shorten_mapped(map, &tmp, segment_bytes + filter_columns * 8 * (n + words)).unwrap_or_else(|e| error!("proven: could not write cache file {}: {e}", tmp.display()));
+    }
     if chosen > 0 {
         warning!("proven: the index's cache went to {} (could not write {})", path.display(), passed_on.unwrap_or_default());
     }
@@ -1368,7 +1379,8 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     if progress {
         report_phase(5);
     }
-    let (values, nulls) = columns.split_at_mut(filter_columns * 8 * n);
+    let (values, rest) = columns.split_at_mut(filter_columns * 8 * n);
+    let (nulls, sums) = rest.split_at_mut(filter_columns * 8 * words);
     for c in 0..filter_columns {
         for (r, &i) in order.iter().enumerate() {
             match filter(c, i as usize) {
@@ -1376,6 +1388,13 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
                 None => nulls[8 * (c * words + r / 64) + (r % 64) / 8] |= 1 << (r % 8),
             }
         }
+    }
+    // (a reader finds the columns from the end by the segment's magic: it must agree with the room made)
+    if filter_columns > 0 && store::sums_columns(seg_part) != (sums_len > 0) {
+        error!("proven: the segment's read checks are not those the build asked for");
+    }
+    if sums_len > 0 {
+        store::write_column_sums(values, nulls, sums, filter_columns, n);
     }
     drop(seg);
     Ok(Made { map, tmp, path, generation, segment_bytes, shape, recall, filtered, order, crowd })
@@ -2829,7 +2848,13 @@ impl Widening {
 /// quals: a column is 8 bytes a row, and reading all of it costs more than a filtered search of
 /// a few lists does (1M rows on a 2.3 GHz Xeon: 0.7 ms a qual, 0.35 with AVX2, against 0.5 ms
 /// for the search of 1,024 lists at one row in ten).
-fn kept(quals: &[Qual], mapped: &store::Mapped) -> (std::rc::Rc<[u64]>, f64) {
+///
+/// In a cache with read checks, each pass over a column also sums what it reads (`store::ColumnSum`,
+/// in the same pass), and the sums are checked against the cache's before the bits are used or
+/// kept: bytes that changed under the map (damage on the device, in memory, a stray write) would
+/// drop rows that match from an exact search, or keep rows that do not. The damage, if they differ:
+/// the scan then reads the table (`ScanState::from_the_table`).
+fn kept(quals: &[Qual], mapped: &store::Mapped) -> Result<(std::rc::Rc<[u64]>, f64), store::ColumnDamage> {
     /// Sets of quals kept a map, and bytes of bits (the newest is kept whatever its size).
     const SETS: usize = 8;
     const BYTES: usize = 64 << 20;
@@ -2839,16 +2864,22 @@ fn kept(quals: &[Qual], mapped: &store::Mapped) -> (std::rc::Rc<[u64]>, f64) {
         let hit = cache.remove(at);
         let (bits, share) = (hit.1.clone(), hit.2);
         cache.insert(0, hit);
-        return (bits, share);
+        return Ok((bits, share));
     }
     let words = mapped.seg.rows().div_ceil(64);
+    let sums = mapped.columns.iter().any(|c| c.sums.is_some());
     #[cfg(target_arch = "x86_64")]
     // SAFETY: the machine has AVX2 (checked).
-    let bits = if is_x86_feature_detected!("avx2") { unsafe { kept_bits_avx2(quals, &mapped.columns, words) } } else { kept_bits(quals, &mapped.columns, words) };
+    let bits = match (is_x86_feature_detected!("avx2"), sums) {
+        (true, true) => unsafe { kept_bits_avx2::<true>(quals, &mapped.columns, words) },
+        (true, false) => unsafe { kept_bits_avx2::<false>(quals, &mapped.columns, words) },
+        (false, true) => kept_bits::<true>(quals, &mapped.columns, words),
+        (false, false) => kept_bits::<false>(quals, &mapped.columns, words),
+    }?;
     #[cfg(not(target_arch = "x86_64"))]
-    let bits = kept_bits(quals, &mapped.columns, words);
+    let bits = if sums { kept_bits::<true>(quals, &mapped.columns, words) } else { kept_bits::<false>(quals, &mapped.columns, words) }?;
     let bits: std::rc::Rc<[u64]> = bits.into();
-    let share = true_share(quals, mapped, bits.iter().map(|w| w.count_ones() as usize).sum());
+    let share = true_share(quals, mapped, bits.iter().map(|w| w.count_ones() as usize).sum())?;
     cache.insert(0, (key, bits.clone(), share));
     let mut total = 0;
     let keep = cache.iter().take(SETS).take_while(|(_, b, _)| {
@@ -2857,7 +2888,7 @@ fn kept(quals: &[Qual], mapped: &store::Mapped) -> (std::rc::Rc<[u64]>, f64) {
     });
     let keep = keep.count().max(1);
     cache.truncate(keep);
-    (bits, share)
+    Ok((bits, share))
 }
 
 /// Of the segment rows `quals` keep (`kept` of them), the share that truly pass them, as
@@ -2884,20 +2915,31 @@ fn kept(quals: &[Qual], mapped: &store::Mapped) -> (std::rc::Rc<[u64]>, f64) {
 /// collide a tenth of them is more than the rows that match. So the rows taken to collide are a
 /// quarter more than the estimate: where they are most of the kept rows, the search reads every
 /// list, as an exact search does. Quals on several such columns multiply their shares. At least
-/// one row.
-fn true_share(quals: &[Qual], mapped: &store::Mapped, kept: usize) -> f64 {
+/// one row. (Its passes over the columns check their sums, as `kept`'s do: the damage, if not.)
+fn true_share(quals: &[Qual], mapped: &store::Mapped, kept: usize) -> Result<f64, store::ColumnDamage> {
     const MARGIN: f64 = 1.25;
     let chance = |p: usize, m: i64| -> f64 { (0..(m as u64).count_ones() as usize).map(|i| (p as f64 - i as f64).max(0.0) / (64 - i) as f64).product() };
     let mut share = 1.0;
     for q in quals.iter().filter(|q| q.strategy >= 7) {
-        let s = signatures(mapped, q.column);
+        let s = signatures(mapped, q.column)?;
         let mean = s.set.iter().enumerate().map(|(p, &n)| (p as u64 * n) as f64).sum::<f64>() / (64 * s.rows.max(1)) as f64;
         // (the rows this qual keeps: all the bitmap's when it is the only qual)
         let kept = if quals.len() == 1 {
             kept as f64
         } else {
-            let (values, nulls) = mapped.columns[q.column];
-            values.chunks(64).zip(nulls).map(|(chunk, null)| (chunk.iter().enumerate().fold(0u64, |w, (i, &v)| w | (q.passes(v) as u64) << i) & !null).count_ones() as f64).sum()
+            let col = mapped.columns[q.column];
+            let mut sum = store::ColumnSum::default();
+            let mut kept = 0.0;
+            for (chunk, null) in col.values.chunks(64).zip(col.nulls) {
+                if col.sums.is_some() {
+                    sum.add(chunk);
+                }
+                kept += (chunk.iter().enumerate().fold(0u64, |w, (i, &v)| w | (q.passes(v) as u64) << i) & !null).count_ones() as f64;
+            }
+            if col.sums.is_some() {
+                col.check(q.column, &sum, &store::ColumnSum::of_bits(col.nulls))?;
+            }
+            kept
         };
         if kept == 0.0 || mean == 0.0 {
             continue;
@@ -2918,18 +2960,23 @@ fn true_share(quals: &[Qual], mapped: &store::Mapped, kept: usize) -> f64 {
         let chanced = if q.strategy == 7 && low > 0.0 { by_chance(low) } else { by_chance(0.0) };
         share *= ((kept - MARGIN * chanced).max(1.0) / kept).min(1.0);
     }
-    share
+    Ok(share)
 }
 
-/// The `Signatures` of array filter column `column`: one pass over it, once a map.
-fn signatures(mapped: &store::Mapped, column: usize) -> std::rc::Rc<store::Signatures> {
+/// The `Signatures` of array filter column `column`: one pass over it, once a map. The pass checks
+/// the column's sums, as `kept`'s do (the damage, if they differ; nothing is kept then).
+fn signatures(mapped: &store::Mapped, column: usize) -> Result<std::rc::Rc<store::Signatures>, store::ColumnDamage> {
     let mut made = mapped.signatures.borrow_mut();
     if let Some((_, s)) = made.iter().find(|(c, _)| *c == column) {
-        return s.clone();
+        return Ok(s.clone());
     }
-    let (values, nulls) = mapped.columns[column];
+    let col = mapped.columns[column];
     let mut s = store::Signatures { rows: 0, set: [0; 65], bits: [0; 64] };
-    for (chunk, null) in values.chunks(64).zip(nulls) {
+    let mut sum = store::ColumnSum::default();
+    for (chunk, null) in col.values.chunks(64).zip(col.nulls) {
+        if col.sums.is_some() {
+            sum.add(chunk);
+        }
         for (_, &v) in chunk.iter().enumerate().filter(|&(i, _)| null >> i & 1 == 0) {
             let mut w = v as u64;
             s.rows += 1;
@@ -2940,28 +2987,40 @@ fn signatures(mapped: &store::Mapped, column: usize) -> std::rc::Rc<store::Signa
             }
         }
     }
+    if col.sums.is_some() {
+        col.check(column, &sum, &store::ColumnSum::of_bits(col.nulls))?;
+    }
     let s = std::rc::Rc::new(s);
     made.push((column, s.clone()));
-    s
+    Ok(s)
 }
 
-/// `kept`'s bits, compiled for AVX2: the comparisons go four values a vector instead of two.
+/// `kept`'s bits, compiled for AVX2: the comparisons go four values a vector instead of two (and
+/// the sums, `SUMS`, four words a lane group).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn kept_bits_avx2(quals: &[Qual], columns: &[(&[i64], &[u64])], words: usize) -> Vec<u64> {
-    kept_bits(quals, columns, words)
+unsafe fn kept_bits_avx2<const SUMS: bool>(quals: &[Qual], columns: &[store::Column], words: usize) -> Result<Vec<u64>, store::ColumnDamage> {
+    kept_bits::<SUMS>(quals, columns, words)
 }
 
+/// The rows `quals` keep, a bit a row; with `SUMS` (a cache with read checks), each pass over a
+/// column also sums what it reads and checks it (the damage, if the sums differ).
 #[inline(always)]
-fn kept_bits(quals: &[Qual], columns: &[(&[i64], &[u64])], words: usize) -> Vec<u64> {
+fn kept_bits<const SUMS: bool>(quals: &[Qual], columns: &[store::Column], words: usize) -> Result<Vec<u64>, store::ColumnDamage> {
     let mut bits = vec![!0u64; words];
     for q in quals {
-        let (values, nulls) = columns[q.column];
-        // One loop per comparison, so each compiles to a vector compare over the column.
+        let col = columns[q.column];
+        let (values, nulls) = (col.values, col.nulls);
+        let mut sum = store::ColumnSum::default();
+        // One loop per comparison, so each compiles to a vector compare over the column; the sum
+        // reads each chunk of 64 values again while it is in the cache (the pass is memory-bound).
         macro_rules! keep {
             ($v:ident, $test:expr) => {
                 for ((word, chunk), null) in bits.iter_mut().zip(values.chunks(64)).zip(nulls) {
                     *word &= !null & chunk.iter().enumerate().fold(0u64, |w, (i, &$v)| w | ($test as u64) << i);
+                    if SUMS {
+                        sum.add(chunk);
+                    }
                 }
             };
         }
@@ -2981,12 +3040,19 @@ fn kept_bits(quals: &[Qual], columns: &[(&[i64], &[u64])], words: usize) -> Vec<
                 for ((word, chunk), null) in bits.iter_mut().zip(values.chunks(64)).zip(nulls) {
                     let any = q.values.iter().fold(0u64, |m, &x| m | chunk.iter().enumerate().fold(0u64, |w, (i, &v)| w | ((v == x) as u64) << i));
                     *word &= !null & any;
+                    if SUMS {
+                        sum.add(chunk);
+                    }
                 }
             }
             _ => keep!(v, q.passes(v)),
         }
+        if SUMS {
+            // (the NULL bits, 1/64 of the values' bytes, summed apart: still in the cache)
+            col.check(q.column, &sum, &store::ColumnSum::of_bits(nulls))?;
+        }
     }
-    bits
+    Ok(bits)
 }
 
 /// Is a delta record's row one a search may return: not removed by vacuum, and kept by the quals?
@@ -3530,6 +3596,27 @@ impl ScanState {
         rows
     }
 
+    /// A rescan found the cache's filter columns damaged (`kept`; the file is then removed) before
+    /// any row was handed out: from here on the scan reads the table under its snapshot, as one
+    /// planned before its node had a cache does (`each_table_row`: an ordered scan's searches,
+    /// a scan with no ORDER BY its rows, the filter quals applied to the table's own values). A
+    /// snapshot that is not MVCC cannot: an ERROR, as for a search that finds damage.
+    fn from_the_table(&mut self, ordered: bool, d: usize) {
+        let mvcc = !self.snapshot.is_null() && unsafe { (*self.snapshot).snapshot_type } == pg_sys::SnapshotType::SNAPSHOT_MVCC;
+        if !mvcc || self.index.is_null() {
+            error!("proven: the index's cache is damaged and is being made again: run the statement again");
+        }
+        if let Some(reads) = self.reads.as_mut() {
+            // SAFETY: the scan's open index and snapshot.
+            unsafe { reads.lock_whole() };
+        }
+        (self.mapped, self.live, self.include, self.table) = (None, None, None, Some((self.index, self.snapshot)));
+        (self.active, self.done) = (true, false);
+        if !ordered {
+            self.matching = Some(self.rows_that_may_match(d));
+        }
+    }
+
     /// After a read of the cache found damage (the file is then removed): as `search` does, the
     /// scan reads the table under its snapshot.
     fn rows_from_the_table(&mut self, d: usize) -> Vec<(u64, bool)> {
@@ -4040,7 +4127,18 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             let built = meta.recall.iter().find(|&&(p, r)| p > 0 && r >= target).map_or(0, |&(p, _)| p as usize);
             let mut widening = Widening { probes: st.probes, built, kept: None, rows, lists, target, recall: meta.recall, filtered: meta.filtered, measured: st.measured };
             if !st.quals.is_empty() {
-                let (bits, share) = kept(&st.quals, mapped);
+                let (bits, share) = match kept(&st.quals, mapped) {
+                    Ok(k) => k,
+                    Err(what) => {
+                        // A filter column's bytes changed under the map: the rows its quals keep
+                        // are not known from it. The file goes and the cache is made again; this
+                        // scan (ordered, by bitmap, or ==>) reads the table, as a search that
+                        // finds damage does.
+                        mapped.found_damaged(&what);
+                        st.from_the_table(ordered, dim);
+                        return;
+                    }
+                };
                 st.kept_rows = bits.iter().map(|w| w.count_ones() as usize).sum::<usize>();
                 widening.kept = Some((st.kept_rows, share));
                 st.share = share;

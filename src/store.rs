@@ -5,7 +5,8 @@
 //!
 //! - page 0, the metapage;
 //! - the segment the build made, then the values of the index's other columns (the ones queries
-//!   filter on), row by row in the segment's order: written once, at build;
+//!   filter on), row by row in the segment's order, and where the segment keeps read checks the
+//!   columns' sums (`ColumnSum`): written once, at build;
 //! - a bit per built row, set by vacuum when the row's heap tuple is gone;
 //! - the delta: rows added after the build, appended as fixed-size records (ctid, filter values,
 //!   the row as the segment encodes it, or the vector itself in an index built empty), each marked
@@ -320,18 +321,183 @@ fn extra_of(meta: &Meta, seg: &Segment, records: &[u8]) -> Extra {
     })
 }
 
+/// Whether a cache whose segment starts with `head` keeps sums of its filter columns after them
+/// (`ColumnSum`): one whose segment has read checks (PROVEN07), decided by its first 8 bytes. A
+/// cache without them (PROVEN06, `read_checks = false`) has the layout earlier builds read, byte
+/// for byte. Older builds refuse a PROVEN07 segment, so they never read the sums as columns.
+pub(crate) fn sums_columns(head: &[u8]) -> bool {
+    head.get(..8) == Some(&b"PROVEN07"[..])
+}
+
+/// Bytes of the filter columns' sums at the end of a cache of `columns` filter columns: for each,
+/// the sum of its values, then of its NULL bits; none unless the cache keeps them (`sums_columns`).
+pub(crate) fn column_sums_len(sums: bool, columns: usize) -> usize {
+    if sums { columns * 2 * std::mem::size_of::<ColumnSum>() } else { 0 }
+}
+
+/// The sum a cache with read checks keeps of each section of its filter columns: a column's values,
+/// and apart its NULL bits, each read as 8-byte little-endian words. The words are taken four (32
+/// bytes) at a time, the last four padded with zeros: lane j (0 to 3) adds the low 32 bits of each
+/// four's word j, and lane 4 + j its high 32 bits (`s`, exact: below 2^64 for fewer than 2^32
+/// fours); after each four every lane adds its sum so far to a second sum (`t`, Fletcher's,
+/// modulo 2^64). All 16 are kept: 128 bytes a section, 256 a column. A pass over a column adds its
+/// words in the same pass that reads them (`add`: per 32 bytes a mask, a shift and four vector
+/// additions, on what the pass's compare just loaded), and compares before it uses what it
+/// computed (`Column::check`).
+///
+/// What it catches: any change confined to two 32-bit words. One word moves its lane's `s`. Two in
+/// different lanes move both. Two in one lane leave `s` only if they move by d and -d (exactly: the
+/// sums do not wrap), and then `t` moves by d times k, k the fours between them: |d| < 2^32 and
+/// k < 2^32, so d k has at most 31 + 31 factors of two and is not 0 modulo 2^64. So every one- and
+/// two-bit error, and any two values swapped (at the same place in their fours, each lane's `t`
+/// moves by the difference times the distance; at different places, the lanes' `s`). Damage to
+/// more words (a zeroed or stale page, random bytes) is missed only where all 16 sums come out as
+/// they were.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[repr(C)]
+pub(crate) struct ColumnSum {
+    s: [u64; 8],
+    t: [u64; 8],
+}
+
+impl ColumnSum {
+    #[inline(always)]
+    fn four(&mut self, w: [u64; 4]) {
+        for j in 0..4 {
+            self.s[j] = self.s[j].wrapping_add(w[j] & 0xFFFF_FFFF);
+            self.s[4 + j] = self.s[4 + j].wrapping_add(w[j] >> 32);
+        }
+        for j in 0..8 {
+            self.t[j] = self.t[j].wrapping_add(self.s[j]);
+        }
+    }
+
+    /// Adds the next words of the section. Every call but the last must add a multiple of four
+    /// words (a pass over 64 values at a time does), so the sum is the section's whatever the pieces.
+    #[inline(always)]
+    pub(crate) fn add(&mut self, words: &[i64]) {
+        let mut fours = words.chunks_exact(4);
+        for f in &mut fours {
+            self.four([f[0] as u64, f[1] as u64, f[2] as u64, f[3] as u64]);
+        }
+        let rest = fours.remainder();
+        if !rest.is_empty() {
+            let mut f = [0u64; 4];
+            f.iter_mut().zip(rest).for_each(|(o, &w)| *o = w as u64);
+            self.four(f);
+        }
+    }
+
+    /// The sum of a whole section of words.
+    pub(crate) fn of(words: &[i64]) -> ColumnSum {
+        let mut s = ColumnSum::default();
+        s.add(words);
+        s
+    }
+
+    /// The sum of a section of NULL bits.
+    pub(crate) fn of_bits(words: &[u64]) -> ColumnSum {
+        // SAFETY: the same words, read as i64 (the same size and alignment).
+        ColumnSum::of(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<i64>(), words.len()) })
+    }
+
+    /// The sum of a section as bytes (a multiple of 8, little-endian words, at any alignment).
+    fn of_bytes(bytes: &[u8]) -> ColumnSum {
+        let mut s = ColumnSum::default();
+        let mut fours = bytes.chunks_exact(32);
+        let word = |b: &[u8], i: usize| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap());
+        for f in &mut fours {
+            s.four([word(f, 0), word(f, 1), word(f, 2), word(f, 3)]);
+        }
+        let rest = fours.remainder();
+        if !rest.is_empty() {
+            let mut f = [0u64; 4];
+            f.iter_mut().enumerate().take(rest.len() / 8).for_each(|(i, o)| *o = word(rest, i));
+            s.four(f);
+        }
+        s
+    }
+
+    /// As the cache stores it: `s`, then `t`, little-endian.
+    fn write_to(&self, out: &mut [u8]) {
+        for (o, w) in out.chunks_exact_mut(8).zip(self.s.iter().chain(&self.t)) {
+            o.copy_from_slice(&w.to_le_bytes());
+        }
+    }
+}
+
+/// Writes the sums of `columns` filter columns of `n` rows into `sums`, from the values and NULL
+/// bits laid out before them (`values`, then `nulls`, as a cache holds them).
+pub(crate) fn write_column_sums(values: &[u8], nulls: &[u8], sums: &mut [u8], columns: usize, n: usize) {
+    let words = n.div_ceil(64);
+    let size = std::mem::size_of::<ColumnSum>();
+    for c in 0..columns {
+        ColumnSum::of_bytes(&values[8 * c * n..8 * (c + 1) * n]).write_to(&mut sums[2 * size * c..][..size]);
+        ColumnSum::of_bytes(&nulls[8 * c * words..8 * (c + 1) * words]).write_to(&mut sums[2 * size * c + size..][..size]);
+    }
+}
+
+/// A filter column's bytes a pass read that do not match the sums the cache keeps of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ColumnDamage {
+    /// The filter column (0 the first: the index's column 2).
+    pub(crate) column: usize,
+    /// Its NULL bits (else its values).
+    pub(crate) nulls: bool,
+}
+
+impl std::fmt::Display for ColumnDamage {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "the {} of filter column {} (the index's column {}) do not match their checksum", if self.nulls { "NULL bits" } else { "values" }, self.column, self.column + 2)
+    }
+}
+
+/// A filter column as a backend maps it: a value a row and a bit a row saying the value is NULL, in
+/// the segment's row order, and in a cache with read checks the sums of each (`ColumnSum`), which
+/// every pass over them checks before what it computed is used.
+#[derive(Clone, Copy)]
+pub(crate) struct Column {
+    pub(crate) values: &'static [i64],
+    pub(crate) nulls: &'static [u64],
+    /// The stored sums of the values and of the NULL bits (`None` in a cache without read checks).
+    pub(crate) sums: Option<&'static [ColumnSum; 2]>,
+}
+
+impl Column {
+    /// Checks the sums a pass took of this column (filter column `column`), of its values and of its
+    /// NULL bits, against those the cache keeps; always passes in a cache without read checks.
+    pub(crate) fn check(&self, column: usize, values: &ColumnSum, nulls: &ColumnSum) -> Result<(), ColumnDamage> {
+        match self.sums {
+            Some([v, _]) if v != values => Err(ColumnDamage { column, nulls: false }),
+            Some([_, b]) if b != nulls => Err(ColumnDamage { column, nulls: true }),
+            _ => Ok(()),
+        }
+    }
+
+    /// A pass over the column for its sums alone, checked: for a reader that takes values here and
+    /// there (a fold, which reads them in another order).
+    pub(crate) fn check_whole(&self, column: usize) -> Result<(), ColumnDamage> {
+        match self.sums {
+            Some(_) => self.check(column, &ColumnSum::of(self.values), &ColumnSum::of_bits(self.nulls)),
+            None => Ok(()),
+        }
+    }
+}
+
 /// What a backend maps of an index: its cache (the segment, then each filter column as one i64 a
-/// row with a bit a row saying the value is NULL, in the segment's row order).
+/// row with a bit a row saying the value is NULL, in the segment's row order: all the values, then
+/// all the bits; then, with read checks, their sums: `Column`).
 pub(crate) struct Mapped {
     // (fields drop in order: the views before the map they look into)
     pub(crate) seg: Segment<'static>,
-    pub(crate) columns: Vec<(&'static [i64], &'static [u64])>,
+    pub(crate) columns: Vec<Column>,
     pub(crate) bytes: &'static [u8],
     /// Made by this backend from pages that were ahead of the metapage, and used by it alone.
     pub(crate) private: bool,
     /// The rows that the filter quals of recent scans kept, a bit a row, newest first (`am::kept`):
     /// the columns never change under a map, so a scan with the same quals as one before reads
-    /// its bits instead of the columns again.
+    /// its bits instead of the columns again. (Made from columns whose sums checked: the bits are
+    /// in this backend's memory, not on the device, and are not checked again.)
     pub(crate) kept: RefCell<Vec<(QualsKey, Rc<[u64]>, f64)>>,
     /// For each array filter column a scan's quals have read, its `Signatures` (made once a map).
     pub(crate) signatures: RefCell<Vec<(usize, Rc<Signatures>)>>,
@@ -1188,6 +1354,16 @@ pub(crate) fn create_mapped(tmp: &Path, len: usize) -> io::Result<MmapMut> {
     unsafe { MmapMut::map_mut(&file) }
 }
 
+/// Makes a build's file, written through `create_mapped` and mapped by `map`, `len` bytes long
+/// (shorter than it was: what is past `len` is dropped), and maps it again.
+pub(crate) fn shorten_mapped(map: MmapMut, tmp: &Path, len: usize) -> io::Result<MmapMut> {
+    drop(map);
+    let file = OpenOptions::new().read(true).write(true).open(tmp)?;
+    file.set_len(len as u64)?;
+    // SAFETY: our own new file, mapped by nothing else.
+    unsafe { MmapMut::map_mut(&file) }
+}
+
 /// Ends a build's cache, written through `create_mapped`, with its checksum, syncs it and gives it
 /// its name. Best effort: a search makes a missing cache again from the pages. The index's own
 /// other files (those of the file a REINDEX or TRUNCATE replaces) are left to the end of the
@@ -1406,16 +1582,24 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
     let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), len) };
     let seg = Segment::from_bytes(bytes).unwrap_or_else(|e| error!("proven: {e} ({})", path.display()));
     read_at_random(&seg);
-    let (columns, n) = (meta.filter_columns(), seg.rows());
-    let (words, seg_bytes) = (n.div_ceil(64), bytes.len() - columns * 8 * (n + n.div_ceil(64)));
-    if bytes.len() < columns * 8 * (n + words) || seg_bytes % 8 != 0 {
+    // The columns end the cache, after the segment: found from the end, by their size and (a cache
+    // whose segment keeps read checks, as its first 8 bytes say) the size of their sums after them.
+    let (columns, n, sums) = (meta.filter_columns(), seg.rows(), sums_columns(bytes));
+    let words = n.div_ceil(64);
+    let (at_sums, sums_len) = (columns * 8 * (n + words), column_sums_len(sums, columns));
+    if bytes.len() < at_sums + sums_len || (bytes.len() - at_sums - sums_len) % 8 != 0 {
         error!("proven: the index's filter columns do not fit its rows (REINDEX it)");
     }
+    let seg_bytes = bytes.len() - at_sums - sums_len;
     // SAFETY: inside the map (checked above) and 8-aligned: the map is page-aligned and the segment padded to 8.
     let columns = (0..columns)
         .map(|c| unsafe {
             let base = bytes.as_ptr().add(seg_bytes);
-            (std::slice::from_raw_parts(base.add(c * 8 * n).cast::<i64>(), n), std::slice::from_raw_parts(base.add(columns * 8 * n + c * 8 * words).cast::<u64>(), words))
+            Column {
+                values: std::slice::from_raw_parts(base.add(c * 8 * n).cast::<i64>(), n),
+                nulls: std::slice::from_raw_parts(base.add(columns * 8 * n + c * 8 * words).cast::<u64>(), words),
+                sums: sums.then(|| &*base.add(at_sums + 2 * c * std::mem::size_of::<ColumnSum>()).cast::<[ColumnSum; 2]>()),
+            }
         })
         .collect();
     let (sum, file) = (word(end), (path.to_path_buf(), stat));
@@ -1515,9 +1699,10 @@ impl Mapped {
     /// damaged, as a backend that maps it would (`once::damaged`): every backend drops its map, and
     /// the cache is made again.
     /// A search of this map read bytes that do not match the kernel's checksum of them
-    /// (`Scratch::damage`, a segment made with read checks): the file is damaged, as one that
-    /// fails `sound` is (removed, counted, made again), and the search's rows are not used.
-    pub(crate) fn found_damaged(&self, what: &proven::Damage) {
+    /// (`Scratch::damage`, a segment made with read checks), or a pass over a filter column did
+    /// (`ColumnDamage`): the file is damaged, as one that fails `sound` is (removed, counted, made
+    /// again), and what was read is not used.
+    pub(crate) fn found_damaged(&self, what: &dyn std::fmt::Display) {
         warning!("proven: a search of the index's cache read damaged bytes ({what}): the query reads the table instead, and the cache is made again");
         self.damaged();
     }
@@ -1764,13 +1949,22 @@ unsafe fn make_cache(index: pg_sys::Relation, meta: &Meta, path: &Path) -> io::R
 
 /// Writes to `to` (synced) the cache that holds `from`'s rows whose `keep` bit is set and the
 /// encoded `records` that are not marked gone nor named by `gone`: the folded segment, then its
-/// filter columns. Returns its length and rows, and the mean length of the list each added row
-/// went to with how many were added (`crowd_of_added`).
+/// filter columns, then (where the segment keeps read checks, as its source's does) their sums.
+/// Returns its length and rows, and the mean length of the list each added row went to with how
+/// many were added (`crowd_of_added`).
 fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], mut gone: impl FnMut(u64) -> bool, to: &Path, id: Option<CacheId>) -> io::Result<(u64, usize, f64, usize)> {
     let size = meta.record_len();
     let _through = from.read_through();
     if !from.sound() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "the cache it folds fails its checksum (it is made again)"));
+    }
+    // The built rows' filter values are copied below in the fold's order, not in one pass: their
+    // sums are checked first, whole. (`sound` read them as part of the file; but a cache made again
+    // from the pages, or from the table, has a checksum of its own taken over what the pages gave,
+    // while these sums are the build's.)
+    if let Some(what) = from.columns.iter().enumerate().find_map(|(c, col)| col.check_whole(c).err()) {
+        from.damaged();
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("in the cache it folds, {what} (it is made again)")));
     }
     let extra = extra_of(meta, &from.seg, records);
     let mut bits = vec![0u64; extra.rows().div_ceil(64)];
@@ -1784,30 +1978,39 @@ fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], 
     let (crowd, added) = crowd_of_added(&fold);
     let (n, columns) = (fold.rows(), meta.filter_columns());
     let (seg_bytes, words) = (fold.len().next_multiple_of(8), n.div_ceil(64));
-    let len = seg_bytes + columns * 8 * (n + words);
+    // (the fold keeps its source's read checks, and so the sums of its columns)
+    let sums = fold.check_kind() != proven::CheckKind::None;
+    let len = seg_bytes + columns * 8 * (n + words) + column_sums_len(sums, columns);
     let id = id.map(|i| CacheId { rows: n as u64, ..i });
     // A fold writes the whole cache (7 GB at 10M rows): it answers a cancel or a termination every
     // 8,192 rows, not only at its end (an ERROR unwinds through the writing and removes the file).
     write_mapped(to, len, id.as_ref(), |out| {
         fold.write_with(&mut out[..fold.len()], || pgrx::check_for_interrupts()).unwrap_or_else(|e| error!("proven: {e}"));
-        let (values, nulls) = out[seg_bytes..].split_at_mut(columns * 8 * n);
+        if sums_columns(out) != sums {
+            error!("proven: a fold's segment does not keep the read checks its source keeps");
+        }
+        let (values, rest) = out[seg_bytes..].split_at_mut(columns * 8 * n);
+        let (nulls, sum_bytes) = rest.split_at_mut(columns * 8 * words);
         for i in 0..n {
             if columns > 0 && i % 8192 == 8191 {
                 pgrx::check_for_interrupts();
             }
             for c in 0..columns {
                 let (value, null) = match fold.source(i) {
-                    Source::Built(r) => (from.columns[c].0[r], from.columns[c].1[r / 64] >> (r % 64) & 1 == 1),
+                    Source::Built(r) => (from.columns[c].values[r], from.columns[c].nulls[r / 64] >> (r % 64) & 1 == 1),
                     Source::Added(_, g) => {
                         let record = &records[g * size..][..size];
                         (word(record, 2 + c) as i64, word(record, 1) >> c & 1 == 1)
                     }
                 };
-                values[8 * (c * n + i)..][..8].copy_from_slice(&value.to_ne_bytes());
+                values[8 * (c * n + i)..][..8].copy_from_slice(&value.to_le_bytes());
                 if null {
                     nulls[8 * (c * words + i / 64) + (i % 64) / 8] |= 1 << (i % 8);
                 }
             }
+        }
+        if sums {
+            write_column_sums(values, nulls, sum_bytes, columns, n);
         }
     })?;
     Ok((len as u64, n, crowd, added))
@@ -1995,8 +2198,8 @@ pub(crate) unsafe fn records(index: pg_sys::Relation, meta: &Meta) -> Vec<u8> {
     out
 }
 
-/// What a build made, for `adopt`: the cache's bytes (the segment, then the filter columns) and how
-/// to read them.
+/// What a build made, for `adopt`: the cache's bytes (the segment, then the filter columns and their
+/// sums) and how to read them.
 pub(crate) struct Made<'a> {
     pub bytes: &'a [u8],
     pub segment_bytes: u64,

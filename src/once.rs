@@ -49,7 +49,8 @@ pub(crate) fn vector_hash(key: u64, v: &[f32]) -> u64 {
 }
 
 /// A format 5 index's built bytes: the segment's model (padded to 8), the rows' ctids and hashes in
-/// the segment's row order, then the filter columns as the cache has them (`columns`). Returns the
+/// the segment's row order, then the filter columns as the cache has them (`columns`: with read
+/// checks, their sums too, so a cache made again from the table has the build's). Returns the
 /// bytes and the model's padded length.
 pub(crate) fn v5_bytes(seg: &Segment, hashes: &[u64], columns: &[u8]) -> (Vec<u8>, u64) {
     let model = seg.model_len().next_multiple_of(8);
@@ -188,7 +189,8 @@ fn durable() {
     }
 }
 
-/// The filter columns as the pages keep them (as a cache of the built segment has them after it).
+/// The filter columns as the pages keep them (as a cache of the built segment has them after it,
+/// with their sums where the segment keeps read checks).
 pub(crate) unsafe fn built_columns(index: pg_sys::Relation, meta: &Meta) -> Vec<u8> {
     let at = meta.model_bytes as usize + 16 * meta.rows as usize;
     let mut out = Vec::new();

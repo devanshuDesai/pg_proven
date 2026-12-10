@@ -3803,6 +3803,178 @@ def t_v8_filter_scan_checks_the_ids():
         p.destroy()
 
 
+def damage_column(path, what="values", columns=1):
+    """Damages the first filter column of a cache file through a second mapping, and puts its modification time back:
+    `what` "values" flips bit 0 of each value that is 3 among 4,096 values in the middle of the column (each becomes 2,
+    a value the column holds); "NULL bits" sets 4,096 of its NULL bits in the middle (64 words), so those rows look
+    NULL. The columns end the cache, before the trailer (56 bytes in format 5, 16 in format 4): n values a column (n,
+    the segment's rows: word 1 of its header), then ceil(n / 64) words of NULL bits a column, then in a PROVEN07 file
+    256 bytes of sums a column (none in PROVEN06). Returns the values changed (or the rows that now look NULL) and the
+    file's first 8 bytes."""
+    st = os.stat(path)
+    with open(path, "r+b") as f:
+        m = mmap.mmap(f.fileno(), 0)
+        magic = bytes(m[:8])
+        n = struct.unpack_from("<Q", m, 8)[0]
+        words = (n + 63) // 64
+        trailer = 56 if bytes(m[-8:]) == b"PGPVSUM2" else 16
+        end = len(m) - trailer - (256 * columns if magic == b"PROVEN07" else 0)
+        values, nulls = end - 8 * columns * (n + words), end - 8 * columns * words
+        changed = 0
+        if what == "values":
+            first = values + 8 * (n // 2 - 2048)
+            for at in range(first, first + 8 * 4096, 8):
+                if struct.unpack_from("<q", m, at)[0] == 3:
+                    m[at] ^= 0x01
+                    changed += 1
+        else:
+            at = nulls + 8 * (words // 2 - 32)
+            changed = sum(64 - bin(w).count("1") for w in struct.unpack_from("<64Q", m, at))
+            m[at:at + 512] = b"\xff" * 512
+        m.flush()
+        m.close()
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    return changed, magic
+
+
+def t_v9_filter_columns_checked():
+    """V9: a scan checks the filter column values and NULL bits it reads from the cache (their sums, kept after them
+    in a PROVEN07 file) before it uses them. The executor checks each row the index hands out against its quals, so
+    damaged values cannot add a row that fails them, but they can drop rows that match: an exact filtered search then
+    comes up short. For format 5 and format 4 (codes_in_pages), and for both kinds of scan: a backend maps the sound
+    cache (a bitmap count WHERE cat = 4, which reads and checks the cat column but keeps no bits for cat = 3); then
+    bit 0 of each 3 among 4,096 cat values in the middle of the column is flipped through a second mapping (they read
+    as 2). That backend's next scan must answer right: a bitmap scan of the index for the count and sum of ids
+    WHERE cat = 3 (as a sequential scan), or 20 exact searches by an index scan for the 10 nearest WHERE cat = 3 (the
+    distances, position by position, as a sequential scan's). It must warn that the values are damaged, and the file is
+    removed (logged); a new backend answers both right. Again for format 5 with 4,096 of the column's NULL bits set
+    instead (those rows look NULL). The control, an index WITH (read_checks = false) and the same damage (values, then
+    NULL bits): the mapping backend's count must be wrong and its searches differ (it uses what it read: rows go
+    missing), with no WARNING; a new backend reads the file whole as it maps it, and answers right. Then `==>` with a
+    filter: an index of sets of vectors (as V6's) with cat a filter column, format 5, the same damage to its values
+    after a backend mapped it (12 queries WHERE cat = 4): its 12 queries `faces ==> vquery(..) AND cat = 3` by an index
+    scan must match a sequential scan's, with the WARNING and the file removed, and a new backend's too; without read
+    checks some must differ. No server crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    q = "SELECT count(*), sum(id) FROM items WHERE cat = 3"
+    q4 = "SELECT count(*), sum(id) FROM items WHERE cat = 4"
+    ordered = "SELECT id, embedding <=> %s AS dist FROM items WHERE cat = 3 ORDER BY embedding <=> %s LIMIT 10"
+    try:
+        load(p, n=20_000)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
+        qs = [HalfVector(v) for v in queries(20)]
+        with p.connect() as c:
+            c.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+            want, want4 = c.execute(q).fetchone(), c.execute(q4).fetchone()
+            truth = [[r[1] for r in c.execute(ordered, (v, v)).fetchall()] for v in qs]
+
+        def bitmap(c, sql=q):
+            with c.transaction():
+                c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = on")
+                plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + sql).fetchall())
+                return c.execute(sql).fetchone(), ("index" if "Bitmap Index Scan on items_ix" in plan else "other")
+
+        def nearest(c):
+            """Of the 20 queries' 10 nearest WHERE cat = 3 by an index scan, how many differ from the sequential scan's."""
+            bad = 0
+            with c.transaction():
+                c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_indexscan = on")
+                plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + ordered, (qs[0], qs[0])).fetchall())
+                for v, t in zip(qs, truth):
+                    got = c.execute(ordered, (v, v)).fetchall()
+                    bad += [r[1] for r in got] != t or len({r[0] for r in got}) != len(got)
+            return bad, ("index" if "Index Scan using items_ix" in plan else "other")
+
+        out = []
+        for fmt, opts, what in (("5", "", "values"), ("4", " WITH (codes_in_pages = true)", "values"), ("5", "", "NULL bits"),
+                                ("5 without read checks", " WITH (read_checks = false)", "values"),
+                                ("5 without read checks", " WITH (read_checks = false)", "NULL bits")):
+            for scan in ("bitmap", "ordered"):
+                p.sql("DROP INDEX IF EXISTS items_ix")
+                p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat){opts}")
+                c = p.connect()
+                got0, plan0 = bitmap(c, q4)
+                path = p.cache_files("items_ix")[-1]
+                log0 = len(p.log())
+                changed, magic = damage_column(path, what)
+                if scan == "bitmap":
+                    got1, plan1 = bitmap(c)
+                    right1 = got1 == want
+                else:
+                    got1, plan1 = nearest(c)
+                    right1 = got1 == 0
+                log = p.log()[log0:]
+                warned = f"read damaged bytes (the {what} of filter column 0" in log
+                removed = "it is removed" in log
+                c.close()
+                with p.connect() as c2:
+                    got2, plan2 = bitmap(c2)
+                    bad2, plan2b = nearest(c2)
+                out.append(dict(fmt=fmt, what=what, scan=scan, magic=magic.decode(errors="replace"), before=got0 == want4 and plan0 == "index",
+                                changed=changed, got1=got1, plan1=plan1, right1=right1, warned=warned, removed=removed,
+                                new=got2 == want and bad2 == 0, new_got=(got2, bad2), new_plans=(plan2, plan2b)))
+        # ==> with a filter: an index of sets of vectors (as V6's) with cat as a filter column.
+        p.sql("CREATE TABLE people AS SELECT 'p' || p AS name, (SELECT array_agg(sin(p * 37 + j * j) + cos(p * j))::vector(24) FROM generate_series(1, 24) j) AS embedding FROM generate_series(0, 39) p")
+        p.sql("CREATE FUNCTION face(p int, seed int) RETURNS vector LANGUAGE sql AS "
+              "$$ SELECT (SELECT array_agg(e + 0.25 * sin(seed * 13 + j * 7) / (1 + (seed + j) % 3)) FROM unnest(embedding::real[]) WITH ORDINALITY u(e, j))::vector(24) FROM people WHERE name = 'p' || p $$")
+        p.sql("CREATE TABLE photos AS SELECT i AS id, ARRAY(SELECT face((i * 7 + j * j * 13) % 40, i * 31 + j) FROM generate_series(1, 1 + i % 4) j) AS faces, "
+              "i % 10 AS cat FROM generate_series(1, 12000) i")
+        p.sql("ALTER TABLE photos SET (autovacuum_enabled = false)")
+        p.sql("ANALYZE photos")
+        # (photo i's face j is person (7 i + 13 j^2) mod 40, and its cat i mod 10: the people of cat 3's first and
+        # second faces, so that every query matches rows)
+        asks = ["p4", "p14", "p24", "p34", "p3", "p13", "p23", "p33", "p3 OR (p5 AND NOT p9)", "p34 AND p33", "p14 OR p24", "p34 AND NOT p4"]
+        sq = "SELECT array_agg(id ORDER BY id) FROM photos WHERE faces ==> vquery(%s, 'people', 0.02) AND cat = {}"
+
+        def within(c, index, cat=3):
+            with c.transaction():
+                c.execute(f"SET LOCAL enable_seqscan = {'off' if index else 'on'}; SET LOCAL enable_indexscan = {'on' if index else 'off'}; "
+                          "SET LOCAL enable_bitmapscan = off")
+                plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + sq.format(cat), (asks[0],)).fetchall())
+                return [c.execute(sq.format(cat), (a,)).fetchone()[0] for a in asks], ("index" if "Index Scan using photos_ix" in plan else "other")
+
+        with p.connect() as c:
+            swant, _ = within(c, False)
+            swant4, _ = within(c, False, 4)
+        sbad = lambda got, w=swant: sum(a != b for a, b in zip(got, w))
+        for fmt, opts in (("5", ""), ("5 without read checks", " WITH (read_checks = false)")):
+            p.sql("DROP INDEX IF EXISTS photos_ix")
+            p.sql(f"CREATE INDEX photos_ix ON photos USING proven (faces vector_set_cosine_ops, cat){opts}")
+            c = p.connect()
+            got0, plan0 = within(c, True, 4)  # (maps the file; keeps no bits for cat = 3)
+            path = p.cache_files("photos_ix")[-1]
+            log0 = len(p.log())
+            changed, magic = damage_column(path)
+            got1, plan1 = within(c, True)
+            log = p.log()[log0:]
+            c.close()
+            with p.connect() as c2:
+                got2, plan2 = within(c2, True)
+            out.append(dict(fmt=fmt, what="values", scan="==>", magic=magic.decode(errors="replace"), before=sbad(got0, swant4) == 0 and plan0 == "index",
+                            changed=changed, got1=sbad(got1), plan1=plan1, right1=sbad(got1) == 0,
+                            warned="read damaged bytes (the values of filter column 0" in log, removed="it is removed" in log,
+                            new=sbad(got2) == 0, new_got=(sbad(got2), None), new_plans=(plan2,)))
+        checked = [o for o in out if "without" not in o["fmt"]]
+        control = [o for o in out if "without" in o["fmt"]]
+        ok = (all(o["before"] and o["magic"] == "PROVEN07" and o["changed"] > 0 and o["right1"] and o["plan1"] == "index" and o["warned"]
+                  and o["removed"] and o["new"] for o in checked)
+              and all(o["before"] and o["magic"] == "PROVEN06" and o["changed"] > 0 and not o["right1"] and o["plan1"] == "index"
+                      and not o["warned"] and o["new"] for o in control)
+              and len(checked) == 7 and len(control) == 5 and want[0] > 0 and min(len(w or []) for w in swant) > 0 and not crashed(p.log()))
+        got = lambda o: o["got1"] if o["scan"] == "bitmap" else f"{o['got1']} of {20 if o['scan'] == 'ordered' else len(asks)} differ"
+        new = lambda o: f"{o['new_got'][0]} of {len(asks)} differ" if o["scan"] == "==>" else f"{o['new_got'][0]}, {o['new_got'][1]} of 20 differ"
+        check("V9: a scan that reads damaged filter column values or NULL bits answers from the table, warns, and has the "
+              "cache made again (formats 5 and 4; bitmap, ordered and ==> scans; without read checks, the control, it is wrong)", ok,
+              f"want (count, sum) {want}; ==> rows matched per query {[len(w or []) for w in swant]}; " +
+              "; ".join(f"format {o['fmt']} ({o['magic']}), {o['what']}, {o['scan']}: {o['changed']} damaged; the mapping backend "
+                        f"{got(o)} ({o['plan1']}), warned {o['warned']}, removed {o['removed']}; a new backend {new(o)} {o['new_plans']}"
+                        for o in out)
+              + f"; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
 def t_v3_fold_checks_its_source():
     """V3: a fold never seals a cache whose bytes changed under the file system. A backend maps the sound cache (a
     search); 500 rows are inserted (under the fold line); then 1 MiB in the middle of the file is inverted as in V1, its
