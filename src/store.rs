@@ -2681,7 +2681,6 @@ fn exists(oid: u32) -> bool {
     unsafe { pg_sys::SearchSysCacheExists(pg_sys::SysCacheIdentifier::RELOID as i32, pg_sys::Oid::from(oid).into(), 0.into(), 0.into(), 0.into()) }
 }
 
-/// As the transaction is about to commit (or prepare), with the catalog as it will commit it.
 thread_local! {
     /// Set while `at_commit` runs: what the committing transaction dropped or gave a new file is
     /// gone then, though it still holds the index's lock (`alive`).
@@ -2704,6 +2703,7 @@ impl Drop for Committing {
     }
 }
 
+/// As the transaction is about to commit (or prepare), with the catalog as it will commit it.
 fn at_commit() {
     let _committing = Committing::new();
     let Some((changed, databases, suspects, sweep_all, generations)) = pending(|p| {
