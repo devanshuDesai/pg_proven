@@ -186,8 +186,13 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   the pages that searches read, and reads the others from disk when a search needs them. A search
   reads the sketches of the lists it probes in runs, and the system reads those ahead. Past the
   sketches it reads a few rows a list (about two in a hundred at Cohere 10M with 256-bit
-  sketches). Each row's levels lie together in one record (format `PROVEN06`, the kernel's build
-  since aef3d3e), so such a row costs one page, not a page a level. Before the first list has a
+  sketches). Each row's levels lie together in one record (the kernel's build since aef3d3e), so
+  such a row costs one page, not a page a level. Each row's first level is also stored a second
+  time, the rows side by side, in sections of its own (format `PROVEN08`, kernel 762872f). A
+  search that reads every row of a list (an exact search, one that proves, `within`, a list read
+  before there is a bar) reads that copy and not the records. The copy costs 144 bytes a row; on
+  Cohere 1M it makes an exact search take 15.3 ms against 29.6 with records only, and approximate
+  searches take the same time or less (JOURNAL P86). Before the first list has a
   bar, a search reads that list's 2k most likely rows to every level, and the rest of the list
   through its sketches (kernel 7e385ec); before, it read the whole list. The backend maps the
   records and the ids for random reads (`MADV_RANDOM`), so a page that is not in memory costs one
@@ -359,9 +364,9 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   (0.83 ms). The kernel's checks are about 0.05 ms and 0.21 ms of that; we have not yet found
   where the rest goes. The cache is 4.1% larger (633 MB against 608 MB).
 
-  `WITH (read_checks = false)` builds an index without them (the PROVEN06 layout): no cost at
+  `WITH (read_checks = false)` builds an index without them (the PROVEN08 layout): no cost at
   each read, and the cache is still checked whole when a server first maps it and by
-  `proven_verify`. Builds before read checks read only this layout (see Upgrading).
+  `proven_verify`. Builds before 762872f do not read this layout either (see Upgrading).
 - **Giving the disk back.** An index's cache file is removed as the transaction commits (or
   prepares) that drops the index (`DROP INDEX`, `TABLE`, `SCHEMA`, `EXTENSION`, `OWNED`, a
   temporary table's `ON COMMIT DROP`, and `REINDEX CONCURRENTLY`'s old index), gives it a new file
@@ -1253,15 +1258,20 @@ and a fold, with no REINDEX and no crash. `pg_upgrade` does not carry the cache 
 index makes its file from its pages at its first search, and a format 5 index is left out of
 plans (the table answers) until a background worker makes its file from the table.
 
-An index built with read checks (the default) keeps its cache in a layout (PROVEN07) that
-builds before read checks do not read: under an earlier build, each search of it stops with an
-ERROR ("not a proven segment, or one from another format version"). The server does not crash
-and gives no wrong rows. So upgrade standbys before the primary, or build with
-`WITH (read_checks = false)` until every server runs the new build, then REINDEX. Development
-builds 798c198 to 461b776 (never released) wrote earlier read-check layouts, which this build
-refuses with an ERROR that says to REINDEX. Caches from 9ed966d have no sums for their filter
-columns: this build reads those columns without checks, and checks the rest; a REINDEX adds the
-sums.
+This build writes caches in a layout (PROVEN08, or PROVEN09 with read checks) that earlier
+builds do not read. It reads the caches of earlier builds as they are (PROVEN06, and PROVEN07
+with read checks), and writes the new layout when it builds, folds or REINDEXes an index, or
+makes its cache again. Under an earlier build, each search of an index in the new layout, and
+each insert into its table, stops with an ERROR ("not a proven segment, or one from another
+format version"). The server does not crash and gives no wrong rows. An index the earlier build
+made is in the new layout after the new build's first fold of it. So upgrade standbys before the
+primary. To go back to an earlier build, REINDEX each proven index under it: in
+`lab/vec/compat.py` (JOURNAL P86), from 163ecbd back to 97e4fb5, each index then answered exactly
+again, before and after inserts and a fold. Builds before read checks also refuse PROVEN07.
+Development builds 798c198 to 461b776 (never released) wrote earlier read-check layouts, which
+this build refuses with an ERROR that says to REINDEX. Caches from 9ed966d have no sums for their
+filter columns: this build reads those columns without checks, and checks the rest; a REINDEX
+adds the sums.
 
 A library does not change the catalog. The SQL functions of an install are those of the version
 it was created or updated to. Functions added later within one version are missing after only
