@@ -2652,7 +2652,11 @@ def t_w2_worker_faults():
     # (e) a fold made by hand, under statement_timeout at a quarter of the time an equal fold took (half
     # was not enough: e1's fold once ended before it, faster than e0's first): it stops within 0.2 s of
     # the timeout (the next 8,192 rows, and the writeback thread's piece of 8 MB as the
-    # error unwinds), moves nothing on, leaves no file, and the next fold works
+    # error unwinds), moves nothing on, leaves no file, and the next fold works. The tables of (d) and
+    # (a) are dropped first, and a checkpoint frees their WAL, so that the test fits in 4 GB of disk.
+    for n in [f"t{k}" for k in range(4)] + names:
+        p.sql(f"DROP TABLE {n}")
+    p.sql("CHECKPOINT")
     tables(["e0", "e1"], rows=200_000)
     for t in ("e0", "e1"):
         p.sql(f"INSERT INTO {t} SELECT id + 5000000, embedding, cat FROM {t} WHERE id < 9000")
