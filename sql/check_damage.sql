@@ -58,8 +58,8 @@ BEGIN IF NOT ok THEN RAISE EXCEPTION 'failed: %', what; END IF; RETURN what; END
 -- the cache made again from the table is one of 4-bit levels; format 4 ignores the option and keeps
 -- 0.2.0's int8 layout)
 -- (the last level's bits: the high half of its header word, 0 in PROVEN04, whose words are widths
--- alone; rows with sketches lie in records, PROVEN06, in either format)
-SELECT proven_damage.check(CASE WHEN :codes THEN magic IN ('PROVEN04', 'PROVEN06') AND bits IN (0, 8) ELSE magic IN ('PROVEN05', 'PROVEN06') AND bits = 4 END,
+-- alone; rows with sketches lie in records, PROVEN06 to PROVEN09, in either format)
+SELECT proven_damage.check(CASE WHEN :codes THEN magic IN ('PROVEN04', 'PROVEN06', 'PROVEN07', 'PROVEN08', 'PROVEN09') AND bits IN (0, 8) ELSE magic IN ('PROVEN05', 'PROVEN06', 'PROVEN07', 'PROVEN08', 'PROVEN09') AND bits = 4 END,
   'the cache''s segment is ' || magic || ', its last level of ' || bits || ' bits') AS damage
 FROM (SELECT encode(substr(h, 1, 8), 'escape') AS magic, get_byte(h, (7 + get_byte(h, 48)) * 8 + 4) AS bits
       FROM (SELECT pg_read_binary_file(proven_damage.path(), 0, 192) h) f) s;

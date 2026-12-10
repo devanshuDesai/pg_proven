@@ -1375,7 +1375,7 @@ CREATE TABLE proven_four AS SELECT i AS id, pg_temp.vec192(i) AS embedding FROM 
 CREATE INDEX proven_four_int8 ON proven_four USING proven (embedding vector_l2_ops, (id % 100), id);
 SELECT pg_temp.cache_size('proven_four_int8') AS int8_size \gset
 -- (a segment's magic, and its last level's bits: the high half of that level's header word, 0 in
--- PROVEN04, whose words are widths alone; rows with sketches lie in records, PROVEN06, either way)
+-- PROVEN04, whose words are widths alone; rows with sketches lie in records, PROVEN06 to PROVEN09)
 CREATE FUNCTION pg_temp.seg_head(ix regclass) RETURNS TABLE (magic text, last_bits int) LANGUAGE sql AS $$
   SELECT encode(substr(h, 1, 8), 'escape'), get_byte(h, (7 + get_byte(h, 48)) * 8 + 4)
   FROM (SELECT pg_read_binary_file('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()) || '/' || f, 0, 192) h
@@ -1385,7 +1385,8 @@ DROP INDEX proven_four_int8;
 CREATE INDEX proven_four_l2 ON proven_four USING proven (embedding vector_l2_ops, (id % 100), id) WITH (four_bit_levels = true);
 SELECT magic AS four_magic, last_bits AS four_bits FROM pg_temp.seg_head('proven_four_l2') \gset
 ANALYZE proven_four;
-SELECT pg_temp.check(:'int8_magic' IN ('PROVEN04', 'PROVEN06') AND :int8_bits IN (0, 8) AND :'four_magic' IN ('PROVEN05', 'PROVEN06') AND :four_bits = 4
+SELECT pg_temp.check(:'int8_magic' IN ('PROVEN04', 'PROVEN06', 'PROVEN07', 'PROVEN08', 'PROVEN09') AND :int8_bits IN (0, 8)
+                     AND :'four_magic' IN ('PROVEN05', 'PROVEN06', 'PROVEN07', 'PROVEN08', 'PROVEN09') AND :four_bits = 4
                      AND pg_temp.cache_size('proven_four_l2') < 0.95 * :int8_size,
   format('four_bit_levels: a %s segment of %s bytes, its last level of %s bits, against a %s segment of %s with every level int8 (the default)',
          :'four_magic', pg_temp.cache_size('proven_four_l2'), :four_bits, :'int8_magic', :int8_size)) AS four_bit_levels;

@@ -1239,8 +1239,9 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     o.four_bit_tail = opts.four_bit_levels && !opts.codes_in_pages;
     // WITH (sketch_dims = n): the sketch's bits (0: the kernel's choice)
     o.sketch = (opts.sketch_dims > 0).then_some(opts.sketch_dims as usize);
-    // WITH (read_checks = false): no checksums for searches to check (PROVEN06, which earlier
-    // builds read). Folds, and a cache made again from the table, keep the build's kind.
+    // WITH (read_checks = false): no checksums for searches to check (PROVEN08; builds on kernels
+    // before 762872f wrote PROVEN06, which this build still reads). Folds, and a cache made again
+    // from the table, keep the build's kind.
     o.checks = opts.read_checks;
     // The encoding writes the cache file a window of rows at a time, each about
     // maintenance_work_mem of it (but in at most 8 windows, by an estimate of its size that is
@@ -1261,10 +1262,11 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     (o.metric, o.cancel) = (metric, Some(stop.clone()));
     let words = n.div_ceil(64);
-    // With read checks (PROVEN07), the filter columns' sums follow them (`store::ColumnSum`). The
-    // kernel keeps read checks where rows lie in records, as every build here asks, but not in a
-    // segment without sketches (WITH (sketch_dims) under 16): room for them is made where the build
-    // asks for checks, and given back once the segment's magic says it has none.
+    // With read checks (PROVEN09, or PROVEN07 from kernels before 762872f), the filter columns' sums
+    // follow them (`store::ColumnSum`). The kernel keeps read checks where rows lie in records, as
+    // every build here asks, but not in a segment without sketches (WITH (sketch_dims) under 16):
+    // room for them is made where the build asks for checks, and given back once the segment's
+    // magic says it has none.
     // (proven.inject_fault = 'build_without_column_sums': none, as the builds before them wrote, for
     // the test of their refusal)
     let old_layout = crate::fault("build_without_column_sums");
@@ -2456,7 +2458,7 @@ struct Options {
     /// The k `proven_recalibrate` measures for.
     calibrate_k: i32,
     /// Checksums of each unit of the cache a search reads, checked at each read (the kernel's
-    /// `BuildOptions::checks`, PROVEN07); off for the layout of earlier builds (PROVEN06).
+    /// `BuildOptions::checks`, PROVEN09); off for a segment without them (PROVEN08).
     read_checks: bool,
 }
 

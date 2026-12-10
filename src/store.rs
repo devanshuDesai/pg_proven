@@ -230,7 +230,8 @@ impl Meta {
     }
     /// Whether the build wrote its filter columns' sums after them (`ColumnSum`), as the length of
     /// the built bytes in the pages says: they end with the columns, then the sums if it wrote them.
-    /// A build writes them where its segment keeps read checks (PROVEN07); a build of pg_proven
+    /// A build writes them where its segment keeps read checks (PROVEN09, or PROVEN07 on kernels
+/// before 762872f); a build of pg_proven
     /// from the read checks to the sums (798c198 to 9ed966d, never released) wrote PROVEN07 without
     /// them, and every cache made from such an index has none either (`column_sums`).
     pub(crate) fn built_column_sums(&self) -> bool {
@@ -331,13 +332,15 @@ fn extra_of(meta: &Meta, seg: &Segment, records: &[u8]) -> Extra {
     })
 }
 
-/// Whether a segment that starts with `head` keeps read checks (PROVEN07), by its first 8 bytes.
+/// Whether a segment that starts with `head` keeps read checks (PROVEN07, or PROVEN09 since the
+/// first level has a section of its own again), by its first 8 bytes (`proven::checks_at`).
 /// A cache of such a segment keeps its filter columns' sums after them if its build wrote them
-/// (`column_sums`). Builds before 798c198 refuse a PROVEN07 segment; builds from 798c198 to 9ed966d
+/// (`column_sums`). Builds on kernels before 762872f refuse PROVEN08 and PROVEN09 segments.
+/// Builds before 798c198 refuse a PROVEN07 segment; builds from 798c198 to 9ed966d
 /// (never released) read one, but must not read caches of this build, whose filter columns they
 /// would find 256 bytes a column late.
 pub(crate) fn sums_columns(head: &[u8]) -> bool {
-    head.get(..8) == Some(&b"PROVEN07"[..])
+    proven::checks_at(head)
 }
 
 /// Whether a cache of the index `meta` describes, whose segment starts with `head`, keeps its
@@ -345,8 +348,8 @@ pub(crate) fn sums_columns(head: &[u8]) -> bool {
 /// build wrote the sums (`Meta::built_column_sums`, which every cache made from it follows: a fold
 /// writes them where its source has them, a cache made from the pages or the table copies the
 /// columns the build wrote, sums and all). Every reader and writer of a cache decides by this. One
-/// without them has the layout builds before the sums wrote, byte for byte: a PROVEN06 cache
-/// (`read_checks = false`), or a PROVEN07 one of a build from 798c198 to 9ed966d, whose filter
+/// without them has the layout builds before the sums wrote, byte for byte: a PROVEN06 or PROVEN08
+/// cache (`read_checks = false`), or a PROVEN07 one of a build from 798c198 to 9ed966d, whose filter
 /// columns are then read unchecked, as a PROVEN06 cache's are (the kernel still checks the rest).
 pub(crate) fn column_sums(meta: &Meta, head: &[u8]) -> bool {
     sums_columns(head) && meta.built_column_sums()
@@ -1756,7 +1759,9 @@ pub(crate) fn check_file(index: pg_sys::Relation, meta: &Meta) -> Option<(String
 
 /// Tells the system that the sections a search reads a row at a time (each level past the first, and
 /// the ids: `Segment::read_by_row`; where rows have sketches, the rows' records, which hold every
-/// level of a row side by side) are read at random. When such a page is not in memory, the fault
+/// level of a row side by side; a segment that also keeps each row's first level in sections of
+/// its own, PROVEN08 and PROVEN09, sweeps those list by list and does not name them) are read at
+/// random. When such a page is not in memory, the fault
 /// then reads that page alone, not a read-ahead window of neighbouring rows the search does not
 /// need; a window costs disk time on every query and pushes the probed lists' first levels and
 /// sketches, which are read list by list, out of memory. (Since Linux 6.3 the system also ignores

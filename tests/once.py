@@ -3710,8 +3710,8 @@ def t_v7_read_checks_option():
         load(p, n=20_000)
         p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
         out, start = [], 20_000
-        for opts, want in (("read_checks = false", b"PROVEN06"), ("read_checks = true", b"PROVEN07"), ("", b"PROVEN07"),
-                           ("read_checks = false, codes_in_pages = true", b"PROVEN06"), ("codes_in_pages = true", b"PROVEN07")):
+        for opts, want in (("read_checks = false", b"PROVEN08"), ("read_checks = true", b"PROVEN09"), ("", b"PROVEN09"),
+                           ("read_checks = false, codes_in_pages = true", b"PROVEN08"), ("codes_in_pages = true", b"PROVEN09")):
             p.sql("DROP INDEX IF EXISTS items_ix")
             p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops){' WITH (' + opts + ')' if opts else ''}")
             bad0, plans0 = exact(p, plan="index", nq=20)
@@ -3723,7 +3723,7 @@ def t_v7_read_checks_option():
             magic1 = open(p.cache_files("items_ix")[-1], "rb").read(8)
             out.append((opts or "(default)", want, magic0, magic1, bad0 + bad1, plans0 | plans1))
         ok = all(m0 == want and m1 == want and bad == 0 and plans == {"index"} for _, want, m0, m1, bad, plans in out) and not crashed(p.log())
-        check("V7: read_checks = false builds and folds PROVEN06; the default, PROVEN07; both answer exactly", ok,
+        check("V7: read_checks = false builds and folds PROVEN08; the default, PROVEN09; both answer exactly", ok,
               "; ".join(f"{o}: built {m0.decode(errors='replace')}, folded {m1.decode(errors='replace')}, {bad} of 40 differ ({plans})"
                         for o, _, m0, m1, bad, plans in out) + f"; crashed {crashed(p.log())[:1]}")
     finally:
@@ -3824,7 +3824,7 @@ def damage_column(path, what="values", columns=1):
         n = struct.unpack_from("<Q", m, 8)[0]
         words = (n + 63) // 64
         trailer = 56 if bytes(m[-8:]) == b"PGPVSUM2" else 16
-        end = len(m) - trailer - (256 * columns if magic == b"PROVEN07" else 0)
+        end = len(m) - trailer - (256 * columns if magic in (b"PROVEN07", b"PROVEN09") else 0)
         values, nulls = end - 8 * columns * (n + words), end - 8 * columns * words
         changed = 0
         if what == "zeroed":
@@ -3971,9 +3971,9 @@ def t_v9_filter_columns_checked():
                             new=sbad(got2) == 0, new_got=(sbad(got2), None), new_plans=(plan2,)))
         checked = [o for o in out if "without" not in o["fmt"]]
         control = [o for o in out if "without" in o["fmt"]]
-        ok = (all(o["before"] and o["magic"] == "PROVEN07" and o["changed"] > 0 and o["right1"] and o["plan1"] == "index" and o["warned"]
+        ok = (all(o["before"] and o["magic"] == "PROVEN09" and o["changed"] > 0 and o["right1"] and o["plan1"] == "index" and o["warned"]
                   and o["removed"] and o["new"] for o in checked)
-              and all(o["before"] and o["magic"] == "PROVEN06" and o["changed"] > 0 and not o["right1"] and o["plan1"] == "index"
+              and all(o["before"] and o["magic"] == "PROVEN08" and o["changed"] > 0 and not o["right1"] and o["plan1"] == "index"
                       and not o["warned"] and o["new"] for o in control)
               and len(checked) == 9 and len(control) == 7 and want[0] > 0 and min(len(w or []) for w in swant) > 0 and not crashed(p.log()))
         got = lambda o: o["got1"] if o["scan"] == "bitmap" else f"{o['got1']} of {20 if o['scan'] == 'ordered' else len(asks)} differ"
@@ -4081,9 +4081,9 @@ def t_v10_columns_without_sums_read():
             o["probe_warned"] = "read damaged bytes (the values of filter column 0" in p.log()[log1:]
             o["steps"] = steps
             out.append(o)
-        ok = (all(o["built"] == "PROVEN07" and o["folded"] == "PROVEN07" and o["remade"] == "PROVEN07" and o.get("no_sums", True)
+        ok = (all(o["built"] == "PROVEN09" and o["folded"] == "PROVEN09" and o["remade"] == "PROVEN09" and o.get("no_sums", True)
                   and all(s["right"] and s["index"] for s in o["steps"].values()) and not o["noise"]
-                  and o["reindexed_magic"] == b"PROVEN07" and o["probe_changed"] > 0 and o["probe_right"] and o["probe_warned"] for o in out)
+                  and o["reindexed_magic"] == b"PROVEN09" and o["probe_changed"] > 0 and o["probe_right"] and o["probe_warned"] for o in out)
               and not crashed(p.log()))
         check("V10: an index whose build wrote PROVEN07 caches without column sums reads them as such: right after its build, "
               "a fold, VACUUM and a lost cache (formats 5 and 4), with no word of damage; REINDEX gives it column sums", ok,
