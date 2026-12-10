@@ -268,9 +268,9 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   the page cache, against 100 to 190 ms, its search alone 15 to 20 ms; and 170 to 360 ms with the
   file out of it, against 260 to 380 (what is left is the search's own reads). A file changed
   through the file system since it was noted (written, truncated, replaced) has other times and is
-  read whole again; bytes that change under the file system without its knowing (bad media) are not
-  looked for again until the server restarts, as a backend that has the file mapped never looks for
-  them, unless `proven_verify` runs.
+  read whole again. Bytes that change under the file system without its knowing (bad media, a lost
+  or misdirected write) keep the file's times: the read checks (below) find them as a search
+  reads them, and `proven_verify` finds them anywhere in the file.
 
   `SELECT * FROM proven_verify('items_embedding_idx')` checks an index as amcheck checks a b-tree,
   without changing it, as its caller (who needs SELECT on the table). It returns a row for each of
@@ -299,8 +299,9 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   copied the damaged bytes into the next file under a new checksum, which every later check
   passed: in V3, 41 of 100 exact answers were then wrong. The check costs a fold one more read of
   the cache: about 1.4 s at Cohere 10M (7.1 GB at 5 GB/s from memory, our estimate; not timed in a
-  fold). Postgres's page checksums do not cover the cache file, and a server reads it whole only
-  when it first maps it and when it folds it; so with `proven.preload` on, a
+  fold). Postgres's page checksums do not cover the cache file. The read checks cover each byte
+  a search reads, at each read; a byte that no search reads is checked only when the whole file
+  is read. So with `proven.preload` on, a
   check reads each file whole every `proven.verify_interval` (a day by default), and without it,
   run `proven_verify` on a schedule (with pg_cron, say), as one runs amcheck. Each fold names its
   file by a number it draws and logs with the metapage, so a file that a fold left and that the
@@ -330,6 +331,37 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   directory it no longer names are not removed, nor is the cluster's directory there once its
   name changes (it is named by the system identifier and the data directory's path: so after
   `pg_upgrade`, or once the data directory has moved).
+- **Read checks.** The cache keeps a checksum for each unit a search reads: each row's codes at
+  each level, each list's sketch blocks and offsets, the centres, the model, the ids, and each
+  filter column's values and NULL bits. A search checks each unit as it reads it, before the
+  unit decides anything, as Postgres checks a page each time it reads the page into
+  shared_buffers. A search, a `==>` query or a filter-only scan that reads damaged bytes writes a
+  WARNING, removes the file (so the cache is made again), and answers from the table under its
+  snapshot. An insert into a format 4 index checks its copy of the model. In open-search-bench's
+  `lab/vec/below.py` (JOURNAL P83 and P84), 1 MiB of a cache file was inverted on the device under
+  a running server, with the file's times unchanged: before the read checks, 43 of 220 exact
+  searches gave wrong rows with no error; with them, none did, for either format. The searches
+  that read the damaged bytes warned and answered from the table, and the server made the cache
+  again.
+
+  The checksums are sums of 32-bit lanes with distinct prime weights, checked over groups of
+  units. They catch every 1- and 2-bit error in a group, 1 to 4 flipped bits in one 32-bit word,
+  and two rows swapped (unless the two rows differ only where their lanes are equal). Damage
+  that spans two or more words at random is missed about 1 time in 2^43 or less; a word replaced
+  by random bits keeps its checksum lane about 1 time in 2^21.5. A Postgres page checksum has 16
+  bits. The scan kernels add the sums from the bytes they have just loaded.
+
+  The cost, on Cohere 1M (768 dimensions, 4 cores, one client; JOURNAL P84): an exact search
+  takes 15% longer (48.4 ms against 41.8 ms). An approximate search at 64 or 256 lists or at
+  `proven.recall = 0.95` takes about 0.02 to 0.08 ms longer: 2% to 7% of a 1-ms search, and less
+  than the change from one run to the next. Under a filter on a column the index holds, an
+  approximate search takes 11% to 12% longer (about 0.27 ms) and an exact search 23% longer
+  (0.83 ms). The kernel's checks are about 0.05 ms and 0.21 ms of that; we have not yet found
+  where the rest goes. The cache is 4.1% larger (633 MB against 608 MB).
+
+  `WITH (read_checks = false)` builds an index without them (the PROVEN06 layout): no cost at
+  each read, and the cache is still checked whole when a server first maps it and by
+  `proven_verify`. Builds before read checks read only this layout (see Upgrading).
 - **Giving the disk back.** An index's cache file is removed as the transaction commits (or
   prepares) that drops the index (`DROP INDEX`, `TABLE`, `SCHEMA`, `EXTENSION`, `OWNED`, a
   temporary table's `ON COMMIT DROP`, and `REINDEX CONCURRENTLY`'s old index), gives it a new file
@@ -1220,6 +1252,16 @@ in every phase each index's exact searches matched a sequential scan, before and
 and a fold, with no REINDEX and no crash. `pg_upgrade` does not carry the cache files: a format 4
 index makes its file from its pages at its first search, and a format 5 index is left out of
 plans (the table answers) until a background worker makes its file from the table.
+
+An index built with read checks (the default) keeps its cache in a layout (PROVEN07) that
+builds before read checks do not read: under an earlier build, each search of it stops with an
+ERROR ("not a proven segment, or one from another format version"). The server does not crash
+and gives no wrong rows. So upgrade standbys before the primary, or build with
+`WITH (read_checks = false)` until every server runs the new build, then REINDEX. Development
+builds 798c198 to 461b776 (never released) wrote earlier read-check layouts, which this build
+refuses with an ERROR that says to REINDEX. Caches from 9ed966d have no sums for their filter
+columns: this build reads those columns without checks, and checks the rest; a REINDEX adds the
+sums.
 
 A library does not change the catalog. The SQL functions of an install are those of the version
 it was created or updated to. Functions added later within one version are missing after only
