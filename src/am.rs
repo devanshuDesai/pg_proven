@@ -3480,6 +3480,15 @@ impl ScanState {
         if self.asked.is_empty() {
             // No ==> query: the planner wants the rows the filter columns' quals keep, and nothing
             // else is known to cost more through this index. Correct all the same.
+            // The ids are checked whole before they are used: a damaged id would give a row that
+            // is not there, or hide one that is.
+            let damage = self.mapped.as_ref().and_then(|m| {
+                let _through = m.read_through();
+                m.seg.check_ids().inspect(|what| m.found_damaged(what))
+            });
+            if damage.is_some() {
+                return self.rows_from_the_table(d);
+            }
             let kept = |r: usize| self.include.as_ref().is_none_or(|b| b[r / 64] >> (r % 64) & 1 == 1);
             // (every row's id, read through: `read_through`)
             let mut rows: Vec<u64> = self.mapped.as_ref().map_or(Vec::new(), |m| {
@@ -3513,22 +3522,27 @@ impl ScanState {
         }
         self.asked = asked;
         if damaged {
-            // (as `search` does: the scan reads the table under its snapshot)
-            let mvcc = !self.snapshot.is_null() && unsafe { (*self.snapshot).snapshot_type } == pg_sys::SnapshotType::SNAPSHOT_MVCC;
-            if !mvcc || self.index.is_null() {
-                error!("proven: the index's cache is damaged and is being made again: run the statement again");
-            }
-            if let Some(reads) = self.reads.as_mut() {
-                // SAFETY: the scan's open index and snapshot.
-                unsafe { reads.lock_whole() };
-            }
-            (self.mapped, self.table) = (None, Some((self.index, self.snapshot)));
-            return self.rows_that_may_match(d);
+            return self.rows_from_the_table(d);
         }
         let (may, sure) = both.expect("a key at least");
         let mut rows: Vec<(u64, bool)> = may.into_iter().map(|id| (id, sure.contains(&id))).collect();
         rows.sort_unstable();
         rows
+    }
+
+    /// After a read of the cache found damage (the file is then removed): as `search` does, the
+    /// scan reads the table under its snapshot.
+    fn rows_from_the_table(&mut self, d: usize) -> Vec<(u64, bool)> {
+        let mvcc = !self.snapshot.is_null() && unsafe { (*self.snapshot).snapshot_type } == pg_sys::SnapshotType::SNAPSHOT_MVCC;
+        if !mvcc || self.index.is_null() {
+            error!("proven: the index's cache is damaged and is being made again: run the statement again");
+        }
+        if let Some(reads) = self.reads.as_mut() {
+            // SAFETY: the scan's open index and snapshot.
+            unsafe { reads.lock_whole() };
+        }
+        (self.mapped, self.table) = (None, Some((self.index, self.snapshot)));
+        self.rows_that_may_match(d)
     }
 
     /// The rows that may match one ==> query, and those that surely do. Per term: every indexed row

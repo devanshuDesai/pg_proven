@@ -3726,6 +3726,83 @@ def t_v7_read_checks_option():
         p.destroy()
 
 
+def damage_ids(path):
+    """Flips one bit in each of 512 ids in the middle of a cache file's ids (section 6 of the kernel's header: word
+    24 + 12 its byte offset, word 37 its count of u64) through a second mapping, and puts its modification time back;
+    returns the bytes changed and the ids' count. The bit is the heap block's lowest (an id is block << 16 | offset),
+    so each id still names a row a page away, which a scan without checks takes as it is."""
+    st = os.stat(path)
+    with open(path, "r+b") as f:
+        m = mmap.mmap(f.fileno(), 0)
+        start, count = struct.unpack_from("<QQ", m, 8 * 36)
+        at = start + 8 * (count // 2)
+        n = min(4096, 8 * (count // 4))
+        m[at:at + n] = bytes(b ^ 0x01 if i % 8 == 2 else b for i, b in enumerate(m[at:at + n]))
+        m.flush()
+        m.close()
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    return n, count
+
+
+def t_v8_filter_scan_checks_the_ids():
+    """V8: a bitmap scan by the index's filter column alone (no ORDER BY and no ==> query, so the scan reads every
+    row's id from the cache) checks the ids before it uses them. For format 5 and then format 4 (codes_in_pages): a
+    backend maps the sound cache (the count and sum of ids WHERE cat = 3 by the index, which must match a sequential
+    scan); then 4 KiB in the middle of the cache's ids are inverted through a second mapping. That backend's next scan
+    must match the sequential scan, with a WARNING that names the damage, and the file is removed (logged); a new
+    backend's scan matches too. The control, an index WITH (read_checks = false) and the same damage: the mapping
+    backend's count must be wrong (it uses whatever ids it read, so rows go missing), with no WARNING; a new backend
+    reads the file whole as it maps it, and its count matches. No server crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    q = "SELECT count(*), sum(id) FROM items WHERE cat = 3"
+    try:
+        load(p, n=20_000)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
+        with p.connect() as c:
+            c.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+            want = c.execute(q).fetchone()
+
+        def run(c):
+            c.execute("SET enable_seqscan = off; SET enable_indexscan = off; SET enable_bitmapscan = on")
+            plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + q).fetchall())
+            return c.execute(q).fetchone(), ("index" if "Bitmap Index Scan on items_ix" in plan else "other")
+
+        out = []
+        for fmt, opts in (("5", ""), ("4", " WITH (codes_in_pages = true)"), ("5 without read checks", " WITH (read_checks = false)")):
+            p.sql("DROP INDEX IF EXISTS items_ix")
+            p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat){opts}")
+            c = p.connect()
+            got0, plan0 = run(c)
+            path = p.cache_files("items_ix")[-1]
+            log0 = len(p.log())
+            n, count = damage_ids(path)
+            got1, plan1 = run(c)
+            log = p.log()[log0:]
+            warned, removed = "read damaged bytes (proven segment: the ids do not match" in log, "it is removed" in log
+            c.close()
+            with p.connect() as c2:
+                got2, plan2 = run(c2)
+            out.append((fmt, got0, plan0, n, count, got1, plan1, warned, removed, got2, plan2))
+        # (the control, without read checks: the mapping backend uses the damaged ids and its count is wrong; a new
+        # backend reads the file whole as it maps it, finds the damage and removes the file)
+        control = out.pop()
+        ok = (all(g0 == want and pl0 == "index" and g1 == want and pl1 == "index" and w and r and g2 == want
+                  for _, g0, pl0, _, _, g1, pl1, w, r, g2, _ in out)
+              and control[1] == want and control[5] != want and not control[7] and control[9] == want
+              and want[0] > 0 and not crashed(p.log()))
+        out.append(control)
+        check("V8: a filter-only bitmap scan that reads damaged ids answers from the table, warns, and has the cache made "
+              "again (formats 5 and 4; without read checks, the control, its count is wrong)", ok,
+              f"want (count, sum) {want}; " +
+              "; ".join(f"format {f}: before {g0} ({pl0}); {n // 8} of {count} ids damaged; the mapping backend {g1} ({pl1}), "
+                        f"warned {w}, removed {r}; a new backend {g2} ({pl2})"
+                        for f, g0, pl0, n, count, g1, pl1, w, r, g2, pl2 in out)
+              + f"; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
 def t_v3_fold_checks_its_source():
     """V3: a fold never seals a cache whose bytes changed under the file system. A backend maps the sound cache (a
     search); 500 rows are inserted (under the fold line); then 1 MiB in the middle of the file is inverted as in V1, its
