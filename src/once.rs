@@ -72,7 +72,8 @@ pub(crate) struct OwnedModel {
 }
 
 thread_local! {
-    /// The model of each index this backend has read, by (database, file number) and generation.
+    /// The model of each index this backend has read (from its pages, or for format 4 from its
+    /// cache: `model_of_cache`), by (database, file number) and generation.
     static MODELS: RefCell<HashMap<Rel, (u64, Rc<OwnedModel>)>> = RefCell::new(HashMap::new());
     /// Whether this backend has swept its database's cache directory (see `find`).
     static SWEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -120,6 +121,35 @@ pub(crate) unsafe fn model(index: pg_sys::Relation, meta: &Meta) -> Rc<OwnedMode
     let m = Rc::new(OwnedModel { model, _words: words });
     MODELS.with(|ms| ms.borrow_mut().insert(rel, (meta.generation, m.clone())));
     m
+}
+
+/// A format 4 index's model, copied from its mapped cache once per backend per build and then
+/// checked (`Segment::check_model`, the model's read checks): bytes that change on the disk later do
+/// not reach the copy, and damage the copy took is still in the map when the check reads it again.
+/// `None` if the check finds damage: the cache file is then removed, and mapping it again makes it
+/// from the index's pages. (A row encoded from a damaged model would keep its wrong codes in the
+/// pages, and every later fold would copy them.)
+pub(crate) unsafe fn model_of_cache(index: pg_sys::Relation, meta: &Meta, m: &Mapped) -> Option<Rc<OwnedModel>> {
+    let rel = rel(index);
+    if let Some(m) = MODELS.with(|m| m.borrow().get(&rel).filter(|(g, _)| *g == meta.generation).map(|(_, m)| m.clone())) {
+        return Some(m);
+    }
+    let len = m.seg.model_len();
+    let mut words = vec![0u64; len.div_ceil(8)];
+    // SAFETY: the words hold at least len bytes, and nothing else views them yet.
+    let out = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), len) };
+    m.seg.write_model(out).unwrap_or_else(|e| error!("proven: {e}"));
+    if let Some(what) = m.seg.check_model() {
+        warning!("proven: the model in the index's cache is damaged ({what}): the cache is made again from the index's pages, and the insert encodes with its model");
+        m.damaged();
+        return None;
+    }
+    // SAFETY: the words live as long as the model, in the same struct, and are never changed.
+    let view: &'static [u8] = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), len) };
+    let model = proven::Model::from_bytes(view).unwrap_or_else(|e| error!("proven: the index's model is damaged: {e} (REINDEX it)"));
+    let m = Rc::new(OwnedModel { model, _words: words });
+    MODELS.with(|ms| ms.borrow_mut().insert(rel, (meta.generation, m.clone())));
+    Some(m)
 }
 
 /// The built rows' ctids and their vectors' hashes, in the segment's row order, from the pages.

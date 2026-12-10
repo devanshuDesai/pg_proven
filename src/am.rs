@@ -930,7 +930,7 @@ unsafe extern "C-unwind" fn build_row(_index: pg_sys::Relation, tid: pg_sys::Ite
 /// its own; the counts are summed, so the table is what one thread would find), and stop early,
 /// their table then of no use, once `stop` is set. `measuring(true)` is called once the pass over
 /// the rows is done: from then on the rows are read a few at a time, at random.
-fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &(dyn Fn(u64) -> usize + Sync), tail: proven::Tail, stop: &std::sync::atomic::AtomicBool, measuring: &(dyn Fn(bool) + Sync)) -> ([(u32, f32); 16], [f32; 16]) {
+fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &(dyn Fn(u64) -> usize + Sync), tail: proven::Tail, stop: &std::sync::atomic::AtomicBool, measuring: &(dyn Fn(bool) + Sync)) -> ([(u32, f32); 16], [f32; 16], Option<proven::Damage>) {
     use rayon::prelude::*;
     // The squared distance the index ranks by: between the vectors, or between their directions.
     let unit = |v: &[f32]| match seg.metric() {
@@ -947,11 +947,16 @@ fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &
     type Own = (Scratch, Vec<f32>, Vec<f32>);
     // The other rows nearest to row `q`, by exact distance among what a search of `probes` lists
     // returns (of the rows `include` keeps, if given).
+    // (a search of the file just written that finds damaged bytes: the build fails, on its own thread)
+    let damaged = std::sync::Mutex::new(None);
     let nearest = |own: &mut Own, q: usize, probes: usize, include: Option<&[u64]>| -> Vec<u64> {
         let (scratch, query, other) = own;
         rows.row(q, query);
-        let mut scored: Vec<(f64, u64)> = seg
-            .search_with(query, K + 1, probes, Tolerance::default(), include, if probes == 0 { 1.0.into() } else { tail }, scratch)
+        let found = seg.search_with(query, K + 1, probes, Tolerance::default(), include, if probes == 0 { 1.0.into() } else { tail }, scratch);
+        if let Some(what) = scratch.damage() {
+            damaged.lock().unwrap().get_or_insert(what);
+        }
+        let mut scored: Vec<(f64, u64)> = found
             .iter()
             .filter(|h| h.id != ids[q])
             .map(|h| {
@@ -985,7 +990,7 @@ fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &
     });
     let (truths, truths_kept) = match proven::nearest_rows(rows, &queries, K, seg.metric(), keep_rows.as_deref(), Some(stop)) {
         Ok(t) => t,
-        Err(_) => return ([(0u32, 0f32); 16], [0f32; 16]), // (stopped: the table is not used)
+        Err(_) => return ([(0u32, 0f32); 16], [0f32; 16], None), // (stopped: the table is not used)
     };
     measuring(true);
     // For each query: the true 10 it asked for, and of them how many each search found; then the
@@ -1039,7 +1044,7 @@ fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &
             kept[i] = (found_kept[i] as f32 / asked_kept.max(1) as f32).max(f32::MIN_POSITIVE);
         }
     }
-    (out, kept)
+    (out, kept, damaged.into_inner().unwrap())
 }
 
 /// A cache file on its way to its name, removed when this is dropped: once it has its name (there
@@ -1320,6 +1325,8 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
         slot.copy_from_slice(&ids[i].to_ne_bytes());
         order.push(i as u32);
     }
+    // (a row's read check covers its id: made again over the ids written in)
+    proven::reseal(seg_part).unwrap_or_else(|e| error!("proven: {e}"));
     let seg = Segment::from_bytes(seg_part).unwrap_or_else(|e| error!("proven: {e}"));
     let shape = (seg.shape().0, seg.shape().1, seg.sketch_bytes());
     let crowd = store::crowd(seg.off());
@@ -1338,10 +1345,13 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
         ([(0u32, 0f32); 16], [0f32; 16])
     } else {
         store::read_at_random(&seg);
-        let measured = wait_for(&stop, || pool.install(|| measure_recall(&seg, rows, ids, &row_of, crate::measured(seg.dims()), &stop, measuring)));
+        let (recall, filtered, damaged) = wait_for(&stop, || pool.install(|| measure_recall(&seg, rows, ids, &row_of, crate::measured(seg.dims()), &stop, measuring)));
         measuring(false);
         store::advise_all(seg_part, libc::MADV_NORMAL);
-        measured
+        if let Some(what) = damaged {
+            error!("proven: the cache file being built does not match its checksums ({what}): build the index again");
+        }
+        (recall, filtered)
     };
     drop(pool);
     if stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1756,18 +1766,34 @@ unsafe fn file(index: pg_sys::Relation, mut taken: Filing) {
     // SAFETY: an open index of ours.
     unsafe {
         let (order, filter_columns) = (order_of(index), (*(*index).rd_index).indnkeyatts as usize - 1);
-        // A format 5 index encodes with its cache if this node has it at hand, else with its model,
-        // read from the pages: an insert never waits for a cache to be made.
+        // An insert encodes with a model in the backend's memory, made once per backend per build,
+        // so bytes that change on the disk later do not reach it: a format 5 index's from its pages,
+        // which Postgres checks as it reads them; a format 4 index's from its cache, checked after
+        // the copy (`once::model_of_cache`; with damage, the file is removed, and mapping it again
+        // makes it from the pages). The cache's model sections, mapped from a file, are otherwise checked
+        // only by the searches that read them, and a row encoded from damaged ones would keep its
+        // wrong codes in the pages. An insert never waits for a cache to be made. Its cache, if this
+        // node has it at hand, is still mapped for what else the insert reads.
         let encoders = |meta: &mut store::Meta| match meta.levels {
             0 => (None, None),
             _ if meta.v5() => {
                 let m = store::once::find(index, meta, store::once::Find::Named);
-                // (and under SERIALIZABLE the model all the same, for the built rows' bmax:
-                // `serial::filed`; read once per backend per build)
-                let model = (m.is_none() || crate::serial::serializable()).then(|| store::once::model(index, meta));
-                (m, model)
+                (m, Some(store::once::model(index, meta)))
             }
-            _ => (store::mapped(index, meta), None),
+            _ => {
+                // (a damaged model's file is removed, and mapping again makes it from the pages)
+                for _ in 0..2 {
+                    match store::mapped(index, meta) {
+                        Some(m) => {
+                            if let Some(model) = store::once::model_of_cache(index, meta, &m) {
+                                return (Some(m), Some(model));
+                            }
+                        }
+                        None => return (None, None),
+                    }
+                }
+                error!("proven: the index's cache was damaged again as it was made from the index's pages: run the statement again")
+            }
         };
         let mut meta = store::read_meta(index);
         let (mut mapped, mut model) = encoders(&mut meta);
@@ -1799,10 +1825,10 @@ unsafe fn file(index: pg_sys::Relation, mut taken: Filing) {
                     if let Some(v) = rest.iter().find(|r| r.vector.len() + (order == Order::Ip) as usize != dims) {
                         error!("proven: the row has {} dimensions, the index {}", v.vector.len(), meta.dim);
                     }
-                    let encoded = match (&mapped, &model) {
-                        (Some(m), _) => m.seg.encode_many(&vectors),
-                        (None, Some(m)) => m.model.encode_many(&vectors),
-                        (None, None) => unreachable!("an encoder"),
+                    // (a mapped cache comes with its model: `encoders`)
+                    let encoded = match &model {
+                        Some(m) => m.model.encode_many(&vectors),
+                        None => unreachable!("an encoder"),
                     };
                     for (record, row) in records.iter_mut().zip(&encoded) {
                         let Some(row) = row else {
@@ -3367,9 +3393,11 @@ struct ScanState {
     waited: bool,
     /// In a serializable transaction, what the scan has read and locked (`serial`).
     reads: Option<crate::serial::Reads>,
-    /// The scan's table and snapshot, which `short_of_visible` checks rows against (null: none).
+    /// The scan's table and snapshot, which `short_of_visible` checks rows against (null: none),
+    /// and its index (for a pass over the table after a search found the cache damaged).
     heap: pg_sys::Relation,
     snapshot: pg_sys::Snapshot,
+    index: pg_sys::Relation,
 }
 
 impl ScanState {
@@ -3460,10 +3488,14 @@ impl ScanState {
         }
         let asked = std::mem::take(&mut self.asked);
         let mut both: Option<(HashSet<u64>, HashSet<u64>)> = None;
-        for any in &asked {
+        let mut damaged = false;
+        'asked: for any in &asked {
             let (mut may, mut sure) = (HashSet::new(), HashSet::new());
             for query in any {
-                let (m, s) = self.query_rows(query, d);
+                let Some((m, s)) = self.query_rows(query, d) else {
+                    damaged = true;
+                    break 'asked;
+                };
                 may.extend(m);
                 sure.extend(s);
             }
@@ -3473,6 +3505,19 @@ impl ScanState {
             });
         }
         self.asked = asked;
+        if damaged {
+            // (as `search` does: the scan reads the table under its snapshot)
+            let mvcc = !self.snapshot.is_null() && unsafe { (*self.snapshot).snapshot_type } == pg_sys::SnapshotType::SNAPSHOT_MVCC;
+            if !mvcc || self.index.is_null() {
+                error!("proven: the index's cache is damaged and is being made again: run the statement again");
+            }
+            if let Some(reads) = self.reads.as_mut() {
+                // SAFETY: the scan's open index and snapshot.
+                unsafe { reads.lock_whole() };
+            }
+            (self.mapped, self.table) = (None, Some((self.index, self.snapshot)));
+            return self.rows_that_may_match(d);
+        }
         let (may, sure) = both.expect("a key at least");
         let mut rows: Vec<(u64, bool)> = may.into_iter().map(|id| (id, sure.contains(&id))).collect();
         rows.sort_unstable();
@@ -3481,8 +3526,9 @@ impl ScanState {
 
     /// The rows that may match one ==> query, and those that surely do. Per term: every indexed row
     /// the engine cannot prove to be outside the radius, surely inside when its upper bound is (the
-    /// delta's rows are measured); then the query's own logic over those sets.
-    fn query_rows(&mut self, asked: &crate::vquery::Query, d: usize) -> (HashSet<u64>, HashSet<u64>) {
+    /// delta's rows are measured); then the query's own logic over those sets. `None` if a search
+    /// read bytes of the cache that do not match their checksum (the file is then removed).
+    fn query_rows(&mut self, asked: &crate::vquery::Query, d: usize) -> Option<(HashSet<u64>, HashSet<u64>)> {
         let f = self.filter_columns;
         // The check on the heap is our own arithmetic in f64: no more than rounding apart.
         let tol = Tolerance { relative: 1e-9, absolute: 1e-12 };
@@ -3492,6 +3538,10 @@ impl ScanState {
             if let Some(m) = &self.mapped {
                 let also = also(&self.live, &self.added);
                 let hits = m.seg.within_also(term, asked.r2, tol, self.include.as_deref(), &also, &mut self.scratch);
+                if let Some(what) = self.scratch.damage() {
+                    m.found_damaged(&what);
+                    return None;
+                }
                 for h in hits {
                     rows.insert(h.id);
                     if h.upper <= asked.r2 {
@@ -3521,7 +3571,7 @@ impl ScanState {
             sure.push(inside);
             pgrx::check_for_interrupts();
         }
-        asked.root.rows(&may, &sure)
+        Some(asked.root.rows(&may, &sure))
     }
 
     /// Searches for `k` rows: the segment by its bounds, the delta exactly, merged nearest lower bound first.
@@ -3550,6 +3600,7 @@ impl ScanState {
         let live = if self.share < 1.0 { ((k as f64 / self.share).ceil() as usize).clamp(k, k.saturating_mul(100)) } else { k };
         // (every row the search could keep: the cache's and the delta's)
         let rows = self.mapped.as_ref().map_or(0, |m| m.seg.rows()) + self.live.as_ref().map_or(0, |l| l.delta.len() / self.size);
+        let mut damaged = false;
         let mut hits = match &self.mapped {
             Some(m) => loop {
                 // Every list: each row dropped is dropped with proof. Some lists: by proven.tail and
@@ -3572,6 +3623,14 @@ impl ScanState {
                 let faults = major_faults();
                 let hits = m.seg.search_also(&self.query, need, probes, self.tol, self.include.as_deref(), tail, &also, &mut self.scratch);
                 self.scratch.advise = None; // (the scan's other searches, of every list, never ask)
+                // Bytes the search read do not match their checksum (bad media, a lost write, a
+                // fault below the file system, after the file was checked whole): it returned no
+                // rows. The file goes, the cache is made again, and this scan reads the table.
+                if let Some(what) = self.scratch.damage() {
+                    m.found_damaged(&what);
+                    damaged = true;
+                    break Vec::new();
+                }
                 if let Some(reads) = self.reads.as_mut() {
                     reads.note(self.scratch.lists_used(), m.seg.lists(), some);
                 }
@@ -3614,6 +3673,20 @@ impl ScanState {
             },
             None => Vec::new(),
         };
+        if damaged {
+            // (as a scan planned before its node had a cache: a pass under the scan's snapshot,
+            // which locks the whole index under SERIALIZABLE; rows already handed out are not again)
+            let mvcc = !self.snapshot.is_null() && unsafe { (*self.snapshot).snapshot_type } == pg_sys::SnapshotType::SNAPSHOT_MVCC;
+            if !mvcc || self.index.is_null() {
+                error!("proven: the index's cache is damaged and is being made again: run the statement again");
+            }
+            if let Some(reads) = self.reads.as_mut() {
+                // SAFETY: the scan's open index and snapshot.
+                unsafe { reads.lock_whole() };
+            }
+            (self.mapped, self.table) = (None, Some((self.index, self.snapshot)));
+            return self.search(k, probes);
+        }
         let delta = self.delta_hits();
         if let Some(reads) = self.reads.as_mut() {
             // (what it read locked, and rows filed since it read the delta taken as read: `serial`)
@@ -3702,6 +3775,7 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             waited: false,
             reads: None,
             heap: std::ptr::null_mut(),
+            index: std::ptr::null_mut(),
             snapshot: std::ptr::null_mut(),
         };
         (*scan).opaque = PgMemoryContexts::CurrentMemoryContext.leak_and_drop_on_delete(state).cast();
@@ -3799,7 +3873,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         (st.active, st.mapped, st.live, st.include, st.k, st.at, st.done, st.last) = (false, None, None, None, 0, 0, true, f64::NEG_INFINITY);
         (st.searches, st.guessed, st.matching, st.table, st.share) = (0, false, None, None, 1.0);
         st.alive = live_share((*scan).heapRelation);
-        (st.heap, st.snapshot) = ((*scan).heapRelation, (*scan).xs_snapshot);
+        (st.heap, st.snapshot, st.index) = ((*scan).heapRelation, (*scan).xs_snapshot, (*scan).indexRelation);
         (st.before, st.handed, st.dead, st.dead_at) = (f64::NEG_INFINITY, 0, 0, f64::NAN);
         st.asked.clear();
         st.added.clear();

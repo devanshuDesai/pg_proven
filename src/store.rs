@@ -1514,6 +1514,25 @@ impl Mapped {
     /// of their own, which every later check passes. A file that fails is removed and counted as
     /// damaged, as a backend that maps it would (`once::damaged`): every backend drops its map, and
     /// the cache is made again.
+    /// A search of this map read bytes that do not match the kernel's checksum of them
+    /// (`Scratch::damage`, a segment made with read checks): the file is damaged, as one that
+    /// fails `sound` is (removed, counted, made again), and the search's rows are not used.
+    pub(crate) fn found_damaged(&self, what: &proven::Damage) {
+        warning!("proven: a search of the index's cache read damaged bytes ({what}): the query reads the table instead, and the cache is made again");
+        self.damaged();
+    }
+
+    /// Removes the damaged cache file, so that it is made again, and counts the damage.
+    pub(crate) fn damaged(&self) {
+        match &self.file {
+            (path, Some(stat)) => once::damaged(path, stat),
+            (path, None) => {
+                log!("proven: the cache file {} is damaged", path.display());
+                verified::count_damage();
+            }
+        }
+    }
+
     pub(crate) fn sound(&self) -> bool {
         if sealed_sum(checksum_ticked(self.bytes, || pgrx::check_for_interrupts()), self.id.as_ref()) == self.sum {
             return true;
@@ -1770,7 +1789,7 @@ fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], 
     // A fold writes the whole cache (7 GB at 10M rows): it answers a cancel or a termination every
     // 8,192 rows, not only at its end (an ERROR unwinds through the writing and removes the file).
     write_mapped(to, len, id.as_ref(), |out| {
-        fold.write_with(&mut out[..fold.len()], || pgrx::check_for_interrupts());
+        fold.write_with(&mut out[..fold.len()], || pgrx::check_for_interrupts()).unwrap_or_else(|e| error!("proven: {e}"));
         let (values, nulls) = out[seg_bytes..].split_at_mut(columns * 8 * n);
         for i in 0..n {
             if columns > 0 && i % 8192 == 8191 {

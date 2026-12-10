@@ -8,7 +8,7 @@ removed at the end. Data: Cohere 100k (768 d) and 1M (for the larger tests).
 
 Usage: .venv/bin/python -I tests/once.py [test ...]   (default: all)
 """
-import mmap, os, re, shutil, subprocess, sys, threading, time
+import mmap, os, re, shutil, struct, subprocess, sys, threading, time
 from pathlib import Path
 
 import numpy as np
@@ -3541,6 +3541,159 @@ def t_v1_verify_finds_damage():
               f"after REINDEX {[(r[0], r[1]) for r in fixed]}, {bad} of 40 differ ({plans}); crashed {crashed(p.log())[:1]}")
     finally:
         p.destroy()
+
+def t_v4_search_checks_what_it_reads():
+    """V4: a search checks the cache bytes it reads (the kernel's read checks, PROVEN07), so bytes that change under
+    a backend's map give no wrong rows. For format 5 and then format 4 (codes_in_pages): a backend maps the sound
+    cache (5 exact searches by the index, which must match a sequential scan); then 1 MiB in the middle of the file is
+    inverted through a second mapping, which that backend's map shows, and no backend reads the file whole. The same
+    backend's next 40 exact searches by the index must all match a sequential scan in the same snapshot (before read
+    checks, 41 to 43 of 100 differed until the damage was found: V1), with a WARNING that names the damage; the file is
+    removed (logged), and a new backend's 40 searches match too. (Once the file is removed, the planner may read the
+    table for later queries while the cache is made again, as in V1.) No server crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        out = []
+        for fmt, opts in (("5", ""), ("4", " WITH (codes_in_pages = true)")):
+            p.sql("DROP INDEX IF EXISTS items_ix")
+            p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops){opts}")
+            c = p.connect(autocommit=False)
+            bad0, plans0 = exact(p, plan="index", nq=5, conn=c)
+            path = p.cache_files("items_ix")[-1]
+            log0 = len(p.log())
+            n, size = damage_middle(path)
+            bad1, plans1 = exact(p, plan="index", nq=40, conn=c)
+            log = p.log()[log0:]
+            warned, removed = "read damaged bytes" in log, "it is removed" in log
+            bad2, plans2 = exact(p, plan="index", nq=40)
+            c.close()
+            out.append((fmt, bad0, plans0, n, size, bad1, plans1, warned, removed, bad2, plans2))
+        ok = (all(b0 == 0 and pl0 == {"index"} and b1 == 0 and "index" in pl1 and pl1 <= {"index", "seq"} and w and r and b2 == 0 and pl2 <= {"index", "seq"}
+                  for _, b0, pl0, _, _, b1, pl1, w, r, b2, pl2 in out)
+              and not crashed(p.log()))
+        check("V4: a search that reads bytes changed under its map answers from the table, warns, and has the cache made again "
+              "(formats 5 and 4)", ok,
+              "; ".join(f"format {f}: before {b0} of 5 differ ({pl0}); damaged {n} of {size} bytes; the mapping backend {b1} of 40 differ "
+                        f"({pl1}), warned {w}, removed {r}; a new backend {b2} of 40 ({pl2})"
+                        for f, b0, pl0, n, size, b1, pl1, w, r, b2, pl2 in out)
+              + f"; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
+def damage_basis(path):
+    """Inverts 4 KiB in the middle of a cache file's basis (section 1 of the kernel's header: word 24 + 2 its byte
+    offset, word 27 its element count) through a second mapping, and puts its modification time back; returns the
+    offset and the bytes changed."""
+    st = os.stat(path)
+    with open(path, "r+b") as f:
+        m = mmap.mmap(f.fileno(), 0)
+        start, count = struct.unpack_from("<QQ", m, 8 * 26)
+        at = start + count  # (the middle of the basis, at 2 bytes an element or more)
+        n = min(4096, count // 2)
+        m[at:at + n] = bytes(b ^ 0xFF for b in m[at:at + n])
+        m.flush()
+        m.close()
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    return at, n
+
+
+def t_v5_insert_checks_the_model():
+    """V5: an insert into a format 4 index (codes_in_pages) encodes its rows with a copy of the model made from the
+    cache once per backend, and checks the copy (the kernel's check_model). A backend maps the sound cache (5 exact
+    searches, which must match a sequential scan); then 4 KiB in the middle of the cache's basis are inverted through
+    a second mapping. The same backend inserts 200 rows (a new backend checks the file whole as it maps it, and
+    remakes it): it must warn that the model is damaged, have the file removed and made again from the index's pages,
+    and encode the rows with the new file's model. Then exact searches by the index for the 200 rows' own vectors (40 of them) must match
+    a sequential scan, in the first backend and in a new one, and proven_verify must find the remade cache sound. (A
+    row encoded from a damaged model keeps its wrong codes in the pages.) No server crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops) WITH (codes_in_pages = true)")
+        c = p.connect(autocommit=False)
+        bad0, plans0 = exact(p, plan="index", nq=5, conn=c)
+        path = p.cache_files("items_ix")[-1]
+        log0 = len(p.log())
+        at, n = damage_basis(path)
+        # (by the backend that mapped the file before the damage: a new backend checks the file whole as it maps it)
+        c.execute("INSERT INTO items (id, embedding, cat) SELECT id + 20000, embedding, cat FROM items WHERE id < 200")
+        c.commit()
+        log = p.log()[log0:]
+        warned, removed = "the model in the index's cache is damaged" in log, "it is removed" in log
+        with p.connect() as c2:
+            qs = [r[0].to_list() for r in c2.execute("SELECT embedding FROM items WHERE id >= 20000 ORDER BY id LIMIT 40").fetchall()]
+        bad1, plans1 = exact(p, plan="index", qs=qs, conn=c)
+        c.close()
+        bad2, plans2 = exact(p, plan="index", qs=qs)
+        until = time.time() + 120
+        while not p.cache_files("items_ix") and time.time() < until:
+            time.sleep(1)
+        v = p.sql("SELECT \"check\", ok, detail FROM proven_verify('items_ix', 100)")
+        sound = bool(v) and all(ok for _, ok, _ in v)
+        ok = (bad0 == 0 and plans0 == {"index"} and warned and removed and bad1 == 0 and plans1 <= {"index", "seq"}
+              and bad2 == 0 and plans2 <= {"index", "seq"} and sound and not crashed(p.log()))
+        check("V5: an insert into a format 4 index checks the model it encodes with, and on damage has the cache made again "
+              "and encodes with its model", ok,
+              f"before {bad0} of 5 differ ({plans0}); damaged {n} bytes of the basis at {at}; warned {warned}, removed "
+              f"{removed}; the new rows' own vectors: the first backend {bad1} of 40 differ ({plans1}), a new backend {bad2} "
+              f"of 40 ({plans2}); proven_verify {v}; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
+def t_v6_range_query_checks_what_it_reads():
+    """V6: V4 for ==> queries (the kernel's within search) on an index of sets of vectors: a backend maps the sound
+    cache (a ==> query by the index, which must match a sequential scan); then 1 MiB in the middle of the file is
+    inverted through a second mapping. That backend's next 12 ==> queries by the index must match a sequential scan,
+    with a WARNING that names the damage, and the file is removed (logged); a new backend's 12 match too. (Before the
+    check of this path, such a query answered from whatever it read.) No server crash."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    try:
+        n.sql("CREATE TABLE people AS SELECT 'p' || p AS name, (SELECT array_agg(sin(p * 37 + j * j) + cos(p * j))::vector(24) FROM generate_series(1, 24) j) AS embedding FROM generate_series(0, 39) p")
+        n.sql("CREATE FUNCTION face(p int, seed int) RETURNS vector LANGUAGE sql AS "
+              "$$ SELECT (SELECT array_agg(e + 0.25 * sin(seed * 13 + j * 7) / (1 + (seed + j) % 3)) FROM unnest(embedding::real[]) WITH ORDINALITY u(e, j))::vector(24) FROM people WHERE name = 'p' || p $$")
+        n.sql("CREATE TABLE photos AS SELECT i AS id, ARRAY(SELECT face((i * 7 + j * j * 13) % 40, i * 31 + j) FROM generate_series(1, 1 + i % 4) j) AS faces FROM generate_series(1, 40000) i")
+        n.sql("ALTER TABLE photos SET (autovacuum_enabled = false)")
+        n.sql("CREATE INDEX photos_ix ON photos USING proven (faces vector_set_cosine_ops)")
+        n.sql("ANALYZE photos")
+        asks = [f"p{i}" for i in range(0, 40, 4)] + ["p3 OR (p5 AND NOT p9)", "p1 AND p2"]
+        sql = "SELECT array_agg(id ORDER BY id) FROM photos WHERE faces ==> vquery(%s, 'people', 0.02)"
+
+        def run(c, index):
+            c.execute(f"SET enable_seqscan = {'off' if index else 'on'}; SET enable_indexscan = {'on' if index else 'off'}; SET enable_bitmapscan = off")
+            plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + sql, (asks[0],)).fetchall())
+            return [c.execute(sql, (a,)).fetchone()[0] for a in asks], ("index" if "Index Scan" in plan else "seq")
+
+        with n.connect() as s0:
+            want, _ = run(s0, False)
+        c = n.connect()
+        got0, plan0 = run(c, True)
+        path = n.cache_files("photos_ix")[-1]
+        log0 = len(n.log())
+        nb, size = damage_middle(path)
+        got1, plan1 = run(c, True)
+        log = n.log()[log0:]
+        warned, removed = "read damaged bytes" in log, "it is removed" in log
+        c.close()
+        with n.connect() as c2:
+            got2, plan2 = run(c2, True)
+        bad = lambda got: sum(a != b for a, b in zip(got, want))
+        sizes = [len(w or []) for w in want]
+        ok = (bad(got0) == 0 and plan0 == "index" and bad(got1) == 0 and warned and removed and bad(got2) == 0
+              and min(sizes) > 0 and not crashed(n.log()))
+        check("V6: a ==> query that reads bytes changed under its map answers from the table, warns, and has the cache made again",
+              ok, f"rows matched per query {sizes}; before {bad(got0)} of {len(asks)} differ ({plan0}); damaged {nb} of {size} bytes; "
+                  f"the mapping backend {bad(got1)} differ ({plan1}), warned {warned}, removed {removed}; a new backend {bad(got2)} "
+                  f"({plan2}); crashed {crashed(n.log())[:1]}")
+    finally:
+        n.destroy()
+
 
 def t_v3_fold_checks_its_source():
     """V3: a fold never seals a cache whose bytes changed under the file system. A backend maps the sound cache (a

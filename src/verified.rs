@@ -184,6 +184,11 @@ pub(crate) fn damage_count() -> u64 {
 /// backend drops the maps it holds before its next search.
 pub(crate) fn damaged(stat: &Metadata) {
     forget(stat.dev(), stat.ino());
+    count_damage();
+}
+
+/// Counts a damage, so that every backend drops the maps it holds before its next search.
+pub(crate) fn count_damage() {
     if let Some(w) = damage_word() {
         w.fetch_add(1, Ordering::AcqRel);
     }
