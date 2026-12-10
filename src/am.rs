@@ -1237,6 +1237,9 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     o.four_bit_tail = opts.four_bit_levels && !opts.codes_in_pages;
     // WITH (sketch_dims = n): the sketch's bits (0: the kernel's choice)
     o.sketch = (opts.sketch_dims > 0).then_some(opts.sketch_dims as usize);
+    // WITH (read_checks = false): no checksums for searches to check (PROVEN06, which earlier
+    // builds read). Folds, and a cache made again from the table, keep the build's kind.
+    o.checks = opts.read_checks;
     // The encoding writes the cache file a window of rows at a time, each about
     // maintenance_work_mem of it (but in at most 8 windows, by an estimate of its size that is
     // high), so that where the file does not fit in the memory the system can give it, fewer of
@@ -2425,6 +2428,9 @@ struct Options {
     calibrate_with: i32,
     /// The k `proven_recalibrate` measures for.
     calibrate_k: i32,
+    /// Checksums of each unit of the cache a search reads, checked at each read (the kernel's
+    /// `BuildOptions::checks`, PROVEN07); off for the layout of earlier builds (PROVEN06).
+    read_checks: bool,
 }
 
 /// The index's options, or the defaults.
@@ -2432,7 +2438,7 @@ unsafe fn options(index: pg_sys::Relation) -> Options {
     // SAFETY: an open index; rd_options is NULL or what amoptions made.
     unsafe {
         let o = (*index).rd_options.cast::<Options>();
-        if o.is_null() { Options { vl_len_: 0, build_threads: 0, norm_headroom: NORM_HEADROOM, lists: 0, coded_dims: 0, codes_in_pages: false, four_bit_levels: false, sketch_dims: 0, calibrate_with: 0, calibrate_k: 10 } } else { o.read() }
+        if o.is_null() { Options { vl_len_: 0, build_threads: 0, norm_headroom: NORM_HEADROOM, lists: 0, coded_dims: 0, codes_in_pages: false, four_bit_levels: false, sketch_dims: 0, calibrate_with: 0, calibrate_k: 10, read_checks: true } } else { o.read() }
     }
 }
 
@@ -2509,6 +2515,7 @@ unsafe extern "C-unwind" fn amoptions(reloptions: pg_sys::Datum, validate: bool)
         option(c"sketch_dims", pg_sys::relopt_type::RELOPT_TYPE_INT, std::mem::offset_of!(Options, sketch_dims)),
         option(c"calibrate_with", pg_sys::relopt_type::RELOPT_TYPE_STRING, std::mem::offset_of!(Options, calibrate_with)),
         option(c"calibrate_k", pg_sys::relopt_type::RELOPT_TYPE_INT, std::mem::offset_of!(Options, calibrate_k)),
+        option(c"read_checks", pg_sys::relopt_type::RELOPT_TYPE_BOOL, std::mem::offset_of!(Options, read_checks)),
     ];
     // SAFETY: Postgres's arguments passed on, with our options' layout.
     unsafe { pg_sys::build_reloptions(reloptions, validate, crate::relopt_kind(), size_of::<Options>(), table.as_ptr(), table.len() as i32).cast() }

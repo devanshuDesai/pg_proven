@@ -3695,6 +3695,37 @@ def t_v6_range_query_checks_what_it_reads():
         n.destroy()
 
 
+def t_v7_read_checks_option():
+    """V7: WITH (read_checks = false) builds a cache without read checks (PROVEN06, the layout earlier builds read), and
+    a fold keeps it; the default builds PROVEN07, and a fold keeps that. For each, in formats 5 and 4: the cache file's
+    first 8 bytes after the build and after 500 inserts and proven_fold, and 40 exact searches by the index, which must
+    match a sequential scan."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
+        out, start = [], 20_000
+        for opts, want in (("read_checks = false", b"PROVEN06"), ("read_checks = true", b"PROVEN07"), ("", b"PROVEN07"),
+                           ("read_checks = false, codes_in_pages = true", b"PROVEN06"), ("codes_in_pages = true", b"PROVEN07")):
+            p.sql("DROP INDEX IF EXISTS items_ix")
+            p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops){' WITH (' + opts + ')' if opts else ''}")
+            bad0, plans0 = exact(p, plan="index", nq=20)
+            magic0 = open(p.cache_files("items_ix")[-1], "rb").read(8)
+            load(p, n=500, start_id=start, create=False)
+            start += 500
+            p.sql("SELECT proven_fold('items_ix'::regclass)")
+            bad1, plans1 = exact(p, plan="index", nq=20)
+            magic1 = open(p.cache_files("items_ix")[-1], "rb").read(8)
+            out.append((opts or "(default)", want, magic0, magic1, bad0 + bad1, plans0 | plans1))
+        ok = all(m0 == want and m1 == want and bad == 0 and plans == {"index"} for _, want, m0, m1, bad, plans in out) and not crashed(p.log())
+        check("V7: read_checks = false builds and folds PROVEN06; the default, PROVEN07; both answer exactly", ok,
+              "; ".join(f"{o}: built {m0.decode(errors='replace')}, folded {m1.decode(errors='replace')}, {bad} of 40 differ ({plans})"
+                        for o, _, m0, m1, bad, plans in out) + f"; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
 def t_v3_fold_checks_its_source():
     """V3: a fold never seals a cache whose bytes changed under the file system. A backend maps the sound cache (a
     search); 500 rows are inserted (under the fold line); then 1 MiB in the middle of the file is inverted as in V1, its
