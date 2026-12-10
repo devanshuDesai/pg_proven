@@ -356,13 +356,14 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   by random bits keeps its checksum lane about 1 time in 2^21.5. A Postgres page checksum has 16
   bits. The scan kernels add the sums from the bytes they have just loaded.
 
-  The cost, on Cohere 1M (768 dimensions, 4 cores, one client; JOURNAL P84): an exact search
-  takes 15% longer (48.4 ms against 41.8 ms). An approximate search at 64 or 256 lists or at
-  `proven.recall = 0.95` takes about 0.02 to 0.08 ms longer: 2% to 7% of a 1-ms search, and less
-  than the change from one run to the next. Under a filter on a column the index holds, an
-  approximate search takes 11% to 12% longer (about 0.27 ms) and an exact search 23% longer
-  (0.83 ms). The kernel's checks are about 0.05 ms and 0.21 ms of that; we have not yet found
-  where the rest goes. The cache is 4.1% larger (633 MB against 608 MB).
+  The cost, on Cohere 1M (768 dimensions, 4 cores, one client, each layout searched in turn with
+  and without them; JOURNAL P86): an exact search, and an approximate one at 64 or 256 lists or
+  at `proven.recall = 0.95`, took the same time with read checks as without, within the change
+  from one run to the next (exact: 14.5 ms against 14.6). Under a filter on a column the index
+  holds, a search took up to 14% longer (0.15 to 0.37 ms), and one at 1 row in 100 and
+  `proven.recall = 0.95` the same time. Between two sessions, one index's filtered times moved
+  by as much. In the layout before 762872f (JOURNAL P84), an exact search took 15% longer and a
+  filtered one 11% to 23% longer. The cache is 25 bytes a row larger (777 against 752).
 
   `WITH (read_checks = false)` builds an index without them (the PROVEN08 layout): no cost at
   each read, and the cache is still checked whole when a server first maps it and by
