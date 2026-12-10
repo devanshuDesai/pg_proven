@@ -1265,7 +1265,10 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     // kernel keeps read checks where rows lie in records, as every build here asks, but not in a
     // segment without sketches (WITH (sketch_dims) under 16): room for them is made where the build
     // asks for checks, and given back once the segment's magic says it has none.
-    let mut sums_len = store::column_sums_len(o.checks, filter_columns);
+    // (proven.inject_fault = 'build_without_column_sums': none, as the builds before them wrote, for
+    // the test of their refusal)
+    let old_layout = crate::fault("build_without_column_sums");
+    let mut sums_len = if old_layout { 0 } else { store::column_sums_len(o.checks, filter_columns) };
     let places_ids: Vec<u64> = (0..n as u64).collect();
     let mut segment_bytes = 0;
     if progress {
@@ -1390,7 +1393,7 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
         }
     }
     // (a reader finds the columns from the end by the segment's magic: it must agree with the room made)
-    if filter_columns > 0 && store::sums_columns(seg_part) != (sums_len > 0) {
+    if filter_columns > 0 && store::sums_columns(seg_part) != (sums_len > 0) && !old_layout {
         error!("proven: the segment's read checks are not those the build asked for");
     }
     if sums_len > 0 {

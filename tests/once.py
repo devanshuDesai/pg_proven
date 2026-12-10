@@ -3975,6 +3975,76 @@ def t_v9_filter_columns_checked():
         p.destroy()
 
 
+def t_v10_columns_without_sums_refused():
+    """V10: an index that a build between the read checks and the column sums wrote (798c198 to 9ed966d, never
+    released: PROVEN07, filter columns, no sums after them, in its caches and in its pages) is refused with an ERROR
+    that says to REINDEX it, not read as damaged at every search (which would remove the file, make it again from the
+    pages or the table with the same columns, and read the table each time). Such a build is made here with
+    proven.inject_fault = 'build_without_column_sums', for format 5 and format 4: a bitmap scan WHERE cat = 3 in a
+    new backend with the file in place must fail with that ERROR; again once the file is removed (format 4 makes it
+    from its pages; format 5 has no cache, and a plan that takes the index must fail the same way, while one that
+    does not answers right from the table); never a WARNING of damaged bytes. After REINDEX, right by the index. The
+    control: the same fault WITH (read_checks = false) builds PROVEN06, whose layout never had sums: right throughout,
+    no ERROR. No server crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    q = "SELECT count(*), sum(id) FROM items WHERE cat = 3"
+    try:
+        load(p, n=10_000)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
+        with p.connect() as c:
+            c.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+            want = c.execute(q).fetchone()
+
+        def run():
+            """A bitmap scan WHERE cat = 3 in a new backend: (its answer, or its error's first line; the plan)."""
+            with p.connect() as c:
+                try:
+                    with c.transaction():
+                        c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = on")
+                        plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + q).fetchall())
+                        plan = "index" if "Bitmap Index Scan on items_ix" in plan else "other"
+                        return c.execute(q).fetchone(), plan
+                except psycopg.Error as e:
+                    return str(e).splitlines()[0], "error"
+
+        refused = lambda r: isinstance(r[0], str) and "REINDEX it" in r[0] and "filter columns" in r[0]
+        out = []
+        for fmt, opts in (("5", ""), ("4", " WITH (codes_in_pages = true)"), ("5 without read checks", " WITH (read_checks = false)")):
+            p.sql("DROP INDEX IF EXISTS items_ix")
+            log0 = len(p.log())
+            with p.connect() as c:
+                c.execute("SET proven.inject_fault = 'build_without_column_sums'")
+                c.execute(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat){opts}")
+            files = p.cache_files("items_ix")
+            magic = files[-1].read_bytes()[:8].decode(errors="replace") if files else None
+            present = run()
+            for f in p.cache_files("items_ix"):
+                f.unlink()
+            missing = run()
+            again = run()
+            log = p.log()[log0:]
+            p.sql("REINDEX INDEX items_ix")
+            reindexed = run()
+            out.append(dict(fmt=fmt, magic=magic, present=present, missing=missing, again=again, reindexed=reindexed,
+                            damage_warned="read damaged bytes" in log or "do not match their checksum" in log))
+        checked, control = out[:2], out[2]
+        ok = (all(o["magic"] == "PROVEN07" and refused(o["present"])
+                  and all(refused(r) or (r[0] == want and r[1] == "other") for r in (o["missing"], o["again"]))
+                  and not o["damage_warned"] and o["reindexed"] == (want, "index") for o in checked)
+              and control["magic"] == "PROVEN06" and not control["damage_warned"]
+              and all(control[k] == (want, "index") for k in ("present", "reindexed"))
+              and all(control[k][0] == want for k in ("missing", "again"))
+              and want[0] > 0 and not crashed(p.log()))
+        check("V10: an index whose build wrote PROVEN07 caches without column sums is refused with an ERROR to REINDEX it "
+              "(formats 5 and 4; with the file and without); read_checks = false, the control, answers", ok,
+              f"want {want}; " + "; ".join(f"format {o['fmt']} ({o['magic']}): with its file {o['present']}, without "
+                                            f"{o['missing']}, again {o['again']}, after REINDEX {o['reindexed']}, warned of damage "
+                                            f"{o['damage_warned']}" for o in out) + f"; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
 def t_v3_fold_checks_its_source():
     """V3: a fold never seals a cache whose bytes changed under the file system. A backend maps the sound cache (a
     search); 500 rows are inserted (under the fold line); then 1 MiB in the middle of the file is inverted as in V1, its

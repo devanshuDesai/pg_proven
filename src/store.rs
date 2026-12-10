@@ -228,6 +228,16 @@ impl Meta {
     pub(crate) fn filter_columns(&self) -> usize {
         self.filter_columns as usize
     }
+    /// Whether the build wrote its filter columns with no sums after them (`ColumnSum`), as the
+    /// length of the built bytes in the pages says (they end with the columns, and in a build that
+    /// wrote sums, with them): a build without read checks, or one without sketches, whose segment
+    /// keeps none; or a build of pg_proven from the read checks to the sums (798c198 to 9ed966d,
+    /// never released), which wrote PROVEN07 caches without them (`refuse_columns_without_sums`).
+    pub(crate) fn built_without_column_sums(&self) -> bool {
+        let (c, n) = (self.filter_columns(), self.rows as usize);
+        let before = if self.v5() { self.model_bytes as usize + 16 * n } else { self.segment_bytes as usize };
+        c > 0 && n > 0 && (self.bytes as usize).checked_sub(before) == Some(c * 8 * (n + n.div_ceil(64)))
+    }
     /// The first block of the built bytes.
     fn seg_start(&self) -> pg_sys::BlockNumber {
         self.seg_start.max(1)
@@ -319,6 +329,15 @@ fn extra_of(meta: &Meta, seg: &Segment, records: &[u8]) -> Extra {
             sketch_numbers: [sketch_numbers[i][0], sketch_numbers[i][1], sketch_numbers[i][2], sketch_numbers[i][3]],
         }
     })
+}
+
+/// An index whose segment keeps read checks (PROVEN07) and whose build wrote its filter columns
+/// without sums (`Meta::built_without_column_sums`): a build of pg_proven from 798c198 to 9ed966d
+/// (never released). Its caches, and every one made again from its pages or its table, hold the
+/// columns where a reader of PROVEN07 finds the sums: each read would find them damaged, remove the
+/// file and read the table, at every search. A clear ERROR instead, until it is built again.
+fn refuse_columns_without_sums() -> ! {
+    error!("proven: the index was built by a development build of pg_proven that kept no checksums of its filter columns, which this one reads with them: REINDEX it")
 }
 
 /// Whether a cache whose segment starts with `head` keeps sums of its filter columns after them
@@ -1585,6 +1604,9 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
     // The columns end the cache, after the segment: found from the end, by their size and (a cache
     // whose segment keeps read checks, as its first 8 bytes say) the size of their sums after them.
     let (columns, n, sums) = (meta.filter_columns(), seg.rows(), sums_columns(bytes));
+    if sums && meta.built_without_column_sums() {
+        refuse_columns_without_sums();
+    }
     let words = n.div_ceil(64);
     let (at_sums, sums_len) = (columns * 8 * (n + words), column_sums_len(sums, columns));
     if bytes.len() < at_sums + sums_len || (bytes.len() - at_sums - sums_len) % 8 != 0 {
@@ -1806,7 +1828,15 @@ pub(crate) unsafe fn mapped(index: pg_sys::Relation, meta: &mut Meta) -> Option<
     drop_maps_after_damage();
     if meta.v5() {
         // SAFETY: as below.
-        return unsafe { once::find(index, meta, once::Find::Forward) };
+        let found = unsafe { once::find(index, meta, once::Find::Forward) };
+        // (a cache file of such an index is refused as it maps: `map_cache`; with none, the one made
+        // from the table would be PROVEN07, with read checks and sketches, and its columns those
+        // of the pages)
+        // SAFETY: an open index and its metapage.
+        if found.is_none() && meta.built_without_column_sums() && meta.sketch > 0 && unsafe { once::model(index, meta) }.model.check_kind() != proven::CheckKind::None {
+            refuse_columns_without_sums();
+        }
+        return found;
     }
     if meta.bytes == 0 {
         return None;
@@ -1959,9 +1989,9 @@ fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], 
         return Err(io::Error::new(io::ErrorKind::InvalidData, "the cache it folds fails its checksum (it is made again)"));
     }
     // The built rows' filter values are copied below in the fold's order, not in one pass: their
-    // sums are checked first, whole. (`sound` read them as part of the file; but a cache made again
-    // from the pages, or from the table, has a checksum of its own taken over what the pages gave,
-    // while these sums are the build's.)
+    // sums are checked first, whole, and again after the copy. (`sound` read them as part of the
+    // file; but a cache made again from the pages, or from the table, has a checksum of its own
+    // taken over what the pages gave, while these sums are the build's.)
     if let Some(what) = from.columns.iter().enumerate().find_map(|(c, col)| col.check_whole(c).err()) {
         from.damaged();
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("in the cache it folds, {what} (it is made again)")));
@@ -2013,6 +2043,12 @@ fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], 
             write_column_sums(values, nulls, sum_bytes, columns, n);
         }
     })?;
+    // And again once they are copied: values that changed under the map while the fold read them
+    // are not sealed into the new cache under sums of its own (the caller drops the file).
+    if let Some(what) = from.columns.iter().enumerate().find_map(|(c, col)| col.check_whole(c).err()) {
+        from.damaged();
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("in the cache it folds, {what} (it is made again)")));
+    }
     Ok((len as u64, n, crowd, added))
 }
 
