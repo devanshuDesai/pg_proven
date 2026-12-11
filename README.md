@@ -1182,7 +1182,8 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
   rows (well under a second at 1,024 dimensions on one thread; four times as long at twice the
   dimension), or the eigendecomposition. Writing the index's pages at the end does not look for
   interrupts.
-- Building within `maintenance_work_mem`: the vectors (a Postgres temporary file) and the index
+- Building within `maintenance_work_mem`: the vectors (a Postgres temporary file, in
+  `temp_tablespaces` when it is set, as a sort's) and the index
   being made (its cache file) are maps of files, so they cost page cache, but about 170 bytes a
   row of working data (the rows' leading coordinates as int8, their lists and places) and some
   200 MB of buffers are held in memory whatever the setting says. The temporary file holds each

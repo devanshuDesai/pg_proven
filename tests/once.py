@@ -2214,6 +2214,30 @@ def t_x4_standby_set_tablespace():
     p.destroy()
 
 
+def t_x9_build_spool_in_temp_tablespaces():
+    """X9: a build's temporary file (its rows on their way to the encoder) goes to temp_tablespaces when that is set,
+    as a sort's does, and to the database's own pgsql_tmp when it is not (the server log names each temporary file)."""
+    p = Node("pri", 28976).init(conf="allow_in_place_tablespaces = on\nlog_temp_files = 0").start()
+    extensions(p)
+    load(p, n=5_000, d=32)
+    p.sql("CREATE TABLESPACE spill LOCATION ''")
+    spill = p.one("SELECT oid FROM pg_tablespace WHERE spcname = 'spill'")
+    paths = lambda text: re.findall(r'temporary file: path "([^"]+)"', text)
+    built = {}
+    for setting in ("spill", ""):
+        log0 = len(p.log())
+        with p.connect() as c:
+            c.execute(f"SET temp_tablespaces = '{setting}'")
+            c.execute("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+            c.execute("DROP INDEX items_ix")
+        built[setting] = paths(p.log()[log0:])
+    in_spill = built["spill"] and all(x.startswith(f"pg_tblspc/{spill}/") for x in built["spill"])
+    in_base = built[""] and all(x.startswith("base/pgsql_tmp/") for x in built[""])
+    check("X9: a build's temporary file goes to temp_tablespaces when set, else to base/pgsql_tmp",
+          bool(in_spill) and bool(in_base), f"with temp_tablespaces: {built['spill']}; without: {built['']}")
+    p.destroy()
+
+
 def t_x5_rebuild_writes_without_locks():
     """X5: a rebuild's last step writes the whole cache (seconds to minutes at 10M rows). Meanwhile (the worker paused
     there) VACUUM, which takes the index's fold lock, and an ALTER TABLE, behind which every INSERT would queue, must

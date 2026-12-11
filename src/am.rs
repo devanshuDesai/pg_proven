@@ -753,8 +753,9 @@ fn check_raw_dims(dim: usize, filter_columns: usize, v5: bool) {
     }
 }
 
-/// A build's rows on their way to a temporary file of Postgres's (in its temporary tablespace,
-/// counted against temp_file_limit, removed when the transaction ends however it ends), which is
+/// A build's rows on their way to a temporary file of Postgres's (in one of `temp_tablespaces`, as a
+/// sort's, else in the database's tablespace; counted against temp_file_limit; removed when the
+/// transaction ends however it ends), which is
 /// then mapped: they cost page cache that can be dropped, not memory that has to be swapped. Each
 /// value is kept in as few bytes as hold it exactly: a halfvec's (and a bit string's 0s and 1s)
 /// in 2, as the column does, anything else as a 4-byte float.
@@ -767,8 +768,14 @@ struct Spool {
 
 impl Spool {
     unsafe fn new(half: bool) -> Spool {
-        // SAFETY: a new temporary file of this transaction's.
-        Spool { file: unsafe { pg_sys::OpenTemporaryFile(false) }, half, written: 0, pending: Vec::new() }
+        // SAFETY: reads temp_tablespaces for this transaction (OpenTemporaryFile only looks at the
+        // tablespaces this has set: without it the file went to the database's tablespace whatever
+        // temp_tablespaces said), then a new temporary file of this transaction's.
+        let file = unsafe {
+            pg_sys::PrepareTempTablespaces();
+            pg_sys::OpenTemporaryFile(false)
+        };
+        Spool { file, half, written: 0, pending: Vec::new() }
     }
 
     unsafe fn push(&mut self, v: &[f32]) {
