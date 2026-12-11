@@ -262,6 +262,18 @@ pub extern "C-unwind" fn _PG_init() {
         Some(policy::rewrite_policies_assign),
         None,
     ) };
+    // SAFETY: the assign hook is a #[pg_guard] function.
+    unsafe { GucRegistry::define_bool_guc_with_hooks(
+        c"proven.skip_unread_distance",
+        c"In SELECT ... ORDER BY col <=> $1 LIMIT k over a proven index, do not compute the distance a second time for a hidden column nothing reads.",
+        c"The plan keeps the ORDER BY expression as a hidden column, which Postgres drops from the result; the scan computes it from the table's row for each row it returns, so a vector kept in TOAST is read once more. A proven scan's rows have already had their distance computed by the executor, to put them in order. On (the default), where the plan is a LIMIT straight over a proven index scan and no visible column reads that hidden one, the scan returns a null there (EXPLAIN VERBOSE shows it). Plans with WITH TIES, a merge or a sort above the scan are not changed. Changing the setting makes the backend's saved plans again, as DISCARD PLANS does.",
+        &policy::SKIP_UNREAD_DISTANCE,
+        GucContext::Userset,
+        GucFlags::default(),
+        None,
+        Some(policy::skip_unread_distance_assign),
+        None,
+    ) };
     GucRegistry::define_bool_guc(
         c"proven.cache_in_backups",
         c"Whether base backups (pg_basebackup) and pg_rewind copy the cache files under $PGDATA.",

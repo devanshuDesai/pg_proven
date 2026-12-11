@@ -631,6 +631,17 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   is a whole cache per vacuum that removes rows (464 MB at Cohere 800k, 7.1 GB at 10M), however
   few rows it removes. The pages keep the dead records until the index is built again (see the
   rebuild above).
+- **A vacuum that skips the indexes.** When the dead rows are on under 2% of the table's pages,
+  VACUUM does not vacuum the indexes, of any kind: it calls no `ambulkdelete`, and leaves those
+  rows' line pointers dead (LP_DEAD) in the table. pg_proven's cleanup still folds the rows added
+  since the last fold. It first lists the table's dead line pointers (it reads only the pages that
+  the visibility map does not mark all-visible), and leaves those rows out, with the cache's own
+  rows that are dead, as a vacuum of the indexes would. Before, it folded them in, and a filter
+  counted them as kept: on Cohere 1M, 5,000 rolled-back updates in a tenant of 1,000 rows made its
+  searches cost 2 to 7 times the server CPU, and moved one setting from an exact search to
+  1,024 lists, at recall 0.83 (open-search-bench JOURNAL P91). With nothing new to fold, the
+  cleanup does not fold, and rows of the cache that died stay until a vacuum of the indexes, as in
+  other indexes; `VACUUM (INDEX_CLEANUP ON)` makes one.
 - **Deleted rows before vacuum.** Until vacuum removes them, deleted rows stay in the cache, and a
   search hands them out to the executor, which drops them. So a search asks for enough rows that
   about k of them are live (by the share of the table's rows the statistics count as live). It
@@ -1134,14 +1145,29 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   As a share of READ COMMITTED, SERIALIZABLE kept 81% of proven's commits with skew (753 of 925),
   29% of HNSW's (44 of 152) and 37% of the b-tree's (44 of 118); with 32 clients, 91% of proven's
   (510 of 561) and 6% of HNSW's (7 of 118). With 32 clients on 4 CPUs each engine ran slower than with 8, at READ COMMITTED too.
+- **One read of each returned row's vector.** In `SELECT id ... ORDER BY embedding <=> $1 LIMIT
+  10`, the plan keeps the distance as a hidden column of the scan's rows, which Postgres only drops
+  from the result. The scan computes it from the table's row for each row it returns, with HNSW and
+  VectorChord too. A proven scan hands out lower bounds, so the executor has already computed each
+  of those distances, from the same row, to put the rows in order: a vector in TOAST was read twice.
+  Where the plan is a LIMIT straight over a proven index scan, and no column the query shows reads
+  the hidden distance, pg_proven's planner hook puts a null there (EXPLAIN VERBOSE shows
+  `NULL::double precision`). Each returned row's vector is then read once. On Cohere 1M with the
+  vectors in TOAST (768 d, 4 cores, 8 clients, on and off in turn), server CPU a query fell 1% to
+  10% (5% in the median cell), about 0.02 ms under filters that keep 1 row in 1,000 or 10,000;
+  recall did not change (open-search-bench JOURNAL P91). A query that shows the distance, `LIMIT
+  ... WITH TIES`, `FOR UPDATE`, and plans with a sort, a merge or a Gather above the scan are left
+  as they were. `proven.skip_unread_distance = off` turns this off.
 - **Store the vectors inline.** For each row a scan returns, the executor computes the distance
-  again from the table's row. Postgres keeps a `vector` of more than about 500 floats out of line,
-  in TOAST, by default, so each of those rows costs a TOAST index lookup and chunk reads (about 5
+  from the table's row. Postgres keeps a `vector` of more than about 500 floats out of line, in
+  TOAST, by default, so each of those rows costs a TOAST index lookup and chunk reads (about 5
   buffers). `ALTER TABLE t ALTER COLUMN embedding SET STORAGE PLAIN` before loading keeps a
   `vector` of up to about 2,000 floats (a `halfvec` of up to about 4,000) in its row. On Cohere 1M
-  (768 d, 4 cores, 8 clients), server CPU a query fell 26% to 29% under a filter that keeps 1 row
-  in 10,000, 18% to 23% under 1 in 1,000, 14% to 17% under 1 in 100, and 5% to 18% with no filter
-  (open-search-bench JOURNAL P90). The setting is a trade: a scan that reads no vector now reads
+  (768 d, 4 cores, 8 clients), before the change above, when each returned row's vector was read
+  twice, server CPU a query fell 26% to 29% under a filter that keeps 1 row in 10,000, 18% to 23%
+  under 1 in 1,000, 14% to 17% under 1 in 100, and 5% to 18% with no filter (open-search-bench
+  JOURNAL P90). With one read, the gain is smaller: compared across runs, not in turn, in-row CPU
+  was about 8% to 16% below TOAST's (P91). The setting is a trade: a scan that reads no vector now reads
   every vector (a count over the table took 526 ms against 22 to 30), and an update of another
   column writes the vector again (4.4 times the WAL). A table whose other columns are scanned or
   updated often can keep the vectors, and the columns that searches filter on, in a table of their

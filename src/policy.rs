@@ -30,6 +30,7 @@ use pgrx::{GucSetting, PgList};
 use std::ffi::{c_char, c_int};
 
 pub(crate) static REWRITE_POLICIES: GucSetting<bool> = GucSetting::<bool>::new(true);
+pub(crate) static SKIP_UNREAD_DISTANCE: GucSetting<bool> = GucSetting::<bool>::new(true);
 
 static mut PREV_PLANNER: pg_sys::planner_hook_type = None;
 
@@ -49,10 +50,74 @@ unsafe extern "C-unwind" fn planner(parse: *mut pg_sys::Query, query_string: *co
         if !parse.is_null() && (*parse).hasRowSecurity && REWRITE_POLICIES.get() {
             rewrite_query(parse, 0);
         }
-        match PREV_PLANNER {
+        let stmt = match PREV_PLANNER {
             // (another extension's hook: an ERROR in it must cross our frames as pgrx requires)
             Some(prev) => pg_sys::ffi::pg_guard_ffi_boundary(|| prev(parse, query_string, options, params)),
             None => pg_sys::standard_planner(parse, query_string, options, params),
+        };
+        if !stmt.is_null() && SKIP_UNREAD_DISTANCE.get() {
+            skip_unread_distance(stmt);
+        }
+        stmt
+    }
+}
+
+/// In `SELECT ... ORDER BY embedding <=> $1 LIMIT k` the plan keeps the ORDER BY expression as a
+/// hidden column of the scan's rows, which nothing above the LIMIT reads: Postgres only drops it
+/// from the result. The scan still computes it for each row it returns, from the table's row, so a
+/// vector kept out of line (TOAST) is read again. A proven scan hands out lower bounds, and the
+/// executor has already computed each row's distance, from the same row, to put the rows in order.
+/// Where the plan is a LIMIT straight over a proven index scan, and a hidden column of the result
+/// is the scan's ORDER BY expression and no other column of the result reads it, the scan returns
+/// a null there instead. A LIMIT ... WITH TIES compares those columns, and a Merge Append, a Gather
+/// Merge or a sort above the scan reads them: no such plan is changed. EXPLAIN VERBOSE shows the
+/// null. `proven.skip_unread_distance = off` turns this off.
+unsafe fn skip_unread_distance(stmt: *mut pg_sys::PlannedStmt) {
+    // SAFETY: the plan the planner just made, not yet used or saved by anyone.
+    unsafe {
+        if (*stmt).commandType != pg_sys::CmdType::CMD_SELECT || (*stmt).hasModifyingCTE {
+            return;
+        }
+        let top = (*stmt).planTree;
+        if tag(top.cast()) != pg_sys::NodeTag::T_Limit || (*top.cast::<pg_sys::Limit>()).limitOption == pg_sys::LimitOption::LIMIT_OPTION_WITH_TIES {
+            return;
+        }
+        let below = (*top).lefttree;
+        if tag(below.cast()) != pg_sys::NodeTag::T_IndexScan {
+            return;
+        }
+        let scan = below.cast::<pg_sys::IndexScan>();
+        let order = PgList::<pg_sys::Node>::from_pg((*scan).indexorderbyorig);
+        if order.len() != 1 {
+            return;
+        }
+        let am = pg_sys::get_index_am_oid(c"proven".as_ptr(), true);
+        if am == pg_sys::InvalidOid || pg_sys::get_rel_relam((*scan).indexid) != am {
+            return;
+        }
+        let order = order.get_ptr(0).unwrap();
+        // The scan's columns that a visible column of the result reads, and those only a hidden one
+        // reads. (A LIMIT's columns are its input's, one for one.)
+        let (mut read, mut hidden) = (Vec::new(), Vec::new());
+        for entry in PgList::<pg_sys::TargetEntry>::from_pg((*top).targetlist).iter_ptr() {
+            let var = (*entry).expr.cast::<pg_sys::Node>();
+            if tag(var) != pg_sys::NodeTag::T_Var || (*var.cast::<pg_sys::Var>()).varno != pg_sys::OUTER_VAR as c_int {
+                return;
+            }
+            let column = (*var.cast::<pg_sys::Var>()).varattno;
+            if (*entry).resjunk { hidden.push(column) } else { read.push(column) }
+        }
+        let columns = PgList::<pg_sys::TargetEntry>::from_pg((*below).targetlist);
+        for column in hidden {
+            if read.contains(&column) || column < 1 || column as usize > columns.len() {
+                continue;
+            }
+            let entry = columns.get_ptr(column as usize - 1).unwrap();
+            let expr = (*entry).expr.cast::<pg_sys::Node>();
+            if (*entry).resno != column || !pg_sys::equal(expr.cast(), order.cast()) || pg_sys::contain_volatile_functions(expr) {
+                continue;
+            }
+            (*entry).expr = pg_sys::makeNullConst(pg_sys::exprType(expr), pg_sys::exprTypmod(expr), pg_sys::exprCollation(expr)).cast();
         }
     }
 }
@@ -64,6 +129,15 @@ unsafe extern "C-unwind" fn planner(parse: *mut pg_sys::Query, query_string: *co
 pub(crate) unsafe extern "C-unwind" fn rewrite_policies_assign(newval: bool, _extra: *mut std::ffi::c_void) {
     if newval != REWRITE_POLICIES.get() {
         // SAFETY: marks this backend's saved plans invalid; it allocates nothing and cannot fail.
+        unsafe { pg_sys::ResetPlanCache() };
+    }
+}
+
+/// The assign hook of `proven.skip_unread_distance`: as `rewrite_policies_assign`.
+#[pg_guard]
+pub(crate) unsafe extern "C-unwind" fn skip_unread_distance_assign(newval: bool, _extra: *mut std::ffi::c_void) {
+    if newval != SKIP_UNREAD_DISTANCE.get() {
+        // SAFETY: as above.
         unsafe { pg_sys::ResetPlanCache() };
     }
 }

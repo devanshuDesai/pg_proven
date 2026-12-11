@@ -1401,7 +1401,7 @@ def t_q9_plans_tell_each_scan():
     c.execute("SET client_min_messages = debug1")
     c.execute("SET enable_seqscan = off")
     c.execute("SET proven.recall = 0.9")
-    line = re.compile(r"first search prepares (\d+) rows of (\d+) lists \(LIMIT ([\d.]+), a share ([\d.]+) kept above\)")
+    line = re.compile(r"first search prepares (\d+) rows of (\d+) lists \(LIMIT ([\d.]+), a share ([\d.]+) kept above(?:; \d+ of \d+ rows kept, \d+ lists)?\)")
 
     def firsts(sql):
         said.clear()
@@ -2235,6 +2235,162 @@ def t_x9_build_spool_in_temp_tablespaces():
     in_base = built[""] and all(x.startswith("base/pgsql_tmp/") for x in built[""])
     check("X9: a build's temporary file goes to temp_tablespaces when set, else to base/pgsql_tmp",
           bool(in_spill) and bool(in_base), f"with temp_tablespaces: {built['spill']}; without: {built['']}")
+    p.destroy()
+
+
+def t_x10_skip_unread_distance():
+    """X10: in SELECT id ... ORDER BY embedding <=> $1 LIMIT k straight over a proven index scan, the scan returns a null for
+    the hidden ORDER BY column (proven.skip_unread_distance), so a vector in TOAST is not read a second time for each row:
+    the executor has computed each row's distance already, to put the rows in order. The rows and their order stay those of a
+    sequential scan, with a saved generic plan too. A visible distance, WITH TIES and FOR UPDATE keep the column."""
+    p = Node("pri", 28976).init().start()
+    extensions(p)
+    load(p, n=3_000, typ="vector", d=768)  # (3,076 bytes a vector: kept in TOAST)
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding vector_cosine_ops, cat)")
+    qs = queries(20)
+    ids_sql = "SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10"
+    with p.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET stats_fetch_consistency = none")
+        # (loads the library as it plans: its planner hook is in place from the next query on)
+        c.execute(ids_sql, (Vector(qs[0]),)).fetchall()
+
+        def scan_output(sql, args):
+            plan = [r[0] for r in c.execute("EXPLAIN (VERBOSE, COSTS OFF) " + sql, args).fetchall()]
+            at = next((i for i, line in enumerate(plan) if "Index Scan using items_ix" in line), None)
+            if at is None:
+                return "(no index scan) " + " / ".join(plan)
+            return next((line.strip() for line in plan[at + 1:] if line.strip().startswith("Output:")), "")
+
+        v = Vector(qs[0])
+        on = scan_output(ids_sql, (v,))
+        c.execute("SET proven.skip_unread_distance = off")
+        off = scan_output(ids_sql, (v,))
+        c.execute("RESET proven.skip_unread_distance")
+        check("X10: the scan returns a null for the hidden ORDER BY column (on), the distance with the setting off",
+              "NULL::double precision" in on and "<=>" not in on and "<=>" in off, f"on: {on}; off: {off}")
+
+        def ids(sql, q, seq=False):
+            if seq:
+                c.execute("SET enable_indexscan = off")
+                c.execute("SET enable_seqscan = on")
+            try:
+                return [r[0] for r in c.execute(sql, (Vector(q),)).fetchall()]
+            finally:
+                if seq:
+                    c.execute("RESET enable_indexscan")
+                    c.execute("SET enable_seqscan = off")
+
+        differ = sum(ids(ids_sql, q) != ids(ids_sql, q, seq=True) for q in qs)
+        filtered = "SELECT id FROM items WHERE cat = 3 ORDER BY embedding <=> %s LIMIT 10 OFFSET 2"
+        differ_f = sum(ids(filtered, q) != ids(filtered, q, seq=True) for q in qs)
+        check("X10: 20 queries (and 20 with a filter and an OFFSET) give a sequential scan's rows in its order",
+              differ == 0 and differ_f == 0, f"{differ} + {differ_f} differ")
+
+        def toast_pages(setting):
+            c.execute(f"SET proven.skip_unread_distance = {setting}")
+            count = ("SELECT coalesce(toast_blks_hit, 0) + coalesce(toast_blks_read, 0) + coalesce(tidx_blks_hit, 0)"
+                     " + coalesce(tidx_blks_read, 0) FROM pg_statio_user_tables WHERE relname = 'items'")
+            c.execute("SELECT pg_stat_force_next_flush()")
+            before = c.execute(count).fetchone()[0]
+            for q in qs:
+                c.execute(ids_sql, (Vector(q),)).fetchall()
+            c.execute("SELECT pg_stat_force_next_flush()")
+            after = c.execute(count).fetchone()[0]
+            c.execute("RESET proven.skip_unread_distance")
+            return after - before
+
+        read_on, read_off = toast_pages("on"), toast_pages("off")
+        check("X10: the 20 queries read fewer TOAST pages with the setting on", 0 < read_on < read_off,
+              f"{read_on} pages on, {read_off} off")
+
+        kept = {
+            "a visible distance": ("SELECT id, embedding <=> %s AS d FROM items ORDER BY d LIMIT 10", (v,)),
+            "WITH TIES": ("SELECT id FROM items ORDER BY embedding <=> %s FETCH FIRST 10 ROWS WITH TIES", (v,)),
+            "FOR UPDATE": ("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10 FOR UPDATE", (v,)),
+        }
+        outputs = {name: scan_output(sql, args) for name, (sql, args) in kept.items()}
+        check("X10: a visible distance, WITH TIES and FOR UPDATE keep the distance in the scan's columns",
+              all("<=>" in o for o in outputs.values()), "; ".join(f"{k}: {o[:60]}" for k, o in outputs.items()))
+        got = c.execute("SELECT id, embedding <=> %s AS d FROM items ORDER BY d LIMIT 10", (v,)).fetchall()
+        c.execute("SET enable_indexscan = off")
+        c.execute("SET enable_seqscan = on")
+        want = c.execute("SELECT id, embedding <=> %s AS d FROM items ORDER BY d LIMIT 10", (v,)).fetchall()
+        c.execute("RESET enable_indexscan")
+        c.execute("SET enable_seqscan = off")
+        check("X10: the visible distances equal a sequential scan's", got == want and all(d is not None for _, d in got),
+              f"{got[:2]} against {want[:2]}")
+
+        text = "[" + ",".join(f"{x:.8g}" for x in qs[1]) + "]"
+        c.execute("PREPARE s(vector) AS SELECT id FROM items ORDER BY embedding <=> $1 LIMIT 10")
+        c.execute("SET plan_cache_mode = force_generic_plan")
+        generic_on = [r[0] for r in c.execute(f"EXPLAIN (VERBOSE, COSTS OFF) EXECUTE s('{text}')").fetchall()]
+        got = [r[0] for r in c.execute(f"EXECUTE s('{text}')").fetchall()]
+        c.execute("SET proven.skip_unread_distance = off")
+        generic_off = [r[0] for r in c.execute(f"EXPLAIN (VERBOSE, COSTS OFF) EXECUTE s('{text}')").fetchall()]
+        c.execute("RESET proven.skip_unread_distance")
+        c.execute("RESET plan_cache_mode")
+        want = ids(ids_sql, qs[1], seq=True)
+        null_on = any("NULL::double precision" in line for line in generic_on)
+        dist_off = any("Output:" in line and "<=>" in line for line in generic_off)
+        check("X10: a saved generic plan gives a sequential scan's rows; changing the setting makes the plan again",
+              got == want and null_on and dist_off, f"rows equal {got == want}; null on {null_on}; distance off {dist_off}")
+    p.destroy()
+
+
+def t_x11_bypassed_vacuum_drops_dead_rows():
+    """X11: a VACUUM that finds dead rows on under 2% of the table's pages skips index vacuuming (no ambulkdelete) and leaves
+    their line pointers dead. Its cleanup still folds the delta, and must leave those rows out, as ambulkdelete would: else
+    the cache holds them, and a search under a filter counts them as kept. Rows of an INSERT rolled back (in the delta), then
+    rows deleted from the cache."""
+    p = Node("pri", 28976).init(conf="autovacuum = off").start()
+    extensions(p)
+    load(p, n=40_000, d=32)  # (about 540 pages: 2% is 10)
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat)")
+    p.sql("VACUUM items")
+    with p.connect(autocommit=False) as c:
+        c.execute("INSERT INTO items SELECT id + 100000, embedding, cat FROM items WHERE cat = 3 LIMIT 300")
+        c.rollback()
+    said = []
+    with p.connect() as c:
+        c.add_notice_handler(lambda d: said.append(d.message_primary))
+        c.execute("SET client_min_messages = debug2")  # (Postgres reports an index's rows at DEBUG2)
+        c.execute("VACUUM (VERBOSE) items")
+    bypassed = any("bypassed" in m for m in said)
+    contains = [m for m in said if m.startswith('index "items_ix" now contains')]
+    check("X11: the VACUUM skipped index vacuuming, and the index holds the 40,000 live rows, not the 300 dead",
+          bypassed and len(contains) == 1 and " 40000 row versions" in contains[0], f"bypassed {bypassed}; {contains}")
+    kept = []
+    with p.connect() as c:
+        c.add_notice_handler(lambda d: kept.extend(re.findall(r"(\d+) of (\d+) rows kept", d.message_primary)))
+        c.execute("SET client_min_messages = debug1")
+        c.execute("SET enable_seqscan = off")
+        c.execute("SELECT id FROM items WHERE cat = 3 ORDER BY embedding <=> %s LIMIT 10", (HalfVector(queries(1, 32)[0]),)).fetchall()
+    check("X11: a search under cat = 3 counts its 4,000 live rows as kept, of 40,000", kept[:1] == [("4000", "40000")], f"{kept[:3]}")
+    differ, plans = exact(p, d=32, where="WHERE cat = 3", plan="index")
+    check("X11: 20 queries under cat = 3 give a sequential scan's rows", differ == 0 and plans == {"index"}, f"{differ} differ, plans {plans}")
+    said.clear()
+    with p.connect() as c:
+        c.add_notice_handler(lambda d: said.append(d.message_primary))
+        c.execute("SET client_min_messages = debug2")
+        c.execute("VACUUM (VERBOSE, INDEX_CLEANUP ON) items")
+    contains = [m for m in said if m.startswith('index "items_ix" now contains')]
+    differ, plans = exact(p, d=32, where="WHERE cat = 3", plan="index")
+    check("X11: a later VACUUM that vacuums the indexes names the same rows: the index still holds 40,000, and searches are exact",
+          len(contains) == 1 and " 40000 row versions" in contains[0] and differ == 0, f"{contains}; {differ} differ")
+    # Rows of the cache itself: a committed DELETE of 60 rows on the first 8 pages, and one row inserted (so the cleanup folds).
+    p.sql("DELETE FROM items WHERE cat = 3 AND id < 600")
+    p.sql("INSERT INTO items SELECT 200000, embedding, 5 FROM items WHERE id = 1")
+    said.clear()
+    with p.connect() as c:
+        c.add_notice_handler(lambda d: said.append(d.message_primary))
+        c.execute("SET client_min_messages = debug2")
+        c.execute("VACUUM (VERBOSE) items")
+    bypassed = any("bypassed" in m for m in said)
+    contains = [m for m in said if m.startswith('index "items_ix" now contains')]
+    differ, plans = exact(p, d=32, where="WHERE cat = 3", plan="index")
+    check("X11: after a DELETE of 60 folded rows, a VACUUM that skipped index vacuuming leaves them out too: 39,941 rows, exact searches",
+          bypassed and len(contains) == 1 and " 39941 row versions" in contains[0] and differ == 0, f"bypassed {bypassed}; {contains}; {differ} differ")
     p.destroy()
 
 

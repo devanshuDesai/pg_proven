@@ -2227,6 +2227,16 @@ unsafe extern "C-unwind" fn ambulkdelete(
 /// After vacuum, whatever is left unfolded is folded, where a file system has room for the cache.
 /// (Without room the rows stay unfolded and the vacuum finishes: this fold only makes searches
 /// faster. Rows vacuum removed are another matter: `ambulkdelete` has to fold them out.)
+///
+/// A vacuum that found few dead rows (on under 2% of the table's pages) skips the indexes: it calls
+/// no `ambulkdelete`, and leaves those rows' line pointers dead (LP_DEAD) in the table. A fold here
+/// would then put them into the cache with the live rows, and searches under a filter would count
+/// them as kept: 5,000 rows of an update rolled back, in a tenant of 1,000, made its searches
+/// prepare for 6,000. So when no `ambulkdelete` ran, the fold leaves out the rows whose line
+/// pointers are dead, as `ambulkdelete` would have. (Such a row is lost to every snapshot: the
+/// pruning that made its line pointer dead was logged with its own conflict horizon, so a standby
+/// has cancelled the queries that could see it before it reads this fold's marks. The line pointer
+/// is not used again before a vacuum of the indexes, which tells this index the same ctid.)
 #[pg_guard]
 unsafe extern "C-unwind" fn amvacuumcleanup(info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_sys::IndexBulkDeleteResult) -> *mut pg_sys::IndexBulkDeleteResult {
     // SAFETY: vacuum's arguments.
@@ -2235,18 +2245,51 @@ unsafe extern "C-unwind" fn amvacuumcleanup(info: *mut pg_sys::IndexVacuumInfo, 
         if (*info).analyze_only || store::read_meta(index).unfolded() == 0 {
             return stats;
         }
+        // (read before the fold lock: vacuum holds the table, so no dead line pointer is freed meanwhile)
+        let dead = if stats.is_null() && !(*info).heaprel.is_null() { dead_line_pointers((*info).heaprel, (*info).strategy) } else { Vec::new() };
         pg_sys::LockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
         if !room_to_fold(index, &store::read_meta(index)) {
             pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
             return stats;
         }
-        let (_, left) = store::fold(index, None);
+        let mut gone = |id: u64| dead.binary_search(&id).is_ok();
+        let (removed, left) = store::fold(index, if dead.is_empty() { None } else { Some(&mut gone) });
         grow(index); // an index built empty, if it has rows enough
         pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
         crate::reindex::after_fold(index);
         let stats = if stats.is_null() { pg_sys::palloc0(size_of::<pg_sys::IndexBulkDeleteResult>()).cast::<pg_sys::IndexBulkDeleteResult>() } else { stats };
+        (*stats).tuples_removed += removed;
         (*stats).num_index_tuples = left;
         stats
+    }
+}
+
+/// The ctids of the table's dead line pointers (LP_DEAD), in order. A page the visibility map
+/// marks all-visible has none, so only the other pages are read.
+unsafe fn dead_line_pointers(heap: pg_sys::Relation, strategy: pg_sys::BufferAccessStrategy) -> Vec<u64> {
+    // SAFETY: vacuum's open table; each page is read under a share lock, its line pointers only.
+    unsafe {
+        let blocks = pg_sys::RelationGetNumberOfBlocksInFork(heap, pg_sys::ForkNumber::MAIN_FORKNUM);
+        let (mut vm, mut dead) = (pg_sys::InvalidBuffer as pg_sys::Buffer, Vec::new());
+        for block in 0..blocks {
+            if u32::from(pg_sys::visibilitymap_get_status(heap, block, &mut vm)) & pg_sys::VISIBILITYMAP_ALL_VISIBLE != 0 {
+                continue;
+            }
+            let buf = pg_sys::ReadBufferExtended(heap, pg_sys::ForkNumber::MAIN_FORKNUM, block, pg_sys::ReadBufferMode::RBM_NORMAL, strategy);
+            pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_SHARE as i32);
+            let page = pg_sys::BufferGetPage(buf);
+            for offset in 1..=pg_sys::PageGetMaxOffsetNumber(page) {
+                if (*pg_sys::PageGetItemId(page, offset)).lp_flags() == pg_sys::LP_DEAD {
+                    dead.push((block as u64) << 16 | offset as u64);
+                }
+            }
+            pg_sys::UnlockReleaseBuffer(buf);
+            pgrx::check_for_interrupts();
+        }
+        if vm != pg_sys::InvalidBuffer as pg_sys::Buffer {
+            pg_sys::ReleaseBuffer(vm);
+        }
+        dead
     }
 }
 
@@ -4330,7 +4373,11 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                     _ => rows_for(if st.limit >= 1.0 { st.limit.min(1e6) } else { 10.0 }, st.passes),
                 };
                 if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) {
-                    debug1!("proven: the first search prepares {k} rows of {} lists (LIMIT {}, a share {:.4} kept above{})", if st.unknown { 0 } else { st.probes }, st.limit, st.passes, if st.unknown { ", as the planner guessed it for parameters" } else { "" });
+                    let kept = match st.widening {
+                        Some(w) => format!("; {} of {} rows kept, {} lists", if st.kept_rows == usize::MAX { w.rows } else { st.kept_rows }, w.rows, w.lists),
+                        None => String::new(),
+                    };
+                    debug1!("proven: the first search prepares {k} rows of {} lists (LIMIT {}, a share {:.4} kept above{}{kept})", if st.unknown { 0 } else { st.probes }, st.limit, st.passes, if st.unknown { ", as the planner guessed it for parameters" } else { "" });
                 }
                 k
             };
