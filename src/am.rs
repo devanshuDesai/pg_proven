@@ -3415,6 +3415,29 @@ fn waited(m: &store::Mapped, faults: i64) {
 /// cache: 370 faults) keeps it on, and one that would not (6 GB: 43) lets it lapse.
 const WAITED: i64 = 128;
 
+/// Most bytes of kernel search buffers a backend keeps between scans (`spare_scratch`).
+const SPARE_MOST: usize = 8 << 20;
+
+thread_local! {
+    /// The kernel's search buffers (`Scratch`), kept from one scan to the next in this backend. A
+    /// scan's own, made and freed with it, was given back to the system at the end of each query
+    /// and faulted in again, page by page, in the next: on Cohere 1M under a filter of 1 in 100, 52
+    /// page faults a query. One is kept, if it holds at most `SPARE_MOST` bytes (a search of every
+    /// list of a large index can leave it larger); a scan that finds none (the first in a backend,
+    /// or one that runs while another is open) makes its own. Only a scan that ends without an
+    /// error gives its buffers back.
+    static SPARE: std::cell::RefCell<Option<Scratch>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Search buffers for a new scan: the backend's spare, if it has one, with the counts it sums
+/// (which are a scan's) set to zero; else new ones. What a search returns does not depend on what
+/// the buffers held before (`Scratch::bytes`).
+fn spare_scratch() -> Scratch {
+    let mut s = SPARE.with(|s| s.borrow_mut().take()).unwrap_or_default();
+    (s.swept, s.outlasted, s.finished, s.passed, s.checked, s.advise) = (0, 0, 0, 0, 0, None);
+    s
+}
+
 struct ScanState {
     active: bool,
     probes: usize, // lists to search; 0 for all
@@ -3883,7 +3906,7 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             added: Vec::new(),
             asked: Vec::new(),
             matching: None,
-            scratch: Scratch::default(),
+            scratch: spare_scratch(),
             dim: 0,
             table: None,
             waited: false,
@@ -4464,7 +4487,17 @@ unsafe extern "C-unwind" fn amgetbitmap(scan: pg_sys::IndexScanDesc, tbm: *mut p
 }
 
 #[pg_guard]
-unsafe extern "C-unwind" fn amendscan(_scan: pg_sys::IndexScanDesc) {}
+unsafe extern "C-unwind" fn amendscan(scan: pg_sys::IndexScanDesc) {
+    // SAFETY: our state, made by ambeginscan; it is dropped later, with the scan's memory context.
+    // Only its search buffers are taken, for the next scan in this backend (`SPARE`).
+    unsafe {
+        let st = &mut *(*scan).opaque.cast::<ScanState>();
+        let s = std::mem::take(&mut st.scratch);
+        if s.bytes() <= SPARE_MOST {
+            SPARE.with(|p| *p.borrow_mut() = Some(s));
+        }
+    }
+}
 
 /// Runs `f` on an open proven index named by oid; an error for anything else, and for a caller
 /// who may not SELECT from the index's table.
