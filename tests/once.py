@@ -5741,12 +5741,14 @@ def t_x16_drain_edges():
         "EXISTS under OR": (f"{sel} WHERE meta->>'k' = '5000' OR EXISTS (SELECT 1 FROM side s WHERE s.k = items.meta->>'k') "
                             "ORDER BY embedding <=> %(q)s LIMIT 5", None, False),
     }
-    notes, errors = [], []
+    notes, errors, warnings = [], [], []
     def note(d):
         if "come from a pass over the table" in d.message_primary:
             notes.append(d.message_primary)
         if "met an error" in d.message_primary:
             errors.append(d.message_primary)
+        if d.severity == "WARNING":
+            warnings.append(d.message_primary)
     kept = lambda rows: [r for r in rows if r[-1] is not None and r[-1] == r[-1]]
     wrong, drained, failed = {}, {}, {}
     with p.connect() as ref, p.connect() as c:
@@ -5779,6 +5781,34 @@ def t_x16_drain_edges():
                 bad, failed["bad cast, farthest"] = bad + 1, str(e).splitlines()[0][:120]
             c.execute("DELETE FROM items WHERE id = 40000")
         wrong["bad cast, farthest"], drained["bad cast, farthest"], rolled = bad, len(notes), len(errors)
+        # an uncorrelated subquery (an InitPlan) in the quals, which runs at its first use: where the
+        # rows handed out never reach it, the pass waits for the index's path to run it (run in the
+        # pass, its scan would belong to the pass's subtransaction); where they do, the pass runs
+        c.execute("CREATE TABLE ys (id int PRIMARY KEY, y text)")
+        c.execute("INSERT INTO ys VALUES (1, '1')")
+        late = f"{sel} WHERE meta->>'k' = 'z' AND meta->>'y' = (SELECT y FROM ys WHERE id = 1) ORDER BY embedding <=> %(q)s LIMIT 5"
+        first = f"{sel} WHERE meta->>'y' = (SELECT y FROM ys WHERE id = 1) AND meta->>'k' = '7' ORDER BY embedding <=> %(q)s LIMIT 5"
+        shown = "\n".join(r[0] for r in c.execute("EXPLAIN " + late, {"q": qs[0]}))
+        order = re.search(r"Filter: .*'z'.*InitPlan", shown) is not None
+        notes.clear(), warnings.clear()
+        bad = 0
+        for q in qs:
+            c.execute("INSERT INTO items VALUES (40000, %s, 0, '{\"k\": \"z\", \"y\": \"1\"}')", (HalfVector(-q.to_numpy()),))
+            try:
+                got = c.execute(late, {"q": q}).fetchall()
+                bad += got != kept(ref.execute(late, {"q": q}).fetchall()) or len(got) != 1
+            except psycopg.Error as e:
+                bad, failed["InitPlan, late"] = bad + 1, str(e).splitlines()[0][:120]
+            c.execute("DELETE FROM items WHERE id = 40000")
+        wrong["InitPlan, late"], drained["InitPlan, late"], late_warnings = bad, len(notes), list(warnings)
+        notes.clear(), warnings.clear()
+        try:
+            got = [c.execute(first, {"q": q}).fetchall() for q in qs]
+            wrong["InitPlan, first"] = sum(g != kept(ref.execute(first, {"q": q}).fetchall()) for g, q in zip(got, qs))
+        except psycopg.Error as e:
+            wrong["InitPlan, first"], failed["InitPlan, first"] = len(qs), str(e).splitlines()[0][:120]
+        drained["InitPlan, first"] = len(notes)
+        late_warnings += warnings
         # a cursor fetched in parts
         notes.clear()
         bad = 0
@@ -5837,15 +5867,15 @@ def t_x16_drain_edges():
         drained["TOAST"] = len(notes)
     check("X16: 10 searches in each form (OFFSET, WITH TIES, UNION ALL, a bound, L2, inner product, SubPlans, bad casts, "
           "a cursor in parts, a parallel worker, a partial index, TOAST) give a sequential scan's rows, with no error",
-          all(v == 0 for v in wrong.values()) and not failed and hot > 0 and toast > 0,
-          f"{wrong}; errors {failed}; HOT-updated rows {hot}; TOAST bytes {toast}")
+          all(v == 0 for v in wrong.values()) and not failed and not late_warnings and hot > 0 and toast > 0,
+          f"{wrong}; errors {failed}; warnings {late_warnings[:2]}; HOT-updated rows {hot}; TOAST bytes {toast}")
     drains = {name: d for name, (_, _, d) in forms.items()}
-    drains.update({"bad cast, farthest": None, "cursor in parts": True, "parallel": False, "guessed": None, "partial": False, "TOAST": True})
+    drains.update({"InitPlan, late": None, "InitPlan, first": True, "bad cast, farthest": None, "cursor in parts": True, "parallel": False, "guessed": None, "partial": False, "TOAST": True})
     check("X16: the pass runs where its quals keep almost nothing, and not for a 5% filter under LIMIT 100, a SubPlan, a "
           "parallel worker or a partial index; a bad cast on the farthest row rolls back each pass that the same search without it runs",
           all(drained[k] >= 1 if v else drained[k] == 0 for k, v in drains.items() if v is not None) and rolled == drained["bad cast, no vector"] >= 1 and early == 0
-          and drained["bad cast, farthest"] == 0 and subplan,
-          f"{drained}; rolled back {rolled} (and {early} before); SubPlan in the plan: {subplan}")
+          and drained["bad cast, farthest"] == 0 and subplan and order,
+          f"{drained}; rolled back {rolled} (and {early} before); SubPlan in the plan: {subplan}; InitPlan checked second: {order}")
     p.destroy()
 
 

@@ -3,8 +3,10 @@
 A Postgres index access method for pgvector columns on the [`proven`](https://github.com/devanshuDesai/proven)
 kernel, whose answers come with bounds. With the default settings an index scan is meant to
 return the rows `ORDER BY embedding <-> $1 LIMIT k` returns without an index, and on the current
-build with a sound cache file did on every query tested, much faster than the sequential scan; a
-setting trades some of them for speed. Earlier builds returned wrong rows in cases now fixed and
+build with a sound cache file did on every query tested; a setting trades some of them for speed.
+It is much faster than a sequential scan on most queries, not all: under a filter on a column the
+index was not given, one that keeps almost no rows, or 1% to 3% of them under an index of its own,
+can be slower (see "A filter that keeps almost nothing" and "Not yet"). Earlier builds returned wrong rows in cases now fixed and
 tested: an array filter with `@>`, a crash between a fold's two writes, and a damaged cache file
 (open-search-bench JOURNAL P53, P71 and P80, and REPORT "It is not crash safe"). (NULL
 vectors and, under cosine, zero vectors are not indexed, so a LIMIT larger than the indexed rows
@@ -1224,10 +1226,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   out those it handed out before, and hands out the rest in order. Under a LIMIT, it first
   estimates the rows still to read at the rate seen, and reads on through the index while that is
   under a tenth of the table. It does not read the table when a qual calls a volatile function
-  or holds a subquery, the index has a predicate or holds sets, the table is not a heap table, or
-  the scan runs in a parallel worker. On Cohere 1M the same queries took 1.8 to 2.2 s
-  (open-search-bench JOURNAL P94): one process reads the table, where Postgres's parallel plan
-  used three. The read runs in a subtransaction. If a qual raises a data error on a row the index
+  or holds a correlated subquery, the index has a predicate, holds sets or indexes an expression
+  (`(embedding::halfvec(768))`), the table is not a heap table, or the query runs in parallel mode
+  (a plan with parallel workers anywhere in it). It waits while a qual reads an uncorrelated
+  subquery that has not run yet. On Cohere 1M the same queries took 1.8 to 2.2 s
+  (open-search-bench JOURNAL P94). The pass alone took about 1.5 s, against 1.27 s for a
+  sequential scan in one process and 0.48 s for Postgres's parallel plan with two workers. The read runs in a subtransaction. If a qual raises a data error on a row the index
   scan would not have reached (a cast of a bad value), the read rolls back and the scan goes on
   through the index, so no query fails that did not fail before. Limits: the rows that pass are
   sorted in memory (16 bytes each, outside `work_mem`); the estimate takes a row of the read to
@@ -1258,12 +1262,15 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
 ## Not yet
 
 - A filter on a column the index was not given is applied by the executor after the scan, which
-  then has to search again for more rows: still exact, several times slower. When the filter
+  then has to search again for more rows: still exact, and slower as the filter keeps fewer rows.
+  On Cohere 1M, JSONB filters that keep 1% to 0.1% took 83 to 204 ms, against 25 to 34 ms with no
+  filter (P94). When the filter
   keeps 1% to 3% of the rows and its column has an index of its own (B-tree, or GIN for JSONB
   `@>`), that index and a sort can be faster than an exact scan, and Postgres still picks the
   proven scan: on Cohere 1M, `meta @> '{"cat": 3}'` keeping 1%, LIMIT 10, took 73 ms with the
   proven scan against 16 ms with the GIN index (P94), with `random_page_cost` at 4 or 1.1. From
-  4% up, and for a search of some lists (9.8 ms at 1% with 128 lists), the proven scan is faster.
+  4% up the exact proven scan is faster; a search of 128 lists took 9.8 ms at 1% (its recall was
+  not measured).
   Give the column to the index as a filter column where its type allows, or set
   `enable_indexscan = off` for such a query.
 - `SELECT ctid ... ORDER BY ... LIMIT` returns invalid ctids for rows that passed through the

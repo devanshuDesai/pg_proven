@@ -3941,6 +3941,14 @@ impl ScanState {
     /// takes a row of the pass to cost a tenth of a row handed out: where the quals cost more than
     /// a read of a row (a subquery, a long JSON path), the pass costs more than that.
     unsafe fn drain_now(&mut self) -> bool {
+        // (an uncorrelated subquery in the quals, an InitPlan, runs at its first use; if the rows
+        // handed out never reached it, the pass would run it inside its subtransaction, which would
+        // then own the plan's scans: the pass waits until the index's path has run it)
+        // SAFETY: the scan's plan state node (`drain_threshold`).
+        if unsafe { initplan_pending(self.node) } {
+            self.drain_at = self.given + self.drain_every.unwrap_or(1000).max(1000);
+            return false;
+        }
         // SAFETY: the LIMIT's state of this scan's plan, set at its start (`plan_scans`).
         let position = if self.limit_state.is_null() { 0.0 } else { unsafe { (*self.limit_state).position.max(0) as f64 } };
         let through = position - self.through_before;
@@ -4080,7 +4088,13 @@ impl ScanState {
                             Some(root) => {
                                 let id = pack(root);
                                 if !self.returned.contains(&id) {
-                                    rows.push((distance, id));
+                                    // (a failed allocation leaves the scan as it was, where a
+                                    // push would abort the backend)
+                                    if rows.len() == rows.capacity() && rows.try_reserve(rows.len().max(4096)).is_err() {
+                                        rootless = true;
+                                    } else {
+                                        rows.push((distance, id));
+                                    }
                                 }
                             }
                             None => rootless = true,
@@ -4835,6 +4849,28 @@ unsafe fn drain_threshold(scan: pg_sys::IndexScanDesc, node: *mut pg_sys::IndexS
         }
         let rows = (*(*heap).rd_rel).reltuples as f64;
         ((if rows > 0.0 { rows } else { 1e6 }) / 32.0).max(1000.0) as usize
+    }
+}
+
+/// Whether a qual of the node reads a parameter that an InitPlan has not set yet (`drain_now`).
+unsafe fn initplan_pending(node: *mut pg_sys::IndexScanState) -> bool {
+    // SAFETY: a plan state node of a running query, and its executor state's parameter array, which
+    // holds every PARAM_EXEC parameter of the plan.
+    unsafe {
+        let (plan, params) = ((*node).ss.ps.plan, (*(*node).ss.ps.state).es_param_exec_vals);
+        if params.is_null() {
+            return false;
+        }
+        let mut id = -1;
+        loop {
+            id = pg_sys::bms_next_member((*plan).allParam, id);
+            if id < 0 {
+                return false;
+            }
+            if !(*params.add(id as usize)).execPlan.is_null() {
+                return true;
+            }
+        }
     }
 }
 
