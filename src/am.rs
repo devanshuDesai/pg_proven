@@ -2056,7 +2056,10 @@ unsafe fn plan_scans(node: *mut pg_sys::PlanState, above: Option<Above>) {
                 // a search of the lists proven.recall chose lost rows no later search could hand
                 // out in order (on Cohere 1M, `price < $1` keeping 1%: 0.62 of the true 10 at
                 // proven.recall 0.95).
-                let unknown = has_extern_param((*(*node).plan).qual.cast(), std::ptr::null_mut());
+                // A qual that bounds the ORDER BY distance (`distance_bound`) drops no row the scan
+                // could not drop itself, by the bound, so its parameters leave the share known.
+                let (bound, others) = distance_bound(scan);
+                let unknown = others.into_iter().any(|qual| has_extern_param(qual, std::ptr::null_mut()));
                 // (The executor begins the scan at its first row, and hands this array of ORDER BY
                 // keys to each rescan of it.)
                 let keys = (*scan).iss_OrderByKeys as usize;
@@ -2065,7 +2068,7 @@ unsafe fn plan_scans(node: *mut pg_sys::PlanState, above: Option<Above>) {
                     if planned.len() >= 1024 {
                         planned.drain(..512); // (scans that never began: a LIMIT met before them)
                     }
-                    planned.push((keys, limit, passes, unknown));
+                    planned.push((keys, limit, passes, unknown, bound));
                 });
             }
         }
@@ -2077,7 +2080,7 @@ unsafe fn plan_scans(node: *mut pg_sys::PlanState, above: Option<Above>) {
 thread_local! {
     /// What the plan above each ordered scan of ours wants of it (`plan_scans`), by the address of
     /// the scan's ORDER BY keys in the executor, until the scan's first rescan takes it.
-    static PLANNED: std::cell::RefCell<Vec<(usize, f64, f64, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PLANNED: std::cell::RefCell<Vec<(usize, f64, f64, bool, Option<(f64, bool)>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[derive(Clone, Copy)]
@@ -2104,7 +2107,12 @@ unsafe extern "C-unwind" fn plan_child(child: *mut pg_sys::PlanState, walk: *mut
             | pg_sys::NodeTag::T_LockRowsState
             | pg_sys::NodeTag::T_SubqueryScanState
             | pg_sys::NodeTag::T_AppendState
-            | pg_sys::NodeTag::T_MergeAppendState => above.map(|a| Above { reach: a.reach * if (*(*node).plan).qual.is_null() { 1.0 } else { share(rows(node), rows(child)) }, ..a }),
+            | pg_sys::NodeTag::T_MergeAppendState
+            // A window over the scan (`RANK() OVER (ORDER BY embedding <=> $1)`, as in a fusion of
+            // ranked lists): directly above the scan, with no sort between, its rows come out in the
+            // scan's order. One that must read its whole partition first (`count(*) OVER ()`) asks
+            // for more rows, as a plan with no LIMIT does.
+            | pg_sys::NodeTag::T_WindowAggState => above.map(|a| Above { reach: a.reach * if (*(*node).plan).qual.is_null() { 1.0 } else { share(rows(node), rows(child)) }, ..a }),
             // A join's outer side comes out in order, as many rows as the join keeps of it.
             pg_sys::NodeTag::T_NestLoopState | pg_sys::NodeTag::T_HashJoinState | pg_sys::NodeTag::T_MergeJoinState if child == (*node).lefttree => {
                 above.map(|a| Above { reach: a.reach * share(rows(node), rows(child)), ..a })
@@ -2460,6 +2468,190 @@ unsafe extern "C-unwind" fn has_extern_param(node: *mut pg_sys::Node, context: *
             return (*node.cast::<pg_sys::Param>()).paramkind == pg_sys::ParamKind::PARAM_EXTERN;
         }
         pg_sys::expression_tree_walker_impl(node, Some(has_extern_param), context)
+    }
+}
+
+/// The bound that the quals the executor checks on an ordered scan's rows put on its ORDER BY
+/// distance `d`: from `d < t`, `d <= t`, `t > d` and `t >= d`, and from a similarity, `c - d > s`
+/// and the like (`1 - (embedding <=> q) > s`), as `d < c - s`, where `t`, `c` and `s` are known when
+/// the scan starts (`known_at_start`), and `d` is the ORDER BY expression or the same with equal
+/// parameters (`same_at_start`). The lowest bound counts; true where it is inclusive. The quals
+/// that set none come back apart.
+unsafe fn distance_bound(scan: *mut pg_sys::IndexScanState) -> (Option<(f64, bool)>, Vec<*mut pg_sys::Node>) {
+    // SAFETY: an index scan's state, as ExecInitIndexScan made it, and its plan.
+    unsafe {
+        let plan = (*scan).ss.ps.plan;
+        let d = pgrx::PgList::<pg_sys::Node>::from_pg((*plan.cast::<pg_sys::IndexScan>()).indexorderbyorig).get_ptr(0);
+        let (mut bound, mut others) = (None::<(f64, bool)>, Vec::new());
+        for qual in pgrx::PgList::<pg_sys::Node>::from_pg((*plan).qual).iter_ptr() {
+            match d.and_then(|d| bound_of(scan, qual, d)) {
+                Some(b) => {
+                    if bound.is_none_or(|(t, inclusive)| b.0 < t || (b.0 == t && inclusive && !b.1)) {
+                        bound = Some(b);
+                    }
+                }
+                None => others.push(qual),
+            }
+        }
+        (bound, others)
+    }
+}
+
+/// The bound one qual puts on the distance `d` (`distance_bound`).
+unsafe fn bound_of(scan: *mut pg_sys::IndexScanState, qual: *mut pg_sys::Node, d: *mut pg_sys::Node) -> Option<(f64, bool)> {
+    // SAFETY: a qual of the scan's plan; `d` its ORDER BY expression.
+    unsafe {
+        let opexpr = |node: *mut pg_sys::Node| -> Option<(u32, *mut pg_sys::Node, *mut pg_sys::Node)> {
+            if node.is_null() || (*node).type_ != pg_sys::NodeTag::T_OpExpr {
+                return None;
+            }
+            let op = node.cast::<pg_sys::OpExpr>();
+            let args = pgrx::PgList::<pg_sys::Node>::from_pg((*op).args);
+            if args.len() != 2 {
+                return None;
+            }
+            Some((u32::from(pg_sys::get_opcode((*op).opno)), args.get_ptr(0)?, args.get_ptr(1)?))
+        };
+        let (f, a, b) = opexpr(qual)?;
+        // (the lesser side first: a < b, a <= b; b > a, b >= a)
+        let (less, more, inclusive) = match f {
+            pg_sys::F_FLOAT8LT => (a, b, false),
+            pg_sys::F_FLOAT8LE => (a, b, true),
+            pg_sys::F_FLOAT8GT => (b, a, false),
+            pg_sys::F_FLOAT8GE => (b, a, true),
+            _ => return None,
+        };
+        if same_at_start(scan, less, d) {
+            return Some((known_at_start(scan, more)?, inclusive));
+        }
+        // s < c - d. The executor computes c - d and compares it with s; d >= c - s may still give
+        // c - d a hair above s in floating point, so the bound is a little higher (and inclusive).
+        match opexpr(more) {
+            Some((pg_sys::F_FLOAT8MI, c, x)) if same_at_start(scan, x, d) => {
+                let (c, s) = (known_at_start(scan, c)?, known_at_start(scan, less)?);
+                let t = c - s;
+                t.is_finite().then(|| (t + 4.0 * f64::EPSILON * (c.abs() + s.abs()), true))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The value of a float8 expression made only of constants, the statement's parameters, signs,
+/// sums and differences, and casts of int4, int8 and float4 to float8 (`1 - $2`, `-$2`, `0.8`),
+/// as the scan starts. Only the constants and parameters are evaluated (`value_at_start`); the
+/// rest is computed here, and a result that is not finite gives none, where the executor would
+/// report an overflow that a statement whose scan hands out no row never meets. None for any other
+/// expression, or NULL or NaN.
+unsafe fn known_at_start(scan: *mut pg_sys::IndexScanState, expr: *mut pg_sys::Node) -> Option<f64> {
+    // SAFETY: an expression of the scan's plan.
+    unsafe {
+        if expr.is_null() {
+            return None;
+        }
+        let value = match (*expr).type_ {
+            pg_sys::NodeTag::T_RelabelType => known_at_start(scan, (*expr.cast::<pg_sys::RelabelType>()).arg.cast())?,
+            pg_sys::NodeTag::T_Const | pg_sys::NodeTag::T_Param => {
+                let datum = value_at_start(scan, expr)?;
+                match pg_sys::exprType(expr) {
+                    pg_sys::FLOAT8OID => f64::from_bits(datum.value() as u64),
+                    pg_sys::FLOAT4OID => f64::from(f32::from_bits(datum.value() as u32)),
+                    pg_sys::INT4OID => f64::from(datum.value() as i32),
+                    pg_sys::INT8OID => datum.value() as i64 as f64,
+                    _ => return None,
+                }
+            }
+            pg_sys::NodeTag::T_OpExpr | pg_sys::NodeTag::T_FuncExpr => {
+                let (f, args) = if (*expr).type_ == pg_sys::NodeTag::T_OpExpr {
+                    let op = expr.cast::<pg_sys::OpExpr>();
+                    (u32::from(pg_sys::get_opcode((*op).opno)), (*op).args)
+                } else {
+                    let func = expr.cast::<pg_sys::FuncExpr>();
+                    (u32::from((*func).funcid), (*func).args)
+                };
+                let args = pgrx::PgList::<pg_sys::Node>::from_pg(args);
+                let arg = |i: usize| args.get_ptr(i).and_then(|a| known_at_start(scan, a));
+                match (f, args.len()) {
+                    (pg_sys::F_FLOAT8UM, 1) => -arg(0)?,
+                    (pg_sys::F_FLOAT8PL, 2) => arg(0)? + arg(1)?,
+                    (pg_sys::F_FLOAT8MI, 2) => arg(0)? - arg(1)?,
+                    // (as Postgres casts them: exactly, and an int8 to the nearest float8)
+                    (pg_sys::F_FLOAT8_INT4 | pg_sys::F_FLOAT8_INT8 | pg_sys::F_FLOAT8_FLOAT4, 1) => arg(0)?,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        value.is_finite().then_some(value)
+    }
+}
+
+/// A constant's value, or a parameter's for this execution of the statement (PARAM_EXTERN: set
+/// before it starts, and evaluated as the executor evaluates it). None for any other node, or NULL.
+unsafe fn value_at_start(scan: *mut pg_sys::IndexScanState, leaf: *mut pg_sys::Node) -> Option<pg_sys::Datum> {
+    // SAFETY: a node of the scan's plan, evaluated in its executor state.
+    unsafe {
+        match (*leaf).type_ {
+            pg_sys::NodeTag::T_Const => {
+                let c = leaf.cast::<pg_sys::Const>();
+                (!(*c).constisnull).then_some((*c).constvalue)
+            }
+            pg_sys::NodeTag::T_Param if (*leaf.cast::<pg_sys::Param>()).paramkind == pg_sys::ParamKind::PARAM_EXTERN => {
+                let estate = (*scan).ss.ps.state;
+                let old = pg_sys::MemoryContextSwitchTo((*estate).es_query_cxt);
+                // (with no parent plan node: a query that JIT-compiles its expressions compiles none
+                // for this one)
+                let state = pg_sys::ExecInitExprWithParams(leaf.cast(), (*estate).es_param_list_info);
+                pg_sys::MemoryContextSwitchTo(old);
+                let mut null = false;
+                let datum = pg_sys::ExecEvalExprSwitchContext(state, (*scan).ss.ps.ps_ExprContext, &mut null);
+                (!null).then_some(datum)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Is `a` the expression `b` as the scan starts: equal, or equal but for constants and parameters
+/// of the statement that have equal values? A driver that numbers its parameters by position binds
+/// the query vector twice, once for the WHERE and once for the ORDER BY (`$1` and `$3`).
+unsafe fn same_at_start(scan: *mut pg_sys::IndexScanState, a: *mut pg_sys::Node, b: *mut pg_sys::Node) -> bool {
+    // SAFETY: nodes of the scan's plan, or null.
+    unsafe {
+        if pg_sys::equal(a.cast(), b.cast()) {
+            return true;
+        }
+        if a.is_null() || b.is_null() {
+            return false;
+        }
+        let same_args = |x: *mut pg_sys::List, y: *mut pg_sys::List| {
+            let (x, y) = (pgrx::PgList::<pg_sys::Node>::from_pg(x), pgrx::PgList::<pg_sys::Node>::from_pg(y));
+            x.len() == y.len() && (0..x.len()).all(|i| same_at_start(scan, x.get_ptr(i).unwrap_or(std::ptr::null_mut()), y.get_ptr(i).unwrap_or(std::ptr::null_mut())))
+        };
+        match ((*a).type_, (*b).type_) {
+            (pg_sys::NodeTag::T_OpExpr, pg_sys::NodeTag::T_OpExpr) => {
+                let (x, y) = (a.cast::<pg_sys::OpExpr>(), b.cast::<pg_sys::OpExpr>());
+                (*x).opno == (*y).opno && (*x).inputcollid == (*y).inputcollid && same_args((*x).args, (*y).args)
+            }
+            (pg_sys::NodeTag::T_FuncExpr, pg_sys::NodeTag::T_FuncExpr) => {
+                let (x, y) = (a.cast::<pg_sys::FuncExpr>(), b.cast::<pg_sys::FuncExpr>());
+                (*x).funcid == (*y).funcid && (*x).inputcollid == (*y).inputcollid && same_args((*x).args, (*y).args)
+            }
+            (pg_sys::NodeTag::T_RelabelType, pg_sys::NodeTag::T_RelabelType) => {
+                let (x, y) = (a.cast::<pg_sys::RelabelType>(), b.cast::<pg_sys::RelabelType>());
+                (*x).resulttype == (*y).resulttype && same_at_start(scan, (*x).arg.cast(), (*y).arg.cast())
+            }
+            _ => {
+                let typ = pg_sys::exprType(a);
+                if typ != pg_sys::exprType(b) {
+                    return false;
+                }
+                let (Some(x), Some(y)) = (value_at_start(scan, a), value_at_start(scan, b)) else { return false };
+                let (mut len, mut byval) = (0i16, false);
+                pg_sys::get_typlenbyval(typ, &mut len, &mut byval);
+                pg_sys::datumIsEqual(x, y, byval, len.into())
+            }
+        }
     }
 }
 
@@ -3563,6 +3755,8 @@ struct ScanState {
     passes: f64, // the share of the rows handed out that the plan above keeps: as planned, or lower as the rows handed out show
     planned: f64, // that share as planned (`plan_scans`), which each rescan starts from
     unknown: bool, // is that share the planner's guess, for quals with parameters (a generic plan's)? Then every search reads every list.
+    bound: Option<(f64, bool)>, // the plan keeps only rows with a distance below this (or at it, if true): `distance_bound`
+    past: bool, // was the row handed out last past that bound (with some lists searched)? Then the scan ends, unless it was dead.
     limit: f64,  // the rows the plan's nearest LIMIT above takes (0: none known), as planned
     kept_rows: usize, // the segment rows the index's own quals keep (all of them without quals)
     widening: Option<Widening>, // the lists proven.recall chose, before `passes` is applied (at the first search, and again when it proves too high)
@@ -3984,6 +4178,8 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             passes: 1.0,
             planned: 1.0,
             unknown: false,
+            bound: None,
+            past: false,
             limit: 0.0,
             kept_rows: usize::MAX,
             widening: None,
@@ -4092,8 +4288,8 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         // kept for the scan's later rescans.
         if !orderbys.is_null() {
             let keys = orderbys as usize;
-            if let Some((_, limit, passes, unknown)) = PLANNED.with_borrow_mut(|planned| planned.iter().position(|p| p.0 == keys).map(|at| planned.swap_remove(at))) {
-                (st.limit, st.planned, st.unknown) = (limit, passes, unknown);
+            if let Some((_, limit, passes, unknown, bound)) = PLANNED.with_borrow_mut(|planned| planned.iter().position(|p| p.0 == keys).map(|at| planned.swap_remove(at))) {
+                (st.limit, st.planned, st.unknown, st.bound) = (limit, passes, unknown, bound);
             }
         }
         st.passes = st.planned;
@@ -4119,6 +4315,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         st.hits.clear();
         st.returned.clear();
         st.given = 0;
+        st.past = false;
         st.query.clear();
         st.quals.clear();
         let keys = std::slice::from_raw_parts((*scan).keyData, (*scan).numberOfKeys as usize);
@@ -4334,6 +4531,23 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
             }
             st.last = st.before;
         }
+        // The row handed out last was past the bound the plan's quals put on the distance (below):
+        // no row after it passes either. A row dead to every transaction counted above, as dead
+        // rows always do, and the scan goes on, as it would without the bound: lists full of dead
+        // rows still widen the search (and the bound comes back to what it was before that row).
+        if st.past {
+            st.past = false;
+            if !(*scan).kill_prior_tuple {
+                if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) {
+                    debug1!("proven: a row past the bound {} came out: the scan ends after {} rows", st.bound.map_or(f64::NAN, |b| b.0), st.given);
+                }
+                st.active = false;
+                return false;
+            }
+            if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) {
+                debug1!("proven: a row past the bound came back dead: the scan goes on");
+            }
+        }
         loop {
             // Most rows this search handed out were dead: its lists are full of rows deleted
             // together (a topic or a tenant) that vacuum has not removed yet, and the live rows
@@ -4366,6 +4580,26 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 // order any more, so it is left out, as the rows in unread lists are.
                 if st.guessed && st.searches > 1 && lower < st.last {
                     continue;
+                }
+                // The plan keeps only rows nearer than a bound (`WHERE embedding <=> $1 < $2`): if
+                // this row is past it, so is every row after it, and none of them passes. With every
+                // list searched, every row nearer than the bound came out before this one, and the
+                // scan ends here. With some lists searched, the row is handed out all the same, and
+                // the scan ends at the next call unless the executor found the row dead (above).
+                // Before, a scan whose LIMIT wanted more rows than passed searched on, four times as
+                // many rows each time, to the last row of the table.
+                if let Some((bound, inclusive)) = st.bound {
+                    let at = st.last.max(lower);
+                    if at > bound || (!inclusive && at >= bound) {
+                        if st.probes == 0 {
+                            if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) {
+                                debug1!("proven: the next row is at {at}, past the bound {bound}: the scan ends after {} rows", st.given);
+                            }
+                            st.active = false;
+                            return false;
+                        }
+                        st.past = true;
+                    }
                 }
                 st.before = st.last;
                 st.last = st.last.max(lower);

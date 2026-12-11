@@ -8,7 +8,7 @@ removed at the end. Data: Cohere 100k (768 d) and 1M (for the larger tests).
 
 Usage: .venv/bin/python -I tests/once.py [test ...]   (default: all)
 """
-import mmap, os, re, shutil, struct, subprocess, sys, threading, time
+import json, mmap, os, re, shutil, struct, subprocess, sys, threading, time
 from pathlib import Path
 
 import numpy as np
@@ -5302,6 +5302,135 @@ def t_x3_rolled_back_change_keeps_cache():
               + f"; after a committed DROP, files left {len(oid_files)}; crashed {crashed(p.log())[:1]}")
     finally:
         p.destroy()
+
+
+def t_x12_distance_bound_ends_scan():
+    """X12: a qual that bounds the ORDER BY distance (`WHERE embedding <=> q < t ORDER BY embedding <=> q LIMIT 10`, the
+    form of Supabase's match_documents) ends the scan at the bound. When fewer rows than the LIMIT pass, the scan used to
+    search on, four times as many rows each time, to the last row. Forms: `d < t`, `d <= t` at a row's own distance,
+    `1 - d > s`, a SQL function, a prepared statement, a bound no row passes, a bound many rows pass, and a bound from the
+    outer row of a lateral join (known only as the join runs: not used, still correct). Each with custom plans, then with
+    generic plans in which the query vector is bound twice, as `$1` and `$3`, as drivers that number parameters by
+    position bind it. Last, rows dead past the bound, with some lists searched (proven.probes): each counts as dead,
+    and the scan goes on past it, so that lists full of dead rows still widen the search."""
+    p = Node("pri", 28977).init(conf="autovacuum = off").start()
+    extensions(p)
+    load(p, n=20_000, d=32)
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    p.sql("VACUUM items")
+    p.sql("""CREATE FUNCTION match_documents(query_embedding halfvec(32), match_threshold float, match_count int)
+             RETURNS TABLE (id int, similarity float) LANGUAGE sql STABLE AS $$
+               SELECT id, 1 - (embedding <=> query_embedding) FROM items
+               WHERE embedding <=> query_embedding < 1 - match_threshold
+               ORDER BY embedding <=> query_embedding LIMIT least(match_count, 200) $$""")
+    qs = [HalfVector(q) for q in queries(10, 32)]
+    seq = "SELECT id, embedding <=> %s FROM items ORDER BY 2, 1 LIMIT 101"
+    with p.connect() as c:
+        c.execute("SET enable_indexscan = off")
+        near = [c.execute(seq, (q,)).fetchall() for q in qs]
+        texts = [c.execute("SELECT %s::text", (q,)).fetchone()[0] for q in qs]
+    lt = "SELECT id FROM items WHERE embedding <=> %s < %s ORDER BY embedding <=> %s LIMIT 10"
+    ends = {"custom": [], "generic": [], "dead": []}
+    wrong, guessed, back, now = [], [], [], ["custom", ""]
+    with p.connect() as c:
+        c.prepare_threshold = None  # (psycopg prepares nothing: plan_cache_mode alone picks the plan)
+        c.add_notice_handler(lambda d: ends[now[0]].extend(int(n) for n in re.findall(r"the scan ends after (\d+) rows", d.message_primary)))
+        c.add_notice_handler(lambda d: guessed.append(tuple(now)) if "guessed it for parameters" in d.message_primary else None)
+        c.add_notice_handler(lambda d: back.append(now[0]) if "came back dead" in d.message_primary else None)
+        c.execute("SET enable_seqscan = off")
+        c.execute("PREPARE g(halfvec, float8, int) AS SELECT id FROM items WHERE embedding <=> $1 < 1 - $2 ORDER BY embedding <=> $1 LIMIT $3")
+        c.execute("SET client_min_messages = debug1")
+        for mode in ("custom", "generic"):
+            now[0] = mode
+            c.execute(f"SET plan_cache_mode = force_{mode}_plan")
+            for q, text, rows in zip(qs, texts, near):
+                d = [r[1] for r in rows]
+                t3, t0, t100 = (d[2] + d[3]) / 2, d[0] / 2, (d[99] + d[100]) / 2
+                want3, want10 = [r[0] for r in rows[:3]], [r[0] for r in rows[:10]]
+                cases = [
+                    ("d < t, 3 pass", lt, (q, t3, q), want3),
+                    ("d <= a row's distance", "SELECT id FROM items WHERE embedding <=> %s <= %s ORDER BY embedding <=> %s LIMIT 10", (q, d[2], q), want3),
+                    ("1 - d > s", "SELECT id FROM items WHERE 1 - (embedding <=> %s) > %s ORDER BY embedding <=> %s LIMIT 10", (q, 1 - t3, q), want3),
+                    ("SQL function", "SELECT id FROM match_documents(%s, %s, 10)", (q, 1 - t3), want3),
+                    ("prepared statement", f"EXECUTE g('{text}', {1 - t3!r}, 10)", None, want3),
+                    ("none pass", lt, (q, t0, q), []),
+                    ("100 pass", lt, (q, t100, q), want10),
+                    ("lateral", "SELECT s.id FROM (SELECT %s::float8 + g * 0 AS x FROM generate_series(1, 1) g) v, LATERAL "
+                                "(SELECT id FROM items WHERE embedding <=> %s < v.x ORDER BY embedding <=> %s LIMIT 10) s", (t3, q, q), want3),
+                ]
+                for name, sql, args, want in cases:
+                    now[1] = name
+                    got = [r[0] for r in c.execute(sql, args).fetchall()]
+                    if got != want:
+                        wrong.append((mode, name, got, want))
+        # Rows dead past the bound, with 8 lists searched: of the first 5 queries' 300 nearest rows, delete all but
+        # each query's 1st and 3rd, so that the rows past the bound are dead for a long way.
+        now[0] = "dead"
+        c.execute("SET plan_cache_mode = auto")
+        c.execute("SET enable_indexscan = off")
+        c.execute("SET enable_seqscan = on")
+        far = [c.execute(seq.replace("LIMIT 101", "LIMIT 300"), (q,)).fetchall() for q in qs[:5]]
+        keep = {rows[i][0] for rows in far for i in (0, 2)}
+        gone = sorted({r[0] for rows in far for r in rows} - keep)
+        c.execute("DELETE FROM items WHERE id = ANY(%s)", (gone,))
+        bounds = [(rows[2][1] + rows[3][1]) / 2 for rows in far]
+        after = [[r[0] for r in c.execute(lt, (q, t, q)).fetchall()] for q, t in zip(qs[:5], bounds)]
+        c.execute("SET enable_indexscan = on")
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET proven.probes = 8")
+        for q, t, want in zip(qs[:5], bounds, after):
+            got = [r[0] for r in c.execute(lt, (q, t, q)).fetchall()]
+            if got != want:
+                wrong.append(("dead", "d < t", got, want))
+        c.execute("RESET proven.probes")
+    check("X12: under a distance bound, 165 searches in 8 forms (custom and generic plans, and with dead rows) give a sequential scan's rows",
+          not wrong, f"{len(wrong)} wrong: {wrong[:2]}")
+    for mode in ("custom", "generic"):
+        check(f"X12: with {mode} plans, 60 searches that fewer rows than the LIMIT pass end at the bound, after under 2,000 of 20,000 rows",
+              len([n for n in ends[mode] if n < 2000]) >= 60, f"{len(ends[mode])} ended at the bound; rows handed out {sorted(ends[mode])[-3:] if ends[mode] else []}")
+    check("X12: a bound given as a parameter, and a query vector bound twice, leave the generic plan's share known (no search of every list)",
+          not [g for g in guessed if g[1] != "lateral"], f"{guessed[:3]}")
+    check("X12: with 8 lists searched, rows dead past the bound count as dead, and the scan goes on past them, then ends at the bound",
+          len(ends["dead"]) == 5 and back.count("dead") >= 5 and not [b for b in back if b != "dead"],
+          f"ended at the bound {len(ends['dead'])} of 5, after {ends['dead']} rows; rows past the bound that came back dead {len(back)} ({set(back)}); deleted {len(gone)}")
+    p.destroy()
+
+
+def t_x13_limit_through_window():
+    """X13: a LIMIT reaches the scan through a window over it, as in a fusion of ranked lists (reciprocal rank fusion):
+    `SELECT id, RANK() OVER (ORDER BY embedding <=> q) ... ORDER BY embedding <=> q LIMIT 60`. Without it, the first search
+    prepared 10 rows (no LIMIT known) and the scan searched again for more. Rows and ranks equal a sequential scan's."""
+    p = Node("pri", 28978).init(conf="autovacuum = off").start()
+    extensions(p)
+    load(p, n=20_000, d=32)
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    p.sql("VACUUM items")
+    qs = [HalfVector(q) for q in queries(10, 32)]
+    sql = "SELECT id, rank() OVER (ORDER BY embedding <=> %(q)s) FROM items ORDER BY embedding <=> %(q)s LIMIT 60"
+    with p.connect() as c:
+        c.execute("SET enable_indexscan = off")
+        want = [c.execute(sql, {"q": q}).fetchall() for q in qs]
+    prepared, wrong, plans = [], 0, set()
+    with p.connect() as c:
+        c.add_notice_handler(lambda d: prepared.extend(re.findall(r"the first search prepares \d+ rows of \d+ lists \(LIMIT (\d+)", d.message_primary)))
+        c.execute("SET enable_seqscan = off")
+        plan = c.execute("EXPLAIN (FORMAT JSON) " + sql, {"q": qs[0]}).fetchone()[0][0]["Plan"]
+
+        def window(node):
+            if node["Node Type"] == "WindowAgg":
+                return node
+            return next((w for w in map(window, node.get("Plans", [])) if w), None)
+
+        w = window(plan)
+        below = (w or {}).get("Plans", [{}])[0]
+        on_scan = below.get("Node Type") == "Index Scan" and below.get("Index Name") == "items_ix"
+        plans.add("WindowAgg over Index Scan" if on_scan else json.dumps(plan)[:400])
+        c.execute("SET client_min_messages = debug1")
+        for q, w in zip(qs, want):
+            wrong += c.execute(sql, {"q": q}).fetchall() != w
+    check("X13: under a window, 10 searches with LIMIT 60 give a sequential scan's rows and ranks", wrong == 0 and plans == {"WindowAgg over Index Scan"}, f"{wrong} differ; plans {plans}")
+    check("X13: the scan's first search knows the LIMIT through the window (60, not 0)", prepared[:10] == ["60"] * 10, f"{prepared[:4]}")
+    p.destroy()
 
 
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
