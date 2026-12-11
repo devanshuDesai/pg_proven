@@ -639,9 +639,13 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   rows that are dead, as a vacuum of the indexes would. Before, it folded them in, and a filter
   counted them as kept: on Cohere 1M, 5,000 rolled-back updates in a tenant of 1,000 rows made its
   searches cost 2 to 7 times the server CPU, and moved one setting from an exact search to
-  1,024 lists, at recall 0.83 (open-search-bench JOURNAL P91). With nothing new to fold, the
-  cleanup does not fold, and rows of the cache that died stay until a vacuum of the indexes, as in
-  other indexes; `VACUUM (INDEX_CLEANUP ON)` makes one.
+  1,024 lists, at recall 0.83 (open-search-bench JOURNAL P91). It does this with nothing new to
+  fold too: rows that a fold took before they died leave the cache at the first such vacuum. A
+  later vacuum that finds the same dead line pointers writes nothing. The list is read once a
+  vacuum for all the table's proven indexes, at vacuum's cost limit; if it cannot have the memory
+  it needs, pg_proven warns and keeps those rows until a vacuum of the indexes
+  (`VACUUM (INDEX_CLEANUP ON)` makes one). Searches drop them meanwhile, as they drop any dead row.
+  A vacuum now also reports the index's page count, which `pg_class` showed as 0 before.
 - **Deleted rows before vacuum.** Until vacuum removes them, deleted rows stay in the cache, and a
   search hands them out to the executor, which drops them. So a search asks for enough rows that
   about k of them are live (by the share of the table's rows the statistics count as live). It
