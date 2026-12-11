@@ -2391,6 +2391,33 @@ def t_x11_bypassed_vacuum_drops_dead_rows():
     differ, plans = exact(p, d=32, where="WHERE cat = 3", plan="index")
     check("X11: after a DELETE of 60 folded rows, a VACUUM that skipped index vacuuming leaves them out too: 39,941 rows, exact searches",
           bypassed and len(contains) == 1 and " 39941 row versions" in contains[0] and differ == 0, f"bypassed {bypassed}; {contains}; {differ} differ")
+    # Rows of the cache deleted with nothing unfolded: the cleanup has no rows to fold, and must still fold the dead ones out.
+    p.sql("VACUUM (INDEX_CLEANUP ON) items")  # (the 60 line pointers freed: the next VACUUM finds dead rows on 4 pages only)
+    i = info(p, "items_ix")
+    unfolded = i["delta_bytes"] - i["folded"]  # (bytes of records past the fold)
+    p.sql("DELETE FROM items WHERE cat = 3 AND id >= 600 AND id < 900")
+    said.clear()
+    with p.connect() as c:
+        c.add_notice_handler(lambda d: said.append(d.message_primary))
+        c.execute("SET client_min_messages = debug2")
+        c.execute("VACUUM (VERBOSE) items")
+    bypassed = any("bypassed" in m for m in said)
+    contains = [m for m in said if m.startswith('index "items_ix" now contains')]
+    kept = []
+    with p.connect() as c:
+        c.add_notice_handler(lambda d: kept.extend(re.findall(r"(\d+) of (\d+) rows kept", d.message_primary)))
+        c.execute("SET client_min_messages = debug1")
+        c.execute("SET enable_seqscan = off")
+        c.execute("SELECT id FROM items WHERE cat = 3 ORDER BY embedding <=> %s LIMIT 10", (HalfVector(queries(1, 32)[0]),)).fetchall()
+    differ, plans = exact(p, d=32, where="WHERE cat = 3", plan="index")
+    check("X11: with nothing unfolded, a DELETE of 30 folded rows, then a VACUUM that skipped index vacuuming: 39,911 rows, 3,910 kept, exact",
+          unfolded == 0 and bypassed and len(contains) == 1 and " 39911 row versions" in contains[0] and kept[:1] == [("3910", "39911")] and differ == 0,
+          f"unfolded {unfolded}; bypassed {bypassed}; {contains}; kept {kept[:1]}; {differ} differ")
+    fold = info(p, "items_ix")["fold"]
+    p.sql("VACUUM items")  # (the same 30 dead line pointers: nothing new to fold out)
+    pages = p.one("SELECT relpages FROM pg_class WHERE relname = 'items_ix'")
+    check("X11: a second such VACUUM writes no new cache, and pg_class counts the index's pages",
+          info(p, "items_ix")["fold"] == fold and int(pages) > 0, f"fold {fold} -> {info(p, 'items_ix')['fold']}; relpages {pages}")
     p.destroy()
 
 

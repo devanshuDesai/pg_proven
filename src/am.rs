@@ -2220,6 +2220,8 @@ unsafe extern "C-unwind" fn ambulkdelete(
         let stats = if stats.is_null() { pg_sys::palloc0(size_of::<pg_sys::IndexBulkDeleteResult>()).cast::<pg_sys::IndexBulkDeleteResult>() } else { stats };
         (*stats).tuples_removed += removed;
         (*stats).num_index_tuples = left;
+        // (VACUUM writes these to pg_class: without the pages, a partial index's planned size was off)
+        (*stats).num_pages = pg_sys::RelationGetNumberOfBlocksInFork(index, pg_sys::ForkNumber::MAIN_FORKNUM);
         stats
     }
 }
@@ -2236,17 +2238,31 @@ unsafe extern "C-unwind" fn ambulkdelete(
 /// pointers are dead, as `ambulkdelete` would have. (Such a row is lost to every snapshot: the
 /// pruning that made its line pointer dead was logged with its own conflict horizon, so a standby
 /// has cancelled the queries that could see it before it reads this fold's marks. The line pointer
-/// is not used again before a vacuum of the indexes, which tells this index the same ctid.)
+/// is not used again before a vacuum of the indexes, which tells this index the same ctid.) Rows
+/// that died after a fold took them are in the cache: such a vacuum folds them out too, with
+/// nothing unfolded; a later one, which finds the same dead line pointers, writes nothing.
 #[pg_guard]
 unsafe extern "C-unwind" fn amvacuumcleanup(info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_sys::IndexBulkDeleteResult) -> *mut pg_sys::IndexBulkDeleteResult {
     // SAFETY: vacuum's arguments.
     unsafe {
         let index = (*info).index;
-        if (*info).analyze_only || store::read_meta(index).unfolded() == 0 {
+        if (*info).analyze_only {
+            return stats;
+        }
+        // With nothing unfolded there is still work if no `ambulkdelete` ran: rows folded into the
+        // cache before they died are in it, though nothing waits to be folded.
+        let skipped = stats.is_null() && !(*info).heaprel.is_null();
+        let nothing_new = store::read_meta(index).unfolded() == 0;
+        if nothing_new && !skipped {
             return stats;
         }
         // (read before the fold lock: vacuum holds the table, so no dead line pointer is freed meanwhile)
-        let dead = if stats.is_null() && !(*info).heaprel.is_null() { dead_line_pointers((*info).heaprel, (*info).strategy) } else { Vec::new() };
+        let dead = if skipped { dead_rows((*info).heaprel, (*info).strategy) } else { std::rc::Rc::new(Vec::new()) };
+        if nothing_new && dead.is_empty() {
+            return stats;
+        }
+        // (a fold with dead rows but none still in the index writes nothing: those rows are marked
+        // in the pages already, and the cache was written without them)
         pg_sys::LockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
         if !room_to_fold(index, &store::read_meta(index)) {
             pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
@@ -2260,17 +2276,41 @@ unsafe extern "C-unwind" fn amvacuumcleanup(info: *mut pg_sys::IndexVacuumInfo, 
         let stats = if stats.is_null() { pg_sys::palloc0(size_of::<pg_sys::IndexBulkDeleteResult>()).cast::<pg_sys::IndexBulkDeleteResult>() } else { stats };
         (*stats).tuples_removed += removed;
         (*stats).num_index_tuples = left;
+        (*stats).num_pages = pg_sys::RelationGetNumberOfBlocksInFork(index, pg_sys::ForkNumber::MAIN_FORKNUM);
         stats
     }
 }
 
+thread_local! {
+    /// The dead line pointers last read, for the table's other proven indexes in the same vacuum:
+    /// (table, its vacuum's transaction start, ctids). Vacuum runs each table in a transaction of its
+    /// own, and frees no dead line pointer after its index vacuuming, so the list holds for them all.
+    static DEAD_READ: std::cell::RefCell<Option<(pg_sys::Oid, pg_sys::TimestampTz, std::rc::Rc<Vec<u64>>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `dead_line_pointers`, read once a vacuum for all the table's proven indexes.
+unsafe fn dead_rows(heap: pg_sys::Relation, strategy: pg_sys::BufferAccessStrategy) -> std::rc::Rc<Vec<u64>> {
+    // SAFETY: vacuum's open table, in vacuum's transaction.
+    unsafe {
+        let key = ((*heap).rd_id, pg_sys::GetCurrentTransactionStartTimestamp());
+        if let Some(dead) = DEAD_READ.with_borrow(|d| d.as_ref().filter(|(oid, at, _)| (*oid, *at) == key).map(|(_, _, dead)| dead.clone())) {
+            return dead;
+        }
+        let dead = std::rc::Rc::new(dead_line_pointers(heap, strategy));
+        DEAD_READ.with_borrow_mut(|d| *d = Some((key.0, key.1, dead.clone())));
+        dead
+    }
+}
+
 /// The ctids of the table's dead line pointers (LP_DEAD), in order. A page the visibility map
-/// marks all-visible has none, so only the other pages are read.
+/// marks all-visible has none, so only the other pages are read, at vacuum's cost limit. If the
+/// list cannot have the memory it needs, it is given up (with a warning): the fold then keeps those
+/// rows, which searches drop when they read the table, until a vacuum of the indexes.
 unsafe fn dead_line_pointers(heap: pg_sys::Relation, strategy: pg_sys::BufferAccessStrategy) -> Vec<u64> {
     // SAFETY: vacuum's open table; each page is read under a share lock, its line pointers only.
     unsafe {
         let blocks = pg_sys::RelationGetNumberOfBlocksInFork(heap, pg_sys::ForkNumber::MAIN_FORKNUM);
-        let (mut vm, mut dead) = (pg_sys::InvalidBuffer as pg_sys::Buffer, Vec::new());
+        let (mut vm, mut dead, mut short) = (pg_sys::InvalidBuffer as pg_sys::Buffer, Vec::<u64>::new(), false);
         for block in 0..blocks {
             if u32::from(pg_sys::visibilitymap_get_status(heap, block, &mut vm)) & pg_sys::VISIBILITYMAP_ALL_VISIBLE != 0 {
                 continue;
@@ -2280,14 +2320,26 @@ unsafe fn dead_line_pointers(heap: pg_sys::Relation, strategy: pg_sys::BufferAcc
             let page = pg_sys::BufferGetPage(buf);
             for offset in 1..=pg_sys::PageGetMaxOffsetNumber(page) {
                 if (*pg_sys::PageGetItemId(page, offset)).lp_flags() == pg_sys::LP_DEAD {
+                    if dead.len() == dead.capacity() && dead.try_reserve(dead.len().max(4096)).is_err() {
+                        short = true;
+                        break;
+                    }
                     dead.push((block as u64) << 16 | offset as u64);
                 }
             }
             pg_sys::UnlockReleaseBuffer(buf);
-            pgrx::check_for_interrupts();
+            if short {
+                break;
+            }
+            pg_sys::vacuum_delay_point(false); // (and interrupts)
         }
         if vm != pg_sys::InvalidBuffer as pg_sys::Buffer {
             pg_sys::ReleaseBuffer(vm);
+        }
+        if short {
+            pgrx::warning!("proven: no memory for the {} dead line pointers of \"{}\" read so far: its proven indexes keep those rows until a vacuum of the indexes",
+                dead.len(), std::ffi::CStr::from_ptr((*(*heap).rd_rel).relname.data.as_ptr()).to_string_lossy());
+            return Vec::new();
         }
         dead
     }
