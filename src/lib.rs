@@ -274,6 +274,18 @@ pub extern "C-unwind" fn _PG_init() {
         Some(policy::skip_unread_distance_assign),
         None,
     ) };
+    // SAFETY: the assign hook is a #[pg_guard] function.
+    unsafe { GucRegistry::define_bool_guc_with_hooks(
+        c"proven.skip_rank_sort",
+        c"In SELECT ..., row_number() OVER (ORDER BY col <=> $1) AS r ... ORDER BY r LIMIT k over a proven index, do not sort the window's rows by r.",
+        c"Postgres does not know that a window's row numbers come out in order, and sorts the window's rows by them: the sort reads every row, so the scan hands out every row of the table. On (the default), where a LIMIT reads such a sort, whose first key is row_number() (or whose only key is rank() or dense_rank()), ascending, of the window directly below it, with no PARTITION BY, over a proven index scan, the sort is taken out of the plan, and the LIMIT reaches the scan. A plan for a scrollable cursor is not changed; a cursor declared with neither SCROLL nor NO SCROLL over such a query can then no longer fetch backward. Where rows of equal rank() cross the LIMIT, the rows kept may be others than the sort kept. Changing the setting makes the backend's saved plans again, as DISCARD PLANS does.",
+        &policy::SKIP_RANK_SORT,
+        GucContext::Userset,
+        GucFlags::default(),
+        None,
+        Some(policy::skip_rank_sort_assign),
+        None,
+    ) };
     GucRegistry::define_bool_guc(
         c"proven.cache_in_backups",
         c"Whether base backups (pg_basebackup) and pg_rewind copy the cache files under $PGDATA.",

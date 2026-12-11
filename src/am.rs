@@ -2006,6 +2006,8 @@ unsafe extern "C-unwind" fn executor_start(query: *mut pg_sys::QueryDesc, eflags
     if unsafe { may_read_waiting(query) } {
         file_all_waiting();
     }
+    // SAFETY: as above, before its plan state is made.
+    unsafe { crate::policy::started(query, eflags) };
     // SAFETY: the hook that was installed before ours, or the executor's own, called as Postgres
     // would call it; then the plan state it made.
     unsafe {
@@ -2019,12 +2021,12 @@ unsafe extern "C-unwind" fn executor_start(query: *mut pg_sys::QueryDesc, eflags
     }
 }
 
-/// What the plan above an ordered scan wants of it: the rows its nearest LIMIT takes (with the
-/// OFFSET; 0 where none is known), and the share of the rows the scan hands out that reach that
+/// What the plan above an ordered scan wants of it: its nearest LIMIT (whose rows `limit_of` reads
+/// only for a scan of ours below it), and the share of the rows the scan hands out that reach that
 /// LIMIT through the joins and filters between, as the planner estimated it.
 #[derive(Clone, Copy)]
 struct Above {
-    limit: f64,
+    limit: *mut pg_sys::LimitState,
     reach: f64,
 }
 
@@ -2045,7 +2047,7 @@ unsafe fn plan_scans(node: *mut pg_sys::PlanState, above: Option<Above>) {
             if !index.is_null() && (*scan).iss_NumOrderByKeys > 0 && !(*scan).iss_OrderByKeys.is_null() && (*(*index).rd_indam).amgettuple.map(|f| f as *const ()) == Some(amgettuple as *const ()) {
                 let own = passes_of((*(*node).plan).plan_rows).unwrap_or(1.0);
                 let (limit, passes) = match above {
-                    Some(above) => (above.limit, (own * above.reach).clamp(1e-6, 1.0)),
+                    Some(above) => (limit_of(above.limit), (own * above.reach).clamp(1e-6, 1.0)),
                     None => (0.0, own),
                 };
                 // A generic plan's quals on columns the index does not hold have parameters where
@@ -2098,7 +2100,7 @@ unsafe extern "C-unwind" fn plan_child(child: *mut pg_sys::PlanState, walk: *mut
         // (the share of the rows in that come out, as estimated: at most 1)
         let share = |out: f64, came: f64| if out.is_finite() && came.is_finite() && out > 0.0 && came > 0.0 { (out / came).clamp(1e-6, 1.0) } else { 1.0 };
         let child_above = match (*node).type_ {
-            pg_sys::NodeTag::T_LimitState => Some(Above { limit: limit_of(node.cast()), reach: 1.0 }),
+            pg_sys::NodeTag::T_LimitState => Some(Above { limit: node.cast(), reach: 1.0 }),
             // Nodes that pass rows on in the order they come, some dropped by a qual.
             pg_sys::NodeTag::T_ResultState
             | pg_sys::NodeTag::T_ProjectSetState
@@ -2127,7 +2129,9 @@ unsafe extern "C-unwind" fn plan_child(child: *mut pg_sys::PlanState, walk: *mut
 }
 
 /// The rows a LIMIT node takes: its count and offset where each is a constant or a parameter of the
-/// statement (as given to it); 0 where the count is none or not known before the node runs.
+/// statement (as given to it), or integer arithmetic of them (`count_at_start`); 0 where the count
+/// is none or not known before the node runs. Read only for a LIMIT with an ordered scan of ours
+/// below it (`plan_scans`).
 unsafe fn limit_of(state: *mut pg_sys::LimitState) -> f64 {
     // SAFETY: a LIMIT node's state, as ExecInitLimit made it, and its plan.
     unsafe {
@@ -2142,7 +2146,8 @@ unsafe fn limit_of(state: *mut pg_sys::LimitState) -> f64 {
                 _ => false,
             };
             if !known {
-                return None;
+                // (an expression of them, as Supabase's hybrid search takes `least($3, 30) * 2`)
+                return count_at_start(&raw mut (*state).ps, expr, 0);
             }
             let mut null = false;
             let datum = pg_sys::ExecEvalExprSwitchContext(eval, (*state).ps.ps_ExprContext, &mut null);
@@ -2153,6 +2158,75 @@ unsafe fn limit_of(state: *mut pg_sys::LimitState) -> f64 {
         match (value((*plan).limitCount, (*state).limitCount), offset) {
             (Some(count), Some(offset)) if count >= 0 => count as f64 + offset.max(0) as f64,
             _ => 0.0,
+        }
+    }
+}
+
+/// A LIMIT's count or OFFSET as the executor will compute it, where it is integer arithmetic (`+`,
+/// `-`, `*`, `/`), `least` and `greatest` of constants and the statement's parameters
+/// (`value_at_start`), and casts between integer types. The arithmetic is done here: where the executor would raise
+/// an error (an overflow, a division by zero), the value is not known, as for any other
+/// expression, or a null anywhere in it. None then.
+unsafe fn count_at_start(node: *mut pg_sys::PlanState, expr: *mut pg_sys::Node, depth: usize) -> Option<i64> {
+    // SAFETY: a node of the plan of `node`, or null.
+    unsafe {
+        if expr.is_null() || depth > 32 {
+            return None;
+        }
+        match (*expr).type_ {
+            pg_sys::NodeTag::T_RelabelType => count_at_start(node, (*expr.cast::<pg_sys::RelabelType>()).arg.cast(), depth + 1),
+            pg_sys::NodeTag::T_Const | pg_sys::NodeTag::T_Param => {
+                let datum = value_at_start(node, expr)?;
+                match pg_sys::exprType(expr) {
+                    pg_sys::INT8OID => Some(datum.value() as i64),
+                    pg_sys::INT4OID => Some(i64::from(datum.value() as i32)),
+                    pg_sys::INT2OID => Some(i64::from(datum.value() as i16)),
+                    _ => None,
+                }
+            }
+            pg_sys::NodeTag::T_MinMaxExpr => {
+                let m = expr.cast::<pg_sys::MinMaxExpr>();
+                if !matches!(pg_sys::exprType(expr), pg_sys::INT8OID | pg_sys::INT4OID | pg_sys::INT2OID) {
+                    return None;
+                }
+                let mut value = None;
+                for arg in pgrx::PgList::<pg_sys::Node>::from_pg((*m).args).iter_ptr() {
+                    let v = count_at_start(node, arg, depth + 1)?;
+                    value = Some(match value {
+                        None => v,
+                        Some(w) if (*m).op == pg_sys::MinMaxOp::IS_LEAST => v.min(w),
+                        Some(w) => v.max(w),
+                    });
+                }
+                value
+            }
+            pg_sys::NodeTag::T_OpExpr | pg_sys::NodeTag::T_FuncExpr => {
+                let (f, args) = if (*expr).type_ == pg_sys::NodeTag::T_OpExpr {
+                    let op = expr.cast::<pg_sys::OpExpr>();
+                    (u32::from(pg_sys::get_opcode((*op).opno)), (*op).args)
+                } else {
+                    let func = expr.cast::<pg_sys::FuncExpr>();
+                    (u32::from((*func).funcid), (*func).args)
+                };
+                let args = pgrx::PgList::<pg_sys::Node>::from_pg(args);
+                let arg = |i: usize| args.get_ptr(i).and_then(|a| count_at_start(node, a, depth + 1));
+                // (an int4 result must fit in an int4, as the executor checks)
+                let int4 = |v: Option<i64>| v.filter(|v| i32::try_from(*v).is_ok());
+                match (f, args.len()) {
+                    (pg_sys::F_INT8_INT4 | pg_sys::F_INT8_INT2 | pg_sys::F_INT4_INT2, 1) => arg(0),
+                    (pg_sys::F_INT4_INT8, 1) => int4(arg(0)),
+                    (pg_sys::F_INT4PL, 2) => int4(arg(0)?.checked_add(arg(1)?)),
+                    (pg_sys::F_INT4MI, 2) => int4(arg(0)?.checked_sub(arg(1)?)),
+                    (pg_sys::F_INT4MUL, 2) => int4(arg(0)?.checked_mul(arg(1)?)),
+                    (pg_sys::F_INT4DIV, 2) => int4(arg(0)?.checked_div(arg(1)?)),
+                    (pg_sys::F_INT8PL | pg_sys::F_INT84PL | pg_sys::F_INT48PL, 2) => arg(0)?.checked_add(arg(1)?),
+                    (pg_sys::F_INT8MI | pg_sys::F_INT84MI | pg_sys::F_INT48MI, 2) => arg(0)?.checked_sub(arg(1)?),
+                    (pg_sys::F_INT8MUL | pg_sys::F_INT84MUL | pg_sys::F_INT48MUL, 2) => arg(0)?.checked_mul(arg(1)?),
+                    (pg_sys::F_INT8DIV | pg_sys::F_INT84DIV | pg_sys::F_INT48DIV, 2) => arg(0)?.checked_div(arg(1)?),
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 }
@@ -2552,7 +2626,7 @@ unsafe fn known_at_start(scan: *mut pg_sys::IndexScanState, expr: *mut pg_sys::N
         let value = match (*expr).type_ {
             pg_sys::NodeTag::T_RelabelType => known_at_start(scan, (*expr.cast::<pg_sys::RelabelType>()).arg.cast())?,
             pg_sys::NodeTag::T_Const | pg_sys::NodeTag::T_Param => {
-                let datum = value_at_start(scan, expr)?;
+                let datum = value_at_start(&raw mut (*scan).ss.ps, expr)?;
                 match pg_sys::exprType(expr) {
                     pg_sys::FLOAT8OID => f64::from_bits(datum.value() as u64),
                     pg_sys::FLOAT4OID => f64::from(f32::from_bits(datum.value() as u32)),
@@ -2588,8 +2662,9 @@ unsafe fn known_at_start(scan: *mut pg_sys::IndexScanState, expr: *mut pg_sys::N
 
 /// A constant's value, or a parameter's for this execution of the statement (PARAM_EXTERN: set
 /// before it starts, and evaluated as the executor evaluates it). None for any other node, or NULL.
-unsafe fn value_at_start(scan: *mut pg_sys::IndexScanState, leaf: *mut pg_sys::Node) -> Option<pg_sys::Datum> {
-    // SAFETY: a node of the scan's plan, evaluated in its executor state.
+unsafe fn value_at_start(node: *mut pg_sys::PlanState, leaf: *mut pg_sys::Node) -> Option<pg_sys::Datum> {
+    // SAFETY: a node of the plan of `node` (a plan state as ExecInitNode made it), evaluated in its
+    // executor state.
     unsafe {
         match (*leaf).type_ {
             pg_sys::NodeTag::T_Const => {
@@ -2597,14 +2672,14 @@ unsafe fn value_at_start(scan: *mut pg_sys::IndexScanState, leaf: *mut pg_sys::N
                 (!(*c).constisnull).then_some((*c).constvalue)
             }
             pg_sys::NodeTag::T_Param if (*leaf.cast::<pg_sys::Param>()).paramkind == pg_sys::ParamKind::PARAM_EXTERN => {
-                let estate = (*scan).ss.ps.state;
+                let estate = (*node).state;
                 let old = pg_sys::MemoryContextSwitchTo((*estate).es_query_cxt);
                 // (with no parent plan node: a query that JIT-compiles its expressions compiles none
                 // for this one)
                 let state = pg_sys::ExecInitExprWithParams(leaf.cast(), (*estate).es_param_list_info);
                 pg_sys::MemoryContextSwitchTo(old);
                 let mut null = false;
-                let datum = pg_sys::ExecEvalExprSwitchContext(state, (*scan).ss.ps.ps_ExprContext, &mut null);
+                let datum = pg_sys::ExecEvalExprSwitchContext(state, (*node).ps_ExprContext, &mut null);
                 (!null).then_some(datum)
             }
             _ => None,
@@ -2646,7 +2721,7 @@ unsafe fn same_at_start(scan: *mut pg_sys::IndexScanState, a: *mut pg_sys::Node,
                 if typ != pg_sys::exprType(b) {
                     return false;
                 }
-                let (Some(x), Some(y)) = (value_at_start(scan, a), value_at_start(scan, b)) else { return false };
+                let (Some(x), Some(y)) = (value_at_start(&raw mut (*scan).ss.ps, a), value_at_start(&raw mut (*scan).ss.ps, b)) else { return false };
                 let (mut len, mut byval) = (0i16, false);
                 pg_sys::get_typlenbyval(typ, &mut len, &mut byval);
                 pg_sys::datumIsEqual(x, y, byval, len.into())

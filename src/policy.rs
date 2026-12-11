@@ -28,18 +28,77 @@
 use pgrx::prelude::*;
 use pgrx::{GucSetting, PgList};
 use std::ffi::{c_char, c_int};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) static REWRITE_POLICIES: GucSetting<bool> = GucSetting::<bool>::new(true);
 pub(crate) static SKIP_UNREAD_DISTANCE: GucSetting<bool> = GucSetting::<bool>::new(true);
+pub(crate) static SKIP_RANK_SORT: GucSetting<bool> = GucSetting::<bool>::new(true);
 
 static mut PREV_PLANNER: pg_sys::planner_hook_type = None;
 
+/// Did this backend load the library in the transaction now running? (`install`)
+static LOADED_IN_XACT: AtomicBool = AtomicBool::new(false);
+
 /// Installs the planner hook (from `_PG_init`); the previous hook is kept and called.
+///
+/// Without `shared_preload_libraries` or `session_preload_libraries`, a backend loads the library
+/// when it first needs it, most often while Postgres plans a query that uses a proven index. The
+/// hook then misses that plan, and the plans the backend saved before. In a cold connection, the
+/// first `ORDER BY rank_ix` search (`skip_rank_sort`) sorted every row of the table. So the saved
+/// plans are made again at their next use, as after `DISCARD PLANS`, and the executor applies the
+/// hook's changes to the finished plan to each plan it starts in the rest of this transaction
+/// (`started`). The policy rewrite (`rewrite_query`) changes the query before it is planned, and
+/// that one plan goes without it.
 pub(crate) fn install() {
     // SAFETY: _PG_init runs once per process.
     unsafe {
         PREV_PLANNER = pg_sys::planner_hook;
         pg_sys::planner_hook = Some(planner);
+        if pg_sys::IsUnderPostmaster && pg_sys::ParallelWorkerNumber < 0 && pg_sys::IsTransactionState() {
+            pg_sys::ResetPlanCache();
+            LOADED_IN_XACT.store(true, Ordering::Relaxed);
+        }
+        pg_sys::RegisterXactCallback(Some(loaded_xact), std::ptr::null_mut());
+    }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn loaded_xact(event: pg_sys::XactEvent::Type, _arg: *mut std::ffi::c_void) {
+    if matches!(
+        event,
+        pg_sys::XactEvent::XACT_EVENT_COMMIT
+            | pg_sys::XactEvent::XACT_EVENT_ABORT
+            | pg_sys::XactEvent::XACT_EVENT_PREPARE
+            | pg_sys::XactEvent::XACT_EVENT_PARALLEL_COMMIT
+            | pg_sys::XactEvent::XACT_EVENT_PARALLEL_ABORT
+    ) {
+        LOADED_IN_XACT.store(false, Ordering::Relaxed);
+    }
+}
+
+/// As the executor starts `query` (before it makes the plan's state), in the transaction that
+/// loaded the library: the planner hook's changes to the finished plan, which a plan made before
+/// the hook lacks (`install`). Each change finds nothing to do in a plan that has it. A plan read
+/// backward (a scrollable cursor) keeps its sort. What the changes add goes in the plan's own
+/// memory, as a saved plan keeps it. Not in a parallel worker: its plan is the leader's.
+pub(crate) unsafe fn started(query: *mut pg_sys::QueryDesc, eflags: c_int) {
+    if !LOADED_IN_XACT.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: the query about to start; its plan is not yet read.
+    unsafe {
+        if pg_sys::ParallelWorkerNumber >= 0 || query.is_null() || (*query).plannedstmt.is_null() {
+            return;
+        }
+        let stmt = (*query).plannedstmt;
+        let old = pg_sys::MemoryContextSwitchTo(pg_sys::GetMemoryChunkContext(stmt.cast()));
+        if SKIP_UNREAD_DISTANCE.get() {
+            skip_unread_distance(stmt);
+        }
+        if SKIP_RANK_SORT.get() && eflags & pg_sys::EXEC_FLAG_BACKWARD as c_int == 0 {
+            skip_rank_sort(stmt);
+        }
+        pg_sys::MemoryContextSwitchTo(old);
     }
 }
 
@@ -57,6 +116,11 @@ unsafe extern "C-unwind" fn planner(parse: *mut pg_sys::Query, query_string: *co
         };
         if !stmt.is_null() && SKIP_UNREAD_DISTANCE.get() {
             skip_unread_distance(stmt);
+        }
+        // (a scrollable cursor reads its rows backward too, which a sort can and a window cannot:
+        // Postgres chose the plan for that)
+        if !stmt.is_null() && SKIP_RANK_SORT.get() && options & pg_sys::CURSOR_OPT_SCROLL as c_int == 0 {
+            skip_rank_sort(stmt);
         }
         stmt
     }
@@ -122,6 +186,133 @@ unsafe fn skip_unread_distance(stmt: *mut pg_sys::PlannedStmt) {
     }
 }
 
+/// Supabase's hybrid search numbers the nearest rows with a window, `SELECT id, row_number() OVER
+/// (ORDER BY embedding <#> $1) AS rank_ix FROM documents ORDER BY rank_ix LIMIT k`. Postgres does
+/// not know that the window's numbers come out in order, and puts a sort under the LIMIT: the sort
+/// reads every row of the window, so the scan hands out every row of the table (35 s for LIMIT 60
+/// on Cohere 1M, against 31 ms with `ORDER BY` the distance). A window hands out its rows in the
+/// order it reads them, and numbers them in that order: with no PARTITION BY, `row_number()` goes
+/// up by one each row, and `rank()` and `dense_rank()` never go down. A sort under a LIMIT whose
+/// first key is such a number from the window directly below it, ascending, is then taken out of
+/// the plan, where that window reads a proven index scan: the LIMIT reaches the scan, which hands
+/// out only the rows it takes. For `rank()` and `dense_rank()` the number must be the sort's only
+/// key (rows of equal rank keep the order they came in, as a sort may give them, so where rows of
+/// equal rank cross the LIMIT, the rows kept may be others than the sort kept: SQL leaves their
+/// order open); `row_number()` is never equal for two rows, so the sort's other keys change nothing. The sort hands out the
+/// window's columns unchanged, as Postgres plans it, or the plan is not changed. A plan for a
+/// scrollable cursor is not changed. Without the sort, a cursor declared with neither SCROLL nor
+/// NO SCROLL can no longer fetch backward: Postgres allows that only where the plan can, as the
+/// manual says. Each rescan of the LIMIT (under a nested loop) searches again, where the sort read
+/// its rows again. `proven.skip_rank_sort = off` turns this off.
+unsafe fn skip_rank_sort(stmt: *mut pg_sys::PlannedStmt) {
+    // SAFETY: the plan the planner just made, not yet used or saved by anyone.
+    unsafe {
+        let am = pg_sys::get_index_am_oid(c"proven".as_ptr(), true);
+        if am == pg_sys::InvalidOid {
+            return;
+        }
+        (*stmt).planTree = unsorted((*stmt).planTree, am, 0);
+        let subplans = (*stmt).subplans;
+        let n = if subplans.is_null() { 0 } else { (*subplans).length as usize };
+        for i in 0..n {
+            let cell = (*subplans).elements.add(i);
+            (*cell).ptr_value = unsorted((*cell).ptr_value.cast(), am, 0).cast();
+        }
+    }
+}
+
+/// `plan`, with each sort under a LIMIT that `rank_sort` finds takes out (in `plan` and below it).
+unsafe fn unsorted(plan: *mut pg_sys::Plan, am: pg_sys::Oid, depth: usize) -> *mut pg_sys::Plan {
+    // SAFETY: a node of the plan just made, or null.
+    unsafe {
+        if plan.is_null() || depth > 1000 {
+            return plan;
+        }
+        (*plan).lefttree = unsorted((*plan).lefttree, am, depth + 1);
+        (*plan).righttree = unsorted((*plan).righttree, am, depth + 1);
+        // (a custom scan's own list of plans is another extension's, which it may hold on to: left as
+        // it is)
+        let list = match tag(plan.cast()) {
+            pg_sys::NodeTag::T_Append => (*plan.cast::<pg_sys::Append>()).appendplans,
+            pg_sys::NodeTag::T_MergeAppend => (*plan.cast::<pg_sys::MergeAppend>()).mergeplans,
+            _ => std::ptr::null_mut(),
+        };
+        let n = if list.is_null() { 0 } else { (*list).length as usize };
+        for i in 0..n {
+            let cell = (*list).elements.add(i);
+            (*cell).ptr_value = unsorted((*cell).ptr_value.cast(), am, depth + 1).cast();
+        }
+        match tag(plan.cast()) {
+            pg_sys::NodeTag::T_SubqueryScan => {
+                let scan = plan.cast::<pg_sys::SubqueryScan>();
+                (*scan).subplan = unsorted((*scan).subplan, am, depth + 1);
+            }
+            pg_sys::NodeTag::T_Limit if rank_sort((*plan).lefttree, am) => {
+                if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as c_int) {
+                    debug1!("proven: the sort on the window's row numbers is taken out of the plan");
+                }
+                (*plan).lefttree = (*(*plan).lefttree).lefttree;
+            }
+            _ => {}
+        }
+        plan
+    }
+}
+
+/// Is `sort` a sort that changes no order: its first key a row number (or its only key a rank) of
+/// the window directly below it, ascending, with no PARTITION BY, over a proven index scan? (See
+/// `skip_rank_sort`.)
+unsafe fn rank_sort(sort: *mut pg_sys::Plan, am: pg_sys::Oid) -> bool {
+    // SAFETY: a node of the plan just made, or null.
+    unsafe {
+        if tag(sort.cast()) != pg_sys::NodeTag::T_Sort || !(*sort).initPlan.is_null() || !(*sort).qual.is_null() {
+            return false;
+        }
+        let keys = sort.cast::<pg_sys::Sort>();
+        let window = (*sort).lefttree;
+        if tag(window.cast()) != pg_sys::NodeTag::T_WindowAgg || (*keys).numCols < 1 {
+            return false;
+        }
+        let agg = window.cast::<pg_sys::WindowAgg>();
+        if (*agg).partNumCols != 0 {
+            return false;
+        }
+        let scan = (*window).lefttree;
+        if tag(scan.cast()) != pg_sys::NodeTag::T_IndexScan || (*scan.cast::<pg_sys::IndexScan>()).indexorderbyorig.is_null() || pg_sys::get_rel_relam((*scan.cast::<pg_sys::IndexScan>()).indexid) != am {
+            return false;
+        }
+        // (the sort's columns are the window's, one for one)
+        let columns = PgList::<pg_sys::TargetEntry>::from_pg((*sort).targetlist);
+        let below = PgList::<pg_sys::TargetEntry>::from_pg((*window).targetlist);
+        if columns.len() != below.len() {
+            return false;
+        }
+        for (i, entry) in columns.iter_ptr().enumerate() {
+            let var = (*entry).expr.cast::<pg_sys::Node>();
+            if tag(var) != pg_sys::NodeTag::T_Var || (*entry).resno as usize != i + 1 {
+                return false;
+            }
+            let var = var.cast::<pg_sys::Var>();
+            if (*var).varno != pg_sys::OUTER_VAR as c_int || (*var).varattno as usize != i + 1 {
+                return false;
+            }
+        }
+        let column = *(*keys).sortColIdx;
+        if *(*keys).sortOperators != pg_sys::Oid::from(pg_sys::Int8LessOperator) || column < 1 || column as usize > below.len() {
+            return false;
+        }
+        let func = (*below.get_ptr(column as usize - 1).unwrap()).expr.cast::<pg_sys::Node>();
+        if tag(func) != pg_sys::NodeTag::T_WindowFunc || (*func.cast::<pg_sys::WindowFunc>()).winref != (*agg).winref {
+            return false;
+        }
+        match u32::from((*func.cast::<pg_sys::WindowFunc>()).winfnoid) {
+            pg_sys::F_ROW_NUMBER => true,
+            pg_sys::F_RANK_ | pg_sys::F_DENSE_RANK_ => (*keys).numCols == 1,
+            _ => false,
+        }
+    }
+}
+
 /// The assign hook of `proven.rewrite_policies`: a saved plan (a prepared statement's, PL/pgSQL's)
 /// was made with or without the rewrite, so when the setting changes they are made again, as
 /// after `DISCARD PLANS`. (Postgres calls the hook before it stores the new value.)
@@ -129,6 +320,15 @@ unsafe fn skip_unread_distance(stmt: *mut pg_sys::PlannedStmt) {
 pub(crate) unsafe extern "C-unwind" fn rewrite_policies_assign(newval: bool, _extra: *mut std::ffi::c_void) {
     if newval != REWRITE_POLICIES.get() {
         // SAFETY: marks this backend's saved plans invalid; it allocates nothing and cannot fail.
+        unsafe { pg_sys::ResetPlanCache() };
+    }
+}
+
+/// The assign hook of `proven.skip_rank_sort`: as `rewrite_policies_assign`.
+#[pg_guard]
+pub(crate) unsafe extern "C-unwind" fn skip_rank_sort_assign(newval: bool, _extra: *mut std::ffi::c_void) {
+    if newval != SKIP_RANK_SORT.get() {
+        // SAFETY: as above.
         unsafe { pg_sys::ResetPlanCache() };
     }
 }

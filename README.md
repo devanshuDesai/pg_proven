@@ -1179,10 +1179,40 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   updated often can keep the vectors, and the columns that searches filter on, in a table of their
   own.
 - **LIMIT.** No LIMIT reaches an index scan, so when the query starts, each scan reads the LIMIT
-  above it in the plan (with its OFFSET; a constant or a statement parameter, else 10) and the
-  share of rows the plan expects to pass the quals the index does not hold and the joins and quals
+  above it in the plan (with its OFFSET; a constant or a statement parameter, or integer `+`, `-`,
+  `*`, `/`, `least` and `greatest` of them, as `least($3, 30) * 2`; else 10) and the share of rows
+  the plan expects to pass the quals the index does not hold and the joins, windows and quals
   between the scan and that LIMIT. It prepares for that many rows over that share (`proven.k`
   overrides the count), and searches again for four times as many rows if asked for more.
+- **A bound on the distance.** Supabase's `match_documents` keeps the rows within a threshold:
+  `WHERE embedding <=> q < 1 - match_threshold ORDER BY embedding <=> q LIMIT n`. When fewer than
+  n rows pass, a scan that knows only the LIMIT goes on to the end of the table. When the scan
+  starts, it reads a bound from such a qual on its ORDER BY distance `d`: `d < t`, `d <= t`, or a
+  similarity `c - d > s` (as `1 - (embedding <=> q) > s`), where `t`, `c` and `s` are constants or
+  statement parameters, or `+` and `-` of them. An exact scan ends at its first row past the bound;
+  a scan of some lists ends one row later, unless the executor finds that row dead. On Cohere 1M
+  (open-search-bench JOURNAL P93), when 0 or 3 rows passed, an exact search took 19 to 32 s before
+  and 31 to 34 ms after, as when 10 or 50 pass; at 1,024 lists, 6.5 to 7.1 s before and 2.1 to
+  2.4 ms after.
+- **Windows numbered by distance.** Reciprocal rank fusion numbers each list's rows with a window.
+  Supabase's `hybrid_search` writes `row_number() OVER (ORDER BY embedding <#> q) AS rank_ix ...
+  ORDER BY rank_ix LIMIT least(match_count, 30) * 2`. Postgres does not know that the numbers come
+  out in order, and sorts the window's rows by them: the scan handed out every row of the table.
+  pg_proven's planner hook takes that sort out of the plan where it changes no order: its first
+  key is `row_number()` (or its only key `rank()` or `dense_rank()`), ascending, of the window
+  directly below it, with no PARTITION BY, over a proven index scan, under a LIMIT. A scrollable
+  cursor keeps the sort. Where rows of equal `rank()` cross the LIMIT, the rows kept may be others
+  than the sort kept (SQL leaves their order open). On Cohere 1M, LIMIT 60: 35 s before and 32 ms after (exact); at 1,024
+  lists, 16 s with recall 0.77 before and 3.3 ms with recall 0.9925 after, as `ORDER BY` the
+  distance. `proven.skip_rank_sort = off` turns this off. A cursor declared with neither SCROLL nor
+  NO SCROLL over such a query can no longer fetch backward; Postgres allows that only where the
+  plan can.
+- **The first query of a connection.** Without `shared_preload_libraries` or
+  `session_preload_libraries`, a backend loads pg_proven while Postgres plans its first query that
+  uses a proven index, after the planner hook would have run. For that query, the executor makes
+  the hook's changes to the finished plan (the null for an unread distance, and the window's sort
+  taken out), and the backend's saved plans are made again at their next use. The policy rewrite (Row-level security, above) changes the query before
+  it is planned, so that first query runs without it: right rows, more slowly.
 
 - **Sets and `==>`.** A `vector[]` column is indexed member by member, each under its row's
   ctid. `column ==> vquery(text, ...)` asks which rows have which named vectors, a row having a

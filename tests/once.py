@@ -5433,6 +5433,170 @@ def t_x13_limit_through_window():
     p.destroy()
 
 
+def t_x14_rank_sort():
+    """X14: Supabase's hybrid search numbers the nearest rows with a window and sorts by the number:
+    `SELECT id, row_number() OVER (ORDER BY embedding <=> q) AS rank_ix FROM items ORDER BY rank_ix LIMIT least(n, 30) * 2`.
+    Postgres puts a sort under the LIMIT, which read every row of the scan; the planner hook takes it out, and the LIMIT,
+    an expression of a parameter, reaches the scan, in custom and generic plans, and inside Supabase's hybrid_search SQL
+    function (verbatim but for the vector type, the operator and a tie-break on id in its last ORDER BY). Rows equal a
+    sequential scan's. A sort that does change the order stays: DESC, PARTITION BY, rank() with a second key, and a
+    scrollable cursor (which reads backward); and with proven.skip_rank_sort off."""
+    p = Node("win", 28979).init(conf="autovacuum = off").start()
+    extensions(p)
+    load(p, n=20_000, d=32)
+    p.sql("ALTER TABLE items ADD COLUMN body text")
+    p.sql("UPDATE items SET body = 'w' || (id % 97) || ' v' || (id % 89) || ' common'")
+    p.sql("ALTER TABLE items ADD COLUMN fts tsvector GENERATED ALWAYS AS (to_tsvector('simple', body)) STORED")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    p.sql("VACUUM ANALYZE items")
+    p.sql("""CREATE FUNCTION hybrid_search(query_text text, query_embedding halfvec(32), match_count int,
+        full_text_weight float = 1, semantic_weight float = 1, rrf_k int = 50) RETURNS SETOF items LANGUAGE sql AS $$
+      with full_text as (
+        select id, row_number() over(order by ts_rank_cd(fts, websearch_to_tsquery('simple', query_text)) desc) as rank_ix
+        from items where fts @@ websearch_to_tsquery('simple', query_text)
+        order by rank_ix limit least(match_count, 30) * 2
+      ),
+      semantic as (
+        select id, row_number() over (order by embedding <=> query_embedding) as rank_ix
+        from items
+        order by rank_ix limit least(match_count, 30) * 2
+      )
+      select items.* from full_text full outer join semantic on full_text.id = semantic.id
+        join items on coalesce(full_text.id, semantic.id) = items.id
+      order by coalesce(1.0 / (rrf_k + full_text.rank_ix), 0.0) * full_text_weight
+        + coalesce(1.0 / (rrf_k + semantic.rank_ix), 0.0) * semantic_weight desc, items.id
+      limit least(match_count, 30) $$""")
+    qs = [HalfVector(q) for q in queries(10, 32)]
+    num = "SELECT id, {f}() OVER ({part}ORDER BY embedding <=> %(q)s) AS rank_ix FROM items ORDER BY rank_ix{more} LIMIT {limit}"
+    forms = {
+        "row_number": (num.format(f="row_number", part="", more="", limit="least(%(n)s, 30) * 2"), False),
+        "row_number, id": (num.format(f="row_number", part="", more=", id", limit="14"), False),
+        "rank": (num.format(f="rank", part="", more="", limit="14"), False),
+        "dense_rank": (num.format(f="dense_rank", part="", more="", limit="14"), False),
+        "rank, id": (num.format(f="rank", part="", more=", id", limit="14"), True),
+        "DESC": (num.format(f="row_number", part="", more=" DESC", limit="14"), True),
+        "PARTITION BY": (num.format(f="row_number", part="PARTITION BY cat ", more="", limit="14"), None),
+        "WITH TIES": (num.format(f="row_number", part="", more="", limit="14").replace(" LIMIT 14", " FETCH FIRST 14 ROWS WITH TIES"), False),
+        # (a rescan for each outer row, with the LIMIT a parameter of the outer row)
+        "LATERAL": ("SELECT g, x.id, x.rank_ix FROM generate_series(1, 3) g, LATERAL (SELECT id, row_number() OVER (ORDER BY embedding "
+                    "<=> %(q)s) AS rank_ix FROM items ORDER BY rank_ix LIMIT 4 + g) x ORDER BY g, x.rank_ix", False),
+        # (in an InitPlan, under a subquery scan)
+        "InitPlan": ("SELECT (SELECT array_agg(id) FROM (SELECT id, row_number() OVER (ORDER BY embedding <=> %(q)s) AS rank_ix "
+                     "FROM items ORDER BY rank_ix LIMIT 9) s)", False),
+    }
+    hybrid = "SELECT id FROM hybrid_search('w7 v3', %(q)s, %(n)s)"
+    args = [{"q": q, "n": 7 + i % 3} for i, q in enumerate(qs)]
+    with p.connect() as c:
+        c.execute("SET enable_indexscan = off")
+        want = {name: [c.execute(sql, a).fetchall() for a in args] for name, (sql, _) in forms.items()}
+        want["hybrid"] = [c.execute(hybrid, a).fetchall() for a in args]
+
+    def sorts(c, sql, a):
+        """The plan's shape above the window over the scan: 'sort' if a Sort reads the window, 'no sort' if the
+        LIMIT does, and else the plan."""
+        plan = c.execute("EXPLAIN (FORMAT JSON) " + sql, a).fetchone()[0][0]["Plan"]
+
+        def find(node, parent):
+            if node["Node Type"] == "WindowAgg" and node.get("Plans", [{}])[0].get("Index Name") == "items_ix":
+                return {"Sort": "sort", "Limit": "no sort"}.get(parent["Node Type"], parent["Node Type"])
+            return next((f for f in (find(n, node) for n in node.get("Plans", [])) if f), None)
+
+        return find(plan, {"Node Type": "top"}) or json.dumps(plan)[:300]
+
+    limits, wrong, shapes = [], {}, {}
+    with p.connect() as c:
+        c.prepare_threshold = None
+        c.add_notice_handler(lambda d: limits.extend(re.findall(r"the first search prepares \d+ rows of \d+ lists \(LIMIT (\d+)", d.message_primary)))
+        c.execute("SET enable_seqscan = off")
+        for mode in ("custom", "generic"):
+            c.execute(f"SET plan_cache_mode = force_{mode}_plan")
+            # (EXECUTE takes no parameters of its own: the vector's text is written into it)
+            c.execute("PREPARE r(halfvec, int) AS " + forms["row_number"][0].replace("%(q)s", "$1").replace("%(n)s", "$2"))
+            run = [f"EXECUTE r('{c.execute('SELECT %s::text', (a['q'],)).fetchone()[0]}', {a['n']})" for a in args]
+            shapes[f"row_number {mode}"] = sorts(c, run[0], None)
+            c.execute("SET client_min_messages = debug1")
+            wrong[f"row_number {mode}"] = sum(c.execute(sql).fetchall() != w for sql, w in zip(run, want["row_number"]))
+            wrong[f"hybrid {mode}"] = sum(c.execute(hybrid, a).fetchall() != w for a, w in zip(args, want["hybrid"]))
+            limits.append(mode)
+            c.execute("RESET client_min_messages")
+            c.execute("DEALLOCATE r")
+        c.execute("RESET plan_cache_mode")
+        for name, (sql, keeps) in forms.items():
+            shapes[name] = sorts(c, sql, args[0])
+            wrong[name] = sum(c.execute(sql, a).fetchall() != w for a, w in zip(args, want[name]))
+        c.execute("SET proven.skip_rank_sort = off")
+        shapes["row_number, off"] = sorts(c, forms["row_number"][0], args[0])
+        wrong["row_number, off"] = sum(c.execute(forms["row_number"][0], a).fetchall() != w for a, w in zip(args, want["row_number"]))
+        c.execute("RESET proven.skip_rank_sort")
+    # (a scrollable cursor: 14 rows forward, then 5 back)
+    with p.connect(autocommit=False) as c:
+        c.execute("SET enable_seqscan = off")
+        c.execute("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 1", (qs[0],))  # (loads the library: its hook plans the cursor)
+        c.execute("DECLARE k SCROLL CURSOR FOR " + forms["row_number"][0].replace("%(q)s", "%s::halfvec").replace("%(n)s", "7"), (qs[0],))
+        ahead = c.execute("FETCH 14 FROM k").fetchall()
+        back = c.execute("FETCH BACKWARD 5 FROM k").fetchall()
+        c.rollback()
+    # (a cursor declared with neither SCROLL nor NO SCROLL: Postgres lets it fetch backward only where the plan can)
+    with p.connect(autocommit=False) as c:
+        c.execute("SET enable_seqscan = off")
+        c.execute("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 1", (qs[0],))  # (as above)
+        c.execute("DECLARE k CURSOR FOR " + forms["row_number"][0].replace("%(q)s", "%s::halfvec").replace("%(n)s", "7"), (qs[0],))
+        plain_ahead = c.execute("FETCH 5 FROM k").fetchall()
+        try:
+            c.execute("FETCH PRIOR FROM k")
+            prior = "fetched"
+        except psycopg.Error as e:
+            prior = e.diag.message_primary
+        c.rollback()
+    # (PARTITION BY needs its rows by partition, which no ordered scan gives: its window always reads a sort, so this
+    # checks its rows only, and the rewrite's guard for it is not reached by a plan Postgres makes)
+    if shapes.get("PARTITION BY") != "no sort":
+        shapes.pop("PARTITION BY", None)
+    # (cold connections: the library loads while Postgres plans the first query that uses the index, before its planner
+    # hook is in place; the executor makes the hook's changes to that plan, and a saved plan is made again at its next use)
+    cold, cold_wrong, cold_limits = {}, 0, []
+    with p.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        cold["first EXPLAIN"] = sorts(c, forms["row_number"][0], args[0])
+    with p.connect() as c:
+        c.prepare_threshold = None
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET plan_cache_mode = force_generic_plan")
+        text = c.execute("SELECT %s::text", (qs[0],)).fetchone()[0]
+        c.execute("PREPARE r(halfvec, int) AS " + forms["row_number"][0].replace("%(q)s", "$1").replace("%(n)s", "$2"))
+        c.add_notice_handler(lambda d: cold_limits.extend(re.findall(r"the first search prepares \d+ rows of \d+ lists \(LIMIT (\d+)", d.message_primary)))
+        c.execute("SET client_min_messages = debug1")
+        for _ in range(3):
+            cold_wrong += c.execute(f"EXECUTE r('{text}', 7)").fetchall() != want["row_number"][0]
+    with p.connect() as c:
+        plan = [r[0] for r in c.execute("EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM items ORDER BY embedding <=> %s LIMIT 5", (qs[0],)).fetchall()]
+        at = next((i for i, line in enumerate(plan) if "Index Scan using items_ix" in line), len(plan))
+        cold["first unread distance"] = next((line.strip() for line in plan[at + 1:] if line.strip().startswith("Output:")), " / ".join(plan)[:200])
+    check("X14: in cold connections, the first plan loses its sort, a generic plan made as the library loads reaches the scan with the LIMIT, and the hidden distance is a null",
+          cold["first EXPLAIN"] == "no sort" and cold_limits == ["14"] * 3 and cold_wrong == 0 and "NULL::double precision" in cold["first unread distance"],
+          f"{cold}; LIMITs {cold_limits}; {cold_wrong} wrong")
+    expected = dict({name: "sort" if keeps else "no sort" for name, (_, keeps) in forms.items() if keeps is not None},
+                    **{"row_number custom": "no sort", "row_number generic": "no sort", "row_number, off": "sort"})
+    check(f"X14: 10 searches in each of {len(wrong)} cases (plain, in hybrid_search, custom and generic plans, WITH TIES, LATERAL, an InitPlan) give a sequential scan's rows",
+          all(v == 0 for v in wrong.values()), f"{wrong}")
+    check("X14: the sort is taken out of the plan where it changes no order, and stays where it does or the setting is off",
+          shapes == expected, f"{[(k, shapes.get(k), v) for k, v in expected.items() if shapes.get(k) != v]}")
+    per = {}
+    mode = "custom"
+    for item in limits:
+        if item in ("custom", "generic"):
+            mode = "generic"
+            continue
+        per.setdefault(mode, []).append(item)
+    reach = {m: sorted(set(v)) for m, v in per.items()}
+    check("X14: the LIMIT least(n, 30) * 2 reaches the scan (14, 16, 18), in custom and generic plans and in hybrid_search",
+          all(len(per.get(m, [])) == 20 and set(per[m]) == {"14", "16", "18"} for m in ("custom", "generic")), f"{reach}; {[len(v) for v in per.values()]}")
+    check("X14: a scrollable cursor keeps the sort and reads the rows back", ahead == want["row_number"][0] and back == ahead[-6:-1][::-1], f"{len(ahead)} rows ahead, back {back[:2]}")
+    check("X14: a cursor declared without SCROLL reads the rows ahead, and cannot fetch backward",
+          plain_ahead == want["row_number"][0][:5] and prior == "cursor can only scan forward", f"{len(plain_ahead)} rows; FETCH PRIOR: {prior}")
+    p.destroy()
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":
