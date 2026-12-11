@@ -1,0 +1,12 @@
+segment: 608036864 bytes, 3.2 s (build or load)
+rows=1000000 lists=15627 levels=3 coded=512 sketch_bytes=24 bytes/row=608.0 model_bytes=4078512 (4.08 MB) ids=7 MB
+reencode_to: read+centre 24.67 s, rotate (f64 GEMM) 13.02 s, encode 3.34 s, sketch 1.63 s, place 0.57 s
+reencode f64 threads=1: 43.29 s (23101 rows/s), identical=true header_identical=true differing bytes: ids:0/8000000 codes0:0/128000000 numbers0:0/16000000 codes1:0/128000000 numbers1:0/16000000 codes2
+reencode_to: read+centre 81.26 s, rotate (f64 GEMM) 10.12 s, encode 2.13 s, sketch 1.26 s, place 0.81 s
+reencode f64 threads=4: 95.63 s (10457 rows/s), identical=true header_identical=true differing bytes: ids:0/8000000 codes0:0/128000000 numbers0:0/16000000 codes1:0/128000000 numbers1:0/16000000 codes2
+reencode_to: read+centre 105.83 s, rotate (f64 GEMM) 13.19 s, encode 3.31 s, sketch 1.73 s, place 0.54 s
+reencode f64 threads=1: 124.64 s (8023 rows/s), identical=true header_identical=true differing bytes: ids:0/8000000 codes0:0/128000000 numbers0:0/16000000 codes1:0/128000000 numbers1:0/16000000 codes2
+
+real	4m28.586s
+user	1m7.621s
+sys	0m27.376s

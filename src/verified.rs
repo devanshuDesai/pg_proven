@@ -26,8 +26,13 @@
 //! - another cluster on the machine, or a standby, has shared memory of its own, and a server that
 //!   crashed takes its notes with it;
 //! - a file whose bytes change under the file system without its knowing (bad media, a fault below
-//!   it, a write to the device) keeps its times: it is not read again until the server restarts.
-//!   (A backend that has the file mapped never read it again either.)
+//!   it, a write to the device) keeps its times: it is not read again until a check reads it whole
+//!   (`proven_verify`) or the server restarts. A backend that has the file mapped never reads it
+//!   again either. So a backend that finds a file damaged, by any read of it whole, forgets its note
+//!   and counts the damage (`damaged`); every backend compares that count with the one it saw last
+//!   before it uses a map it holds, and drops all its maps when it changed
+//!   (`store::drop_maps_after_damage`). Its next search maps the file again, reads it whole, as the
+//!   note is gone, and finds the damage: the file is removed and the cache made again.
 //!
 //! Each note is a slot of eight words under a sequence number (a seqlock): a writer that finds the
 //! slot being written gives up (the file is read whole again later), and a reader that finds it
@@ -44,6 +49,8 @@ const WAYS: usize = 8;
 /// The table's name in the DSM registry: a library of another layout, loaded by new backends
 /// while older ones still run, must not take this one's segment for its own (change the number).
 const NAME: &std::ffi::CStr = c"pg_proven verified caches 1";
+/// The count of cache files found damaged in this run of the server, a segment of its own.
+const DAMAGE: &std::ffi::CStr = c"pg_proven damaged caches 1";
 
 /// A slot: its sequence number (odd while being written, 0 if never), then a `Seen`.
 #[repr(C)]
@@ -66,9 +73,14 @@ impl Seen {
     }
     /// The first slot of the group this file's notes go in.
     fn group(&self) -> usize {
-        let h = (self.0[0] ^ self.0[1].rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        (h >> 32) as usize % (SLOTS / WAYS) * WAYS
+        group_of(self.0[0], self.0[1])
     }
+}
+
+/// The first slot of the group a file's notes go in, by its device and inode.
+fn group_of(dev: u64, ino: u64) -> usize {
+    let h = (dev ^ ino.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h >> 32) as usize % (SLOTS / WAYS) * WAYS
 }
 
 /// Zeroes the table as the registry makes it.
@@ -133,4 +145,78 @@ pub(crate) fn note(seen: &Seen) {
         w.store(x, Ordering::Relaxed);
     }
     slot.seq.store(seq + 2, Ordering::Release);
+}
+
+/// Zeroes the count as the registry makes it.
+#[pg_guard]
+unsafe extern "C-unwind" fn init_damage(ptr: *mut std::ffi::c_void) {
+    // SAFETY: a new segment of the size asked for, not yet seen by any other backend.
+    unsafe { ptr.cast::<AtomicU64>().write(AtomicU64::new(0)) };
+}
+
+/// The count of damaged files, attached once in each backend; `None` outside a server's backends.
+fn damage_word() -> Option<&'static AtomicU64> {
+    thread_local! {
+        static WORD: std::cell::Cell<Option<&'static AtomicU64>> = const { std::cell::Cell::new(None) };
+    }
+    if let Some(w) = WORD.get() {
+        return Some(w);
+    }
+    // SAFETY: set before any backend runs.
+    if !unsafe { pg_sys::IsUnderPostmaster } {
+        return None;
+    }
+    let mut found = false;
+    // SAFETY: as in `table`: one word, made once under the registry's lock and zeroed by
+    // `init_damage`, mapped until the backend exits and only used as an atomic.
+    let w = unsafe { &*pg_sys::GetNamedDSMSegment(DAMAGE.as_ptr(), size_of::<AtomicU64>(), Some(init_damage), &mut found).cast::<AtomicU64>() };
+    WORD.set(Some(w));
+    Some(w)
+}
+
+/// How many cache files backends of this server have found damaged so far.
+pub(crate) fn damage_count() -> u64 {
+    damage_word().map_or(0, |w| w.load(Ordering::Acquire))
+}
+
+/// The file `stat` describes (as it was opened) failed its checksum: forgets this server's note of
+/// it, so that no backend maps it again without reading it, then counts the damage, so that every
+/// backend drops the maps it holds before its next search.
+pub(crate) fn damaged(stat: &Metadata) {
+    forget(stat.dev(), stat.ino());
+    count_damage();
+}
+
+/// Counts a damage, so that every backend drops the maps it holds before its next search.
+pub(crate) fn count_damage() {
+    if let Some(w) = damage_word() {
+        w.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Clears the notes of the file with this device and inode (each under its sequence number, as
+/// `note` writes it; a slot another backend is writing is waited for, a while).
+fn forget(dev: u64, ino: u64) {
+    let Some(t) = table() else { return };
+    for slot in &t[group_of(dev, ino)..][..WAYS] {
+        for _ in 0..100_000 {
+            let seq = slot.seq.load(Ordering::Acquire);
+            if seq & 1 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if slot.words[0].load(Ordering::Relaxed) != dev || slot.words[1].load(Ordering::Relaxed) != ino {
+                break;
+            }
+            if slot.seq.compare_exchange(seq, seq + 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
+                continue;
+            }
+            fence(Ordering::Release);
+            for w in &slot.words {
+                w.store(0, Ordering::Relaxed);
+            }
+            slot.seq.store(seq + 2, Ordering::Release);
+            break;
+        }
+    }
 }

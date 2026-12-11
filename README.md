@@ -2,10 +2,15 @@
 
 A Postgres index access method for pgvector columns on the [`proven`](https://github.com/devanshuDesai/proven)
 kernel, whose answers come with bounds. With the default settings an index scan is meant to
-return the rows `ORDER BY embedding <-> $1 LIMIT k` returns without an index, and did on every
-query tested, much faster than the sequential scan; a setting trades some of them for speed. (NULL
+return the rows `ORDER BY embedding <-> $1 LIMIT k` returns without an index, and on the current
+build with a sound cache file did on every query tested; a setting trades some of them for speed.
+It is much faster than a sequential scan on most queries, not all: under a filter on a column the
+index was not given, one that keeps almost no rows, or 1% to 3% of them under an index of its own,
+can be slower (see "A filter that keeps almost nothing" and "Not yet"). Earlier builds returned wrong rows in cases now fixed and
+tested: an array filter with `@>`, a crash between a fold's two writes, and a damaged cache file
+(open-search-bench JOURNAL P53, P71 and P80, and REPORT "It is not crash safe"). (NULL
 vectors and, under cosine, zero vectors are not indexed, so a LIMIT larger than the indexed rows
-returns fewer; rows at equal distance may come back in another order.) Measurements, and what it
+that pass the query's filters returns fewer; rows at equal distance may come back in another order.) Measurements, and what it
 does worse than other indexes, are in the benchmark repository's [`research/vec/REPORT.md`](https://github.com/devanshuDesai/open-search-bench/blob/main/research/vec/REPORT.md) (private for now).
 
 ```sql
@@ -15,10 +20,12 @@ CREATE INDEX ON items USING proven (embedding vector_cosine_ops, tenant_id, crea
 
 SELECT id FROM items ORDER BY embedding <=> $1 LIMIT 10;                     -- exact
 SELECT id FROM items WHERE tenant_id = 7 ORDER BY embedding <=> $1 LIMIT 10; -- exact, filtered in the index
-SET proven.recall = 0.95;   -- about 95% of the true nearest, faster
+SET proven.recall = 0.95;   -- a target: about 95% of the true 10 nearest, on queries like the rows; faster
 SET proven.probes = 128;    -- or name the number of lists to search (there is one for every 64 rows)
 SET proven.hedge = 0.5;     -- with proven.probes: the executor checks a few more rows and fewer neighbours are missed (default 0.4)
-SET proven.k = 100;         -- rows a scan prepares for (default 0: the query's LIMIT, or 10 if the planner saw none)
+SET proven.tail = 0.35;     -- with proven.probes: drops more rows a list, so search more of them; a shorter tail below 0.98 recall (default 0.5; 1 for the top recall)
+SET proven.half_basis = off; -- searches of some lists rotate with the stored basis, not a 16-bit copy in each backend (default auto: the copy above 1,024 dimensions)
+SET proven.k = 100;         -- rows a scan prepares for (default 0: the LIMIT above it in the plan, or 10 if none)
 
 -- Rows that hold sets of vectors, and queries over named vectors in TIN's words:
 CREATE INDEX ON photos USING proven (faces vector_set_cosine_ops);             -- faces vector(512)[]
@@ -60,11 +67,206 @@ computes the real distance with the query's own operator and reorders. So the ro
 order a sort would give, and the index needs no copy of the vectors. The bounds are widened by what
 pgvector's float4 sums can be off by, so they hold for the value the executor computes.
 
-- **Storage.** The build writes the segment into a cache file under `$PGDATA/pg_proven/`, and
-  from there to the index's pages through Postgres's bulk writer, so it is logged, replicated and
-  backed up like any index. Searches do not read those pages: they read the cache, which every
-  backend maps. A cache is derived data, made again from the pages by a node that has none (a
-  standby, a restored backup) or whose file fails the checksum it ends with. That checksum is read
+- **Storage.** The build writes the segment into a cache file under `$PGDATA/pg_proven/`, which
+  searches read and every backend maps. The index's pages (format 5, the default) hold what it
+  takes to make the codes again, written through Postgres's bulk writer so they are logged,
+  replicated and backed up like any index: the segment's model (mean, basis, steps, the lists'
+  centres and sizes: some 2 MB at 768 dimensions, more with more lists), each built row's ctid and
+  a keyed 64-bit hash of its vector, the filter columns, the dead-row bits, and the rows inserted
+  since the build. That is 16 bytes a built row against some 600 in the cache: on 300,000 Cohere
+  rows (halfvec), 7 MB of pages and of build WAL for a 175 MB cache. The codes are stored once, in
+  the cache file, except after a fold: the disk then holds the cache twice for
+  `proven.replaced_cache_keep` (an hour by default; see Backups). Inserts encode with the model
+  in the pages, and never wait for a cache. A node with no cache of the index's current fold
+  folds an older cache of the same build forward, if it
+  has one (a standby, or a restored backup, after folds on the primary): it keeps the older
+  cache's rows whose ctids the pages still count alive, adds the rows inserted since, and writes
+  the result, reading the pages' ctids, dead-row bits and delta but not the table (on a standby of
+  100,000 rows, three folds later: 2.6 MB of index blocks for a 61 MB cache, 0.2 s). A node with
+  no cache of the build at all (a standby after a REINDEX, a file that fails its checksum) makes
+  one from the table (see Rebuilds).
+- **`WITH (codes_in_pages = true)`** keeps the codes in the pages too (format 4, as 0.2.0 wrote
+  every index): twice the disk, a build or REINDEX writes as much WAL as the cache's size (176 MB
+  on the 300,000 rows above), and a base backup holds the index twice; but a node with no cache
+  makes it again from the pages (about a minute at 10M rows) rather than from the table, so a
+  standby is ready as soon as a REINDEX replays. Format 5 suits most: its cost is the time a node
+  without a cache takes to make one, during which queries use a sequential scan. Those scans also
+  take the CPU the rebuild needs. On a standby of 300,000 rows (Cohere, 768 d, 4 cores), the cache
+  was ready 4.2 s after a REINDEX replayed with 2 queries a second, but 27 to 32 s after it with
+  100 queries a second: the rebuild took 29.5 to 31.7 s, against 3.3 to 3.6 s with the CPU to
+  itself. Meanwhile queries waited up to 26 s behind the sequential scans, and 30 to 34 seconds
+  had a p99 over 50 ms. With `proven.rebuild_wait = '30s'` on the standby, new queries take the
+  index and wait for the cache instead (see Rebuilds): the cache was ready 3.2 to 3.6 s after the
+  REINDEX replayed, and 4 to 5 seconds had a p99 over 50 ms; with a 1 s `statement_timeout`,
+  12 of about 5,300 queries timed out in each of two runs (none with 30 s). With `codes_in_pages`, the cache was ready 0.2 s
+  after the REINDEX replayed, and one second had a p99 of 0.48 s. For standbys that serve many
+  queries, set `proven.rebuild_wait`, or use `codes_in_pages`, or set `proven.reindex_growth = 0`
+  (below) and REINDEX at a quiet hour. The option is taken at CREATE
+  INDEX and REINDEX; both formats answer exactly.
+- **Rebuilds.** A node with no cache of a format 5 index's build makes one from the table, in a
+  background worker: one per index, started by the first index scan that needs it or by
+  `SELECT proven_rebuild('idx'::regclass)` (which waits for it, unless its second argument is
+  false). The worker reads the built rows by ctid in chunks of up to 64k rows, each in a
+  transaction of its own (read again should a standby's recovery conflict cancel it), takes from
+  each row's HOT chain the version whose vector has the hash the pages keep for the row, and
+  encodes the rows with the model in the pages, by the build's own encoding, on
+  `proven.rebuild_threads` threads (default `max_parallel_maintenance_workers + 1`) while it reads
+  the next chunk. It reads a chunk's blocks through a read stream, which reads ahead of the rows
+  and joins neighbouring blocks into one read. So the cache holds the vectors the index was built from, and exact answers stay
+  exact. Rows that are gone (dead, pruned, or past the end of a table that vacuum truncated) are
+  left out. Then, under the index's fold lock, it reads the dead-row bits again (a row that vacuum
+  marked meanwhile, whose ctid may since hold another row, is left out too) and the rows inserted
+  since the build, and publishes the cache; with every built row and no fold since the build, it
+  is the build's file byte for byte. A row none of whose versions has the vector its hash names
+  (the table and the index disagree) is logged as a WARNING, and its visible version is indexed.
+  On 100,000 Cohere rows (halfvec(768)) a rebuild took 2.7 s, on 50,000 `vector(1536)` rows kept
+  in TOAST 3.5 s. On 1,000,000 Cohere rows with 4 cores it takes 11.2 to 12.5 s with the table in
+  the operating system's page cache and 11.7 to 12.4 s without (before this version: 13.6 to
+  15.6 s and 14.3 to 14.8 s). Most of that time is the encoding: it turns each row with the
+  model's basis in f64, as the build did, so that the cache has the build's bytes. The log line of
+  each rebuild gives the seconds it spent reading the table, waiting for the encoding, finishing
+  it and writing the cache. It needs a free `max_worker_processes` slot, and connects as the bootstrap
+  superuser in the index's database, and evaluates the index's expressions as the table's owner
+  (with a restricted search_path, as REINDEX does), so a function in one runs with its owner's rights. A rebuild that fails (an error, a cancel, a full disk) leaves
+  no file, and the next scan that needs it starts another once a pause has passed that doubles
+  with each failure in a row, from 2 s to 5 minutes. `SELECT * FROM proven_rebuilds` shows each:
+  index, state, phase, rows done of the total, failures in a row, start. Meanwhile an index scan
+  waits up to `proven.rebuild_wait` (default 0) for the cache, then reads the table itself: one
+  pass under the scan's snapshot, as CREATE INDEX reads rows (each under its HOT chain's root,
+  past the index's predicate), each row measured exactly. The index's expressions and predicate
+  are computed by the user running the query, as an INSERT computes them, never as the table's
+  owner: the reader's own temporary objects come first on a function's search path, and would
+  otherwise run as the owner. It returns the rows the index would, at about the cost of a
+  sequential scan in one process (on 1,000,000 Cohere rows, 0.87 s against 0.72 s: each row is
+  measured in f64 in one pass of eight lanes, and halves are read with the CPU's F16C
+  instruction where it has it); the first pass prepares for 1,000 rows, and each rescan (a nested loop's inner side)
+  waits for the cache only once. At 0, that is only for
+  plans made before (a prepared statement's generic plan). The first scan that finds the cache
+  gone makes the node's backends plan the table's statements again (a relcache invalidation, as
+  ANALYZE sends), so such a plan reads the table once, and its next execution takes the
+  planner's sequential scan, in parallel where the settings allow it. When the cache is made again, the backends plan again once
+  more, and the saved plans take the index; without that, a plan made during the rebuild would
+  keep its sequential scan. While a node has no cache of
+  the index's build (nor a file to fold forward from), the planner prices the index out (as a
+  disabled path, which loses even to a sequential scan that `enable_seqscan = off` disables) and
+  starts the worker, so new queries take the exact sequential scan until the cache is made (on
+  100,000 rows: a sequential scan, then an index scan 1.8 s later). With `proven.rebuild_wait`
+  above 0 and the worker under way, the planner keeps the index: new queries wait for the cache,
+  and leave the CPU to the worker (see `codes_in_pages` above for numbers under load). After a
+  failed rebuild, it prices the index out again, as a wait would be for nothing. It is 0 by
+  default because a wait costs a lightly loaded node: a sequential scan of 1,000,000 rows answers
+  in under a second, and a rebuild at 10M rows takes minutes. A cache file that fails its
+  checksum is removed when a scan finds it so, and the planner stops counting on it. Inserts, updates and deletes never wait for a rebuild or fail for want of a
+  cache; vacuum writes its verdict to the pages without a cache, and waits for the fold lock only
+  while a rebuild publishes. A rebuild needs disk for the cache once, or twice when rows were
+  left out or the index was folded since the build (the rows read, then the cache made from them
+  and the rows inserted since): in `proven.cache_dir` first, else in `$PGDATA/pg_proven`.
+- **`proven.preload`** (off by default; on is recommended for standbys; needs pg_proven in
+  `shared_preload_libraries`, and takes effect at server start) starts a launcher that has missing
+  caches made before a query needs them. Replay runs no extension code, so it watches: once a
+  second it reads the modification time of each database's directory under `base/` (which a
+  replayed build or REINDEX changes), and checks a database whose directory changed then and a
+  few times over the next 30 s, and every database at startup and every five minutes. A check is a
+  worker connected to the database for milliseconds that starts the rebuild of each proven index
+  with no cache on this node (template0 and template1 are not checked). On a standby of 100,000
+  rows, the cache of an index REINDEXed on the primary was there 1.6 s after the REINDEX returned,
+  with no query; the rebuild itself took 1.6 s. A check also maps each cache the node has, as a
+  query's first scan would: at server start it reads and notes the file, so a new connection's
+  first query does not read it whole (at Cohere 10M, otherwise the first query after a restart
+  took 1.9 to 2.1 s with the 7.1 GB cache on c2d7438, and 1.75 to 1.98 s with a 6.3 GB
+  `four_bit_levels` cache on the build before; with `proven.preload` on c2d7438, 0.36 s), and on a
+  standby it folds an older cache forward to the current fold.
+- **`proven.verify_interval`** (a day by default; 0 never; read on reload): with `proven.preload`
+  on, a database's check reads each cache file whole once an interval, as `proven_verify` does. A
+  server otherwise reads a file whole only when it first maps it. A file that fails is counted as
+  damaged, so every backend drops its map of it before its next search, and the check removes it
+  and starts its rebuild from the table. In `tests/once.py` V2, with the interval at 2 s and no
+  query, a damaged file was found 2 s after the damage and made again 1 s later, and a backend
+  that had it mapped then found the exact rows (0 of 40 queries differ). The check holds its database connection while it reads: 1 to 2 s for a 7.1 GB file
+  in memory.
+- **When the cache is not all in memory.** The cache file is mapped, so the system keeps in memory
+  the pages that searches read, and reads the others from disk when a search needs them. A search
+  reads the sketches of the lists it probes in runs, and the system reads those ahead. Past the
+  sketches it reads a few rows a list (about two in a hundred at Cohere 10M with 256-bit
+  sketches). Each row's levels lie together in one record (the kernel's build since aef3d3e), so
+  such a row costs one page, not a page a level. Each row's first level is also stored a second
+  time, the rows side by side, in sections of its own (format `PROVEN08`, kernel 762872f). A
+  search that reads every row of a list (an exact search, one that proves, `within`, a list read
+  before there is a bar) reads that copy and not the records. The copy costs 144 bytes a row; on
+  Cohere 1M it makes an exact search take 15.3 ms against 29.6 with records only, and approximate
+  searches take the same time or less (JOURNAL P86). Before the first list has a
+  bar, a search reads that list's 2k most likely rows to every level, and the rest of the list
+  through its sketches (kernel 7e385ec); before, it read the whole list. The backend maps the
+  records and the ids for random reads (`MADV_RANDOM`), so a page that is not in memory costs one
+  page read, not a read-ahead window of rows the search does not need. With `proven.prefetch`
+  (default `auto`), a search also asks the system for each list's rows ahead (`MADV_WILLNEED`), so
+  that the disk reads them together. The advice costs a system call a row, so `auto` asks only in a
+  backend whose searches had more than 128 major page faults, and stops after 128 searches with
+  fewer.
+
+  Cohere 10M (a 7.2 GB cache, a 15.6 GB table), one client, PRISM in the same session. The budget
+  is the memory that Postgres, its 2 GB of shared buffers and the page cache can use together. For
+  each setting the server restarts, the page cache is dropped, 300 queries warm it, and 300 others
+  are timed once. Median ms, then p95 ms (recall):
+
+  | budget | proven, `sketch_dims = 256` | proven, `sketch_dims = 384` | PRISM |
+  |---|---|---|---|
+  | 4 GiB | 512 lists at `proven.tail = 0.35` (0.982): 8.0, p95 33 | 768 at 0.35 (0.986): 8.3, p95 19 | nprobe 160 (0.984): 11.6 to 13.0, p95 19 to 22 |
+  | 4 GiB | 1,024 (0.997): 16.7, p95 96 | 2,048 (0.998): 17.4, p95 45 | 640 (0.998): 31.0 to 32.8, p95 44 to 46 |
+  | 4 GiB | 2,048 (0.999): 21.5, p95 150 | 3,072 at 0.6 (0.9993): 26.3, p95 81 | 1,280 (0.9993): 54.3 to 54.6, p95 72 to 75 |
+  | 3 GiB | 1,024 (0.997): 19.4, p95 125 | 2,048 (0.998): 18.6, p95 55 | 640 (0.998): 33.4 to 37.3, p95 47 to 52 |
+  | 3 GiB | 2,048 (0.999): 22.2, p95 212 | 3,072 at 0.6 (0.9993): 27.4, p95 95 | 1,280 (0.9993): 62.8 to 66.2, p95 87 to 89 |
+
+  proven's median is lower than PRISM's at every recall. Its slowest queries are those whose rows
+  pass their sketches most, and they are bound by the pages they read from disk (about 60,000 a
+  second on the disk measured). With 256-bit sketches its p95 is 1.5 to 2.4 times PRISM's; with
+  384-bit sketches it is within 18% of PRISM's, and proven reads less from disk a query than PRISM
+  does (1.1 to 4.5 MiB against 2.3 to 16.6). With all memory, 384 bits raise the median 20% to 65%,
+  lower the p95 6% to 38%, and give the same or more queries a second with 4 clients up to 0.993
+  recall (at 0.995, 571 to 604 against 607 to 621 for 256 bits at 0.996). With all memory and
+  against PRISM's row of closest recall, proven is 1.7 to 2.9 times faster in median up to 0.996
+  recall with 256 bits, and 1.3 to 2.1 times up to 0.995 with 384 bits. So where the cache will
+  not stay in memory, build with `sketch_dims = 384`, and for recall above 0.998 set
+  `proven.tail = 0.6` (at 0.5, 384 bits stop near 0.9987).
+  (Measurements before December 2026 gave budgets about 1.65 GiB too high: the memory holder did not
+  see the cgroup's limit. They also timed the queries they warmed with.)
+
+  A fold, `proven_prewarm` and a scan with only filter quals read a whole section or the whole
+  cache, so while they do, the backend has the whole map read ahead in order
+  (`MADV_SEQUENTIAL`), then marks the records and the ids random again: at 10M, a fold of a cache
+  whose pages had left memory took 28 to 30 s, against 72.6 s with those sections read at random.
+  Two side effects: since Linux 6.3 the system ignores use through a map marked random when it
+  chooses pages to free, so the records leave memory before the sketches do;
+  and each map is split into about 9 regions (`vm.max_map_count`, 65,530 by default, bounds
+  the regions of a process: some 7,000 large caches mapped by one backend). `proven.prefetch`
+  counts major faults per cache, so a cache out of memory does not turn advice on for others.
+  `proven_prewarm(index)` reads every page of the cache file once. (Before this release it read
+  none: the compiler dropped reads whose result it never used.)
+- **Backups.** A base backup (`pg_basebackup`) copies `$PGDATA/pg_proven` with the rest, so a node
+  restored from it has each index's cache of the backup's time and folds it forward over the WAL
+  replayed since, without reading the table (a restore to the end of the archive two folds later: no
+  table read). A REINDEX after the backup starts a new build, whose cache the backup does not hold:
+  a node restored past it makes that cache from the table, as a node that lost its cache does (1.3 s
+  at 100,000 rows; about 3 minutes at 10M), and takes the exact sequential scan meanwhile. A backup
+  tool lists a directory, then copies its files; a fold between the two replaces the file the backup
+  listed. So a fold keeps the file it replaced for `proven.replaced_cache_keep` (an hour by default;
+  one such file an index, the one before goes at the next fold), and a backup that copies the
+  directory within that time holds a cache to fold forward. Meanwhile the disk holds the cache
+  twice, as it does while a fold writes; 0 removes the old file at once. Past that time, the next
+  fold or the first backend to map the new cache removes the old file. A cache file being written is
+  named `pgsql_tmp...`, which `pg_basebackup` skips. On 300,000 rows, a backup holds 182 MB of the
+  index in format 5 (a 175 MB cache), and 350 MB in format 4 (pages and cache).
+  `proven.cache_in_backups = off` (in `postgresql.conf`; reloaded) puts new cache files in
+  `$PGDATA/pg_proven/pgsql_tmp`, which `pg_basebackup` skips: the index takes 6 MB of
+  that backup, and a node restored from it makes each cache again, from the table (format 5) or the
+  pages (format 4). `pg_rewind` copies the files it does not skip whole from the node it rewinds
+  to: by default, that node's caches (on Cohere 100k, 2 files of 60 MB: 5.5 s against 0.8 s), so
+  the rewound node has them as they are there. Files in a `pgsql_tmp` directory it removes from the
+  node it rewinds and does not copy: with `proven.cache_in_backups = off`, the rewound node makes
+  each cache again from the table, and its planner passes over the index until then. `pg_upgrade` does not copy caches: after it, format 4 indexes make theirs from
+  the pages, format 5 ones from the table.
+- **Checksums.** A cache file ends with a checksum (and, in format 5, the build, fold and fold
+  number it is the cache of), which is read
   once a file in each run of the server: the backend that writes a file (and sums it as it does), or
   else the first that maps it (and reads it whole), notes it in shared memory by its inode, length,
   modification and change times and checksum (`shared_preload_libraries` is not needed), and a
@@ -73,17 +275,60 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   the page cache, against 100 to 190 ms, its search alone 15 to 20 ms; and 170 to 360 ms with the
   file out of it, against 260 to 380 (what is left is the search's own reads). A file changed
   through the file system since it was noted (written, truncated, replaced) has other times and is
-  read whole again; bytes that change under the file system without its knowing (bad media) are not
-  looked for again until the server restarts, as a backend that has the file mapped never looks for
-  them. Each fold names its
+  read whole again. Bytes that change under the file system without its knowing (bad media, a lost
+  or misdirected write) keep the file's times: the read checks (below) find them as a search
+  reads them, and `proven_verify` finds them anywhere in the file.
+
+  `SELECT * FROM proven_verify('items_embedding_idx')` checks an index as amcheck checks a b-tree,
+  without changing it, as its caller (who needs SELECT on the table). It returns a row for each of
+  two checks; `ok` is NULL for a check it could not make, and `detail` says why. 'cache file' reads
+  from disk the whole cache file the metapage names on this node, and checks it against the
+  checksum it ends with and the cache its trailer names; it makes and removes no file, but a file
+  that fails is counted as damaged in shared memory, and every backend checks that count before
+  each search. 'exact
+  answers' takes `queries` rows of the table at random (100 by default) and uses each row's vector
+  as a query: through this backend's own map, the index's exact top `k` (10) must have the same
+  distances, in the same order, as a sequential scan's in the same snapshot, with no row twice
+  (the scan leaves out the rows the index does not hold: NULLs, and zero vectors under cosine). A
+  row is its own nearest, so a damaged code of a row fails the query made of its vector. It does
+  not search a cache file that fails. Where the index's first key is an expression, or the index
+  has a predicate, only the table's owner may run 'exact answers' (or `proven_calibrate`): they
+  can call the owner's functions, which would run as the caller (a superuser too), where Postgres
+  runs them as the owner when it builds the index. If the cache file fails, every backend drops its
+  map of it before its next search, maps it again and reads it whole, removes it and has the
+  cache made again from the table, as after a lost cache file (searches read the table
+  meanwhile). Before this, a backend that had mapped the file kept its map until the next fold:
+  in `tests/once.py` V1, after 1 MiB of a 13 MB file was damaged, 41 to 43 of 100 exact queries
+  in such a backend were wrong until a REINDEX. A damage that any backend finds, when it maps the
+  file, now reaches the others the same way. A fold reads the cache it folds from whole and checks
+  its checksum before it writes the next fold's file, and fails if it does not match (pg_proven
+  181abd9, `tests/once.py` V3). Before, a fold in a backend that had mapped a file damaged since
+  copied the damaged bytes into the next file under a new checksum, which every later check
+  passed: in V3, 41 of 100 exact answers were then wrong. The check costs a fold one more read of
+  the cache: about 1.4 s at Cohere 10M (7.1 GB at 5 GB/s from memory, our estimate; not timed in a
+  fold). Postgres's page checksums do not cover the cache file. The read checks cover each byte
+  a search reads, at each read; a byte that no search reads is checked only when the whole file
+  is read. So with `proven.preload` on, a
+  check reads each file whole every `proven.verify_interval` (a day by default), and without it,
+  run `proven_verify` on a schedule (with pg_cron, say), as one runs amcheck. Each fold names its
   file by a number it draws and logs with the metapage, so a file that a fold left and that the
   pages do not name (the fold's WAL record lost in a crash, its timeline left by `pg_rewind` or a
-  restore) is never taken for the cache of a fold done again. So by default the
-  index takes its size twice on disk, and once in memory. `proven.cache_dir` (set in
+  restore) is never taken for the cache of a fold done again, nor folded forward from: a file is
+  the cache of the (build, fold, number) its trailer names, and only a fold in the metapage's
+  history (its last 128) is folded forward from. The WAL that moves the metapage on is flushed
+  before older files are removed, so a crash never leaves the metapage naming a removed file.
+  A cache file is synced before it gets its name, and its directory after (since pg_proven
+  181abd9), as Postgres's `durable_rename` does, so the name survives an OS crash; a file that
+  loses its name all the same is folded forward from an older cache or made again from the table.
+  No test here crashes the OS or cuts the power: the crash tests stop Postgres with
+  `pg_ctl -m immediate` or kill it, and the OS keeps its page cache.
+  `proven.cache_dir` (set in
   `postgresql.conf`) puts the cache files in another directory, under one of this cluster's own:
-  on a RAM-backed file system (`proven.cache_dir = '/dev/shm/pg_proven'`) the index is on disk
-  once, in its pages, and its cache is made again from them by the first search after a reboot
-  (0.8 s for 1M rows of Cohere's 768 dimensions, 608 MB, against 1.3 s to disk; some 10 s at 10M).
+  on a RAM-backed file system (`proven.cache_dir = '/dev/shm/pg_proven'`) the index takes no disk
+  beyond its pages, and its cache is made again after a reboot: from the table (format 5, see
+  Rebuilds), or from the pages by the first search (format 4, whose pages then hold it once on
+  disk: 0.8 s for 1M rows of Cohere's 768 dimensions, 608 MB, against 1.3 s to disk; some 10 s at
+  10M).
   The cache then holds memory that cannot be evicted (and that a container's memory limit
   counts), all of it, where a file on disk holds page cache only for what searches read (an exact
   search reads a quarter of it). A cache that does not
@@ -93,6 +338,38 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   directory it no longer names are not removed, nor is the cluster's directory there once its
   name changes (it is named by the system identifier and the data directory's path: so after
   `pg_upgrade`, or once the data directory has moved).
+- **Read checks.** The cache keeps a checksum for each unit a search reads: each row's codes at
+  each level, each list's sketch blocks and offsets, the centres, the model, the ids, and each
+  filter column's values and NULL bits. A search checks each unit as it reads it, before the
+  unit decides anything, as Postgres checks a page each time it reads the page into
+  shared_buffers. A search, a `==>` query or a filter-only scan that reads damaged bytes writes a
+  WARNING, removes the file (so the cache is made again), and answers from the table under its
+  snapshot. An insert into a format 4 index checks its copy of the model. In open-search-bench's
+  `lab/vec/below.py` (JOURNAL P83 and P84), 1 MiB of a cache file was inverted on the device under
+  a running server, with the file's times unchanged: before the read checks, 43 of 220 exact
+  searches gave wrong rows with no error; with them, none did, for either format. The searches
+  that read the damaged bytes warned and answered from the table, and the server made the cache
+  again.
+
+  The checksums are sums of 32-bit lanes with distinct prime weights, checked over groups of
+  units. They catch every 1- and 2-bit error in a group, 1 to 4 flipped bits in one 32-bit word,
+  and two rows swapped (unless the two rows differ only where their lanes are equal). Damage
+  that spans two or more words at random is missed about 1 time in 2^43 or less; a word replaced
+  by random bits keeps its checksum lane about 1 time in 2^21.5. A Postgres page checksum has 16
+  bits. The scan kernels add the sums from the bytes they have just loaded.
+
+  The cost, on Cohere 1M (768 dimensions, 4 cores, one client, each layout searched in turn with
+  and without them; JOURNAL P86): an exact search, and an approximate one at 64 or 256 lists or
+  at `proven.recall = 0.95`, took the same time with read checks as without, within the change
+  from one run to the next (exact: 14.5 ms against 14.6). Under a filter on a column the index
+  holds, a search took up to 14% longer (0.15 to 0.37 ms), and one at 1 row in 100 and
+  `proven.recall = 0.95` the same time. Between two sessions, one index's filtered times moved
+  by as much. In the layout before 762872f (JOURNAL P84), an exact search took 15% longer and a
+  filtered one 11% to 23% longer. The cache is 25 bytes a row larger (777 against 752).
+
+  `WITH (read_checks = false)` builds an index without them (the PROVEN08 layout): no cost at
+  each read, and the cache is still checked whole when a server first maps it and by
+  `proven_verify`. Builds before 762872f do not read this layout either (see Upgrading).
 - **Giving the disk back.** An index's cache file is removed as the transaction commits (or
   prepares) that drops the index (`DROP INDEX`, `TABLE`, `SCHEMA`, `EXTENSION`, `OWNED`, a
   temporary table's `ON COMMIT DROP`, and `REINDEX CONCURRENTLY`'s old index), gives it a new file
@@ -101,12 +378,16 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   database; a rollback, of the transaction or of a savepoint, keeps it. A build's file goes when
   the build is rolled back. Parallel workers remove no files. Should a commit fail
   after the file went (a check later in the commit, such as an `ON COMMIT` action, a serialization
-  failure, or a `ROLLBACK PREPARED`), the index's first search makes it again from the pages. A
+  failure, or a `ROLLBACK PREPARED`), the index's cache is made again: from the table (format 5),
+  or from the pages by its first search (format 4). A
   backend that has a dropped index's cache mapped, which keeps its disk in use, lets go of it at the
   end of its next transaction: an idle session holds it until then. What this misses is removed by
-  the next build, fold or rebuild in the database: files left by a crash; a standby's files (replay
-  runs no extension code, so a standby removes a dropped index's file when a backend that has it
-  mapped ends its next transaction, and otherwise at the next rebuild there); and a database dropped
+  the next build, fold or rebuild in the database, or by the first cache a backend maps there:
+  files left by a crash; a standby's files (replay runs no extension code, so a standby removes the
+  file of an index dropped or built again on the primary when a backend that has it mapped ends its
+  next transaction, a rebuild or fold forward there ends, a new backend maps its first cache, or,
+  with `proven.preload`, a check of the database runs: at start, after a build is replayed, and
+  every five minutes); and a database dropped
   by a backend that has not loaded pg_proven (one connected to another database:
   `shared_preload_libraries = 'pg_proven'` loads it in every backend).
 - **halfvec.** `halfvec_l2_ops` and `halfvec_cosine_ops` (and `halfvec_set_l2_ops`,
@@ -146,26 +427,99 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   rows of any length. More room costs speed: the query lies about M from the rows along the added
   coordinate, which widens every bound. On 20,000 Cohere rows scaled by 0.5 to 2, an exact scan
   checked 54 rows on the heap at 1.0, 73 at 1.1, 135 at 1.5 and 286 at 3.
-- **Filter columns.** Columns after the vector (`int2`, `int4`, `int8`, `bool`, `date`,
-  `timestamp`, `timestamptz`) are stored beside the codes, each as an int8 that orders as its
-  type does. Their comparisons in WHERE (`<`, `<=`, `=`, `>=`, `>`, `<>`, and `IN` lists or
-  `= ANY(array)`; across int2, int4 and int8 too) become a bitmap of rows, and the search only
-  considers those rows, so a filtered query is exact too and costs less the fewer rows pass.
+- **Filter columns.** Columns after the vector are stored beside the codes, as an int8 a row each.
+  `int2`, `int4`, `int8`, `bool`, `date`, `timestamp` and `timestamptz` are kept as an int8 that
+  orders as the type does, and their comparisons in WHERE (`<`, `<=`, `=`, `>=`, `>`, `<>`, and
+  `IN` lists or `= ANY(array)`; across int2, int4 and int8 too) are answered in the index. `uuid`
+  and `text` (and `varchar`, which takes text's class), as multi-tenant tables key their tenants,
+  are kept as a 64-bit hash of the value, made by the type's own hash function (its default hash
+  class's, as a hash index uses) under the column's collation, and `=`, `IN` lists and
+  `= ANY(array)` on them are answered in the index (`WHERE tenant_id = $1` too). Values equal
+  under the collation hash alike, under a nondeterministic one too: under a case-insensitive ICU
+  collation, `WHERE tag = 'ABC'` finds the rows stored as `'abc'`. The comparisons answered in
+  the index become a bitmap of rows, and the search only considers those rows, so a filtered
+  query is exact too and costs less the fewer rows pass.
   (A backend keeps the bitmaps of its last eight sets of filter values, so a filter it has seen
   does not read the columns, 8 bytes a row each, again.)
   (`NOT IN`, and a bare boolean column without `= true`, are left to the executor.) The executor
-  checks them again on each heap row it fetches (a comparison a row), as a safety net.
+  checks them again on each heap row it fetches (a comparison a row), as a safety net, and for
+  uuid and text as part of the answer: two different values can hash alike (among a million
+  tenants, some pair does with a chance of about 3 in 100 million), and a row whose value only
+  collided with the one asked for is then one more row for the executor to check and drop; the
+  scan reads on until it has its LIMIT, so the answer is still exact (`sql/check.sql` checks
+  this with a real collision). `<>` and ranges (`<`, `>`, ...) on uuid and text are left to the
+  executor: a hash does not order, and under `<>` the index would leave out a row whose value
+  only collided with the one compared, which the executor's check would then never see. So is a
+  comparison under another collation than the column's (`WHERE tag = 'x' COLLATE "C"`). A
+  nondeterministic ICU collation's sort keys can change with the ICU version, which changes their
+  hashes: as for any index on such a column, REINDEX when Postgres warns that the collation's
+  version changed.
+  Arrays (`int4[]`, `text[]`, `uuid[]`: any element type with an extended hash function, and a
+  domain over such an array), as tables keep tags, are kept as a 64-bit signature: each non-NULL element sets two of its bits,
+  chosen by the element type's own hash under the column's collation. `@>` (has all of) and `&&`
+  (has any of) are answered in the index: a row passes when its signature has all the bits of the
+  asked elements (for `&&`, of one of them). A row that has the elements always has their bits, so
+  the index never leaves out a row that matches; a row whose bits only come from other elements
+  passes too, and the executor's check drops it, as for a hash collision. The fewer distinct
+  elements a row has, the fewer rows pass falsely: a row of 6 elements sets at most 12 of the 64
+  bits, and then passes `@> ARRAY[x]` falsely with a chance of up to about 1 in 30 (12/64 for each
+  of x's two bits). A search of some lists (`proven.recall`, `proven.probes`) must count only the
+  rows that truly match when it decides how many lists to read and how many rows to return. So it
+  estimates how many kept rows only collide: from how many rows have each count of bits set, and
+  how often each bit is set in the column (the column is read once a map for this). Where elements
+  come in groups (tags that occur together), the estimate was up to a tenth low in a test, so the
+  search takes a quarter more rows than the estimate to collide. Where most kept rows only collide,
+  the search then reads every list, and an approximate search costs about as much as an exact one. A JSONB array becomes a filter column through an expression, by an IMMUTABLE
+  function that returns its elements as an array (`sql/check.sql` has one). `=` on an array, and
+  `<@`, are left to the executor.
 - **Inserts.** A row added after the build is encoded with the segment's basis, filed under its
   nearest list and appended to a delta in the index's pages (generic WAL). Each backend lays out
   the rows not yet folded in batches, each at most half the size of the one before, so a backend
   that queries between inserts lays out only the newest rows again; a scan reads them list by
-  list beside the segment's, under the same proof. A *fold* writes a new cache: each list's rows
+  list beside the segment's, under the same proof. A statement that adds many rows (a `COPY`, an
+  `INSERT ... SELECT`, an `INSERT` of many `VALUES`) has them encoded 32 at a time, which reads
+  the basis and the centres once for the 32. The rows wait for that in the backend that inserts
+  them, never past a moment when anything could look for them: they are in the index when the
+  statement is done with it, before a query that names their table starts in that backend (a
+  trigger's, a function's), before any query that may start parallel workers, before a scan of the
+  index, and before the transaction commits or is prepared. No other session could see them
+  before then in any case. A row that cannot be encoded fails its statement, as it did before;
+  rows inserted in a savepoint that rolls back go with it. A statement that calls, for each row,
+  a function whose queries name the table has its rows encoded one at a time, as before.
+  `sql/check.sql` tests each of these: an `AFTER ROW` trigger's queries, a parallel worker's scan
+  through a function, a function an `INSERT ... SELECT` calls, failures in savepoints, `COPY`.
+  A *fold* writes a new cache: each list's rows
   followed by the rows added to it, with sketches. Vacuum folds (in its cleanup, and whenever it
-  removes rows); an insert folds when the unfolded rows pass both 10,000 and a sixteenth of the
-  folded ones (that insert waits for it); `SELECT proven_fold('idx'::regclass)` folds now. The
-  lists stay the build's: on Cohere, an index built on 200k rows and grown to 400k this way was 7
-  to 8% slower at equal recall than the same rows indexed afresh, and its exact search faster.
-  `REINDEX` is for when that matters, or the data has drifted from what the basis was made on.
+  removes rows); `SELECT proven_fold('idx'::regclass)` folds now; and when the unfolded rows pass
+  both 10,000 and a sixteenth of the folded ones, the insert that finds them there starts a
+  background worker that folds them, and goes on (`proven.background_fold`, on by default).
+  Inserts and queries go on meanwhile; the rows added during the fold stay unfolded until the
+  next. The insert folds them itself, and waits, when the setting is off, when the table is
+  temporary, when no worker can start (`max_worker_processes`) or the index's last worker failed
+  in the last minute, and when the unfolded rows reach four times the line. At most
+  `proven.max_fold_workers` (default 2) fold workers run at once on a server, since they share
+  `max_worker_processes` with parallel query and replication; an index that finds them busy waits
+  for a later insert. Neither a worker nor an insert waits in the fold lock's queue: one behind
+  an autovacuum (whose cleanup folds) would cancel it. A fold looks for interrupts every 8,192
+  rows it writes, so a worker ends soon after SIGTERM (a shutdown, `pg_terminate_backend`), and a
+  fold by hand, an insert's or vacuum's soon after a cancel or `statement_timeout`. A fold stopped
+  while it writes changes nothing and removes its file. On Cohere at 800k
+  rows grown to 1M by three clients, one row a transaction, with a query running all the while
+  (`lab/vec/writes.py`, x86, 4 cores, fsync and synchronous commit on; two runs): 2,679 to 3,006
+  rows a second, the slowest insert 478 to 622 ms and none over 1 s, against 1,304 to 1,514 ms and
+  3 over 1 s with the insert folding; queries 0.90 to 1.11 ms in median, p99 1.7 to 2.2 ms,
+  during the inserts. A fold writes its cache file to the disk 8 MB at a time as it fills it, each
+  piece before the next, so that commits' WAL flushes do not queue behind the whole file.
+  A fold needs room for its new cache beside the one it replaces. Where no directory it may write
+  to (`proven.cache_dir`, `$PGDATA/pg_proven`) has room for the cache's bytes a row, times the rows
+  it holds and the unfolded ones, and a sixteenth more, the fold writes nothing. An insert then
+  does not fold and goes on, and the server's log says so, at most once a minute a backend. A
+  worker, `proven_fold`, and a vacuum that removed rows fail at once with SQLSTATE 53100
+  (`disk_full`), and the message names the room they need. A vacuum that removed no rows leaves
+  them unfolded and finishes. Searches read every unfolded row, so they slow down as those grow.
+  `VACUUM (INDEX_CLEANUP OFF)` vacuums the table meanwhile (Postgres's failsafe does so by itself
+  near wraparound). Before this, an insert that folded failed with `No space left on device` while
+  the table itself could still grow (`tests/once.py` D1).
   An index built on an empty table, or truncated, has no basis to encode rows with: it keeps their
   vectors and scores them exactly, until it has 10,000. The insert that brings it there (or vacuum,
   or `proven_fold`, if rows were removed meanwhile) builds a segment from them as `CREATE INDEX`
@@ -177,19 +531,215 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   too, which says so in a NOTICE; the insert or vacuum that finds them so leaves the index as it
   is, without an error (the server log says why), and that backend tries again once the index has
   twice the rows.
+- **Rebuilds when an index outgrows its lists.** A fold keeps the build's lists: one for every 64
+  rows the table had then. On Cohere 800k, an index built on 400k or 200k rows and then loaded to
+  800k was as fast at equal recall as the same rows indexed afresh (0.972 in 0.71 ms against 0.72
+  from 200k). One created
+  on an empty table (156 lists, made from its first 10,000) was 1.75 to 2.3 times as slow. So after
+  a fold, an index that holds `proven.reindex_growth` times the rows its build had (4 by default;
+  0 never; at least 2) is rebuilt by a background worker with Postgres's own `REINDEX INDEX
+  CONCURRENTLY`, which builds the new index beside the old while inserts and queries go on, adds
+  the rows inserted meanwhile, and swaps the two. A load from empty to N rows so ends with lists
+  made from a quarter of N or more, and the builds on the way cost at most a third of the last.
+  A table whose rows are replaced keeps its size, but its index pages grow: each inserted row adds
+  a record (632 bytes at 768 d), and vacuum marks a removed row's record dead without freeing it.
+  So the worker also rebuilds a format 5 index from which vacuum has removed, since its build, as
+  many rows as the build had (with `proven.reindex_growth` above 0): the pages then hold at most
+  about one build's worth of dead records. The metapage counts the rows each fold removes, whether
+  or not the node has a cache. On Cohere 800k with 80,000 rows replaced and a `VACUUM`
+  each round (`lab/vec/churn.py`), the pages grew from 16 MB to 493 MB over 10 rounds, and the
+  vacuum's WAL from 26 to 249 MB a round over the first 9. After round 10 vacuum had removed 800,000 rows, as many
+  as the build had, and a rebuild took 60.6 s, during which `proven.recall = 0.99` found 0.9957
+  (p95 1.34 ms); it put the pages back to 16 MB. (That run was on the build before this rule, with
+  `proven.reindex_growth = 2`, whose rows-held count reached 1.6M at the same round.)
+  Rows unlike the build's rows set off a rebuild too. A fold files each new row under the nearest
+  of the build's lists. When every row gets a new embedding in place (an `UPDATE` to a new
+  model's vectors), the new vectors are unlike those the lists were made from, and most of them
+  go to a few lists. On Cohere 200k with half the rows re-embedded (turned by a random rotation,
+  `lab/vec/reembed.py`), queries like the new rows read those long lists: 265 to 393 ms, against
+  0.6 to 0.8 ms before. The growth and removal rules fire only at the end of such a migration.
+  So the build notes how long the list of each of its rows is, on average over its rows
+  (`build_crowd` in `proven_index_info`), and a fold that adds at least 10,000 rows and a
+  thirty-second of the index's rows notes the same for the rows it adds (`fold_crowd`). When the
+  fold's figure is `proven.reindex_growth` times the build's or more, and the rows added since
+  the build are an eighth of the build's or more, the worker rebuilds the index. When rows grow
+  evenly over the lists, this fires at about the growth the growth rule fires at. The eighth
+  limits the rebuilds of a load sorted by topic to one for each eighth of growth; it also means
+  that until an eighth of the build's rows have been added, queries like the new rows read the
+  long lists. In test A9
+  (40,000 Cohere rows), 10,000 more rows like them went to lists 1.27 times as long as the
+  build's, and the index stayed; 10,000 rows rotated in place went to lists 16.4 times as long,
+  and the worker rebuilt the index. In `reembed.py` (pg_proven 347dfe5) the worker rebuilt the
+  index twice during the migration. With half the rows re-embedded, queries took 2.11 ms at
+  `proven.recall = 0.9` and 3.42 ms at 0.99, against 356 and 393 ms before this rule and 0.59
+  and 1.03 ms before the migration. They stay 3 to 4 times as slow until the next rebuild: the
+  rows re-embedded after the first rebuild made its new lists about 3 times as long, below the
+  factor 4. Loaded topic by topic (32 k-means topics, 50,000 rows a transaction; `grow.py
+  ORDER=topic`), an index built on 200k rows and loaded to 800k was rebuilt once, at 800k, as
+  when loaded by id. Created empty, it was rebuilt three times: at 41,808 and 306,784 rows by
+  growth, and at 800k by this rule, as the build at 350k had seen only the first topics.
+  Created empty and loaded to 800k rows 50,000 a transaction, the index was rebuilt at 43k and at
+  363k rows (its lists then made from 400k) and answered 0.979 in 0.79 ms and 0.9993 in 1.02 ms,
+  against 0.972 in 0.68 ms and 0.997 in 0.89 ms for a build after the load. The load took 108 s
+  instead of 51, as the rebuilds shared its 4 cores, and the last rebuild ended 36 s after it.
+  Queries go on during the rebuild: on Cohere 800k built on 200k rows, with 4 clients querying
+  without pause (`lab/vec/rebuild_impact.py`), queries a second did not drop; p99 went from 3.55
+  to 4.64 ms during the automatic rebuild and from 3.37 to 4.42 during the same `REINDEX
+  CONCURRENTLY` by hand. With `max_parallel_maintenance_workers = 0` the build used one core, took
+  154 s instead of 140, and p99 did not move (3.24 to 3.26 ms). Each rebuild, automatic or by
+  hand, had one query of 0.5 to 0.7 s at the swap.
+
+  The worker starts when the transaction that folded commits, so it never waits for that
+  transaction. One runs at a time on a server, connected as the table's owner (a role that cannot
+  log in too), as if the owner ran the `REINDEX`: event triggers run as the owner, and the owner
+  or a member of `pg_signal_backend` can cancel or end it. It takes `ShareUpdateExclusiveLock` on
+  the table and on each index it rebuilds or drops, as any `REINDEX CONCURRENTLY` does, but only
+  when the lock is free: it asks each second for up to 10 minutes and never stands in a lock's
+  queue, where later sessions would wait behind it. It gives way as autovacuum does: a session
+  that waits `deadlock_timeout` for its lock (an `ALTER TABLE`, a manual `VACUUM` or `ANALYZE`, a
+  `CREATE INDEX`) cancels it. As with autovacuum, a session that does not wait that long (`NOWAIT`,
+  or a `lock_timeout` below `deadlock_timeout`) fails instead; such a session fails against a
+  `REINDEX` by hand too. A session that waits for the worker while the worker waits for it (a
+  transaction that inserted a row, then runs `ANALYZE` on the table while the REINDEX waits for it
+  to end) closes a cycle that Postgres ends by failing one of the two. The worker checks for
+  deadlocks 1 ms into each of its lock waits and again every half of the server's
+  `deadlock_timeout`, so it finds the cycle first and is the one that fails (test A4: the user's
+  statements took 0.59 s with `deadlock_timeout` at 1 s, then committed). Settings of the database
+  or role (`statement_timeout`, `transaction_timeout`, `lock_timeout`,
+  `default_transaction_read_only`, `synchronous_commit`) do not reach it, as they do not reach
+  autovacuum; it waits at most an hour for any one lock, and its commits do not wait for a
+  synchronous standby. It runs its `REINDEX` and `DROP INDEX` as a client's statements run,
+  through a portal, so event triggers and utility hooks (pgaudit's) see them; `log_statement`
+  does not, as it does not see autovacuum's, but the worker logs each rebuild, stop and drop.
+  While it holds the table, autovacuum passes over that table, as it does during a `REINDEX` by
+  hand; one run to prevent wraparound waits and cancels it.
+
+  After a stop, the worker drops the invalid index the REINDEX left (named after the index with
+  `_ccnew` or `_ccold`), and tries again 1, 2 and 4 minutes later (a load that ends with a manual
+  `VACUUM` or `ANALYZE` cancels the rebuild under way). After a fourth failure, the index waits
+  an hour for a fold to try it again. It passes over indexes of temporary tables, and does not
+  start unless the disk has room for a second cache. An index whose `lists` the user named is not
+  rebuilt for its growth (the rebuild would keep that number of lists), but is rebuilt, with the
+  same `lists`, when vacuum has removed as many rows as its build had, or when rows unlike the
+  build's crowd its lists `proven.reindex_growth` times past what the index's growth explains.
+  The rebuilt index keeps its name but has a new OID, as after any `REINDEX CONCURRENTLY`;
+  standbys replay it as they replay any REINDEX, and make its cache from their own copy of the
+  table: a standby under load serves sequential scans meanwhile (see `codes_in_pages`). A server that stops during a rebuild leaves the invalid index until that index's next
+  fold, when the worker drops it before it starts again. `REINDEX` by hand is still for data that
+  has drifted from what the basis was made on.
 - **Deletes.** Vacuum marks dead rows (a bit per built row, a tombstone per delta record) and folds,
   so no cache holds a row whose ctid may since belong to another: it writes a new cache whenever
-  any row of the current one is dead, including rows a fold cut short by a crash had marked.
-- **Smaller codes.** A row keeps int8 codes for the leading coordinates of the index's PCA basis
-  that hold all but 0.6% of the rows' variance (512 of Cohere's 768: 608 bytes a row in all, of
-  which 512 are codes), and one norm for the rest. `WITH (coded_dims = n)` keeps codes for only the
-  first n (rounded down to 16): the rest's part of a distance is bounded by its norm instead, so
-  the bounds are wider and the executor checks more rows, but a search stays exact. On Cohere 1M
-  (halfvec), 384 made the index 21% smaller (481 MB against 610) and had the executor check 23 rows
-  an exact query against 17 (35 against 29 for a search of some lists), at the same recall and
-  speed; 256 made it 45% smaller (336 MB) and had it check 105 to 160 rows, which costs little
-  while the table is in memory and a read each when it is not. 128 is for small budgets only: on
-  100k rows the executor checked 9,600 rows an exact query. More than the dimension codes all of it.
+  any row of the current one is dead, including rows a fold cut short by a crash had marked. That
+  is a whole cache per vacuum that removes rows (464 MB at Cohere 800k, 7.1 GB at 10M), however
+  few rows it removes. The pages keep the dead records until the index is built again (see the
+  rebuild above).
+- **A vacuum that skips the indexes.** When the dead rows are on under 2% of the table's pages,
+  VACUUM does not vacuum the indexes, of any kind: it calls no `ambulkdelete`, and leaves those
+  rows' line pointers dead (LP_DEAD) in the table. pg_proven's cleanup still folds the rows added
+  since the last fold. It first lists the table's dead line pointers (it reads only the pages that
+  the visibility map does not mark all-visible), and leaves those rows out, with the cache's own
+  rows that are dead, as a vacuum of the indexes would. Before, it folded them in, and a filter
+  counted them as kept: on Cohere 1M, 5,000 rolled-back updates in a tenant of 1,000 rows made its
+  searches cost 2 to 7 times the server CPU, and moved one setting from an exact search to
+  1,024 lists, at recall 0.83 (open-search-bench JOURNAL P91). It does this with nothing new to
+  fold too: rows that a fold took before they died leave the cache at the first such vacuum. A
+  later vacuum that finds the same dead line pointers writes nothing. The list is read once a
+  vacuum for all the table's proven indexes, at vacuum's cost limit; if it cannot have the memory
+  it needs, pg_proven warns and keeps those rows until a vacuum of the indexes
+  (`VACUUM (INDEX_CLEANUP ON)` makes one). Searches drop them meanwhile, as they drop any dead row.
+  A vacuum now also reports the index's page count, which `pg_class` showed as 0 before.
+- **Deleted rows before vacuum.** Until vacuum removes them, deleted rows stay in the cache, and a
+  search hands them out to the executor, which drops them. So a search asks for enough rows that
+  about k of them are live (by the share of the table's rows the statistics count as live). It
+  also reads `kill_prior_tuple`: a row the heap shows dead to every transaction gives back its
+  place in the order, and when at least 3 of a search's rows, and most of them, were dead (a topic
+  or a tenant deleted together), it searches again with four times the lists before it hands out
+  another row. On Cohere 800k with 80,000 rows replaced each round and vacuum after each:
+  - With rows deleted at random, every target held before vacuum: 0.991 to 0.996 at 0.99.
+  - With the 80,000 rows nearest one row deleted, `proven.recall` found 0.904 to 0.911 at 0.9 and
+    0.985 to 0.988 at 0.99. Before this change it found 0.79 to 0.85 and 0.87 to 0.93.
+  - Queries near the hole still cost more: a p95 of 29 to 77 ms at 0.99, against VectorChord's
+    8.5 to 9.4 ms at probes 160 (median 1.1 to 2.8 ms against 5.5 to 6.5). After vacuum, 1.1 to
+    1.7 ms.
+  - A standby sees neither `kill_prior_tuple` nor the primary's statistics, so it searches as
+    before this change until the primary's vacuum reaches it.
+- **Rows a search cannot see.** A search of some lists drops rows without proof: those unlikely
+  to be nearer than the rows it keeps. If some of the rows it keeps nearest are not visible to the
+  query (deleted or updated and not yet vacuumed, rolled back, or not yet committed), a row it
+  dropped against them may be the nearest visible one. The search ends with a value past that row,
+  and a later search cannot hand it out in order. So a search of some lists checks that the rows it
+  keeps nearest are visible. A row on a page that the visibility map marks all-visible is visible
+  to every query, as an index-only scan takes it; any other row is looked up in the table, as the
+  executor will look it up. If some are not visible, the search keeps one more row for each row it
+  cannot see, and checks again, until enough rows are visible (at last every row of its lists, then
+  of more lists). Up to pg_proven 181abd9 it checked four times at most, to 100 rows for LIMIT 1:
+  in `tests/once.py` H2, with 1,000 copies of the query inserted by a transaction still open, a
+  search missed the committed copy in 1 of 10 queries; now in 0 of 10, and 1,000 hidden rows near
+  the query (rolled back, or deleted under an older snapshot) change no LIMIT 10 answer at the
+  defaults. In `tests/once.py` H1 (20,000 rows, a search of
+  8 lists, LIMIT 1, 20 vectors a case), a vector's committed row was missed past a copy rolled back
+  (4 of 20), past its own old version updated under an older snapshot (4), on a standby past a copy
+  rolled back (6), and past a copy not yet committed (6). Now none is missed, nor past 12 copies
+  rolled back. On 100,000 rows at `proven.recall = 0.95` and LIMIT
+  10, the check cost no time that three runs could tell apart: 259 to 274 µs a query against 265
+  to 268 before, with and without a vacuumed table (runs of one build spread from 245 to 315 µs).
+- **Smaller codes.** A row keeps codes for the leading coordinates of the index's PCA basis that
+  hold all but 0.6% of the rows' variance (512 of Cohere's 768): 608 bytes a row in all, of which
+  512 are codes, and one norm for the rest. `WITH (four_bit_levels = true)` (format 5 only) keeps
+  the last block of them at 4-bit codes, two a byte: on Cohere's 768 dimensions, levels of 128, 192
+  and 192 coordinates at 8, 8 and 4 bits, 512 bytes a row. A 4-bit code is off by more, and the
+  row's stored error norm charges it, so the bounds are wider and still bounds. On Cohere 10M in
+  Postgres (halfvec, 12,649 lists) the cache was 6.2 GB against 7.1 with the same recall at every
+  number of lists, and searches 5% to 12% slower in median (4% to 7% fewer queries a second with 4
+  clients), since the executor checks about 6% more rows. With 256-bit sketches the cache was 6.3 GB
+  against 7.2; with all memory, searches were 4% to 6% slower in median (none at `proven.tail =
+  0.35`), and with 6, 4 or 3 GB of memory left for the cache and the 15.6 GB table, searches took as
+  long as with int8 levels, within the spread of two runs each (at 4 GB, 21 to 41 ms against 21 to
+  36 at 512 to 2,048 lists; the same 95th percentile): more of the smaller file stayed in memory
+  (36% against 30% at 4 GB), and the times did not change. So it is off by default: it saves 12% of
+  the cache's disk and memory, not time. Format 4 (`codes_in_pages`) is always int8, so that the
+  0.2.0 library can read it. `WITH (coded_dims = n)` keeps codes for only the first n (rounded down
+  to 16): the rest's part of a distance is bounded by its norm instead, so the bounds are wider and
+  the executor checks more rows, but a search stays exact. On Cohere 1M (halfvec), 384 made the
+  index 21% smaller (481 MB against 610) and had the executor check 23 rows an exact query against
+  17 (35 against 29 for a search of some lists), at the same recall and speed; 256 made it 45%
+  smaller (336 MB) and had it check 105 to 160 rows, which costs little while the table is in memory
+  and a read each when it is not. 128 is for small budgets only: on 100k rows the executor checked
+  9,600 rows an exact query. More than the dimension codes all of it.
+- **Sketch size.** A search of some lists reads each row's sketch first: a sign bit for each of
+  the leading coordinates of the index's basis, from which a bound passes over most rows without
+  their codes. The build keeps as few (in 64s) as leave at most 18% of the variance past them: 192
+  on Cohere's 768 dimensions. `WITH (sketch_dims = n)` sets the number (rounded down to 16). More
+  bits let fewer rows past their sketches, so a search reads fewer of the codes it then reads a row
+  at a time, for a longer sweep. On Cohere 10M (halfvec, 12,649 lists), 256 bits, with rows stored
+  in order within their lists (the kernel's build since 39d94af), against 192 on the build before:
+  median 1.31 to 1.46 ms against 1.75 to 1.82 at 0.913 recall, 1.87 to 1.98 against 2.22 to 2.29
+  at 0.964, the same at 0.996, and 8% more at 0.9997, where the 95th percentile was 20% lower
+  (16.5 to 17.7 ms against 21.6 to 22.0). The cache takes 8 bytes a row more (80 MB at 10M). With
+  the cache not all in memory it reads fewer pages: at 4 GB left for the cache and table, 35 ms a
+  query at 512 lists against 62. For tables of millions of rows, 256 is the better choice; on
+  Cohere 1M it cost 10% to 25% in median at high recall, in memory. Where the cache will not stay
+  in memory, or the p95 and the throughput of several clients matter more than one client's
+  median, 384 is (see "When the cache is not all in memory"): at Cohere 10M with all memory, 20% to
+  65% more in median, 6% to 38% less at p95, and the same or more queries a second with 4 clients
+  up to 0.993 recall (at 0.995, 571 to 604 against 607 to 621 for 256 bits at 0.996). With 384
+  bits, the default `proven.tail` (0.5) stops near 0.9987 recall; 0.6 reaches 0.9997.
+- **The basis in 16 bits (`proven.half_basis`, `auto` by default).** A search first rotates the query
+  with the index's basis, a pass over about d x d floats: 33 MB at 3,072 dimensions, about half of
+  a search's time at 32 lists. A search of some lists, which already gives up rows, rotates with a
+  copy rounded to 16 bits instead (half the bytes), and widens each row's bounds by six standard
+  deviations of what that rounding can do. On OpenAI's embeddings lifted to 3,072 dimensions (200k
+  rows, x86 with AVX-512), the same index answered 1.22 to 1.37 times faster with it at 32 to 512
+  lists, with the same recall to four places. Each backend makes the copy the first time it needs
+  it (55 ms at 3,072 dimensions, 12 ms at 1,536) and keeps it while it has the index mapped: 17 MB
+  of its own memory at 3,072 dimensions, 3.8 MB at 1,536. At 768 dimensions the stored basis is
+  1.5 MB and the copy gained little alone; with 64 clients on 4 cores it cost 11% to 17% of the
+  queries a second (Cohere 1M), because each backend's copy pushed the others' out of the
+  processor's cache, where all backends share one map of the stored basis. So `auto` makes the copy
+  only above 1,024 dimensions; `on` always makes it, `off` never. With many connections at high
+  dimensions, set it off to keep that memory. A search of every list always uses the stored
+  basis, so exact results do not change. It needs x86 with AVX-512 or F16C; elsewhere it does
+  nothing.
 - **Build.** The segment is built by `max_parallel_maintenance_workers + 1` threads (as many as
   a parallel `CREATE INDEX` of Postgres's would use), or `WITH (build_threads = n)`. `WITH (lists = n)`
   sets the segment's list count (default: one list per 64 rows); fewer, larger lists rank fewer
@@ -204,22 +754,490 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   eigendecomposition is the one step it does not divide: some 0.1 s at 768 dimensions, growing
   with the cube of the dimension.
 - **Recall.** At build, up to 200 indexed rows are used as queries to measure what share of the
-  true 10 nearest each number of lists finds; `proven.recall` picks from that table
-  (`SELECT * FROM proven_recall('idx'::regclass)` shows it). It is a measurement on the index's own
-  rows, not a guarantee: queries unlike the rows, and rows added later, can do worse. The table is
+  true 10 nearest 1, 2, 4, ... lists find; `proven.recall` searches the first count that reached
+  the target (`SELECT * FROM proven_recall('idx'::regclass)` shows the table). It is a
+  measurement on the index's own rows, not a guarantee: queries unlike the rows, and rows added
+  later, can do worse. Cohere's queries are such: at 10M rows (12,649 lists), 128 lists found
+  0.900 of their true 10 where the table says 0.9405, and 256 found 0.955 where it says 0.969; at
+  800k, 0.773 at 16 lists where it says 0.814, and within 0.004 of it from 128 lists. The count
+  that first reached the target is up to twice the one that reaches it in the table, and that
+  margin kept Cohere's queries at or above targets from 0.95 (0.95, 0.97 and 0.99 found 0.955,
+  0.982 and 0.997 at 10M), but not below (0.93 found 0.900). A count read between the two, which
+  reaches the target in the table, missed it on every target at 10M (0.95 found 0.911), so
+  `proven.recall` does not do that. On two older sets the margin missed by a little near the
+  top: GloVe 1M (200 dimensions, cosine) 0.99 found 0.9886 (0.9 and 0.95 found 0.914 and 0.955),
+  and SIFT 500k (128 dimensions, L2) 0.995 found 0.9930 (0.9, 0.95 and 0.99 found 0.930, 0.974
+  and 0.992). On SIFT the default `proven.tail` (0.5) stops near 0.994 at any list count, where
+  the table, on the index's own rows, goes on to 0.9985; `proven.probes = 1024` with
+  `proven.tail = 1` found 0.9986, the exact search's own share there (SIFT has tied distances),
+  in 2.9 ms against 8.9 for the exact search. A target that no measured count reached searches
+  every list, which is exact. To check a target on your own queries, compare its answers
+  with those of `proven.recall = 1` (the default), which are exact. To make the table fit your
+  queries, measure it on them: `SELECT * FROM proven_calibrate('idx', ARRAY(SELECT q FROM
+  sample))`, where the array holds a sample of real queries of the indexed type, searches each
+  count of the build's table for each query, as `proven.recall` searches it, and compares what
+  each finds with the exact search's 10 nearest. Its third argument sets another k: give it your
+  queries' LIMIT, since `proven.recall` reads the table whatever the LIMIT is (the k it was
+  measured for is stored with it). For each count it stores the mean share less a margin, or, if
+  lower, the Wilson lower bound (two standard deviations) of the share of all the true nearest
+  found, so that a sample in which every query found all of them still keeps a margin (500
+  queries at k 10: 0.9992, not 1). The margin is two standard errors of the mean, and 1.5
+  |skewness| / sqrt(n) standard errors more where the shares are skewed to the low side, as
+  they are when most queries find all their nearest and a few find far fewer (a Cornish-Fisher
+  correction: there a sample that drew few of the low shares measures both a high mean and a
+  small spread, so two standard errors alone are too few). The mean over all queries like the
+  sample's then reaches a target the stored share reaches, at about 97.5% confidence; one other
+  set of 500 such queries, with its own sampling error, finds less than the target about 8% of
+  the time. On Cohere 800k (`lab/vec/calsplits.py` in open-search-bench: 1,000 random splits of
+  1,000 queries into a sample and the rest), with two standard errors alone a sample of 100
+  queries missed a target of 0.9 on the other 900 in 4.3% of splits after a load and 3.2% after
+  a rebuild, more than the 2.9% sampling alone gives where the stored share sits exactly on the
+  target; with the correction, 1.5% and 2.1%, for the same median count of lists. Samples of 200
+  and 500 missed at most 1.3% and 0.1% of the time. Samples of 50 still missed up to 3.7% (2.6%
+  by sampling alone), so with fewer than 100 queries the function says so in a NOTICE. A sample
+  of one query stores 0 for every count. It returns the share stored beside the
+  mean, and `SELECT * FROM proven_calibration('idx'::regclass)` shows what is stored, on how many
+  queries and for which k. `proven.recall` reads that table in place of the build's, under filter
+  quals too, until the index is built again: a `REINDEX`, the automatic rebuild, or a restore
+  that builds the index. Inserts and folds keep it, but what each count finds after a large load
+  was not measured: calibrate again after one. An empty array clears it. To have a table measured
+  again after a rebuild, name a query whose rows are sample queries in the index's
+  `calibrate_with` option: `ALTER INDEX idx SET (calibrate_with = 'SELECT q FROM public.samples')`
+  (and `calibrate_k` for a k other than 10). `SELECT * FROM proven_recalibrate('idx')` then
+  calibrates on that query's rows, and after each automatic rebuild the worker calls it, as the
+  table's owner, and logs how many queries it measured and how long that took (`tests/once.py`
+  A10: 200 queries, 1.1 s on 50,000 rows); until it finishes, `proven.recall` reads the build's
+  table. A rebuild of an index without the option that had a calibrated table logs a warning that
+  it cleared it. `REINDEX CONCURRENTLY` and `pg_dump` keep the option. The option must be one
+  `SELECT` with no semicolon, and its rows at most 10,000. The query runs as its caller, with the
+  `search_path` `pg_catalog, pg_temp`, so name each table and function in it with its schema.
+  Only the table's owner itself may call `proven_recalibrate` (not a superuser, nor another member
+  of the owning role), in a session whose user may `SET ROLE` to the owner. The worker runs it as
+  Postgres runs index expressions in maintenance, in a security-restricted operation, and also
+  in a read-only transaction; it does so after it frees its rebuild slot, so no other index's
+  rebuild waits, and stops after `proven.recalibrate_timeout` (30 minutes by default). A query
+  that writes, changes the session or runs too long stops the measurement: the log says so with a
+  warning, and `proven.recall` reads the build's table (`tests/once.py` A11). After a `REINDEX`
+  of your own, call it yourself. The samples are yours to keep current: a table of recent
+  queries, say. Only the table's owner may calibrate, since the table changes what every
+  role's searches find (MAINTAIN is not enough; and where the index's first key is an expression
+  or the index has a predicate, the owner itself, not a superuser or another member of its role); it needs a format 5 index that is not of sets
+  (the build of an index of sets measures no list counts, so `proven.recall` searches every list
+  of it), and stops with an error if the planner chooses another index for the column and
+  operator. It takes no lock beyond its queries': if the index is built again while it measures (a
+  `REINDEX`, or the automatic rebuild), it stores nothing and says so. It runs as one statement,
+  whose snapshot keeps `VACUUM` from removing rows deleted meanwhile. It sets its own
+  `search_path`. On Cohere 800k with the index built on
+  one half of the rows (split along their main direction) and 500 of Cohere's queries, 240 of
+  them from the other half, targets 0.9, 0.95 and 0.99 found 0.870, 0.927 and 0.988 with the
+  build's table, and 0.927, 0.968 and 0.9986 with a table calibrated on 500 other queries
+  (12.5 s); the queries from the other half found 0.903, 0.958 and 0.9975. After a build on all
+  rows, the build's table gave 0.895, 0.965 and 0.985, the calibrated one 0.939, 0.965 and 0.995.
+  The calibrated table searches up to twice the lists: where the build's table was optimistic,
+  and where the margin takes a count below the target. A target holds for the mix of queries in
+  the sample, not for each part of it: after that build, the first half's queries found 0.948 at
+  0.95. Those tables were measured before the Wilson bound, which lowers only counts with almost
+  no spread. The build's table is
+  of the top 10: with `LIMIT 100` the same list count finds a smaller share of the 100 nearest
+  (OpenAI's 500k rows of 1,536 dimensions: targets 0.9, 0.95 and 0.99 found 0.84, 0.90 and 0.978
+  of the top 100). For a larger LIMIT set a higher target or `proven.probes`. Under filter quals
+  the nearest rows they keep are farther out, among more lists, so the build measures the table
+  a second time under a filter of its own that keeps one row in 100
+  (`SELECT * FROM proven_filtered_recall('idx'::regclass)`), and a scan under quals that keep a
+  share s of the rows reads p (1/s)^a lists, where p and P are the counts that reached the
+  target with no filter and under the build's, and a = log(P/p) / log(100). On Cohere 1M
+  (15,625 lists), targets 0.8, 0.9, 0.95 and 0.99 found at least 0.855, 0.938, 0.9695 and 0.995
+  of the kept 10 under every filter from one row in 10 to one in 10,000, in 0.46 to 2.0 ms;
+  without the second table a target of 0.95 read 256 lists and found 0.43 at one row in 1,000.
+  (An index of fewer than 10,000 rows, or one built before 0.3.0 measured this, has no second
+  table and reads p/s lists.) A search of some lists that finds fewer rows than its LIMIT, as a
+  narrow filter can leave it, reads four times as many lists, and so on, until it has them. Under
+  quals that keep fewer than one row in 8, the kernel scores the kept rows one at a time, and a
+  search of every list ranks only the lists that hold them, while a search of some lists ranks
+  every list's centre to find the nearest. So once the lists a search would skip hold no more
+  than one kept row for every 8 lists, it reads every list instead, and the answer is exact: on
+  Cohere 1M at one row in 1,000, every target is answered exactly, in 0.65 ms.
+  The rows a filter keeps may lie far from the query (a filter that keeps one topic, and a query
+  from another). The nearest lists then hold fewer kept rows than lists do on average, and the
+  nearest kept rows lie in lists the search would not read. So a search under quals reads on,
+  nearest list first, until the lists it reads hold as many kept rows as quals that keep rows at
+  random would leave in them (their rows times the share of rows the quals keep). Under quals that keep fewer than one row in 8, if the nearest lists hold fewer kept rows
+  than chance explains (three standard deviations), it reads every list instead, and the answer is
+  exact. On Cohere 1M in 100 topics, a filter that keeps a topic far from the query found 0.994 and
+  0.990 of the kept 10 at targets 0.9 and 0.99, in 2.7 and 4.7 ms (it found 0.33 and 0.83 before
+  this reading on, and 0.976 and 0.973 when the lists' kept rows were measured against the average
+  list's, not their own sizes).
+  Quals on columns the index does not hold (`price < 10`) are the executor's, which drops the rows
+  that fail them. The planner estimates the share of rows that pass them, and the scan prepares for
+  enough rows that the LIMIT passes at three standard deviations below the mean count, and reads
+  more lists as for its own quals. On Cohere 1M at 0.9 and 0.99, `price < 10` (one row in 10) found
+  0.942 and 0.995 of the true 10 in 2.4 and 3.5 ms, and `price < 1` (one in 100) 0.944 and 0.998 in
+  13 and 22 ms (before: 0.17 and 0.03, in 1.4 to 1.9 s). Each
+  scan takes the LIMIT and the share from the plan it runs in, not from the last plan the session
+  made: a saved plan, each branch of a UNION ALL, each partition of a table, and the outer side of
+  a join or semi-join each prepare for their own, and a partial index's predicate counts as passed
+  (every row of the index passes it). A generic plan (a prepared statement's, once Postgres's plan
+  cache makes one after five runs, or a PL/pgSQL function's) has `$1` where such a qual has its
+  value, and the planner guesses the share it keeps (one row in 3 for `price < $1`). A scan sized
+  by that guess read too few lists: forced generic at 0.9 to 0.99, `price < $1` found 0.57 to 0.66
+  of the true 10 at one row in 100, and 0.78 to 0.84 at one in 10. So a plan with such a parameter
+  is priced as if its quals kept one row. It then costs more than the plans made for the values,
+  and the plan cache (`plan_cache_mode` auto, the default) keeps making those: on Cohere 1M,
+  statements prepared as drivers prepare them found what plans for the values found (0.942 to
+  0.998), in 1.9 to 11 ms. A plan forced generic (`plan_cache_mode = force_generic_plan`) is
+  exact: its scan reads every list in each search, from the planner's guess up by four times as
+  many rows, so that each row it leaves out is left out with proof. `price < $1` took 45 to 52 ms
+  at one row in 10, and 111 to 122 ms at one in 100. With a topic too, the planner chose a bitmap
+  scan of the index for the topic, then a sort: 14 to 17 ms. When the executor asks for more rows than the plan foresaw, the scan takes the share
+  the rows handed out show (at most the LIMIT over them) and reads more lists for it. Each search
+  ends with a value that tells the executor how far every later row is at least; it is at most the
+  k-th upper bound of the rows the search found, so that a later search can still hand out the
+  rows just past them. The table is
   always measured at `proven.tail` 0.5 and `proven.hedge` 0.4 (their defaults), whatever the
   session that builds the index, or grows one built empty, has set; and a scan whose list count
   `proven.recall` chose searches at 0.5 and 0.4 too, ignoring the session's `proven.tail` and
   `proven.hedge`, so it finds what the table says. Those two settings apply to scans whose list
   count `proven.probes` names. (An index built when the hedge's default was 0.25 keeps the table
   measured then until it is rebuilt; its scans run at 0.4, which as a rule finds at least as much.)
-- **Store the vectors inline.** The executor checks about a dozen candidates a query against the
-  heap, and Postgres TOASTs a vector of more than about 500 floats by default, which makes each
-  check a TOAST index lookup and several chunk fetches. `ALTER TABLE t ALTER COLUMN embedding SET
-  STORAGE PLAIN` before loading keeps a vector of up to about 2,000 floats in its row: on 100k
-  Cohere embeddings an approximate query went from 0.192 to 0.160 ms.
-- **LIMIT.** No LIMIT reaches an index scan, so the scan prepares for the LIMIT the planner saw
-  (`proven.k` overrides it) and searches again for four times as many rows if asked for more.
+- **Row-level security.** Postgres adds a policy's condition to each query of a role the policy
+  applies to. A policy on a filter column the index holds is an index condition, as the query's
+  own would be: `tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::int`, or, for a
+  membership table, `tenant_id = ANY (ARRAY(SELECT tenant_id FROM members WHERE member =
+  current_user))`. Two other forms are common: `tenant_id IN (SELECT tenant_id FROM members WHERE
+  member = current_user)` and `EXISTS (SELECT 1 FROM members m WHERE m.tenant_id = t.tenant_id AND
+  m.member = current_user)`. Postgres cannot turn a policy into a join (a policy runs before the
+  query's own quals), so it keeps either as a filter above the scan and takes it to keep half the
+  rows: the index never sees the tenants. Before a query is planned, pg_proven rewrites both as the
+  `= ANY (ARRAY(...))` form, when a proven index on the table holds the policy's column
+  (`proven.rewrite_policies`, on by default). The forms are equal for every row. The subquery then
+  runs once, before the scan, and the index searches only those tenants' rows. Where no index
+  takes the rewritten condition (a count by a sequential scan), it is a filter hashed as Postgres
+  hashes `= ANY` of a constant list: one lookup a row, as the `IN` subquery's hashed SubPlan. A
+  subquery that refers to the row other than in that one equality, or calls volatile functions, is
+  left as it is. So is an `EXISTS` whose other conditions apply a function that is not leakproof
+  to a column (`100 / m.weight > 0`): rewritten, they would run on every membership row, not only
+  on the row's own tenant's, and could fail on another tenant's row. (Postgres itself may plan
+  such an `EXISTS` as a hashed `ANY` subquery that runs them on every row: with a zero weight in
+  another tenant, stock Postgres 18 raised the division by zero in our test.) Every policy is left
+  as it is when the library is loaded only by the query itself (the first query of a connection
+  that uses a proven index, unless `shared_preload_libraries` or `session_preload_libraries` names
+  `pg_proven`). Changing `proven.rewrite_policies` makes the backend's saved plans again, as
+  `DISCARD PLANS` does. The rewritten subquery's rows are held in one array, which Postgres limits
+  to 1 GB. For an `IN` policy left as a filter, the scan
+  plans its share as a semi-join would: the subquery's estimated rows over the column's distinct
+  values, an average that is too low for a large tenant (then the scan reads more than it needs)
+  and too high for a small one. In `sql/check.sql` (20,000 rows of 64 dimensions in 50 tenants;
+  a role in two of them), exact search returns what the table owner's sequential scan returns
+  under each policy and each form, rewritten or not, before and after updates, inserts and a
+  fold, with no row of another tenant and no query short of its LIMIT. On Cohere 1M with 2,000
+  tenants of Zipf sizes (open-search-bench `lab/vec/rls.py`), under the setting, `IN`, `= ANY`
+  and `EXISTS` forms alike, exact search takes 1.6 to 2.3 ms for a tenant of 13,387 rows and 0.4 to
+  0.5 ms for one of 86, and `proven.recall = 0.9` finds 0.948 and 1.0; before the rewrite, the `IN`
+  and `EXISTS` forms took 156 and 173 ms for exact search, and `EXISTS` found 0.571 at 0.9.
+- **SERIALIZABLE.** Postgres finds the conflicts between serializable transactions with predicate
+  locks: a scan locks what it read, and a write checks for locks on what it changes. pgvector's
+  HNSW and IVFFlat, and VectorChord, take no predicate locks of their own, so Postgres locks the
+  whole index for each of their scans. An insert into the index then conflicts with each
+  serializable scan that took its lock before Postgres checked the insert, and with a later scan
+  only if that scan returns the new row (see "Postgres misses a conflict" below). pg_proven takes
+  its own. A search of some lists, with an ORDER BY and no filter the index holds,
+  locks the lists its answer depends on: those it read, those it passed over because they held no
+  row, and one target more for rows farther out than the built rows. An insert checks the lock of
+  the list its row goes to, and that target when its row is farther out. A search with an ORDER BY
+  under `=` or `IN` on a filter column the index holds (an integer, date, timestamp, boolean, uuid
+  or text column) locks those values in place of the lists it reads, before it reads: one lock a
+  value. An insert checks the lock of each value its row holds. (Each lock is a target numbered
+  from a hash of the column and the value, so two values can share a target: an extra conflict,
+  never a missed one. With `=` or `IN` on two columns, the search locks the values of the one with
+  fewer.) Rows of other values still count for a search of some lists: one added to a list that
+  held no row, or farther out, can change which lists it reads or its bounds. So such a search also
+  locks the lists that hold no row and the target for rows farther out; an exact search needs
+  neither. A row filed after a search read the index and before it took its locks counts as a row
+  the search read and could not see. A transaction whose check of its rows an error cut short, and
+  a savepoint or an EXCEPTION block caught, fails at COMMIT. Every other scan locks the whole index,
+  as Postgres would: a search of every list (an exact one) with no such filter, one under any other
+  filter the index holds (a range, or an array column), one under `IN` of more values than the
+  limit below, one with no ORDER BY, and one on a node with no cache (which reads the table).
+
+  What the locks do not cover: a search of some lists also counts rows it cannot see, those of
+  transactions that had not committed when it began. A row farther out than every other, or the
+  only row of its list, moves its bounds or which lists it reads, whether the search can see the
+  row or not; no conflict is recorded for it. Under a filter, the counts of the rows of each value
+  and of the rows the filter keeps decide whether a search reads more lists, or every list; these
+  counts also include such rows. How many lists a search reads also depends on Postgres's count of
+  live and dead rows (`pg_stat`), which other sessions change, and a fold or a VACUUM changes the
+  index: the same approximate search in one snapshot can give another answer after one of these.
+  An HNSW search is the same: it walks the graph through rows it cannot see, and VACUUM changes
+  the graph. An exact search does not depend on such rows. No test in `tests/once.py` runs a
+  rebuild (REINDEX, or pg_proven's automatic one) beside serializable writers. In open-search-bench
+  `lab/vec/serial.py` (300,000 rows, 8 clients), a REINDEX CONCURRENTLY 20 s into 90 s of them
+  took 41.4 s, and 741 transactions a second committed with 4.9% failed and no other error
+  (JOURNAL P81); pg_proven's automatic rebuild was not run there.
+
+  **Postgres misses a conflict for an index with no predicate locks of its own.** The fault is in
+  Postgres, not in one index. It affects each index method that sets `ampredlocks` to false:
+  pgvector 0.8.7's HNSW and IVFFlat, VectorChord's vchordrq and vchordg (commit 0768657), and in
+  Postgres itself SP-GiST, BRIN and `contrib/bloom`. We saw the missed conflict with HNSW, IVFFlat
+  and vchordrq; for the others we infer it from their code. Postgres locks the whole index when such a
+  scan begins. It checks an INSERT against those locks in `index_insert`, before it calls the
+  index's insert, and holds no lock until the new entry can be found
+  (`src/backend/access/index/indexam.c`). A serializable search that begins after the check and
+  does not return the new entry records no conflict, and the check did not see its lock. (For
+  HNSW, the window lasts until the new element is linked into the graph.) Two transactions that
+  each search for a vector and insert it if absent can then both commit, a result that no serial
+  order gives. pg_proven checks after it files the row. A search that took its locks before that
+  check is found by the check. A search that takes its locks after it either read the row, or
+  reads again the rows filed since it began and records a conflict with each one in what it
+  locked (`tests/once.py` Z2). In open-search-bench `lab/vec/ssi_hold.py` (20,000 rows), gdb holds
+  one transaction after Postgres's check and before the index stores the row, while a second
+  searches for the same vector and inserts it if absent; then each commits. This forces the
+  schedule: it shows that the fault exists, not how often it occurs. Both transactions committed
+  and the vector had two rows in every trial: HNSW 12, IVFFlat 6, VectorChord 6. Held instead
+  before Postgres's check (a control), one transaction failed with 40001 in each of 18 trials, so
+  the window between the check and the store is the cause. With pg_proven, held before it filed
+  the row or between filing and its own check, one transaction failed with 40001 and the vector
+  had one row in each of 12 trials. gdb's backtrace of each hold point is in the log. Under load
+  (`lab/vec/serial.py MODE=absent`: 300,000 rows of Cohere 1M, 8 clients for 60 s, each vector
+  handed to two clients in a row, a failed transaction run again until it commits), HNSW under
+  SERIALIZABLE made about 1,000 duplicate rows a minute on one table (8% of the rows it
+  inserted), and about 2,800 on one partition per tenant (100 tenants; 12%); VectorChord made 31
+  to 38 a minute, IVFFlat 0 or 1. About 95% of HNSW's, and all of VectorChord's, came from two
+  transactions whose snapshots did not see each other and which both committed; the rest from a
+  search that missed a copy already committed. pg_proven and an exact scan made none (open-search-
+  bench JOURNAL P78). The fix is small: Postgres could check again after the index's insert
+  returns, or such an index could repeat the check at the end of its insert. Neither needs locks
+  of its own.
+
+  Postgres turns more page locks on one index than `max_pred_locks_per_relation` into a lock of
+  the whole index. By default that is 31 (half of `max_pred_locks_per_transaction`, 64, less 1),
+  and a search at `proven.recall = 0.95` reads more lists than that: 256 of 4,687 on 300,000 rows.
+  Above 1,024 lists, the lists form groups of consecutive list numbers, about the square root of
+  the list count in each (68 groups of 69 lists on 300,000 rows).
+  A search whose lists would pass the limit locks the groups of some of them in their place: as
+  few groups as bring its locks under the limit, first the groups it read most lists of. A group's
+  lock covers lists the search did not read, and an insert into any of them conflicts with it.
+  **Set `max_pred_locks_per_transaction` to 1024** (a restart). The limit on one index is then 511,
+  and Postgres's shared pool of predicate locks (`max_pred_locks_per_transaction` times
+  `max_connections` entries) has room for such searches in many transactions at once. One
+  transaction has room on one index for one search at recall 0.95 (257 locks of 511); for more,
+  see below. A raised
+  `max_pred_locks_per_relation` with the default pool is not enough: at 511, with 8 clients on
+  300,000 rows, 81 of about 54,700 transactions failed with "out of shared memory". Postgres
+  counts a transaction's page locks on an index across all its scans, and pg_proven counts them the
+  same way: a search reuses the locks its transaction holds on the index and counts only new ones
+  (Z4 (e): two searches in one transaction held 35 page locks, no lock of the whole index). A
+  search that would pass the limit even with groups locks the whole index, and logs a WARNING,
+  once a session, that names the setting to raise (Z4 (f)). A transaction that searches one index
+  more than once needs room for every search: allow about two locks for each list each search
+  reads, as Postgres allows a transaction half the pool on one relation. Postgres can promote page
+  locks only to a lock of the whole index, so a later search cannot give back an earlier one's.
+  With three searches and an insert a transaction (300,000 rows, recall 0.95, 256 lists a search,
+  8 clients), a pool of 1024 left no room for the third search, which locked the whole index: 198
+  and 251 commits a second with 50% failed. With 2048, no search locked the whole index: 321 and
+  308 with 22% failed. HNSW, which locks the whole index for each scan, committed 75 and 76 with
+  82% failed. Each 1024 of the pool costs about 34 MB of shared memory at 100 connections
+  (`shared_memory_size`: 183 MB at 1024, 217 at 2048, 287 at 4096; open-search-bench JOURNAL P79).
+
+  In `lab/vec/serial.py` (300,000 Cohere rows; 8 clients for 60 s; each transaction the 10 nearest
+  rows to one of the last 10,000 rows of the data, an INSERT of another new row, and COMMIT; a
+  failed transaction not retried; after each run, recall@10 against a sequential scan of the table
+  as it then was), with `max_pred_locks_per_transaction = 1024`:
+
+  | Index and setting | Recall@10 | SERIALIZABLE: commits/s | Failed (40001) | READ COMMITTED: commits/s |
+  |---|---|---|---|---|
+  | proven, `proven.recall = 0.95` | 0.982 | 833, 951 (2 builds, one run each) | 4.9%, 5.3% | 990 |
+  | proven, `proven.recall = 0.99` | 0.995 | 609 | 16.2% | 911 |
+  | proven, `codes_in_pages = true` (format 4), 0.95 | 0.983 | 852, 835 (2 runs) | 5.2%, 5.2% | 850, 783 |
+  | HNSW, `ef_search = 40` (its default) | 0.912 | 183 | 68.0% | 490 |
+  | HNSW, `ef_search = 200` | 0.972 | 78 | 80.7% | 338 |
+
+  (The `ef_search = 40` run had the default pool and `max_pred_locks_per_relation = 511`; HNSW
+  takes one lock of the whole index whatever these are. The format 4 runs alternated with runs
+  of the build before pg_proven 4cf1a30, in which an insert into a format 4 index checked the
+  target for rows farther out for every row: that format keeps no model apart, and the bound of
+  the built rows came from the model. Each insert then conflicted with each search beside it:
+  267 and 287 a second, 65.6% and 65.5% failed. Now the bound comes from the header of the built
+  segment in the pages (`tests/once.py` Z9). Its READ COMMITTED runs alternated in both orders:
+  892 and 784 on the old build, 850 and 783 on the new; the second run of each pair was the
+  slower.) With each new row near its transaction's own query (`MODE=near`, so that it lands in
+  the lists that searches read; JOURNAL P81, one run each): proven 632 a second with 8.5% failed
+  (READ COMMITTED 621), HNSW 194 with 69.4% failed (547). The share of READ COMMITTED's commits
+  that SERIALIZABLE keeps separates the cost of the locks from the speed of each engine: proven
+  kept 84% and 96% at recall 0.95 and 67% at 0.99; HNSW 37% at `ef_search = 40` and 23% at 200.
+  The two proven runs at 0.95 came from two builds that search the same way at that recall
+  (e031cca, 248a4e0). The shares of lists covered below are estimates: `serial.py` takes the list
+  count as the built rows / 64. At recall 0.95 a search locked its 256
+  lists, 5.5% of the index. At recall 0.99 it reads 512, one more than the limit leaves room for.
+  The build before this one locked the group of every list it read: 50.7 groups a search, 74.7% of
+  the lists, and 357 transactions a second committed with 58.3% failed. Now it locks one group and
+  462 lists, 10.9% of the lists. With a pool of 2,048 (no groups at all) the result was the same:
+  585 a second, 15.9% failed. At the Postgres defaults (pool 64) and recall 0.95, 86% of the
+  searches held a lock of the whole index, and proven committed 304 a second with 61.7% failed:
+  above HNSW at its default `ef_search`, at a higher recall; still, set the pool. The locks cost search
+  time: under SERIALIZABLE the median search took 3.4 to 3.9 ms at recall 0.95 and 5.6 ms at 0.99,
+  against 3.0 and 3.6 ms at READ COMMITTED. On 850,000 rows (13,281 lists), the same run with
+  `wal_level = minimal`, because the disk was too small for 1,000,000 rows with their WAL; one run
+  each, not directly comparable with the runs on 300,000 rows (READ COMMITTED committed 1,199 a
+  second there, against 990): at recall 0.95 (0.973) a search locked its 256 lists, 1.9% of the
+  index, and 911 transactions a second committed with 1.0% failed. At 0.99 (0.994) it locked 485
+  lists and 13 groups, about 14.6% of the index, and no search locked the whole index (each
+  transaction ran one search): 472 a second and 20.5% failed. In `tests/once.py`
+  (20,000 rows), a search of 8 lists took 9 page locks and no lock of the whole index (Z1). Two
+  writers far apart both committed (with exact searches, one failed), and write skew failed, as it
+  must (Z1, Z4). A search of 48 lists under a limit of 40 took 37 locks, of lists and of groups
+  (Z4). In Z3, 8 clients each made 25 insert-if-absent transactions over a pool of 40 vectors: no
+  vector was inserted twice, and 3 to 5% of the transactions were retried, against 43 to 45% with
+  exact searches. At READ COMMITTED, 3 to 7 vectors were inserted twice. A transaction that fails
+  and runs again leaves a dead copy of its vector for each failed attempt. Before pg_proven
+  200fb4f, a search for that vector counted each copy as a dead row, widened to four times its
+  lists after 3 of them and again after 3 more, until it read every list and locked the whole
+  index: under load (300,000 rows, 8 clients, each vector handed to two clients in a row), 5 to 7
+  transactions were still retrying after 60 s, one for 24 s. Copies at one distance now count
+  once. In Z7, after 12 copies were inserted and rolled back, a serializable search for the vector
+  took 9 page locks (the build before: a lock of the whole index); under the same load, no
+  transaction was retrying for more than 46 ms at the stop, and 610 and 647 committed a second. A
+  rebuild keeps the checks. During REINDEX CONCURRENTLY (by hand, or the automatic rebuild, which
+  runs it), a search reads whichever index is valid when it plans, and an insert files its row in
+  both indexes until Postgres marks the old one dead, so it meets the locks of searches of either.
+  Postgres then moves the old index's locks to the table (`index_concurrently_set_dead`). In Z8 a
+  transaction that searched the old index and one that searched the new index each inserted the
+  same vector: one failed with 40001, and the vector had one row (4 runs in 4).
+
+  With tenants (the same run on a table with a column `tenant`, the row's id mod 100, so 100
+  tenants of 3,000 rows; each transaction picks a tenant at random, searches with `WHERE tenant =
+  t`, and inserts its new row into tenant t; proven has `tenant` in the index as a filter column):
+
+  | Index and setting | Recall@10 | SERIALIZABLE: commits/s | Failed (40001) | READ COMMITTED: commits/s |
+  |---|---|---|---|---|
+  | proven, `proven.recall = 0.95`: a lock of the tenant and the target for rows farther out | 0.973 | 878 | 3.2% | 1,025 (f2a099e) |
+  | proven, the build before this one: a lock of the whole index | 0.974 | 208 | 76.0% | |
+  | HNSW, `ef_search = 40`, `hnsw.iterative_scan = relaxed_order` | 0.938 | 22 | 84.2% | 130 |
+  | b-tree on `tenant`, no vector index (exact: the planner sorts the tenant's rows) | 1.000 | 122 | 78.0% | 553 |
+
+  (A build that locked only the tenant, and not the target for rows farther out, gave 911 and
+  3.1%; no list there held no row. Its READ COMMITTED run, 1,025, is the one in the table.) As a
+  share of READ COMMITTED, SERIALIZABLE kept about 86% of proven's commits, 17% of HNSW's (22 of
+  130) and 22% of the b-tree's (122 of 553). Two transactions in one tenant at once can each change what
+  the other searched, so SERIALIZABLE must fail one of them, whatever the index; with 8 clients and
+  100 tenants, some do meet. The
+  b-tree's bitmap heap scan locks each row it reads, and Postgres turns that many row locks into a
+  lock of the whole table. In Z6 (`tests/once.py`), a search of 8 lists under `cat = 3` took one
+  value lock and the target for rows farther out, and `cat IN (3, 4)` two value locks and that
+  target (no list there held no row); `cat < 5` locked the whole index. Two writers in their own
+  tenants both committed, two in one tenant did not, and write skew across two tenants failed, as
+  it must; the same held for an index created empty. Two writers in their own tenants that each
+  inserted a row farther out than every built row: one failed with searches of 8 lists (both
+  committed before those searches locked that target), and both committed with exact searches.
+
+  Harder cases of the same tenant run, on the build of the table above:
+
+  | Case | Index | Recall@10 | SERIALIZABLE: commits/s | Failed (40001) | Retries a commit | p99 ms | READ COMMITTED: commits/s |
+  |---|---|---|---|---|---|---|---|
+  | Tenants of unequal size (a) | proven | 0.980 | 753 | 14.2% | | 22 | 925 |
+  | | HNSW | 0.906 | 44 | 72.1% | | 59 | 152 |
+  | | b-tree, exact | 1.000 | 44 | 63.2% | | 76 | 118 |
+  | (a), and a failed transaction retried until it commits | proven | 0.983 | 616 | 22.5% | 0.29 | 49 | |
+  | | HNSW | 0.908 | 20 | 78.0% | 3.5 | 5,842 | |
+  | | b-tree, exact | 1.000 | 19 | 69.3% | 2.3 | 8,789 | |
+  | 32 clients (on 4 CPUs) | proven | 0.972 | 510 | 8.7% | | 110 | 561 |
+  | | HNSW | 0.935 | 7 | 94.7% | | 264 | 118 |
+
+  (a): tenant t has weight 1 / (t + 1), for its rows and its transactions alike: the largest
+  tenant holds about 19% of the rows and gets 19% of the transactions, the smallest 0.2%. More
+  transactions then meet in one tenant, and more must fail, whatever the index. With retries,
+  commits/s counts transactions finished, and the p99 runs from a transaction's first attempt to
+  its COMMIT. That p99 leaves out the transactions still retrying when the run stopped, and a
+  failed transaction ran again at once, with no wait: for HNSW and the b-tree it is a lower bound.
+  As a share of READ COMMITTED, SERIALIZABLE kept 81% of proven's commits with skew (753 of 925),
+  29% of HNSW's (44 of 152) and 37% of the b-tree's (44 of 118); with 32 clients, 91% of proven's
+  (510 of 561) and 6% of HNSW's (7 of 118). With 32 clients on 4 CPUs each engine ran slower than with 8, at READ COMMITTED too.
+- **One read of each returned row's vector.** In `SELECT id ... ORDER BY embedding <=> $1 LIMIT
+  10`, the plan keeps the distance as a hidden column of the scan's rows, which Postgres only drops
+  from the result. The scan computes it from the table's row for each row it returns, with HNSW and
+  VectorChord too. A proven scan hands out lower bounds, so the executor has already computed each
+  of those distances, from the same row, to put the rows in order: a vector in TOAST was read twice.
+  Where the plan is a LIMIT straight over a proven index scan, and no column the query shows reads
+  the hidden distance, pg_proven's planner hook puts a null there (EXPLAIN VERBOSE shows
+  `NULL::double precision`). Each returned row's vector is then read once. On Cohere 1M with the
+  vectors in TOAST (768 d, 4 cores, 8 clients, on and off in turn, two passes), the mean server
+  CPU a query of ten settings fell about 5% in each pass. 16 of 20 cells fell and 3 rose, by 0.010
+  ms at most. Under filters that keep 1 row in 1,000 or 10,000 the saving was about 0.02 ms; under
+  1 in 100 it was 0.5% to 4%, inside the spread between passes. Recall did not change (open-search-bench JOURNAL P91). A query that shows the distance, `LIMIT
+  ... WITH TIES`, `FOR UPDATE`, and plans with a sort, a merge or a Gather above the scan are left
+  as they were. `proven.skip_unread_distance = off` turns this off.
+- **Store the vectors inline.** For each row a scan returns, the executor computes the distance
+  from the table's row. Postgres keeps a `vector` of more than about 500 floats out of line, in
+  TOAST, by default, so each of those rows costs a TOAST index lookup and chunk reads (about 5
+  buffers). `ALTER TABLE t ALTER COLUMN embedding SET STORAGE PLAIN` before loading keeps a
+  `vector` of up to about 2,000 floats (a `halfvec` of up to about 4,000) in its row. On Cohere 1M
+  (768 d, 4 cores, 8 clients), before the change above, when each returned row's vector was read
+  twice, server CPU a query fell 26% to 29% under a filter that keeps 1 row in 10,000, 18% to 23%
+  under 1 in 1,000, 13% to 17% under 1 in 100 at settings that read lists (10% for exact search),
+  and 5% to 18% with no filter (open-search-bench
+  JOURNAL P90). With one read, the gain is smaller: compared across runs, not in turn, in-row CPU
+  was about 8% to 16% below TOAST's (P91). The setting is a trade: a scan that reads no vector now reads
+  every vector (a count over the table took 526 ms against 22 to 30), and an update of another
+  column writes the vector again (4.4 times the WAL). A table whose other columns are scanned or
+  updated often can keep the vectors, and the columns that searches filter on, in a table of their
+  own.
+- **LIMIT.** No LIMIT reaches an index scan, so when the query starts, each scan reads the LIMIT
+  above it in the plan (with its OFFSET; a constant or a statement parameter, or integer `+`, `-`,
+  `*`, `/`, `least` and `greatest` of them, as `least($3, 30) * 2`; else 10) and the share of rows
+  the plan expects to pass the quals the index does not hold and the joins, windows and quals
+  between the scan and that LIMIT. It prepares for that many rows over that share (`proven.k`
+  overrides the count), and searches again for four times as many rows if asked for more.
+- **A bound on the distance.** Supabase's `match_documents` keeps the rows within a threshold:
+  `WHERE embedding <=> q < 1 - match_threshold ORDER BY embedding <=> q LIMIT n`. When fewer than
+  n rows pass, a scan that knows only the LIMIT goes on to the end of the table. When the scan
+  starts, it reads a bound from such a qual on its ORDER BY distance `d`: `d < t`, `d <= t`, or a
+  similarity `c - d > s` (as `1 - (embedding <=> q) > s`), where `t`, `c` and `s` are constants or
+  statement parameters, or `+` and `-` of them. An exact scan ends at its first row past the bound;
+  a scan of some lists ends one row later, unless the executor finds that row dead. On Cohere 1M
+  (open-search-bench JOURNAL P93), when 0 or 3 rows passed, an exact search took 19 to 32 s before
+  and 31 to 34 ms after, as when 10 or 50 pass; at 1,024 lists, 6.5 to 7.1 s before and 2.1 to
+  2.4 ms after.
+- **Windows numbered by distance.** Reciprocal rank fusion numbers each list's rows with a window.
+  Supabase's `hybrid_search` writes `row_number() OVER (ORDER BY embedding <#> q) AS rank_ix ...
+  ORDER BY rank_ix LIMIT least(match_count, 30) * 2`. Postgres does not know that the numbers come
+  out in order, and sorts the window's rows by them: the scan handed out every row of the table.
+  pg_proven's planner hook takes that sort out of the plan where it changes no order: its first
+  key is `row_number()` (or its only key `rank()` or `dense_rank()`), ascending, of the window
+  directly below it, with no PARTITION BY, over a proven index scan, under a LIMIT. A scrollable
+  cursor keeps the sort. Where rows of equal `rank()` cross the LIMIT, the rows kept may be others
+  than the sort kept (SQL leaves their order open). On Cohere 1M, LIMIT 60: 35 s before and 32 ms after (exact); at 1,024
+  lists, 16 s with recall 0.77 before and 3.3 ms with recall 0.9925 after, as `ORDER BY` the
+  distance. `proven.skip_rank_sort = off` turns this off. A cursor declared with neither SCROLL nor
+  NO SCROLL over such a query can no longer fetch backward; Postgres allows that only where the
+  plan can.
+- **The first query of a connection.** Without `shared_preload_libraries` or
+  `session_preload_libraries`, a backend loads pg_proven while Postgres plans its first query that
+  uses a proven index, after the planner hook would have run. For that query, the executor makes
+  the hook's changes to the finished plan (the null for an unread distance, and the window's sort
+  taken out), and the backend's saved plans are made again at their next use. The policy rewrite (Row-level security, above) changes the query before
+  it is planned, so that first query runs without it: right rows, more slowly.
+- **A filter that keeps almost nothing.** The executor checks a filter on a column the index was
+  not given (a JSONB value, as LangChain's `jsonb_path_match`) on each row the scan hands out.
+  Postgres prices such a filter at a fixed share of the rows (a third, or 0.5%), so it plans the
+  index scan whatever the value. When no row or a few rows pass, the scan handed out every row of
+  the index in distance order, each with a random read of the table: on Cohere 1M, 9.3 to 9.7 s,
+  against 0.4 to 0.5 s for a parallel sequential scan. Now, once a scan has handed out a 32nd of
+  the table's rows (at least 1,000) and the plan still wants more, it reads the table once. It
+  checks the scan's quals on each row, computes the exact distance of the rows that pass, leaves
+  out those it handed out before, and hands out the rest in order. Under a LIMIT, it first
+  estimates the rows still to read at the rate seen, and reads on through the index while that is
+  under a tenth of the table. It does not read the table when a qual calls a volatile function
+  or holds a correlated subquery, the index has a predicate, holds sets or indexes an expression
+  (`(embedding::halfvec(768))`), the table is not a heap table, or the query runs in parallel mode
+  (a plan with parallel workers anywhere in it). It waits while a qual reads an uncorrelated
+  subquery that has not run yet. On Cohere 1M the same queries took 1.8 to 2.2 s
+  (open-search-bench JOURNAL P94). The pass alone took about 1.5 s, against 1.27 s for a
+  sequential scan in one process and 0.48 s for Postgres's parallel plan with two workers. The read runs in a subtransaction. If a qual raises a data error on a row the index
+  scan would not have reached (a cast of a bad value), the read rolls back and the scan goes on
+  through the index, so no query fails that did not fail before. Limits: the rows that pass are
+  sorted in memory (16 bytes each, outside `work_mem`); the estimate takes a row of the read to
+  cost a tenth of a row handed out, which is low for a qual that costs more than the read of the
+  row; in a guessed search, rows nearer than the last row handed out stay out; and EXPLAIN's
+  "Rows Removed by Filter" does not count the rows the read checks.
 
 - **Sets and `==>`.** A `vector[]` column is indexed member by member, each under its row's
   ctid. `column ==> vquery(text, ...)` asks which rows have which named vectors, a row having a
@@ -244,7 +1262,17 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
 ## Not yet
 
 - A filter on a column the index was not given is applied by the executor after the scan, which
-  then has to search again for more rows: still exact, several times slower.
+  then has to search again for more rows: still exact, and slower as the filter keeps fewer rows.
+  On Cohere 1M, JSONB filters that keep 1% to 0.1% took 83 to 204 ms, against 25 to 34 ms with no
+  filter (P94). When the filter
+  keeps 1% to 3% of the rows and its column has an index of its own (B-tree, or GIN for JSONB
+  `@>`), that index and a sort can be faster than an exact scan, and Postgres still picks the
+  proven scan: on Cohere 1M, `meta @> '{"cat": 3}'` keeping 1%, LIMIT 10, took 73 ms with the
+  proven scan against 16 ms with the GIN index (P94), with `random_page_cost` at 4 or 1.1. From
+  4% up the exact proven scan is faster; a search of 128 lists took 9.8 ms at 1% (its recall was
+  not measured).
+  Give the column to the index as a filter column where its type allows, or set
+  `enable_indexscan = off` for such a query.
 - `SELECT ctid ... ORDER BY ... LIMIT` returns invalid ctids for rows that passed through the
   executor's reorder queue: a Postgres quirk that affects every index using this protocol.
 - `sparsevec` of more than 16,000 dimensions: the kernel codes dense coordinates in a PCA basis,
@@ -258,33 +1286,105 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
   rows (well under a second at 1,024 dimensions on one thread; four times as long at twice the
   dimension), or the eigendecomposition. Writing the index's pages at the end does not look for
   interrupts.
-- Building within `maintenance_work_mem`: the vectors (a Postgres temporary file) and the index
+- Building within `maintenance_work_mem`: the vectors (a Postgres temporary file, in
+  `temp_tablespaces` when it is set, as a sort's) and the index
   being made (its cache file) are maps of files, so they cost page cache, but about 170 bytes a
   row of working data (the rows' leading coordinates as int8, their lists and places) and some
   200 MB of buffers are held in memory whatever the setting says. The temporary file holds each
   row once, as the column does: 2 bytes a dimension for `halfvec` (and for `bit`), 4 for `vector`
   and `sparsevec` (densified), so 20,000 rows of `halfvec(768)` take 30.7 MB of it and 10 million
   15.4 GB (`temp_file_limit` applies). Inner product adds nothing: the kernel lifts each row as it
-  reads it.
-- Folding in the background: the insert that crosses the line folds (about 0.1 s at 50k rows,
-  more as the index grows: a fold writes the whole cache). Concurrent inserts take turns on the
-  metapage (eight clients: 10,000 to 15,000 rows a second).
+  reads it. With Postgres in a memory cgroup that counts its page cache too, Cohere 1M
+  (`halfvec(768)`) builds in 62 s with no limit, 73 s in 1 GiB, 90 s in 512 MiB and 106 s in
+  384 MiB. The build's own memory peaks at about 290 MB there, so 384 MiB is about the least it
+  builds in; and under a limit the encoding writes its cache file several times over (6.9 GB for
+  608 MB in 512 MiB).
+- Concurrent inserts take turns on the metapage (eight clients: 10,000 to 15,000 rows a second
+  on 100k rows). At 1M rows, three clients inserted 2,679 to 3,006 rows a second against
+  VectorChord's 3,710 to 4,210 (two runs). The difference is CPU: an insert takes 0.41 ms to
+  VectorChord's 0.18 (one client, `synchronous_commit` off), a fifth of it in ranking the
+  centres to choose the row's list and a sixth in rotating the row. 23 to 40 of 200,000 inserts
+  took over 100 ms (VectorChord: 3 to 6). Each was waiting for the WAL's fsync: within a second
+  of a fold, while its cache file went to the disk, or when the kernel wrote out what was dirtied
+  30 s before, as VectorChord's and HNSW's slow inserts did.
 - A node that makes a folded cache again reads every folded record into memory at once.
+- A fold worker is connected to its index's database, so `DROP DATABASE`, `ALTER DATABASE ...
+  RENAME` and `CREATE DATABASE ... TEMPLATE` wait up to 5 s for it, as for any session, and fail
+  if its fold takes longer (at 10M rows, a fold takes several seconds). `WITH (FORCE)` ends it.
 - An index built on an empty table (or truncated) keeps the rows added to it as vectors, scored
   one by one, until it has 10,000 of them; then it is given a segment made from them (see
-  Inserts), and the delta those vectors filled stays in the index's file, unused, until a `REINDEX`.
-- Filter columns of other types (text, uuid, numeric: anything that does not order as an int8).
+  Inserts), and the delta those vectors filled stays in the index's file, unused, until a `REINDEX`
+  (the automatic rebuild runs one once the index has 40,000 rows).
+- The automatic rebuild is Postgres's `REINDEX CONCURRENTLY`: while it runs, the disk holds two
+  caches, and a build's CPU (`max_parallel_maintenance_workers` + 1 threads) competes with
+  queries. It has no cost limit of its own, as autovacuum has.
+- pg_proven keeps four small tables in named dynamic shared memory (Postgres's DSM registry, so
+  `shared_preload_libraries` is not needed). The first use of each in a server's run makes its
+  segment: the first map of a cache file, the first fold, the first cache made from the table, and
+  the first fold that outgrows its lists. If every dynamic shared memory slot is taken at that
+  moment (64, plus 5 for each allowed backend; parallel queries take them), that statement fails
+  with "too many dynamic shared memory segments" and rolls back. Later uses attach to the segment
+  and take no slot.
+- Filter columns of other types (numeric, `char(n)`: anything that neither orders as an int8 nor
+  is uuid, text or an array), and ranges or `<>` on uuid and text filter columns, which a hash
+  cannot answer. Arrays with many distinct elements a row (more than about 10) pass `@>` falsely
+  more often. That costs the executor's check of more heap rows, not exactness, and under
+  `proven.recall` it makes the search read more lists. The estimate of the rows that only collide
+  has a margin of a quarter; data whose elements are grouped more tightly than in the test (groups
+  of 6 tags, where the estimate was up to a tenth low) can need more, and an approximate search can
+  then miss its recall target. An exact search (`proven.recall = 1`) is not affected.
 - For `==>`: a selectivity estimate (the planner assumes few rows match); narrowing an ORDER BY
   scan to the rows that match (they are checked one by one on the heap); per-name radii.
+- A table from `proven_calibrate` does not outlive a rebuild of the index. The automatic rebuild
+  measures it again only for an index with a `calibrate_with` query; without one, and after a
+  `REINDEX` you run until you call `proven_recalibrate`, `proven.recall` reads the build's table,
+  which can be optimistic for queries unlike the rows (Cohere 800k built on both halves of its
+  main direction: 0.8952 found at 0.9 and 0.9846 at 0.99, for 500 queries). Calibration was
+  tested on one kind of drift (queries and rows from the other side of the rows' main
+  direction), not on a new embedding model's.
 
 ## Upgrading
 
-`ALTER EXTENSION pg_proven UPDATE` takes an install of 0.1.0 to 0.2.0
-(`sql/pg_proven--0.1.0--0.2.0.sql`, installed by `cargo pgrx install` beside the generated
-`pg_proven--0.2.0.sql`), and leaves the catalog as a fresh `CREATE EXTENSION` of 0.2.0 makes it.
-Indexes built by 0.1.0 go on answering, and the 0.2.0 library reads them before the update too.
+`ALTER EXTENSION pg_proven UPDATE` takes an install of 0.1.0 to 0.2.0 and 0.2.0 to 0.3.0
+(`sql/pg_proven--*--*.sql`, installed by `cargo pgrx install` beside the generated
+`pg_proven--0.3.0.sql`), and leaves the catalog as a fresh `CREATE EXTENSION` makes it.
+Indexes built by 0.1.0 and 0.2.0 (format 4) go on answering, and the 0.3.0 library reads them
+before the update too; REINDEX (or `REINDEX INDEX CONCURRENTLY`, without downtime) makes them
+format 5 unless they have `codes_in_pages = true`. A format 5 index under the 0.2.0 library fails
+with an ERROR that says to REINDEX it; it does not crash the server.
 Sessions open during the update should reconnect: until they do, they keep the operator families
 they read before it, and leave a filter on an `int8` column to the executor.
+
+Between two builds of one format, an index is read both ways. `lab/vec/compat.py` (in
+open-search-bench, JOURNAL P82) ran one cluster under b3a0f16 and 4cf1a30, 46 commits apart:
+the older built indexes, the newer read them and built more, the older read all of them again,
+then `pg_upgrade --link` took the cluster to the newer. Formats 4 and 5, `vector` and `halfvec`:
+in every phase each index's exact searches matched a sequential scan, before and after inserts
+and a fold, with no REINDEX and no crash. `pg_upgrade` does not carry the cache files: a format 4
+index makes its file from its pages at its first search, and a format 5 index is left out of
+plans (the table answers) until a background worker makes its file from the table.
+
+This build writes caches in a layout (PROVEN08, or PROVEN09 with read checks) that earlier
+builds do not read. It reads the caches of earlier builds as they are (PROVEN06, and PROVEN07
+with read checks), and writes the new layout when it builds, folds or REINDEXes an index, or
+makes its cache again. Under an earlier build, each search of an index in the new layout, and
+each insert into its table, stops with an ERROR ("not a proven segment, or one from another
+format version"). The server does not crash and gives no wrong rows. An index the earlier build
+made is in the new layout after the new build's first fold of it. So upgrade standbys before the
+primary. To go back to an earlier build, REINDEX each proven index under it: in
+`lab/vec/compat.py` (JOURNAL P86), from 163ecbd back to 97e4fb5, each index then answered exactly
+again, before and after inserts and a fold. Builds before read checks also refuse PROVEN07.
+Development builds 798c198 to 461b776 (never released) wrote earlier read-check layouts, which
+this build refuses with an ERROR that says to REINDEX. Caches from 9ed966d have no sums for their
+filter columns: this build reads those columns without checks, and checks the rest; a REINDEX
+adds the sums.
+
+A library does not change the catalog. The SQL functions of an install are those of the version
+it was created or updated to. Functions added later within one version are missing after only
+the library is replaced, and `ALTER EXTENSION pg_proven UPDATE` adds nothing while the version
+is the same (between b3a0f16 and 4cf1a30: `proven_verify`, `proven_check_cache` and
+`proven_recalibrate`). So each release that adds SQL objects gets a new version and an update
+script. 0.3.0 is not released yet: its install script is final only at its release.
 
 ## License
 

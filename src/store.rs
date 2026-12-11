@@ -5,7 +5,8 @@
 //!
 //! - page 0, the metapage;
 //! - the segment the build made, then the values of the index's other columns (the ones queries
-//!   filter on), row by row in the segment's order: written once, at build;
+//!   filter on), row by row in the segment's order, and where the segment keeps read checks the
+//!   columns' sums (`ColumnSum`): written once, at build;
 //! - a bit per built row, set by vacuum when the row's heap tuple is gone;
 //! - the delta: rows added after the build, appended as fixed-size records (ctid, filter values,
 //!   the row as the segment encodes it, or the vector itself in an index built empty), each marked
@@ -32,25 +33,42 @@ use crate::verified::{self, Seen};
 use memmap2::{Mmap, MmapMut};
 use pgrx::prelude::*;
 use proven::{Added, Extra, Metric, Segment, Source};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+#[path = "once.rs"]
+pub(crate) mod once;
+
 const BLCKSZ: usize = pg_sys::BLCKSZ as usize;
 /// Where a page's data starts: right after its header.
 const DATA_START: usize = std::mem::offset_of!(pg_sys::PageHeaderData, pd_linp);
 /// Bytes of data a page holds (a multiple of 8, so an 8-byte field at a multiple of 8 never straddles pages).
 pub(crate) const CAPACITY: usize = (BLCKSZ - DATA_START) / 8 * 8;
+/// Format 4 (0.2.0, and `codes_in_pages = true`): the built segment's codes are in the pages.
 const MAGIC: u64 = u64::from_le_bytes(*b"PGPROVN4");
-/// Ends every cache file, after its checksum (see `checksum`).
+/// Format 5: the pages keep the segment's model, each built row's ctid and the keyed hash of its
+/// vector; the codes are in the cache file alone, made again from the table when it is lost.
+const MAGIC5: u64 = u64::from_le_bytes(*b"PGPROVN5");
+/// Folds the metapage of a format 5 index remembers (`Meta::history`).
+pub(crate) const HISTORY: usize = 128;
+/// Ends a cache file of a format 4 index, after its checksum (see `checksum`).
 const TRAILER: u64 = u64::from_le_bytes(*b"PGPVSUM1");
-/// Bytes of a cache file after the cache: its checksum, then `TRAILER`.
+/// Bytes of a format 4 cache file after the cache: its checksum, then `TRAILER`.
 const TRAILER_LEN: usize = 16;
+/// Ends a cache file of a format 5 index, after what it is (`CacheId`) and its checksum.
+const TRAILER5: u64 = u64::from_le_bytes(*b"PGPVSUM2");
+/// Bytes of a format 5 cache file after the cache: generation, fold, nonce, rows, folded, the
+/// checksum (of the cache and those five), then `TRAILER5`.
+const TRAILER5_LEN: usize = 56;
 /// The directory under `$PGDATA` that holds cache files, unless `proven.cache_dir` names another.
 const ROOT: &str = "pg_proven";
+/// Where caches go under `$PGDATA` while `proven.cache_in_backups` is off: a directory named with
+/// Postgres's prefix for temporary files, which pg_basebackup and pg_rewind skip.
+const ROOT_NOT_BACKED_UP: &str = "pg_proven/pgsql_tmp";
 /// A delta record's ctid once vacuum has removed the row.
 pub(crate) const GONE: u64 = u64::MAX;
 
@@ -101,18 +119,125 @@ pub(crate) struct Meta {
     /// fold of the pages names, keeps a name of its own and is never taken for the cache the
     /// metapage names, in whichever directory it is left (see `roots`).
     fold_nonce: u64,
+    // Format 5 only (zeros in format 4):
+    /// Bytes of the model at the start of the built bytes, padded to 8; then each built row's
+    /// ctid, then the keyed hash of its vector (`vector_hash`), then the filter columns.
+    pub(crate) model_bytes: u64,
+    /// The key of the rows' hashes, drawn at build.
+    pub(crate) hash_key: u64,
+    /// (fold, nonce, folded) of the last `HISTORY` folds, the fold f at f % HISTORY: the caches a
+    /// node may fold forward from (`once::find`).
+    pub(crate) history: [[u64; 3]; HISTORY],
+    /// Measured at build with `recall`, under a filter that keeps one row in `FILTERED_KEEP`
+    /// (picked at random): at each of its list counts, the share of the true 10 nearest kept rows
+    /// found. All zeros where nothing was measured (too few rows, sets, a metapage written before
+    /// this field).
+    pub(crate) filtered: [f32; 16],
+    /// Measured by `proven_calibrate` on queries it was given, as `recall` is on the index's own
+    /// rows; `proven.recall` reads this table where it has one. All zeros where none was measured,
+    /// and again after a build or `adopt`: other lists need other measurements.
+    pub(crate) calibrated: [(u32, f32); 16],
+    /// How many queries `calibrated` was measured on.
+    pub(crate) calibrated_queries: u32,
+    /// The k of the true k nearest `calibrated` counts the share of (0 where none was measured).
+    pub(crate) calibrated_k: u32,
+    /// The rows the cache holds: the build's, then each fold's that writes a cache (0 in a
+    /// metapage written before this field, and after a fold with no cache on its node).
+    pub(crate) cached_rows: u64,
+    /// Rows vacuum removed since the build: built rows and delta records, each of which keeps its
+    /// room in the pages until the index is built again. Each fold that removes rows adds them (0
+    /// in a metapage written before this field; format 5 only).
+    pub(crate) removed_since_build: u64,
+    /// How long the build's lists are, for its rows: the mean, over the rows, of the length of
+    /// the list a row is in (`crowd`). A search reads lists of about this length near a query like
+    /// the rows. 0 in a metapage written before this field, and for an index built empty.
+    pub(crate) build_crowd: f32,
+    /// The same at the last fold that added at least `CROWD_ROWS` rows and a thirty-second of the
+    /// cache's rows (a fold the inserts start adds a sixteenth), for those rows alone: the mean
+    /// length of the list each went to, after the fold. Rows unlike the build's (a new embedding
+    /// model's, a new topic) are filed under the few lists nearest them, which then grow long,
+    /// and a query like them reads those lists. 0 until such a fold.
+    pub(crate) fold_crowd: f32,
 }
+
+/// The fewest rows a fold adds for `Meta::fold_crowd` to measure them.
+pub(crate) const CROWD_ROWS: usize = 10_000;
+
+/// The mean, over a segment's rows, of the length of the list a row is in: the sum of the lists'
+/// squared lengths over the sum of their lengths, from their offsets (`Segment::off`).
+pub(crate) fn crowd(off: &[u64]) -> f32 {
+    let (squares, rows) = off.windows(2).map(|w| (w[1] - w[0]) as f64).fold((0.0, 0.0), |(s, n), k| (s + k * k, n + k));
+    if rows > 0.0 { (squares / rows) as f32 } else { 0.0 }
+}
+
+/// For a fold: the mean, over the rows it adds, of the length of the list each goes to; and how
+/// many rows it adds.
+fn crowd_of_added(fold: &proven::Fold) -> (f64, usize) {
+    let off = fold.off();
+    let (mut sum, mut added) = (0.0, 0usize);
+    for l in 0..off.len().saturating_sub(1) {
+        let (a, b) = (off[l] as usize, off[l + 1] as usize);
+        let k = (a..b).filter(|&i| matches!(fold.source(i), Source::Added(..))).count();
+        sum += (k * (b - a)) as f64;
+        added += k;
+    }
+    (if added > 0 { sum / added as f64 } else { 0.0 }, added)
+}
+
+/// The fields a format 4 metapage holds (the rest read as zeros).
+const META4: usize = std::mem::offset_of!(Meta, model_bytes);
 
 /// A metapage written before the fields from `seg_start` on existed is shorter: they read as zeros.
 /// (So do those of a later field in a metapage written before it: whatever the page holds is read.)
 const OLD_META: usize = std::mem::offset_of!(Meta, seg_start);
 
 impl Meta {
+    /// Is this a format 5 index (the codes in the cache file alone)?
+    pub(crate) fn v5(&self) -> bool {
+        self.magic == MAGIC5
+    }
+    pub(crate) fn fold(&self) -> u64 {
+        self.fold
+    }
+    pub(crate) fn fold_nonce(&self) -> u64 {
+        self.fold_nonce
+    }
+    pub(crate) fn rows(&self) -> usize {
+        self.rows as usize
+    }
+    /// Is (fold, nonce) a fold of this metapage's history, at most its own fold?
+    pub(crate) fn in_history(&self, fold: u64, nonce: u64) -> Option<u64> {
+        let e = self.history[fold as usize % HISTORY];
+        (fold <= self.fold && e[0] == fold && e[1] == nonce).then_some(e[2])
+    }
+    /// Notes the metapage's own fold in its history.
+    fn note_fold(&mut self) {
+        self.history[self.fold as usize % HISTORY] = [self.fold, self.fold_nonce, self.folded];
+    }
+    /// What the cache this metapage names is.
+    pub(crate) fn cache_id(&self, rows: usize) -> CacheId {
+        CacheId { generation: self.generation, fold: self.fold, nonce: self.fold_nonce, rows: rows as u64, folded: self.folded }
+    }
+    /// Where a format 5 record's hash is: its last 8 bytes.
+    pub(crate) fn hash_at(&self) -> usize {
+        self.record_len() - 8
+    }
     pub(crate) fn metric(&self) -> Metric {
         if self.metric == Metric::Cosine as u32 { Metric::Cosine } else { Metric::L2 }
     }
     pub(crate) fn filter_columns(&self) -> usize {
         self.filter_columns as usize
+    }
+    /// Whether the build wrote its filter columns' sums after them (`ColumnSum`), as the length of
+    /// the built bytes in the pages says: they end with the columns, then the sums if it wrote them.
+    /// A build writes them where its segment keeps read checks (PROVEN09, or PROVEN07 on kernels
+/// before 762872f); a build of pg_proven
+    /// from the read checks to the sums (798c198 to 9ed966d, never released) wrote PROVEN07 without
+    /// them, and every cache made from such an index has none either (`column_sums`).
+    pub(crate) fn built_column_sums(&self) -> bool {
+        let (c, n) = (self.filter_columns(), self.rows as usize);
+        let before = if self.v5() { self.model_bytes as usize + 16 * n } else { self.segment_bytes as usize };
+        c > 0 && n > 0 && (self.bytes as usize).checked_sub(before) == Some(c * 8 * (n + n.div_ceil(64)) + column_sums_len(true, c))
     }
     /// The first block of the built bytes.
     fn seg_start(&self) -> pg_sys::BlockNumber {
@@ -125,11 +250,48 @@ impl Meta {
     pub(crate) fn record_len(&self) -> usize {
         let (nl, coded, sketch) = (self.levels as usize, self.coded as usize, self.sketch as usize);
         let row = if nl == 0 { 4 * self.dim as usize } else { 8 + coded + 4 * (3 * nl + 1) + sketch + 16 };
-        (16 + 8 * self.filter_columns() + row).next_multiple_of(8)
+        (16 + 8 * self.filter_columns() + row).next_multiple_of(8) + if self.v5() { 8 } else { 0 }
+    }
+    /// Where the delta stands (`added_since`).
+    pub(crate) fn mark(&self) -> Mark {
+        Mark { generation: self.generation, delta_start: self.delta_start, delta_bytes: self.delta_bytes }
     }
     /// Delta records not folded into the cache.
     pub(crate) fn unfolded(&self) -> usize {
         ((self.delta_bytes - self.folded) as usize).checked_div(self.record_len()).unwrap_or(0)
+    }
+    /// Rows that vacuum removed since the build and that still take room in the pages
+    /// (`removed_since_build`).
+    pub(crate) fn removed_rows(&self) -> usize {
+        self.removed_since_build as usize
+    }
+}
+
+/// Where an index's delta stood when a scan read it: the build it belongs to, its first block, and
+/// its length.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Mark {
+    generation: u64,
+    delta_start: u32,
+    delta_bytes: u64,
+}
+
+/// The records filed into the delta since `mark` (a serializable scan's: `serial`), as the pages
+/// now hold them, and the metapage as it now is. `None` if the index has been given a new delta
+/// since: built anew, or, built empty, given its segment (`adopt`). Within one build the delta's
+/// pages only grow (a fold moves where the unfolded records start, not the records), and records
+/// past the metapage's length are not read.
+pub(crate) unsafe fn added_since(index: pg_sys::Relation, mark: Mark) -> Option<(Vec<u8>, Meta)> {
+    // SAFETY: one of our indexes, open.
+    unsafe {
+        let meta = read_meta(index);
+        let now = meta.mark();
+        if now.generation != mark.generation || now.delta_start != mark.delta_start || now.delta_bytes < mark.delta_bytes {
+            return None;
+        }
+        let mut out = Vec::new();
+        read_run(index, meta.delta_start, mark.delta_bytes as usize, meta.delta_bytes as usize, &mut out);
+        Some((out, meta))
     }
 }
 
@@ -170,20 +332,302 @@ fn extra_of(meta: &Meta, seg: &Segment, records: &[u8]) -> Extra {
     })
 }
 
+/// Whether a segment that starts with `head` keeps read checks (PROVEN07, or PROVEN09 since the
+/// first level has a section of its own again), by its first 8 bytes (`proven::checks_at`).
+/// A cache of such a segment keeps its filter columns' sums after them if its build wrote them
+/// (`column_sums`). Builds on kernels before 762872f refuse PROVEN08 and PROVEN09 segments.
+/// Builds before 798c198 refuse a PROVEN07 segment; builds from 798c198 to 9ed966d
+/// (never released) read one, but must not read caches of this build, whose filter columns they
+/// would find 256 bytes a column late.
+pub(crate) fn sums_columns(head: &[u8]) -> bool {
+    proven::checks_at(head)
+}
+
+/// Whether a cache of the index `meta` describes, whose segment starts with `head`, keeps its
+/// filter columns' sums after them: its segment keeps read checks (`sums_columns`) and the index's
+/// build wrote the sums (`Meta::built_column_sums`, which every cache made from it follows: a fold
+/// writes them where its source has them, a cache made from the pages or the table copies the
+/// columns the build wrote, sums and all). Every reader and writer of a cache decides by this. One
+/// without them has the layout builds before the sums wrote, byte for byte: a PROVEN06 or PROVEN08
+/// cache (`read_checks = false`), or a PROVEN07 one of a build from 798c198 to 9ed966d, whose filter
+/// columns are then read unchecked, as a PROVEN06 cache's are (the kernel still checks the rest).
+pub(crate) fn column_sums(meta: &Meta, head: &[u8]) -> bool {
+    sums_columns(head) && meta.built_column_sums()
+}
+
+/// Bytes of the filter columns' sums at the end of a cache of `columns` filter columns: for each,
+/// the sum of its values, then of its NULL bits; none unless the cache keeps them (`column_sums`).
+pub(crate) fn column_sums_len(sums: bool, columns: usize) -> usize {
+    if sums { columns * 2 * std::mem::size_of::<ColumnSum>() } else { 0 }
+}
+
+/// The sum a cache with read checks keeps of each section of its filter columns: a column's values,
+/// and apart its NULL bits, each read as 8-byte little-endian words. The words are taken four (32
+/// bytes) at a time, the last four padded with zeros: lane j (0 to 3) adds the low 32 bits of each
+/// four's word j, and lane 4 + j its high 32 bits (`s`, modulo 2^64, from an odd seed drawn from
+/// the column, the section and the rows: `seeded`); after each four every lane adds its sum so far
+/// to a second sum (`t`, Fletcher's, modulo 2^64, from 0). All 16 are kept: 128 bytes a section,
+/// 256 a column. A pass over a column adds its words in the same pass that reads them (`add`: per
+/// 32 bytes a mask, a shift and four vector additions, on what the pass's compare just loaded), and
+/// compares before it uses what it computed (`Column::check`).
+///
+/// What it catches: any change confined to two 32-bit words. One word moves its lane's `s` by d,
+/// 0 < |d| < 2^32. Two in different lanes move both. Two in one lane leave `s` only if they move by
+/// d and -d (their sum is below 2^33 in size, so 0 modulo 2^64 only if 0), and then `t` moves by d
+/// times k, k the fours between them: |d| < 2^32 and k < 2^32, so d k has at most 31 + 31 factors of
+/// two and is not 0 modulo 2^64. So every one- and two-bit error, and any two values swapped (at
+/// the same place in their fours, each lane's `t` moves by the difference times the distance; at
+/// different places, the lanes' `s`). A section zeroed with its stored sum (a lost write, a
+/// discarded block) never matches: its `s` is its seed, which is odd, and the stored one 0; nor
+/// does a section with its sum put in another column's or section's place (another seed). Other
+/// damage to more words (a stale page, random bytes) is missed only where all 16 sums come out as
+/// they were.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[repr(C)]
+pub(crate) struct ColumnSum {
+    s: [u64; 8],
+    t: [u64; 8],
+}
+
+impl ColumnSum {
+    /// The sum of no words of a section of filter column `column` (its NULL bits if `nulls`, else
+    /// its values) in a cache of `rows` rows: each lane of `s` starts from an odd number drawn from
+    /// the three (splitmix64), `t` from 0.
+    pub(crate) fn seeded(column: usize, nulls: bool, rows: usize) -> ColumnSum {
+        let mut x = 0x5052_4f56_454e_3037u64 ^ (rows as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (2 * column as u64 + nulls as u64 + 1).wrapping_mul(0xD1B5_4A32_D192_ED03);
+        let mut sum = ColumnSum::default();
+        for lane in &mut sum.s {
+            x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            *lane = (z ^ (z >> 31)) | 1;
+        }
+        sum
+    }
+
+    #[inline(always)]
+    fn four(&mut self, w: [u64; 4]) {
+        for j in 0..4 {
+            self.s[j] = self.s[j].wrapping_add(w[j] & 0xFFFF_FFFF);
+            self.s[4 + j] = self.s[4 + j].wrapping_add(w[j] >> 32);
+        }
+        for j in 0..8 {
+            self.t[j] = self.t[j].wrapping_add(self.s[j]);
+        }
+    }
+
+    /// Adds the next words of the section. Every call but the last must add a multiple of four
+    /// words (a pass over 64 values at a time does), so the sum is the section's whatever the pieces.
+    #[inline(always)]
+    pub(crate) fn add(&mut self, words: &[i64]) {
+        let mut fours = words.chunks_exact(4);
+        for f in &mut fours {
+            self.four([f[0] as u64, f[1] as u64, f[2] as u64, f[3] as u64]);
+        }
+        let rest = fours.remainder();
+        if !rest.is_empty() {
+            let mut f = [0u64; 4];
+            f.iter_mut().zip(rest).for_each(|(o, &w)| *o = w as u64);
+            self.four(f);
+        }
+    }
+
+    /// Adds a whole section of NULL bits.
+    fn add_bits(&mut self, words: &[u64]) {
+        // SAFETY: the same words, read as i64 (the same size and alignment).
+        self.add(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<i64>(), words.len()) });
+    }
+
+    /// Adds a whole section as bytes (a multiple of 8, little-endian words, at any alignment).
+    fn add_bytes(&mut self, bytes: &[u8]) {
+        let mut fours = bytes.chunks_exact(32);
+        let word = |b: &[u8], i: usize| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap());
+        for f in &mut fours {
+            self.four([word(f, 0), word(f, 1), word(f, 2), word(f, 3)]);
+        }
+        let rest = fours.remainder();
+        if !rest.is_empty() {
+            let mut f = [0u64; 4];
+            f.iter_mut().enumerate().take(rest.len() / 8).for_each(|(i, o)| *o = word(rest, i));
+            self.four(f);
+        }
+    }
+
+    /// As the cache stores it: `s`, then `t`, little-endian.
+    fn write_to(&self, out: &mut [u8]) {
+        for (o, w) in out.chunks_exact_mut(8).zip(self.s.iter().chain(&self.t)) {
+            o.copy_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    /// One the cache stores (`write_to`).
+    fn read_from(bytes: &[u8]) -> ColumnSum {
+        let mut sum = ColumnSum::default();
+        for (w, b) in sum.s.iter_mut().chain(&mut sum.t).zip(bytes.chunks_exact(8)) {
+            *w = u64::from_le_bytes(b.try_into().unwrap());
+        }
+        sum
+    }
+
+    /// Of filter column `column`'s values (or NULL bits, `nulls`) in a cache of `rows` rows, given
+    /// as bytes (`section`).
+    fn of_bytes(column: usize, nulls: bool, rows: usize, section: &[u8]) -> ColumnSum {
+        let mut sum = ColumnSum::seeded(column, nulls, rows);
+        sum.add_bytes(section);
+        sum
+    }
+}
+
+/// Writes the sums of `columns` filter columns of `n` rows into `sums`, from the values and NULL
+/// bits laid out before them (`values`, then `nulls`, as a cache holds them).
+pub(crate) fn write_column_sums(values: &[u8], nulls: &[u8], sums: &mut [u8], columns: usize, n: usize) {
+    let words = n.div_ceil(64);
+    let size = std::mem::size_of::<ColumnSum>();
+    for c in 0..columns {
+        ColumnSum::of_bytes(c, false, n, &values[8 * c * n..8 * (c + 1) * n]).write_to(&mut sums[2 * size * c..][..size]);
+        ColumnSum::of_bytes(c, true, n, &nulls[8 * c * words..8 * (c + 1) * words]).write_to(&mut sums[2 * size * c + size..][..size]);
+    }
+}
+
+/// Checks `columns` filter columns of `n` rows as a cache or the index's pages hold them (`bytes`:
+/// the values, the NULL bits, then the sums, as `write_column_sums` wrote them) against their sums.
+pub(crate) fn check_column_bytes(bytes: &[u8], columns: usize, n: usize) -> Result<(), ColumnDamage> {
+    let (words, size) = (n.div_ceil(64), std::mem::size_of::<ColumnSum>());
+    let (values, rest) = bytes.split_at(columns * 8 * n);
+    let (nulls, sums) = rest.split_at(columns * 8 * words);
+    for c in 0..columns {
+        if ColumnSum::of_bytes(c, false, n, &values[8 * c * n..8 * (c + 1) * n]) != ColumnSum::read_from(&sums[2 * size * c..][..size]) {
+            return Err(ColumnDamage { column: c, nulls: false });
+        }
+        if ColumnSum::of_bytes(c, true, n, &nulls[8 * c * words..8 * (c + 1) * words]) != ColumnSum::read_from(&sums[2 * size * c + size..][..size]) {
+            return Err(ColumnDamage { column: c, nulls: true });
+        }
+    }
+    Ok(())
+}
+
+/// A filter column's bytes a pass read that do not match the sums the cache keeps of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ColumnDamage {
+    /// The filter column (0 the first: the index's column 2).
+    pub(crate) column: usize,
+    /// Its NULL bits (else its values).
+    pub(crate) nulls: bool,
+}
+
+impl std::fmt::Display for ColumnDamage {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "the {} of filter column {} (the index's column {}) do not match their checksum", if self.nulls { "NULL bits" } else { "values" }, self.column, self.column + 2)
+    }
+}
+
+/// A filter column as a backend maps it: a value a row and a bit a row saying the value is NULL, in
+/// the segment's row order, and in a cache with read checks the sums of each (`ColumnSum`), which
+/// every pass over them checks before what it computed is used.
+#[derive(Clone, Copy)]
+pub(crate) struct Column {
+    /// Which filter column it is (0 the first: the index's column 2).
+    pub(crate) index: usize,
+    pub(crate) values: &'static [i64],
+    pub(crate) nulls: &'static [u64],
+    /// The stored sums of the values and of the NULL bits (`None` in a cache without them).
+    pub(crate) sums: Option<&'static [ColumnSum; 2]>,
+}
+
+impl Column {
+    /// The sum a pass over the values starts from (`ColumnSum::add` each chunk to it).
+    #[inline(always)]
+    pub(crate) fn values_sum(&self) -> ColumnSum {
+        ColumnSum::seeded(self.index, false, self.values.len())
+    }
+
+    /// Checks the sum a pass took of the values (from `values_sum`), and the NULL bits (summed here),
+    /// against the sums the cache keeps; always passes in a cache without them.
+    pub(crate) fn check(&self, values: &ColumnSum) -> Result<(), ColumnDamage> {
+        let Some([v, b]) = self.sums else { return Ok(()) };
+        if v != values {
+            return Err(ColumnDamage { column: self.index, nulls: false });
+        }
+        let mut nulls = ColumnSum::seeded(self.index, true, self.values.len());
+        nulls.add_bits(self.nulls);
+        if *b != nulls {
+            return Err(ColumnDamage { column: self.index, nulls: true });
+        }
+        Ok(())
+    }
+
+    /// A pass over the column for its sums alone, checked: for a reader that takes values here and
+    /// there (a fold, which reads them in another order), or a check of a cache made anew.
+    pub(crate) fn check_whole(&self) -> Result<(), ColumnDamage> {
+        if self.sums.is_none() {
+            return Ok(());
+        }
+        let mut sum = self.values_sum();
+        sum.add(self.values);
+        self.check(&sum)
+    }
+}
+
 /// What a backend maps of an index: its cache (the segment, then each filter column as one i64 a
-/// row with a bit a row saying the value is NULL, in the segment's row order).
+/// row with a bit a row saying the value is NULL, in the segment's row order: all the values, then
+/// all the bits; then, with read checks, their sums: `Column`).
 pub(crate) struct Mapped {
     // (fields drop in order: the views before the map they look into)
     pub(crate) seg: Segment<'static>,
-    pub(crate) columns: Vec<(&'static [i64], &'static [u64])>,
+    pub(crate) columns: Vec<Column>,
     pub(crate) bytes: &'static [u8],
     /// Made by this backend from pages that were ahead of the metapage, and used by it alone.
     pub(crate) private: bool,
     /// The rows that the filter quals of recent scans kept, a bit a row, newest first (`am::kept`):
     /// the columns never change under a map, so a scan with the same quals as one before reads
-    /// its bits instead of the columns again.
-    pub(crate) kept: RefCell<Vec<(QualsKey, Rc<[u64]>)>>,
+    /// its bits instead of the columns again. (Made from columns whose sums checked: the bits are
+    /// in this backend's memory, not on the device, and are not checked again.)
+    pub(crate) kept: RefCell<Vec<(QualsKey, Rc<[u64]>, f64)>>,
+    /// For each array filter column a scan's quals have read, its `Signatures` (made once a map).
+    pub(crate) signatures: RefCell<Vec<(usize, Rc<Signatures>)>>,
+    /// What the cache is, as its file's trailer says (format 5; `None` for format 4).
+    pub(crate) id: Option<CacheId>,
+    /// The checksum the file's trailer gives its cache (`sealed_sum`), and the file as it was
+    /// opened: a fold checks the one before it copies the cache (`Mapped::sound`).
+    sum: u64,
+    file: (PathBuf, Option<Metadata>),
+    /// Guards from `read_through` alive: while there is one, the whole map is read ahead in order.
+    through: Cell<u32>,
+    /// Under `proven.prefetch = auto`: searches of this map left that ask for their rows ahead (`am::waited`).
+    pub(crate) advising: Cell<u32>,
+    /// Whether the rows' first level is marked as read at random (`first_level_by_row`).
+    first_by_row: Cell<bool>,
     _map: Mmap,
+}
+
+/// What a format 5 cache file holds, as its trailer says: the cache of (generation, fold, nonce),
+/// of `rows` rows, with the delta's first `folded` bytes folded in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct CacheId {
+    pub(crate) generation: u64,
+    pub(crate) fold: u64,
+    pub(crate) nonce: u64,
+    pub(crate) rows: u64,
+    pub(crate) folded: u64,
+}
+
+impl CacheId {
+    fn words(&self) -> [u64; 5] {
+        [self.generation, self.fold, self.nonce, self.rows, self.folded]
+    }
+    /// Is it the cache of the same (generation, fold, nonce)?
+    pub(crate) fn names(&self, other: &CacheId) -> bool {
+        (self.generation, self.fold, self.nonce) == (other.generation, other.fold, other.nonce)
+    }
+}
+
+/// Of an array filter column's non-NULL rows (each an array's signature: `am::true_share`): how
+/// many there are, how many have each count of bits set, and how many have each bit set.
+pub(crate) struct Signatures {
+    pub(crate) rows: u64,
+    pub(crate) set: [u64; 65],
+    pub(crate) bits: [u64; 64],
 }
 
 /// A scan's filter quals as `Mapped::kept` knows them: (column, strategy, values) each.
@@ -278,9 +722,15 @@ unsafe fn meta_of(page: *const u8) -> Meta {
     let have = data.len().min(size_of::<Meta>());
     bytes[..have].copy_from_slice(&data[..have]);
     // SAFETY: a Meta's bytes, read unaligned; every field is plain data.
-    let meta = unsafe { bytes.as_ptr().cast::<Meta>().read_unaligned() };
-    if meta.magic != MAGIC {
-        error!("proven: not a proven index, or one from another version of the extension (REINDEX it)");
+    let mut meta = unsafe { bytes.as_ptr().cast::<Meta>().read_unaligned() };
+    match meta.magic {
+        MAGIC => {
+            // (what follows the format 4 fields is not this format's)
+            // SAFETY: plain data.
+            unsafe { std::ptr::write_bytes((&raw mut meta).cast::<u8>().add(META4), 0, size_of::<Meta>() - META4) };
+        }
+        MAGIC5 => {}
+        _ => error!("proven: not a proven index, or one from another version of the extension (REINDEX it)"),
     }
     meta
 }
@@ -290,23 +740,38 @@ pub(crate) unsafe fn read_meta(index: pg_sys::Relation) -> Meta {
     unsafe { meta_of(Locked::read(index, 0, pg_sys::BUFFER_LOCK_SHARE).page()) }
 }
 
+/// Writes `meta` to the metapage `page` (registered for a generic WAL record): the fields of its
+/// format, with room for them (one written before some existed is shorter).
+unsafe fn put_meta(page: *mut u8, meta: &Meta) {
+    let len = if meta.v5() { size_of::<Meta>() } else { META4 };
+    // SAFETY: a whole page we may write.
+    unsafe {
+        std::ptr::copy_nonoverlapping((meta as *const Meta).cast::<u8>(), page.add(DATA_START), len);
+        let header = page.cast::<pg_sys::PageHeaderData>();
+        (*header).pd_lower = (*header).pd_lower.max((DATA_START + len) as u16);
+    }
+}
+
 /// Writes a new index's pages to `fork` through Postgres's bulk writer (which logs them when the
 /// relation needs it): the metapage, `bytes`, and zeroed dead-row bits for `rows` rows. `shape` is
 /// how rows added later are kept: (levels, coded coordinates, sketch bytes); all 0 for vectors.
+/// `v5`: (bytes of the model, the hash key) for a format 5 index, whose `bytes` are the model, the
+/// ctids, the hashes and the filter columns (`v5_bytes`); `None` for format 4, whose are the
+/// segment and the filter columns. `cache_bytes` is the length of the build's cache.
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber::Type, bytes: &[u8], segment_bytes: u64, filter_columns: usize, rows: usize, dim: usize, shape: (usize, usize, usize), metric: Metric, recall: [(u32, f32); 16], generation: u64, norm_bound: f64) -> Meta {
+pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber::Type, bytes: &[u8], segment_bytes: u64, cache_bytes: u64, filter_columns: usize, rows: usize, dim: usize, shape: (usize, usize, usize), metric: Metric, recall: [(u32, f32); 16], filtered: [f32; 16], generation: u64, norm_bound: f64, v5: Option<(u64, u64)>, crowd: f32) -> Meta {
     let (data_pages, dead_pages) = (bytes.len().div_ceil(CAPACITY), rows.div_ceil(8).div_ceil(CAPACITY));
     // SAFETY: the index is being created by this backend, so the bulk writer owns its pages.
     unsafe {
         let meta = Meta {
-            magic: MAGIC,
+            magic: if v5.is_some() { MAGIC5 } else { MAGIC },
             bytes: bytes.len() as u64,
             segment_bytes,
             generation,
             delta_bytes: 0,
             folded: 0,
             fold: 0,
-            cache_bytes: bytes.len() as u64,
+            cache_bytes,
             filter_columns: filter_columns as u32,
             dim: dim as u32,
             metric: metric as u32,
@@ -320,6 +785,17 @@ pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber
             seg_start: 1,
             norm_bound,
             fold_nonce: 0,
+            model_bytes: v5.map_or(0, |v| v.0),
+            hash_key: v5.map_or(0, |v| v.1),
+            history: [[0; 3]; HISTORY], // (fold 0: nonce 0, nothing folded)
+            filtered,
+            calibrated: [(0, 0.0); 16],
+            calibrated_queries: 0,
+            calibrated_k: 0,
+            cached_rows: rows as u64,
+            removed_since_build: 0,
+            build_crowd: crowd,
+            fold_crowd: 0.0,
         };
         let state = pg_sys::smgr_bulk_start_rel(index, fork);
         let put = |block: usize, data: &[u8]| {
@@ -327,11 +803,37 @@ pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber
             format_page(buf.cast(), data);
             pg_sys::smgr_bulk_write(state, block as pg_sys::BlockNumber, buf, true);
         };
-        put(0, std::slice::from_raw_parts((&raw const meta).cast::<u8>(), size_of::<Meta>()));
+        put(0, std::slice::from_raw_parts((&raw const meta).cast::<u8>(), if v5.is_some() { size_of::<Meta>() } else { META4 }));
         bytes.chunks(CAPACITY).enumerate().for_each(|(i, chunk)| put(1 + i, chunk));
         (0..dead_pages).for_each(|i| put(1 + data_pages + i, &[0u8; CAPACITY]));
         pg_sys::smgr_bulk_finish(state);
         meta
+    }
+}
+
+/// Writes the table `proven_calibrate` measured (all zeros clears it), on how many queries and for
+/// which k, to the metapage of a format 5 index, if it is still the build `generation` the table was measured on (else false: rebuilt
+/// since, so the table is not its lists'). Under the fold lock: a fold or vacuum writes the
+/// metapage from a copy it read after taking that lock, and would otherwise put back the old table.
+pub(crate) unsafe fn set_calibrated(index: pg_sys::Relation, generation: u64, table: [(u32, f32); 16], queries: u32, k: u32) -> bool {
+    // SAFETY: page 0 of one of our indexes, changed under the fold lock and its exclusive buffer
+    // lock, logged as a generic WAL record.
+    unsafe {
+        pg_sys::LockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+        let done = {
+            let meta_buf = Locked::read(index, 0, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+            let mut meta = meta_of(meta_buf.page());
+            let same = meta.v5() && meta.generation == generation;
+            if same {
+                (meta.calibrated, meta.calibrated_queries, meta.calibrated_k) = (table, queries, k);
+                let state = pg_sys::GenericXLogStart(index);
+                put_meta(pg_sys::GenericXLogRegisterBuffer(state, meta_buf.0, 0).cast::<u8>(), &meta);
+                pg_sys::GenericXLogFinish(state);
+            }
+            same
+        };
+        pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
+        done
     }
 }
 
@@ -377,7 +879,7 @@ pub(crate) unsafe fn append(index: pg_sys::Relation, record: &[u8], dim: usize, 
             held.push(buf);
         }
         meta.delta_bytes = at as u64;
-        meta_page.add(DATA_START).cast::<Meta>().write_unaligned(meta);
+        put_meta(meta_page, &meta);
         pg_sys::GenericXLogFinish(state);
         Some(meta)
     }
@@ -418,6 +920,32 @@ thread_local! {
     static LIVE: RefCell<HashMap<Rel, (Key, Ident, Rc<Live>)>> = RefCell::new(HashMap::new());
 }
 
+thread_local! {
+    /// The count of damaged cache files (`verified::damage_count`) as this backend last saw it.
+    static DAMAGE_SEEN: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Drops every map and delta this backend holds if a backend of this server has found a cache file
+/// damaged since this one last looked (one atomic read in shared memory, before each use of a map):
+/// a backend never reads a file it has mapped again, so without this it would search a damaged
+/// file's bytes until the next fold. Its next search maps each file again, without reading it if
+/// this server noted it sound, and whole if not: the damaged file's note is gone, so its read finds
+/// the damage, removes the file, and has the cache made again. (A scan open holds its own map.)
+pub(crate) fn drop_maps_after_damage() {
+    let now = verified::damage_count();
+    if DAMAGE_SEEN.get() == now {
+        return;
+    }
+    let dropped = MAPPED.with(|m| m.try_borrow_mut().map(|mut m| std::mem::take(&mut *m).len()).ok());
+    let live = LIVE.with(|m| m.try_borrow_mut().map(|mut m| m.clear()).ok());
+    if let (Some(n), Some(())) = (dropped, live) {
+        DAMAGE_SEEN.set(now);
+        if n > 0 {
+            log!("proven: a cache file was found damaged: this backend drops its {n} map(s) and maps them again");
+        }
+    }
+}
+
 fn rel(index: pg_sys::Relation) -> Rel {
     // SAFETY: an open relation's locator.
     let l = unsafe { (*index).rd_locator };
@@ -434,7 +962,12 @@ fn ident(index: pg_sys::Relation) -> Ident {
 /// read yet. `mapped` is the index's cache, if it has one (its segment encodes the records).
 pub(crate) unsafe fn live(index: pg_sys::Relation, meta: &Meta, mapped: Option<&Mapped>) -> Rc<Live> {
     let (rel, key) = (rel(index), (meta.generation, meta.fold));
-    let mut live = LIVE.with(|m| m.borrow().get(&rel).filter(|(k, ..)| *k == key).map(|(.., l)| l.clone())).unwrap_or_default();
+    // Taken out of the map (and put back below), so that `make_mut` adds the new records in place:
+    // left in, the map's reference made it copy the whole delta for every query that found a new
+    // row (Cohere, 800k rows built and 48,000 unfolded, a query after each insert: 18.9 ms in
+    // median, against 1.0 now and with no inserts). It copies still when a scan open in this
+    // backend holds the delta as it was.
+    let mut live = LIVE.with(|m| m.borrow_mut().remove(&rel)).filter(|(k, ..)| *k == key).map(|(.., l)| l).unwrap_or_default();
     let want = (meta.delta_bytes - meta.folded) as usize;
     if live.delta.len() != want {
         let l = Rc::make_mut(&mut live);
@@ -460,8 +993,10 @@ pub(crate) unsafe fn live(index: pg_sys::Relation, meta: &Meta, mapped: Option<&
 
 /// The directories cache files may be in, where new ones go first: this cluster's directory under
 /// `proven.cache_dir` if it is set (a RAM-backed file system, say, so that the index's bytes are on
-/// disk once, in its pages), then `$PGDATA/pg_proven`. A cache is written to the first that takes
-/// it, and looked for, and removed, in all of them. (Every file is named by the index, its build and
+/// disk once, in its pages), then `$PGDATA/pg_proven`, or first `$PGDATA/pg_proven/pgsql_tmp`
+/// while `proven.cache_in_backups` is off (backups skip it). A cache is written to the first that
+/// takes it, and looked for, and removed, in all of them (so files written before the setting
+/// changed are used and cleaned up as well). (Every file is named by the index, its build and
 /// its fold, and checked for length and checksum (`verified`) when mapped, so a file in either is
 /// as good.)
 pub(crate) fn roots() -> Vec<PathBuf> {
@@ -469,8 +1004,67 @@ pub(crate) fn roots() -> Vec<PathBuf> {
     if let Some(dir) = crate::CACHE_DIR.get().and_then(|d| d.to_str().ok().map(str::to_owned)).filter(|d| !d.is_empty()) {
         roots.push(Path::new(&dir).join(cluster_name()));
     }
-    roots.push(PathBuf::from(ROOT));
+    let (first, then) = if crate::CACHE_IN_BACKUPS.get() { (ROOT, ROOT_NOT_BACKED_UP) } else { (ROOT_NOT_BACKED_UP, ROOT) };
+    roots.push(PathBuf::from(first));
+    roots.push(PathBuf::from(then));
     roots
+}
+
+/// Bytes free on the file system where a new build of `index` would write its cache, and the
+/// length of the cache `meta` names: whether a REINDEX has room for a second cache beside it.
+pub(crate) fn build_room(meta: &Meta) -> (u64, u64) {
+    (free_at(roots().remove(0)), meta.cache_bytes)
+}
+
+/// Bytes free on the file system that holds `dir` (a root; `u64::MAX` if that cannot be read).
+fn free_at(mut dir: PathBuf) -> u64 {
+    if dir.is_relative() {
+        // SAFETY: set by the postmaster before any backend starts.
+        dir = Path::new(&unsafe { std::ffi::CStr::from_ptr(pg_sys::DataDir) }.to_string_lossy().into_owned()).join(dir);
+    }
+    // (the root may not exist yet: its nearest ancestor that does is on the same file system or
+    // one that holds it)
+    while !dir.exists() && dir.pop() {}
+    let free = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok().and_then(|c| {
+        let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: a path and a statvfs of ours.
+        (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+    });
+    free.unwrap_or(u64::MAX)
+}
+
+/// Whether a fold of what `meta` names has room for the cache it writes in some root: (room, bytes
+/// it would need, the most bytes free in a root). The need is the cache's bytes a row, for each row
+/// the cache holds and each unfolded record (vacuum's removals not taken off), and a sixteenth more.
+/// An index with no cache needs none.
+pub(crate) fn fold_room(meta: &Meta) -> (bool, u64, u64) {
+    if meta.cache_bytes == 0 {
+        return (true, 0, 0);
+    }
+    let held = if meta.cached_rows > 0 { meta.cached_rows as usize } else { meta.rows() + (meta.folded as usize).checked_div(meta.record_len()).unwrap_or(0) };
+    let need = meta.cache_bytes + meta.cache_bytes / held.max(1) as u64 * meta.unfolded() as u64;
+    let need = need + need / 16;
+    let free = roots().into_iter().map(free_at).max().unwrap_or(u64::MAX);
+    (free >= need, need, free)
+}
+
+/// The index's name, for messages.
+pub(crate) fn name_of(index: pg_sys::Relation) -> String {
+    // SAFETY: an open relation's name.
+    unsafe { std::ffi::CStr::from_ptr((*(*index).rd_rel).relname.data.as_ptr()) }.to_string_lossy().into_owned()
+}
+
+/// The error a fold raises when no root has room for its cache, before it writes anything.
+fn no_room(index: pg_sys::Relation, need: u64, free: u64) -> ! {
+    pg_sys::panic::ErrorReport::new(
+        PgSqlErrorCode::ERRCODE_DISK_FULL,
+        format!("proven: no room for a new cache of index \"{}\": it needs about {} MB, and the disk has {} MB free", name_of(index), need >> 20, free >> 20),
+        pgrx::function_name!(),
+    )
+    .set_detail("A fold writes the whole cache anew, beside the one it replaces. Until there is room, inserted rows stay unfolded (searches read them all) and VACUUM of the table cannot finish.")
+    .set_hint("Free space on the disk, or set proven.cache_dir to a file system with room. VACUUM (INDEX_CLEANUP OFF) vacuums the table without its indexes meanwhile.")
+    .report(PgLogLevel::ERROR);
+    unreachable!()
 }
 
 /// This cluster's directory under `proven.cache_dir`: its system identifier and a hash of its data
@@ -497,6 +1091,11 @@ fn cache_path(root: &Path, index: pg_sys::Relation, generation: u64, fold: u64, 
     let ((oid, spc, number), db) = (ident(index), rel(index).0);
     let nonce = if nonce == 0 { String::new() } else { format!(".{nonce:016x}") };
     root.join(db.to_string()).join(format!("{oid}-{spc}-{number}-{generation:016x}-{fold}{nonce}.seg"))
+}
+
+/// The name of the cache file `meta` names (in any root).
+pub(crate) fn cache_name(index: pg_sys::Relation, meta: &Meta) -> String {
+    meta_path(Path::new(""), index, meta).file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned())
 }
 
 /// The cache `meta` names, in `root`.
@@ -552,10 +1151,18 @@ fn reserve(file: &File, len: usize) -> io::Result<()> {
 /// (each step a bijection of the lane, so no damage cancels out by accident), then the tail and
 /// the length. Not cryptographic: it catches a damaged, truncated or stale file.
 fn checksum(bytes: &[u8]) -> u64 {
+    checksum_ticked(bytes, || {})
+}
+
+/// `checksum`, calling `tick` every 32 MB (where a long read must answer a cancel).
+fn checksum_ticked(bytes: &[u8], mut tick: impl FnMut()) -> u64 {
     const K: [u64; 4] = [0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9, 0xD6E8_FEB8_6659_FD93];
     let mut h = K;
     let mut chunks = bytes.chunks_exact(32);
-    for c in &mut chunks {
+    for (n, c) in (&mut chunks).enumerate() {
+        if n & ((1 << 20) - 1) == 0 {
+            tick();
+        }
         for (i, lane) in h.iter_mut().enumerate() {
             let w = u64::from_le_bytes(c[8 * i..8 * i + 8].try_into().unwrap());
             *lane = (*lane ^ w).wrapping_mul(K[(i + 1) % 4]).rotate_left(29);
@@ -571,7 +1178,9 @@ fn checksum(bytes: &[u8]) -> u64 {
     x ^ x >> 29
 }
 
-/// A file this backend writes before it has its name: `<name>.<what>tmp.<pid>`. Removed when
+/// A file this backend writes before it has its name: `pgsql_tmp<name>.<what>tmp.<pid>` (base
+/// backups skip a file whose name starts with `pgsql_tmp`: a part-written cache is of no use to a
+/// node restored from one). Removed when
 /// dropped, unless published first, so an ERROR (pgrx unwinds Rust frames on one) or a cancel
 /// leaves nothing behind; and, should the backend exit without unwinding (a FATAL error:
 /// pg_terminate_backend, transaction_timeout, a lost client; or the postmaster's death), as it
@@ -604,7 +1213,8 @@ impl TempFile {
         static ON_EXIT: std::sync::Once = std::sync::Once::new();
         // SAFETY: a callback of this backend's, registered once, from its own thread.
         ON_EXIT.call_once(|| unsafe { pg_sys::before_shmem_exit(Some(remove_unnamed), pg_sys::Datum::from(0)) });
-        let path = PathBuf::from(format!("{}.{what}tmp.{}", path.display(), std::process::id()));
+        let name = path.file_name().expect("a file name").to_string_lossy();
+        let path = path.with_file_name(format!("pgsql_tmp{name}.{what}tmp.{}", std::process::id()));
         unnamed().push(path.clone());
         TempFile { path, published: false }
     }
@@ -613,6 +1223,7 @@ impl TempFile {
         let file = File::open(&self.path);
         fs::rename(&self.path, path)?;
         self.published = true;
+        sync_dir(path);
         if let Ok(file) = file {
             written(&file, path);
         }
@@ -636,12 +1247,35 @@ impl Drop for TempFile {
     }
 }
 
-/// The end of a cache file whose cache has checksum `sum`.
-fn trailer(sum: u64) -> [u8; TRAILER_LEN] {
-    let mut t = [0u8; TRAILER_LEN];
-    t[..8].copy_from_slice(&sum.to_le_bytes());
-    t[8..].copy_from_slice(&TRAILER.to_le_bytes());
+/// The checksum a cache file's trailer holds for a cache of checksum `sum`: of format 5 (`id`),
+/// with what the cache is mixed in, so damage to either is found.
+fn sealed_sum(sum: u64, id: Option<&CacheId>) -> u64 {
+    match id {
+        None => sum,
+        Some(id) => sum ^ checksum(&id.words().iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).rotate_left(1),
+    }
+}
+
+/// The end of a cache file whose cache has checksum `sum`: format 4's (`id` None), or format 5's.
+fn trailer(sum: u64, id: Option<&CacheId>) -> Vec<u8> {
+    let mut t = Vec::with_capacity(TRAILER5_LEN);
+    if let Some(id) = id {
+        id.words().iter().for_each(|w| t.extend_from_slice(&w.to_le_bytes()));
+    }
+    t.extend_from_slice(&sealed_sum(sum, id).to_le_bytes());
+    t.extend_from_slice(&if id.is_some() { TRAILER5 } else { TRAILER }.to_le_bytes());
     t
+}
+
+/// Syncs the directory of a file just renamed to `path`, so that its name survives an OS crash, as
+/// Postgres's `durable_rename` does. Best effort: a cache file that loses its name is folded forward
+/// from an older cache or made again from the table, so a failure is logged, not raised.
+fn sync_dir(path: &Path) {
+    if let Some(dir) = path.parent() {
+        if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
+            log!("proven: could not sync directory {}: {e}", dir.display());
+        }
+    }
 }
 
 /// Notes the cache file this backend just wrote, checksummed and named `path` (open as `file`),
@@ -650,35 +1284,124 @@ fn written(file: &File, path: &Path) {
     let mut end = [0u8; TRAILER_LEN];
     let Ok(stat) = file.metadata() else { return };
     let Some(at) = stat.len().checked_sub(TRAILER_LEN as u64) else { return };
-    if std::os::unix::fs::FileExt::read_exact_at(file, &mut end, at).is_ok() && end[8..] == TRAILER.to_le_bytes() {
+    if std::os::unix::fs::FileExt::read_exact_at(file, &mut end, at).is_ok() && (end[8..] == TRAILER.to_le_bytes() || end[8..] == TRAILER5.to_le_bytes()) {
         verified::note(&Seen::of(&stat, u64::from_le_bytes(end[..8].try_into().unwrap()), path.file_name().unwrap_or_default().as_encoded_bytes()));
     }
 }
 
-/// Ends the file `to`, which holds a cache of `len` bytes, with its checksum, and syncs it.
-fn seal(to: &Path, len: usize) -> io::Result<()> {
+/// Ends the file `to`, which holds a cache of `len` bytes, with its checksum (and, format 5, what
+/// it is), and syncs it.
+fn seal(to: &Path, len: usize, id: Option<&CacheId>) -> io::Result<()> {
     let file = OpenOptions::new().read(true).write(true).open(to)?;
     // SAFETY: our own file, written by nothing else now.
     let sum = checksum(&unsafe { Mmap::map(&file)? }[..len]);
-    std::os::unix::fs::FileExt::write_all_at(&file, &trailer(sum), len as u64)?;
+    let t = trailer(sum, id);
+    file.set_len((len + t.len()) as u64)?;
+    std::os::unix::fs::FileExt::write_all_at(&file, &t, len as u64)?;
     file.sync_all()
 }
 
 /// Writes a cache file of a `len`-byte cache at `to` by filling a map of it (so it costs page
 /// cache, not memory), ends it with its checksum, and syncs it.
-fn write_mapped(to: &Path, len: usize, fill: impl FnOnce(&mut [u8])) -> io::Result<()> {
+fn write_mapped(to: &Path, len: usize, id: Option<&CacheId>, fill: impl FnOnce(&mut [u8])) -> io::Result<()> {
     fs::create_dir_all(to.parent().expect("a file in a directory"))?;
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(to)?;
-    file.set_len((len + TRAILER_LEN) as u64)?;
-    reserve(&file, len + TRAILER_LEN)?;
+    let tlen = if id.is_some() { TRAILER5_LEN } else { TRAILER_LEN };
+    file.set_len((len + tlen) as u64)?;
+    reserve(&file, len + tlen)?;
     // SAFETY: our own new file, mapped by nothing else.
     let mut map = unsafe { MmapMut::map_mut(&file)? };
-    fill(&mut map[..len]);
+    // The file goes to the disk a few MB at a time, each piece written before the next starts:
+    // while the map fills, a thread sweeps it, and the rest goes after. A sync of the whole file
+    // at the end, or a request every 50 ms to start writing all that is dirty, puts hundreds of
+    // MB in the disk's queue at once, and every commit's WAL flush waits behind them (at 1M rows
+    // and three writers, inserts of up to 0.6 s, all waiting on the WAL, while a fold wrote 770 MB).
+    // A failed write is reported once, to the first call that waits on it: `sync_file_range`
+    // here, after which the file's final sync returns 0. So the first error stops the writing and
+    // fails the file.
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let failed = std::sync::atomic::AtomicI32::new(if crate::fault("cache_write_eio") { libc::EIO } else { 0 });
+    struct Done<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+    std::thread::scope(|s| {
+        // (no thread, say at a process's thread limit: it all goes after the fill)
+        let _ = quiet(|| {
+            std::thread::Builder::new().name("proven writeback".into()).spawn_scoped(s, || {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) && failed.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                    write_out(fd, len, &done, &failed);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            })
+        });
+        // (set on the way out, an ERROR's unwinding included, so the scope can end)
+        let _done = Done(&done);
+        fill(&mut map[..len]);
+    });
+    write_out(fd, len, &std::sync::atomic::AtomicBool::new(false), &failed);
+    match failed.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => {}
+        e => return Err(io::Error::from_raw_os_error(e)),
+    }
     let sum = checksum(&map[..len]);
-    map[len..].copy_from_slice(&trailer(sum));
+    map[len..].copy_from_slice(&trailer(sum, id));
     map.flush()?;
     drop(map);
     file.sync_all()
+}
+
+/// Runs `f`, which starts threads, with every signal blocked in this thread: the threads inherit
+/// the mask, so Postgres's signal handlers (which set the backend's flags and latch) run on the
+/// backend's own thread only. The mask is set back after, an ERROR's unwinding included.
+pub(crate) fn quiet<R>(f: impl FnOnce() -> R) -> R {
+    struct Back(libc::sigset_t, bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            if self.1 {
+                // SAFETY: this thread's own mask, as it was.
+                unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, std::ptr::null_mut()) };
+            }
+        }
+    }
+    // SAFETY: plain signal sets of ours, and this thread's own mask.
+    let back = unsafe {
+        let (mut all, mut before): (libc::sigset_t, libc::sigset_t) = (std::mem::zeroed(), std::mem::zeroed());
+        libc::sigfillset(&mut all);
+        let ok = libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut before) == 0;
+        Back(before, ok)
+    };
+    let r = f();
+    drop(back);
+    r
+}
+
+/// Writes the dirty pages of the file's first `len` bytes to the disk 8 MB at a time, waiting for
+/// each piece, until done, `stop` is set or a write fails (its errno goes to `failed`). A file
+/// system that cannot do it (`EINVAL`, `ENOSYS`, `ESPIPE`) leaves the writing to the final sync.
+fn write_out(fd: std::os::fd::RawFd, len: usize, stop: &std::sync::atomic::AtomicBool, failed: &std::sync::atomic::AtomicI32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const PIECE: usize = 8 << 20;
+    let flags = libc::SYNC_FILE_RANGE_WAIT_BEFORE | libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+    let mut at = 0;
+    while at < len && !stop.load(Relaxed) && failed.load(Relaxed) == 0 {
+        let n = PIECE.min(len - at);
+        // SAFETY: an open file of ours; the call writes out its dirty pages in the range.
+        if unsafe { libc::sync_file_range(fd, at as libc::off64_t, n as libc::off64_t, flags) } != 0 {
+            match io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO) {
+                libc::EINTR => continue,
+                libc::EINVAL | libc::ENOSYS | libc::ESPIPE => return,
+                e => {
+                    let _ = failed.compare_exchange(0, e, Relaxed, Relaxed);
+                    return;
+                }
+            }
+        }
+        at += n;
+    }
 }
 
 /// A new build's name for its cache files.
@@ -716,12 +1439,22 @@ pub(crate) fn create_mapped(tmp: &Path, len: usize) -> io::Result<MmapMut> {
     unsafe { MmapMut::map_mut(&file) }
 }
 
+/// Makes a build's file, written through `create_mapped` and mapped by `map`, `len` bytes long
+/// (shorter than it was: what is past `len` is dropped), and maps it again.
+pub(crate) fn shorten_mapped(map: MmapMut, tmp: &Path, len: usize) -> io::Result<MmapMut> {
+    drop(map);
+    let file = OpenOptions::new().read(true).write(true).open(tmp)?;
+    file.set_len(len as u64)?;
+    // SAFETY: our own new file, mapped by nothing else.
+    unsafe { MmapMut::map_mut(&file) }
+}
+
 /// Ends a build's cache, written through `create_mapped`, with its checksum, syncs it and gives it
 /// its name. Best effort: a search makes a missing cache again from the pages. The index's own
 /// other files (those of the file a REINDEX or TRUNCATE replaces) are left to the end of the
 /// transaction (`built`), which may yet roll the build back.
-pub(crate) fn finish_cache(map: MmapMut, tmp: &Path, path: &Path) -> io::Result<()> {
-    let result = name_cache(map, tmp, path);
+pub(crate) fn finish_cache(map: MmapMut, tmp: &Path, path: &Path, id: Option<CacheId>) -> io::Result<()> {
+    let result = name_cache(map, tmp, path, id);
     let own = path.file_name().and_then(|n| n.to_str()).and_then(|n| ident_of(n.trim_end_matches(".seg")));
     if let Some(db) = db_of(path) {
         sweep(db, own.map(|id| id.0));
@@ -756,12 +1489,31 @@ fn in_catalog((oid, spc, number): Ident) -> bool {
 /// transaction that creates an index or gives it a new file (CREATE INDEX, REINDEX, TRUNCATE, SET
 /// TABLESPACE) holds a lock on it until it ends, before which other transactions do not see the
 /// change in the catalog: a file the catalog does not account for is taken for gone only if the
-/// index's lock is free, and the catalog still does not once it is taken.
+/// index's lock is free, and the catalog still does not once it is taken. A file that this
+/// backend's own transaction has made the catalog leave behind (a DROP INDEX, REINDEX, TRUNCATE or
+/// SET TABLESPACE not yet committed: each holds the index's ACCESS EXCLUSIVE lock) is alive too: a
+/// rollback brings it back, and a commit removes it (`at_commit`). Before, the first map of another
+/// cache in such a transaction (which sweeps) removed it, and after a rollback the index served
+/// sequential scans until its cache was made again (tests/once.py X3). Not as the transaction
+/// commits (`at_commit`, which removes what it dropped, holding the same locks).
 fn alive(id: Ident) -> bool {
     if in_catalog(id) {
         return true;
     }
     let oid = pg_sys::Oid::from(id.0);
+    let tag = pg_sys::LOCKTAG {
+        // SAFETY: set before any transaction of a process connected to a database.
+        locktag_field1: u32::from(unsafe { pg_sys::MyDatabaseId }),
+        locktag_field2: id.0,
+        locktag_field3: 0,
+        locktag_field4: 0,
+        locktag_type: pg_sys::LockTagType::LOCKTAG_RELATION as u8,
+        locktag_lockmethodid: pg_sys::DEFAULT_LOCKMETHOD as u8,
+    };
+    // SAFETY: the backend's own lock table.
+    if !COMMITTING.with(|c| c.get()) && unsafe { pg_sys::LockHeldByMe(&tag, pg_sys::AccessExclusiveLock as pg_sys::LOCKMODE, false) } {
+        return true;
+    }
     // SAFETY: a lock on an oid, taken without waiting and let go of at once; taking it reads the
     // invalidations that came meanwhile, so the catalog is looked at again as of now.
     unsafe {
@@ -821,26 +1573,61 @@ fn sweep(db: u32, own: Option<u32>) {
     }
 }
 
+/// `sweep` of the database this backend is connected to: for the processes that see a REINDEX,
+/// TRUNCATE, SET TABLESPACE or DROP only by replay (a standby's rebuild worker and preload check),
+/// whose transactions run no `at_commit`. In a transaction.
+pub(crate) fn sweep_this_database() {
+    // SAFETY: set before any transaction of a process connected to a database.
+    let db = unsafe { pg_sys::MyDatabaseId }.to_u32();
+    if db != 0 {
+        sweep(db, None);
+    }
+}
+
 /// Removes the index's other cache files: those of other folds of its build. (A backend still
 /// mapping one keeps its bytes until it moves on to the new one. One that read the metapage just
 /// before the fold and opens the old file just after makes it again from the pages: work wasted,
-/// not a wrong answer.) Best effort; not in a parallel worker (`parallel_worker`).
+/// not a wrong answer.) Only files named before `path` go (one named after it is a later fold's,
+/// which a backend that read the metapage before that fold may meet here). The newest of them,
+/// the file `path` replaced, stays while `path` is newer than `proven.replaced_cache_keep`: a
+/// backup that listed the directory before the fold and copies the file after it finds it, and a
+/// node restored from that backup folds it forward (once the time is past, the next fold or the
+/// first map of `path` in a backend removes it). Best effort; not in a parallel worker
+/// (`parallel_worker`).
 fn remove_others(path: &Path) {
+    use std::os::unix::fs::MetadataExt;
     if parallel_worker() {
         return;
     }
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
     let build = name.rsplit_once('-').map_or(String::new(), |(b, _)| b.to_owned() + "-");
     let Some(db) = db_of(path) else { return };
+    // (when the file was given its name: the rename that does so comes after its last write, and
+    // sets its change time)
+    let named = |m: &Metadata| m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128;
+    let keep = crate::REPLACED_CACHE_KEEP.get().max(0) as i128 * 1_000_000_000;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128);
+    let Ok(mine) = fs::metadata(path).map(|m| named(&m)) else { return };
+    let fresh = keep > 0 && now - mine < keep;
+    let mut replaced = Vec::new();
     for dir in db_dirs(db) {
-        // (in the other roots, that fold's own file too: one copy is enough)
         let same = dir == path.parent().unwrap();
         for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
             let other = entry.file_name().to_string_lossy().into_owned();
-            if other.starts_with(&build) && other.ends_with(".seg") && (other != name || !same) {
+            if !other.starts_with(&build) || !other.ends_with(".seg") || (other == name && same) {
+                continue;
+            }
+            if other == name {
+                // (that fold's own file, in another root: one copy is enough)
                 let _ = fs::remove_file(entry.path());
+            } else if let Some(at) = entry.metadata().ok().map(|m| named(&m)).filter(|&at| at < mine) {
+                replaced.push((at, entry.path()));
             }
         }
+    }
+    replaced.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, other) in replaced.iter().skip(fresh as usize) {
+        let _ = fs::remove_file(other);
     }
 }
 
@@ -859,20 +1646,31 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
     let t0 = std::time::Instant::now();
     // SAFETY: a read-only map of a file that is only ever replaced by rename, never rewritten.
     let map = unsafe { Mmap::map(file) }.unwrap_or_else(|e| error!("proven: could not map {}: {e}", path.display()));
-    let len = map.len().checked_sub(TRAILER_LEN)?;
-    if map[len + 8..] != TRAILER.to_le_bytes() {
-        return None;
-    }
+    let end = map.len().checked_sub(16)?;
+    let word = |at: usize| u64::from_le_bytes(map[at..at + 8].try_into().unwrap());
+    let id = match word(end + 8) {
+        TRAILER => None,
+        TRAILER5 if end >= TRAILER5_LEN - 16 => {
+            let at = map.len() - TRAILER5_LEN;
+            Some(CacheId { generation: word(at), fold: word(at + 8), nonce: word(at + 16), rows: word(at + 24), folded: word(at + 32) })
+        }
+        _ => return None,
+    };
+    let len = map.len() - if id.is_some() { TRAILER5_LEN } else { TRAILER_LEN };
+    let stat = match &check {
+        Check::Sum(before) => Some(before.clone()),
+        Check::Own => file.metadata().ok(),
+    };
     if let Check::Sum(before) = check {
         let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
         let (name, mapped) = (path.file_name().unwrap_or_default().as_encoded_bytes(), ms(t0));
-        let sum = u64::from_le_bytes(map[len..len + 8].try_into().unwrap());
+        let sum = word(end);
         let seen = Seen::of(&before, sum, name);
         if verified::holds(&seen) {
             debug1!("proven: mapped {} ({} MB) in {mapped:.2} ms, without reading it: this server found it sound before", path.display(), len >> 20);
         } else {
             let t1 = std::time::Instant::now();
-            if checksum(&map[..len]) != sum {
+            if sealed_sum(checksum(&map[..len]), id.as_ref()) != sum {
                 return None;
             }
             debug1!("proven: mapped {} ({} MB) in {mapped:.2} ms, read it whole and found it sound in {:.1} ms", path.display(), len >> 20, ms(t1));
@@ -887,19 +1685,215 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
     // map lives, and `Mapped` drops them before it.
     let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), len) };
     let seg = Segment::from_bytes(bytes).unwrap_or_else(|e| error!("proven: {e} ({})", path.display()));
-    let (columns, n) = (meta.filter_columns(), seg.rows());
-    let (words, seg_bytes) = (n.div_ceil(64), bytes.len() - columns * 8 * (n + n.div_ceil(64)));
-    if bytes.len() < columns * 8 * (n + words) || seg_bytes % 8 != 0 {
+    read_at_random(&seg);
+    // The columns end the cache, after the segment: found from the end, by their size and (a cache
+    // whose segment keeps read checks, as its first 8 bytes say, of a build that wrote the sums)
+    // the size of their sums after them.
+    let (columns, n, sums) = (meta.filter_columns(), seg.rows(), column_sums(meta, bytes));
+    let words = n.div_ceil(64);
+    let (at_sums, sums_len) = (columns * 8 * (n + words), column_sums_len(sums, columns));
+    if bytes.len() < at_sums + sums_len || (bytes.len() - at_sums - sums_len) % 8 != 0 {
         error!("proven: the index's filter columns do not fit its rows (REINDEX it)");
     }
+    let seg_bytes = bytes.len() - at_sums - sums_len;
     // SAFETY: inside the map (checked above) and 8-aligned: the map is page-aligned and the segment padded to 8.
     let columns = (0..columns)
         .map(|c| unsafe {
             let base = bytes.as_ptr().add(seg_bytes);
-            (std::slice::from_raw_parts(base.add(c * 8 * n).cast::<i64>(), n), std::slice::from_raw_parts(base.add(columns * 8 * n + c * 8 * words).cast::<u64>(), words))
+            Column {
+                index: c,
+                values: std::slice::from_raw_parts(base.add(c * 8 * n).cast::<i64>(), n),
+                nulls: std::slice::from_raw_parts(base.add(columns * 8 * n + c * 8 * words).cast::<u64>(), words),
+                sums: sums.then(|| &*base.add(at_sums + 2 * c * std::mem::size_of::<ColumnSum>()).cast::<[ColumnSum; 2]>()),
+            }
         })
         .collect();
-    Some(Rc::new(Mapped { seg, columns, bytes, private, kept: RefCell::new(Vec::new()), _map: map }))
+    let (sum, file) = (word(end), (path.to_path_buf(), stat));
+    Some(Rc::new(Mapped { seg, columns, bytes, private, kept: RefCell::new(Vec::new()), signatures: RefCell::new(Vec::new()), id, sum, file, through: Cell::new(0), advising: Cell::new(0), first_by_row: Cell::new(false), _map: map }))
+}
+
+/// The cache file `meta` names on this node, read whole from the file system now, and whether it is
+/// sound: it ends with a trailer, says it is the cache `meta` names (format 5), and has the checksum
+/// it ends with. `None` where no root holds the file. A backend maps a file this server found sound
+/// once without reading it again (`verified`), and keeps it mapped; so bytes that change under the
+/// file system later (bad media or memory, a write to the device) are found only by a read like
+/// this one. It neither makes nor removes a file, as `mapped` would; but a file that fails is counted
+/// as damaged (`verified::damaged`), so that every backend drops its map at its next search and,
+/// mapping the file again, reads it whole, removes it and has the cache made again.
+pub(crate) fn check_file(index: pg_sys::Relation, meta: &Meta) -> Option<(String, i64, bool)> {
+    let path = roots().iter().map(|root| meta_path(root, index, meta)).find(|p| p.is_file())?;
+    let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+    let file = File::open(&path).ok()?;
+    let stat = file.metadata().ok()?;
+    let len = stat.len();
+    let damaged = |name: String| {
+        verified::damaged(&stat);
+        Some((name, len as i64, false))
+    };
+    if len < TRAILER_LEN as u64 {
+        return damaged(name);
+    }
+    // SAFETY: a read-only map of a file that is only ever replaced by rename, never rewritten.
+    let map = unsafe { Mmap::map(&file) }.unwrap_or_else(|e| error!("proven: could not map {}: {e}", path.display()));
+    let _ = map.advise(memmap2::Advice::Sequential);
+    let end = map.len() - 16;
+    let word = |at: usize| u64::from_le_bytes(map[at..at + 8].try_into().unwrap());
+    let id = match word(end + 8) {
+        TRAILER => None,
+        TRAILER5 if map.len() >= TRAILER5_LEN => {
+            let at = map.len() - TRAILER5_LEN;
+            Some(CacheId { generation: word(at), fold: word(at + 8), nonce: word(at + 16), rows: word(at + 24), folded: word(at + 32) })
+        }
+        _ => return damaged(name),
+    };
+    if id.is_some_and(|id| !id.names(&meta.cache_id(0))) {
+        return damaged(name);
+    }
+    let body = map.len() - if id.is_some() { TRAILER5_LEN } else { TRAILER_LEN };
+    let sum = sealed_sum(checksum_ticked(&map[..body], || pgrx::check_for_interrupts()), id.as_ref());
+    if sum != word(end) {
+        return damaged(name);
+    }
+    Some((name, len as i64, true))
+}
+
+/// Tells the system that the sections a search reads a row at a time (each level past the first, and
+/// the ids: `Segment::read_by_row`; where rows have sketches, the rows' records, which hold every
+/// level of a row side by side; a segment that also keeps each row's first level in sections of
+/// its own, PROVEN08 and PROVEN09, sweeps those list by list and does not name them) are read at
+/// random. When such a page is not in memory, the fault
+/// then reads that page alone, not a read-ahead window of neighbouring rows the search does not
+/// need; a window costs disk time on every query and pushes the probed lists' first levels and
+/// sketches, which are read list by list, out of memory. (Since Linux 6.3 the system also ignores
+/// use through such a map when it chooses pages to free, so those pages leave memory before the
+/// first levels and sketches do.) Sections that meet (the levels past the first lie side by side,
+/// rows' and copies') are advised as one range, so that the map is split into few regions: about
+/// 9 rather than 29 at four levels, against `vm.max_map_count` (65,530 by default) for a backend
+/// that maps many indexes. Each range is narrowed to the pages wholly inside it, so a page shared
+/// with a section read list by list keeps its read-ahead.
+pub(crate) fn read_at_random(seg: &Segment) {
+    advise_sections(&seg.read_by_row(), libc::MADV_RANDOM);
+}
+
+/// Advice on sections of a map (`madvise`), those that meet as one range, each range narrowed to
+/// the pages wholly inside it.
+fn advise_sections(sections: &[&[u8]], advice: libc::c_int) {
+    let page = page_size();
+    let mut ranges: Vec<(usize, usize)> = sections.iter().filter(|r| !r.is_empty()).map(|r| (r.as_ptr() as usize, r.as_ptr() as usize + r.len())).collect();
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            // (sections are 64-byte aligned: one that starts within a page of the last one's end meets it)
+            Some(last) if start <= last.1.next_multiple_of(64) => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    for (start, end) in merged {
+        let (from, to) = (start.next_multiple_of(page), end / page * page);
+        if to > from {
+            // SAFETY: advice only, on pages inside the map; it changes no contents.
+            unsafe { libc::madvise(from as *mut libc::c_void, to - from, advice) };
+        }
+    }
+}
+
+impl Mapped {
+    /// Whether the cache's bytes, read whole now, still have the checksum its file ends with. A
+    /// backend maps a file once, and maps one this server found sound without reading it
+    /// (`verified`): bytes that changed under the file system since are in its map. A fold copies
+    /// them, so it checks first: else it would write them to the next fold's file under a checksum
+    /// of their own, which every later check passes. A file that fails is removed and counted as
+    /// damaged, as a backend that maps it would (`once::damaged`): every backend drops its map, and
+    /// the cache is made again.
+    /// A search of this map read bytes that do not match the kernel's checksum of them
+    /// (`Scratch::damage`, a segment made with read checks), or a pass over a filter column did
+    /// (`ColumnDamage`): the file is damaged, as one that fails `sound` is (removed, counted, made
+    /// again), and what was read is not used.
+    pub(crate) fn found_damaged(&self, what: &dyn std::fmt::Display) {
+        warning!("proven: a search of the index's cache read damaged bytes ({what}): the query reads the table instead, and the cache is made again");
+        self.damaged();
+    }
+
+    /// Removes the damaged cache file, so that it is made again, and counts the damage.
+    pub(crate) fn damaged(&self) {
+        match &self.file {
+            (path, Some(stat)) => once::damaged(path, stat),
+            (path, None) => {
+                log!("proven: the cache file {} is damaged", path.display());
+                verified::count_damage();
+            }
+        }
+    }
+
+    pub(crate) fn sound(&self) -> bool {
+        if sealed_sum(checksum_ticked(self.bytes, || pgrx::check_for_interrupts()), self.id.as_ref()) == self.sum {
+            return true;
+        }
+        match &self.file {
+            (path, Some(stat)) => once::damaged(path, stat),
+            (path, None) => log!("proven: the cache file {} fails its checksum", path.display()),
+        }
+        false
+    }
+
+    /// Marks the rows' first level as read at random (`MADV_RANDOM`), or not, where the rows have
+    /// sketches and a section a level (`Segment::first_level_past_sketches`; a segment that keeps
+    /// rows in records names none: `read_at_random` marks the records). A search of some lists reads it only for the
+    /// rows their sketches let through, a few a list: at Cohere's 10M rows (256-bit sketches, 512
+    /// lists), each such row's page fault read a read-ahead window, most of a list's first level, to
+    /// use 128 bytes of it. A search that asks for its rows ahead (`am::advising`, when the cache is
+    /// short of memory) asks for those rows, and for the lists it reads whole as ranges, so it reads
+    /// it at random; one that does not ask (an exact search, or one in memory) leaves it to the
+    /// system's read-ahead, which reads a list it sweeps in a few faults rather than one a page.
+    /// Changes the advice only when `on` differs from the last call's, and not while a guard from
+    /// `read_through` is alive.
+    pub(crate) fn first_level_by_row(&self, on: bool) {
+        if self.first_by_row.get() != on && self.through.get() == 0 {
+            advise_sections(&self.seg.first_level_past_sketches(), if on { libc::MADV_RANDOM } else { libc::MADV_NORMAL });
+            self.first_by_row.set(on);
+        }
+    }
+
+    /// Until the guard it returns is dropped, the whole map is read ahead as a file read from start
+    /// to end (`MADV_SEQUENTIAL`): a fold reads every section through, and with the deeper levels
+    /// read at random a fold of a cache whose pages had left memory faulted a page at a time (at
+    /// Cohere 10M, 72.6 s and 1.46 million faults). The guard marks those sections random again.
+    /// Guards nest: the outermost one sets and restores the advice. Hold one wherever a backend reads
+    /// a section of the map from end to end: a fold, the ids of every row, a prewarm.
+    pub(crate) fn read_through(&self) -> impl Drop + '_ {
+        struct Through<'a>(&'a Mapped);
+        impl Drop for Through<'_> {
+            fn drop(&mut self) {
+                let left = self.0.through.get() - 1;
+                self.0.through.set(left);
+                if left == 0 {
+                    advise_all(self.0.bytes, libc::MADV_NORMAL);
+                    read_at_random(&self.0.seg);
+                    self.0.first_by_row.set(false);
+                }
+            }
+        }
+        if self.through.get() == 0 {
+            advise_all(self.bytes, libc::MADV_SEQUENTIAL);
+        }
+        self.through.set(self.through.get() + 1);
+        Through(self)
+    }
+}
+
+/// Advice on all of a map's pages (`bytes` starts the map, so on a page).
+pub(crate) fn advise_all(bytes: &[u8], advice: libc::c_int) {
+    if !bytes.is_empty() {
+        // SAFETY: advice only, on the map's own pages; it changes no contents.
+        unsafe { libc::madvise(bytes.as_ptr() as *mut libc::c_void, bytes.len(), advice) };
+    }
+}
+
+pub(crate) fn page_size() -> usize {
+    static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    // SAFETY: sysconf has no preconditions.
+    *PAGE.get_or_init(|| usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096))
 }
 
 /// The cache file `meta` names, mapped, if its cache has the length the metapage gives it and the
@@ -917,12 +1911,35 @@ fn open_verified(path: &Path, meta: &Meta) -> Option<Rc<Mapped>> {
 /// or with one of another length or that fails its checksum, makes it again from the pages first;
 /// that can move `meta` on to a later fold (it is then the metapage as read later).
 pub(crate) unsafe fn mapped(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>> {
+    // SAFETY: as `map_or_damaged_pages`.
+    unsafe { map_or_damaged_pages(index, meta) }.unwrap_or_else(|why| error!("{why}"))
+}
+
+/// `mapped`, for a fold (VACUUM's among them): a format 4 index whose cache cannot be made because
+/// its pages are damaged (`rebuild`) has none here, with a WARNING, so that VACUUM goes on. Its
+/// verdict goes to the pages and the metapage moves on to a fold with no file, as for a format 5
+/// index with no cache on the node; scans, inserts and the next map raise the ERROR.
+pub(crate) unsafe fn mapped_for_fold(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>> {
+    // SAFETY: as `map_or_damaged_pages`.
+    unsafe { map_or_damaged_pages(index, meta) }.unwrap_or_else(|why| {
+        warning!("{why}");
+        None
+    })
+}
+
+/// `mapped`, or why the pages cannot give the cache (`rebuild`).
+unsafe fn map_or_damaged_pages(index: pg_sys::Relation, meta: &mut Meta) -> Result<Option<Rc<Mapped>>, String> {
+    drop_maps_after_damage();
+    if meta.v5() {
+        // SAFETY: as below.
+        return Ok(unsafe { once::find(index, meta, once::Find::Forward) });
+    }
     if meta.bytes == 0 {
-        return None;
+        return Ok(None);
     }
     let rel = rel(index);
     if let Some(m) = MAPPED.with(|m| m.borrow().get(&rel).filter(|(k, ..)| *k == (meta.generation, meta.fold)).map(|(.., m)| m.clone())) {
-        return Some(m);
+        return Ok(Some(m));
     }
     let mapped = match roots().iter().find_map(|root| open_verified(&meta_path(root, index, meta), meta)) {
         Some(m) => m,
@@ -934,11 +1951,40 @@ pub(crate) unsafe fn mapped(index: pg_sys::Relation, meta: &mut Meta) -> Option<
             pg_sys::LockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
             let m = rebuild(index, meta);
             pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
-            m
+            m?
         },
     };
     MAPPED.with(|m| m.borrow_mut().insert(rel, ((meta.generation, meta.fold), ident(index), mapped.clone())));
-    Some(mapped)
+    Ok(Some(mapped))
+}
+
+thread_local! {
+    /// Of each format 4 index whose pages this backend found damaged (`rebuild`), by (database, file
+    /// number): its build's generation, and the ERROR. Its pages are not read again for it.
+    static DAMAGED_PAGES: RefCell<HashMap<Rel, (u64, String)>> = RefCell::new(HashMap::new());
+}
+
+/// What a cache could not be made from was damaged: a cache file that fails its checksum or whose
+/// filter columns fail their sums, or the filter columns in the index's pages. Making it in another
+/// directory would read the same bytes, so the callers that try each in turn stop (`source_damaged`).
+#[derive(Debug)]
+struct SourceDamaged(String);
+
+impl std::fmt::Display for SourceDamaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SourceDamaged {}
+
+fn source_damaged_error(why: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, SourceDamaged(why))
+}
+
+/// Did making a cache fail because what it was made from is damaged (`SourceDamaged`)?
+pub(crate) fn source_damaged(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|e| e.is::<SourceDamaged>())
 }
 
 /// Makes the index's cache from the pages and maps it; the caller holds the fold lock. It makes
@@ -950,7 +1996,10 @@ pub(crate) unsafe fn mapped(index: pg_sys::Relation, meta: &mut Meta) -> Option<
 /// fold, or after a crash between the two, sees rows the cache still holds marked dead, and leaves
 /// them out. That cache is still sound (it leaves out only rows whose heap tuples are dead to every
 /// snapshot); this backend uses it alone until the next fold, which writes a new cache.
-unsafe fn rebuild(index: pg_sys::Relation, meta: &mut Meta) -> Rc<Mapped> {
+unsafe fn rebuild(index: pg_sys::Relation, meta: &mut Meta) -> Result<Rc<Mapped>, String> {
+    if let Some(why) = DAMAGED_PAGES.with(|d| d.borrow().get(&rel(index)).filter(|(g, _)| *g == meta.generation).map(|(_, why)| why.clone())) {
+        return Err(why);
+    }
     for attempt in 1.. {
         // SAFETY: an open index of ours.
         let now = unsafe { read_meta(index) };
@@ -959,13 +2008,16 @@ unsafe fn rebuild(index: pg_sys::Relation, meta: &mut Meta) -> Rc<Mapped> {
         }
         let paths: Vec<PathBuf> = roots().iter().map(|root| meta_path(root, index, meta)).collect();
         if let Some(m) = paths.iter().find_map(|path| open_verified(path, meta)) {
-            return m; // made by another backend while this one waited
+            return Ok(m); // made by another backend while this one waited
         }
         // (a file of that name that failed the check is damaged: no backend should map it; a
         // parallel worker leaves it to be replaced by the rename below)
         if !parallel_worker() {
-            for path in paths.iter().filter(|path| fs::remove_file(path).is_ok()) {
-                log!("proven: the cache file {} has not the length or the checksum it should: it is made again from the index's pages", path.display());
+            for (path, stat) in paths.iter().filter_map(|path| fs::metadata(path).ok().map(|s| (path, s))) {
+                if fs::remove_file(path).is_ok() {
+                    log!("proven: the cache file {} has not the length or the checksum it should: it is made again from the index's pages", path.display());
+                    verified::damaged(&stat);
+                }
             }
         }
         // In the first root that takes it (a RAM file system that is full, say, passes it on).
@@ -977,6 +2029,15 @@ unsafe fn rebuild(index: pg_sys::Relation, meta: &mut Meta) -> Rc<Mapped> {
                 Ok(m) => {
                     made = Some((path.clone(), m));
                     break;
+                }
+                // (the filter columns the build wrote do not match the sums it wrote: every cache
+                // made from the pages would be damaged, and removed, and made again. An ERROR that
+                // says so, at once and not again from the pages in this backend: `mapped_for_fold`
+                // lets VACUUM go on.)
+                Err(e) if source_damaged(&e) => {
+                    let why = format!("proven: the index's pages are damaged: {e} (REINDEX it)");
+                    DAMAGED_PAGES.with(|d| d.borrow_mut().insert(rel(index), (meta.generation, why.clone())));
+                    return Err(why);
                 }
                 Err(e) => failed = Some(format!("could not build cache file {}: {e}", path.display())),
             }
@@ -992,7 +2053,7 @@ unsafe fn rebuild(index: pg_sys::Relation, meta: &mut Meta) -> Rc<Mapped> {
                 sweep(db, None);
             }
             let file = File::open(&path).unwrap_or_else(|e| error!("proven: could not open cache file {}: {e}", path.display()));
-            return map_cache(&path, meta, &file, Check::Own, false).expect("a cache file just written");
+            return Ok(map_cache(&path, meta, &file, Check::Own, false).expect("a cache file just written"));
         }
         // SAFETY: as above.
         let later = unsafe { read_meta(index) };
@@ -1004,7 +2065,7 @@ unsafe fn rebuild(index: pg_sys::Relation, meta: &mut Meta) -> Rc<Mapped> {
             warning!("proven: the index's pages do not give the cache its build made (REINDEX it)");
         }
         let file = File::open(&*tmp).unwrap_or_else(|e| error!("proven: could not open cache file {}: {e}", tmp.display()));
-        return map_cache(&tmp, meta, &file, Check::Own, true).expect("a cache file just written");
+        return Ok(map_cache(&tmp, meta, &file, Check::Own, true).expect("a cache file just written"));
         // (the temporary file is removed here; its map lives on)
     }
     unreachable!()
@@ -1024,17 +2085,22 @@ unsafe fn write_built(index: pg_sys::Relation, meta: &Meta, to: &Path) -> io::Re
     }
     w.flush()?;
     drop(w);
-    seal(to, meta.bytes as usize)
+    seal(to, meta.bytes as usize, None)
 }
 
 /// Makes the cache `meta` names from the pages, in a temporary file of this backend's: the built
 /// bytes, then (after a fold) those bytes with the folded records added and every row the pages
-/// say vacuum removed left out. Returns the file and its cache's length.
+/// say vacuum removed left out. Returns the file and its cache's length. The filter columns the
+/// pages give are checked against the sums the build wrote with them first (`SourceDamaged` if
+/// they differ: the pages are damaged, and no cache made from them would be sound).
 unsafe fn make_cache(index: pg_sys::Relation, meta: &Meta, path: &Path) -> io::Result<(TempFile, u64)> {
     let built = TempFile::new(path, "built");
     // SAFETY: an open index and its metapage.
     unsafe { write_built(index, meta, &built)? };
     let base = map_cache(&built, &Meta { cache_bytes: meta.bytes, ..*meta }, &File::open(&*built)?, Check::Own, true).expect("a cache file just written");
+    if let Some(what) = base.columns.iter().find_map(|col| col.check_whole().err()) {
+        return Err(source_damaged_error(what.to_string()));
+    }
     if meta.fold == 0 {
         drop(base);
         return Ok((built, meta.bytes));
@@ -1049,15 +2115,29 @@ unsafe fn make_cache(index: pg_sys::Relation, meta: &Meta, path: &Path) -> io::R
     // SAFETY: as above.
     unsafe { read_run(index, meta.delta_start, 0, meta.folded as usize, &mut records) };
     let out = TempFile::new(path, "");
-    let (len, _) = write_fold(meta, &base, Some(&keep), &records, |_| false, &out)?;
+    let (len, ..) = write_fold(meta, &base, Some(&keep), &records, |_| false, &out, None)?;
     Ok((out, len))
 }
 
 /// Writes to `to` (synced) the cache that holds `from`'s rows whose `keep` bit is set and the
 /// encoded `records` that are not marked gone nor named by `gone`: the folded segment, then its
-/// filter columns. Returns its length and rows.
-fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], mut gone: impl FnMut(u64) -> bool, to: &Path) -> io::Result<(u64, usize)> {
+/// filter columns, then (where the segment keeps read checks, as its source's does) their sums.
+/// Returns its length and rows, and the mean length of the list each added row went to with how
+/// many were added (`crowd_of_added`).
+fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], mut gone: impl FnMut(u64) -> bool, to: &Path, id: Option<CacheId>) -> io::Result<(u64, usize, f64, usize)> {
     let size = meta.record_len();
+    let _through = from.read_through();
+    if !from.sound() {
+        return Err(source_damaged_error("the cache it folds fails its checksum (it is made again)".to_owned()));
+    }
+    // The built rows' filter values are copied below in the fold's order, not in one pass: their
+    // sums are checked first, whole, and again after the copy. (`sound` read them as part of the
+    // file; but a cache made again from the pages, or from the table, has a checksum of its own
+    // taken over what the pages gave, while these sums are the build's.)
+    if let Some(what) = from.columns.iter().find_map(|col| col.check_whole().err()) {
+        from.damaged();
+        return Err(source_damaged_error(format!("in the cache it folds, {what} (it is made again)")));
+    }
     let extra = extra_of(meta, &from.seg, records);
     let mut bits = vec![0u64; extra.rows().div_ceil(64)];
     for p in 0..extra.rows() {
@@ -1067,29 +2147,52 @@ fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], 
         }
     }
     let fold = from.seg.fold(keep, &[(&extra, Some(&bits))]);
+    let (crowd, added) = crowd_of_added(&fold);
     let (n, columns) = (fold.rows(), meta.filter_columns());
     let (seg_bytes, words) = (fold.len().next_multiple_of(8), n.div_ceil(64));
-    let len = seg_bytes + columns * 8 * (n + words);
-    write_mapped(to, len, |out| {
-        fold.write(&mut out[..fold.len()]);
-        let (values, nulls) = out[seg_bytes..].split_at_mut(columns * 8 * n);
+    // (the fold keeps its source's read checks, and so the sums of its columns, where the build
+    // wrote them: `column_sums`)
+    let sums = column_sums(meta, from.bytes);
+    let len = seg_bytes + columns * 8 * (n + words) + column_sums_len(sums, columns);
+    let id = id.map(|i| CacheId { rows: n as u64, ..i });
+    // A fold writes the whole cache (7 GB at 10M rows): it answers a cancel or a termination every
+    // 8,192 rows, not only at its end (an ERROR unwinds through the writing and removes the file).
+    write_mapped(to, len, id.as_ref(), |out| {
+        fold.write_with(&mut out[..fold.len()], || pgrx::check_for_interrupts()).unwrap_or_else(|e| error!("proven: {e}"));
+        if sums_columns(out) != sums_columns(from.bytes) {
+            error!("proven: a fold's segment does not keep the read checks its source keeps");
+        }
+        let (values, rest) = out[seg_bytes..].split_at_mut(columns * 8 * n);
+        let (nulls, sum_bytes) = rest.split_at_mut(columns * 8 * words);
         for i in 0..n {
+            if columns > 0 && i % 8192 == 8191 {
+                pgrx::check_for_interrupts();
+            }
             for c in 0..columns {
                 let (value, null) = match fold.source(i) {
-                    Source::Built(r) => (from.columns[c].0[r], from.columns[c].1[r / 64] >> (r % 64) & 1 == 1),
+                    Source::Built(r) => (from.columns[c].values[r], from.columns[c].nulls[r / 64] >> (r % 64) & 1 == 1),
                     Source::Added(_, g) => {
                         let record = &records[g * size..][..size];
                         (word(record, 2 + c) as i64, word(record, 1) >> c & 1 == 1)
                     }
                 };
-                values[8 * (c * n + i)..][..8].copy_from_slice(&value.to_ne_bytes());
+                values[8 * (c * n + i)..][..8].copy_from_slice(&value.to_le_bytes());
                 if null {
                     nulls[8 * (c * words + i / 64) + (i % 64) / 8] |= 1 << (i % 8);
                 }
             }
         }
+        if sums {
+            write_column_sums(values, nulls, sum_bytes, columns, n);
+        }
     })?;
-    Ok((len as u64, n))
+    // And again once they are copied: values that changed under the map while the fold read them
+    // are not sealed into the new cache under sums of its own (the caller drops the file).
+    if let Some(what) = from.columns.iter().find_map(|col| col.check_whole().err()) {
+        from.damaged();
+        return Err(source_damaged_error(format!("in the cache it folds, {what} (it is made again)")));
+    }
+    Ok((len as u64, n, crowd, added))
 }
 
 /// Folds the whole delta into a new cache, leaving out every row `gone` names (vacuum's verdict, if
@@ -1107,9 +2210,13 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
         // Vacuum's verdict on the built rows, a page of bits at a time: (block, bits to set).
         let mut bit_pages: Vec<(u32, Vec<usize>)> = Vec::new();
         if meta.bytes > 0 && verdict {
-            let mut head = Vec::new();
-            read_run(index, meta.seg_start(), 0, proven::HEAD_BYTES, &mut head);
-            let (at, n) = proven::ids_at(&head).unwrap_or_else(|e| error!("proven: {e} (REINDEX it)"));
+            let (at, n) = if meta.v5() {
+                (meta.model_bytes as usize, meta.rows as usize)
+            } else {
+                let mut head = Vec::new();
+                read_run(index, meta.seg_start(), 0, proven::HEAD_BYTES, &mut head);
+                proven::ids_at(&head).unwrap_or_else(|e| error!("proven: {e} (REINDEX it)"))
+            };
             let (mut bits, mut ids) = (Vec::new(), Vec::new());
             read_run(index, meta.dead_start, 0, n.div_ceil(8), &mut bits);
             for (page, first) in (0..n).step_by(8 * CAPACITY).enumerate() {
@@ -1154,11 +2261,12 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
             pgrx::check_for_interrupts();
         }
         // (we hold the fold lock, so the metapage stays at this fold)
-        let mapped = mapped(index, &mut { meta });
+        let mapped = mapped_for_fold(index, &mut { meta });
         let (mut next, mut left) = (meta, alive);
         let mut written: Option<PathBuf> = None;
         if let Some(from) = &mapped {
             left = from.seg.rows() + meta.unfolded();
+            let _through = from.read_through(); // (the ids below, then the whole cache if it is written anew)
             // The cache's rows less those vacuum removed, then the unfolded records less those.
             let keep: Option<Vec<u64>> = verdict.then(|| from.seg.ids().chunks(64).map(|c| c.iter().enumerate().fold(0u64, |w, (i, &id)| w | ((!dead(id)) as u64) << i)).collect());
             // Rows of the cache that are dead by the verdict but were not newly so: an earlier fold
@@ -1168,22 +2276,38 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
             // for itself alone (see `rebuild`), which other backends would otherwise go on making.
             let stale = keep.as_ref().is_some_and(|k| k.iter().map(|w| w.count_ones() as usize).sum::<usize>() != from.seg.rows());
             if removed > 0 || !unfolded.is_empty() || stale || from.private {
+                // (no root with room: an error before any byte is written, so a partial file does
+                // not take the room the table's own writes need meanwhile)
+                let (room, need, free) = fold_room(&meta);
+                if !room {
+                    no_room(index, need, free);
+                }
                 // (in the first root that takes it, under a name no undone fold had: `Meta::fold_nonce`)
                 let nonce = new_generation().max(1);
                 let mut failed = None;
                 for root in roots() {
                     let path = cache_path(&root, index, meta.generation, meta.fold + 1, nonce);
                     let tmp = TempFile::new(&path, "");
-                    match write_fold(&meta, from, keep.as_deref(), &unfolded, &mut dead, &tmp).and_then(|w| tmp.publish(&path).map(|()| w)) {
-                        Ok((bytes, rows)) => {
+                    let id = meta.v5().then(|| CacheId { generation: meta.generation, fold: meta.fold + 1, nonce, rows: 0, folded: end as u64 });
+                    match write_fold(&meta, from, keep.as_deref(), &unfolded, &mut dead, &tmp, id).and_then(|w| tmp.publish(&path).map(|()| w)) {
+                        Ok((bytes, rows, crowd, added)) => {
                             (next.cache_bytes, next.folded, next.fold, next.fold_nonce, left) = (bytes, end as u64, meta.fold + 1, nonce, rows);
+                            next.cached_rows = rows as u64;
+                            if added >= CROWD_ROWS.max(rows / 32) {
+                                next.fold_crowd = crowd as f32;
+                            }
                             if let Some(why) = &failed {
                                 log!("proven: the index's cache went to {} ({why})", path.display());
                             }
                             written = Some(path);
                             break;
                         }
-                        Err(e) => failed = Some(format!("could not write cache file {}: {e}", path.display())),
+                        Err(e) => {
+                            failed = Some(format!("could not write cache file {}: {e}", path.display()));
+                            if source_damaged(&e) {
+                                break; // (the same bytes in any directory)
+                            }
+                        }
                     }
                 }
                 if written.is_none() {
@@ -1191,8 +2315,20 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
                 }
             }
         } else if removed > 0 {
-            next.fold = meta.fold + 1; // an index of vectors: its backends read the delta again
+            // An index of vectors: its backends read the delta again. A format 5 index with no cache
+            // on this node: the verdict goes to the pages and the metapage moves on with no file for
+            // that fold (a cache is folded forward to it later, or made from the table, which reads
+            // the verdict): vacuum never waits for a cache to be made. So does a format 4 index
+            // whose pages are damaged (`mapped_for_fold`): its next cache, made from the pages,
+            // reads the verdict, and until a REINDEX none can be.
+            next.fold = meta.fold + 1;
+            if meta.v5() && meta.bytes > 0 {
+                (next.fold_nonce, next.folded) = (new_generation().max(1), end as u64);
+                next.cached_rows = 0; // (no cache holds them: `fold_room` counts from the pages)
+            }
         }
+        // (counted whether or not a cache is written: each removed row keeps its room in the pages)
+        next.removed_since_build = meta.removed_since_build + removed as u64;
         // The verdict, and the new cache, go to the pages under the metapage's lock.
         let meta_buf = Locked::read(index, 0, pg_sys::BUFFER_LOCK_EXCLUSIVE);
         let change = |block: pg_sys::BlockNumber, edit: &dyn Fn(*mut u8)| {
@@ -1210,19 +2346,26 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
         if (!bit_pages.is_empty() || !mark_pages.is_empty()) && crate::fault("fold_before_metapage") {
             error!("proven: injected fault fold_before_metapage");
         }
+        let mut lsn = 0;
         if next.fold != meta.fold {
             // (appenders may have added records since it was read: they stay unfolded)
-            let written = Meta { delta_bytes: meta_of(meta_buf.page()).delta_bytes, ..next };
+            let mut written = Meta { delta_bytes: meta_of(meta_buf.page()).delta_bytes, ..next };
+            written.note_fold();
             let state = pg_sys::GenericXLogStart(index);
             let page = pg_sys::GenericXLogRegisterBuffer(state, meta_buf.0, 0).cast::<u8>();
-            page.add(DATA_START).cast::<Meta>().write_unaligned(written);
-            // (with room for every field: one written before they existed is shorter)
-            let header = page.cast::<pg_sys::PageHeaderData>();
-            (*header).pd_lower = (*header).pd_lower.max((DATA_START + size_of::<Meta>()) as u16);
-            pg_sys::GenericXLogFinish(state);
+            put_meta(page, &written);
+            lsn = pg_sys::GenericXLogFinish(state);
         }
         drop(meta_buf);
         if let Some(path) = written.filter(|_| next.fold != meta.fold) {
+            // The fold's record is on disk before the caches it replaces are removed: a crash
+            // between the two would otherwise leave the metapage naming a cache that is gone.
+            if lsn != 0 && !pg_sys::RecoveryInProgress() {
+                if crate::fault("fold_before_flush") {
+                    ereport!(PANIC, PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "proven: injected fault fold_before_flush");
+                }
+                pg_sys::XLogFlush(lsn);
+            }
             remove_others(&path);
             if let Some(db) = db_of(&path) {
                 sweep(db, None);
@@ -1241,16 +2384,22 @@ pub(crate) unsafe fn records(index: pg_sys::Relation, meta: &Meta) -> Vec<u8> {
     out
 }
 
-/// What a build made, for `adopt`: the cache's bytes (the segment, then the filter columns) and how
-/// to read them.
+/// What a build made, for `adopt`: the cache's bytes (the segment, then the filter columns and their
+/// sums) and how to read them.
 pub(crate) struct Made<'a> {
     pub bytes: &'a [u8],
     pub segment_bytes: u64,
     pub rows: usize,
     pub shape: (usize, usize, usize),
     pub recall: [(u32, f32); 16],
+    pub filtered: [f32; 16],
     pub generation: u64,
     pub norm_bound: f64,
+    /// Format 5: the model's bytes at the start of `bytes` (padded to 8); and the cache's length.
+    pub model_bytes: u64,
+    pub cache_bytes: u64,
+    /// `Meta::build_crowd` of the segment.
+    pub crowd: f32,
 }
 
 /// Gives an index that keeps its rows as vectors (one built empty, or truncated) the segment `made`
@@ -1283,7 +2432,7 @@ pub(crate) unsafe fn adopt(index: pg_sys::Relation, meta: &Meta, made: &Made, mu
             delta_bytes: 0,
             folded: 0,
             fold: 0,
-            cache_bytes: made.bytes.len() as u64,
+            cache_bytes: made.cache_bytes,
             dead_start: seg_start + data_pages as u32,
             delta_start: seg_start + (data_pages + dead_pages) as u32,
             rows: made.rows as u32,
@@ -1291,9 +2440,19 @@ pub(crate) unsafe fn adopt(index: pg_sys::Relation, meta: &Meta, made: &Made, mu
             coded: coded as u32,
             sketch: sketch as u32,
             recall: made.recall,
+            filtered: made.filtered,
             seg_start,
             norm_bound: made.norm_bound,
             fold_nonce: 0,
+            model_bytes: made.model_bytes,
+            history: [[0; 3]; HISTORY],
+            calibrated: [(0, 0.0); 16], // (measured on the lists it replaces)
+            calibrated_queries: 0,
+            calibrated_k: 0,
+            cached_rows: made.rows as u64,
+            removed_since_build: 0,
+            build_crowd: made.crowd,
+            fold_crowd: 0.0,
             ..now
         };
         // The records appended since the rows were read, encoded for the new layout.
@@ -1306,6 +2465,11 @@ pub(crate) unsafe fn adopt(index: pg_sys::Relation, meta: &Meta, made: &Made, mu
                 error!("proven: an encoded record is longer than its layout");
             }
             new.resize(next.record_len(), 0);
+            if next.v5() {
+                // (the vector's hash, which the record kept)
+                let at = next.hash_at();
+                new[at..].copy_from_slice(&record[old_size - 8..]);
+            }
             delta.extend_from_slice(&new);
         }
         // The new pages, up to four to a WAL record, each logged whole.
@@ -1329,9 +2493,7 @@ pub(crate) unsafe fn adopt(index: pg_sys::Relation, meta: &Meta, made: &Made, mu
         // The metapage, with room for every field (one written before they existed is shorter).
         let state = pg_sys::GenericXLogStart(index);
         let page = pg_sys::GenericXLogRegisterBuffer(state, meta_buf.0, 0).cast::<u8>();
-        page.add(DATA_START).cast::<Meta>().write_unaligned(next);
-        let header = page.cast::<pg_sys::PageHeaderData>();
-        (*header).pd_lower = (*header).pd_lower.max((DATA_START + size_of::<Meta>()) as u16);
+        put_meta(page, &next);
         pg_sys::GenericXLogFinish(state);
         adopted(index, made.generation);
         true
@@ -1341,13 +2503,14 @@ pub(crate) unsafe fn adopt(index: pg_sys::Relation, meta: &Meta, made: &Made, mu
 /// `finish_cache` without the sweep, for a cache made by an insert or vacuum (`am::grow`): their
 /// catalog snapshot does not see an index another transaction is still creating, so a sweep from
 /// there could take its file. Best effort, as `finish_cache` is.
-pub(crate) fn name_cache(map: MmapMut, tmp: &Path, path: &Path) -> io::Result<()> {
+pub(crate) fn name_cache(map: MmapMut, tmp: &Path, path: &Path, id: Option<CacheId>) -> io::Result<()> {
     let len = map.len();
     let result = map.flush().and_then(|()| {
         drop(map);
-        seal(tmp, len)?; // the checksum a backend verifies when it maps the file
+        seal(tmp, len, id.as_ref())?; // the checksum a backend verifies when it maps the file
         let file = File::open(tmp)?;
         fs::rename(tmp, path)?;
+        sync_dir(path);
         written(&file, path);
         Ok(())
     });
@@ -1501,20 +2664,53 @@ fn superseded(stem: &str, id: Ident, current: &[(Ident, u64)]) -> bool {
 }
 
 /// In this database's directory `dir`, removes the cache files of indexes `oids` that no longer
-/// belong to them, and those that `current` supersedes.
-fn remove_dead(dir: &Path, oids: &std::collections::HashSet<u32>, current: &[(Ident, u64)]) {
+/// belong to them, and those that `current` supersedes. A file of an index that is still there,
+/// was not built by this transaction and has another file now stays: its pages were copied to that
+/// file as they are (`ALTER INDEX ... SET TABLESPACE`), so the cache is still theirs, and the
+/// index's first scan folds it over to the new file's name (`once::find`; the sweep removes it if
+/// none comes before).
+fn remove_dead(dir: &Path, oids: &std::collections::HashSet<u32>, current: &[(Ident, u64)], built: &std::collections::HashSet<u32>) {
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(stem) = name.strip_suffix(".seg") else { continue };
         let Some(id) = ident_of(stem) else { continue };
-        if superseded(stem, id, current) || (oids.contains(&id.0) && !alive(id)) {
+        if superseded(stem, id, current) || (oids.contains(&id.0) && !alive(id) && (built.contains(&id.0) || !exists(id.0))) {
             let _ = fs::remove_file(entry.path());
         }
     }
 }
 
+/// Is relation `oid` in the catalog, as this transaction sees it?
+fn exists(oid: u32) -> bool {
+    // SAFETY: a catalog lookup by oid.
+    unsafe { pg_sys::SearchSysCacheExists(pg_sys::SysCacheIdentifier::RELOID as i32, pg_sys::Oid::from(oid).into(), 0.into(), 0.into(), 0.into()) }
+}
+
+thread_local! {
+    /// Set while `at_commit` runs: what the committing transaction dropped or gave a new file is
+    /// gone then, though it still holds the index's lock (`alive`).
+    static COMMITTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sets `COMMITTING` until dropped (on every return of `at_commit`, and on an ERROR's unwinding).
+struct Committing;
+
+impl Committing {
+    fn new() -> Committing {
+        COMMITTING.with(|c| c.set(true));
+        Committing
+    }
+}
+
+impl Drop for Committing {
+    fn drop(&mut self) {
+        COMMITTING.with(|c| c.set(false));
+    }
+}
+
 /// As the transaction is about to commit (or prepare), with the catalog as it will commit it.
 fn at_commit() {
+    let _committing = Committing::new();
     let Some((changed, databases, suspects, sweep_all, generations)) = pending(|p| {
         p.late = true;
         let mut changed = std::mem::take(&mut p.carried);
@@ -1533,6 +2729,7 @@ fn at_commit() {
         sweep(db, None);
     }
     // The generation each index this transaction built has as it commits, if it still has that file.
+    let built: std::collections::HashSet<u32> = generations.iter().map(|g| g.0 .0).collect();
     let mut current: Vec<(Ident, u64)> = Vec::new();
     for (id, generation, _) in generations.into_iter().rev() {
         if !current.iter().any(|c| c.0 == id) {
@@ -1547,7 +2744,7 @@ fn at_commit() {
         held.extend(LIVE.with(|m| m.borrow().values().map(|(_, id, _)| *id).collect::<Vec<_>>()));
         let gone: Vec<Ident> = held.into_iter().filter(|id| oids.contains(&id.0) && !alive(*id)).collect();
         forget(|key, id| gone.contains(id) || current.iter().any(|&(c, generation)| c == *id && key.0 != generation));
-        db_dirs(db).iter().for_each(|dir| remove_dead(dir, &oids, &current));
+        db_dirs(db).iter().for_each(|dir| remove_dead(dir, &oids, &current, &built));
     }
     for db in databases {
         // SAFETY: a catalog lookup by oid.

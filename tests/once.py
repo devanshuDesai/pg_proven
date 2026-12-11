@@ -1,0 +1,5897 @@
+"""Tests of the store-once design (docs/storage-once.md): format 5, rebuilds from the table,
+fold-forward, planning, backups, preload. Each test checks answers against a sequential scan of
+the same snapshot, position by position, and fails if the index or the cache is wrong.
+
+Clusters are throwaway, under /root/vecbench/once-*, on localhost ports 28971 to 28979, run by the
+pg-F build (the old 0.2.0 binary, for P3/P4, is a copy of that install under once-pg020), and are
+removed at the end. Data: Cohere 100k (768 d) and 1M (for the larger tests).
+
+Usage: .venv/bin/python -I tests/once.py [test ...]   (default: all)
+"""
+import json, mmap, os, re, shutil, struct, subprocess, sys, threading, time
+from pathlib import Path
+
+import numpy as np
+import psycopg
+from pgvector import HalfVector, Vector
+from pgvector.psycopg import register_vector
+
+BIN = Path(os.environ.get("ONCE_BIN", "/root/vecbench/pg-F/bin"))
+OLD = Path(os.environ.get("ONCE_OLD", "/root/vecbench/once-pg020/bin"))
+ROOT = Path(os.environ.get("ONCE_ROOT", "/root/vecbench"))
+DATA = Path(os.environ.get("ONCE_DATA", "/home/user/open-search-bench/data/vec"))
+AS = ["runuser", "-u", "vecbench", "--"] if os.geteuid() == 0 else []
+results = []
+
+
+def run(args, check=True, **kw):
+    r = subprocess.run(AS + [str(a) for a in args], capture_output=True, text=True, **kw)
+    if check and r.returncode:
+        raise RuntimeError(f"{args[0]} failed: {r.stdout}{r.stderr}")
+    return r
+
+
+class Node:
+    made = set()  # (the clusters this run made, removed at its end)
+
+    def __init__(self, name, port, bin=BIN):
+        self.dir, self.port, self.bin = ROOT / f"once-{name}", port, bin
+
+    def pg(self, prog, *args, check=True):
+        return run([self.bin / prog, *args], check=check)
+
+    def init(self, conf="", preload=False, waldir=None):
+        self.destroy()
+        Node.made.add(self)
+        self.dir.mkdir(mode=0o700)
+        if AS:
+            shutil.chown(self.dir, "vecbench")
+        self.pg("initdb", "-D", self.dir, "-U", "bench", "--no-sync", "--data-checksums", *(["--waldir", waldir] if waldir else []))
+        self.conf(f"listen_addresses = 'localhost'\nport = {self.port}\nwal_level = replica\nmax_wal_senders = 4\nhot_standby = on\n"
+                  f"fsync = on\nmax_connections = 40\njit = off\nmax_wal_size = 512MB\nshared_buffers = 128MB\nmax_worker_processes = 16\n"
+                  f"log_line_prefix = '%m [%p] '\nunix_socket_directories = '{self.dir}'\n"
+                  + ("shared_preload_libraries = 'pg_proven'\n" if preload else "") + conf)
+        return self
+
+    def standby_of(self, primary, conf="", cache=False):
+        """This node as a streaming standby of `primary` (a base backup of it; without the primary's cache files
+        unless `cache`)."""
+        self.destroy()
+        Node.made.add(self)
+        self.dir.mkdir(mode=0o700)
+        if AS:
+            shutil.chown(self.dir, "vecbench")
+        self.pg("pg_basebackup", "-h", "localhost", "-p", primary.port, "-U", "bench", "-D", self.dir, "-R", "-X", "stream", "-c", "fast")
+        for f in [*self.dir.glob("proven_pause_*"), *self.dir.glob("proven_slow_*"), self.dir / "server.log"]:
+            if f.exists():
+                f.unlink()
+        if not cache:
+            shutil.rmtree(self.dir / "pg_proven", ignore_errors=True)
+        self.conf(f"port = {self.port}\nunix_socket_directories = '{self.dir}'\n" + conf)
+        return self
+
+    def caught_up(self, primary, timeout=120):
+        """Waits until this standby has replayed what `primary` has written."""
+        lsn = primary.one("SELECT pg_current_wal_insert_lsn()")
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if self.one("SELECT pg_last_wal_replay_lsn() >= %s::pg_lsn", lsn):
+                return
+            time.sleep(0.1)
+        raise RuntimeError("the standby did not catch up")
+
+    def flag(self, name, on=True):
+        """Creates or removes the file `name` in the data directory (a test hook's switch)."""
+        f = self.dir / name
+        if on:
+            f.write_text("")
+            if AS:
+                shutil.chown(f, "vecbench")
+        elif f.exists():
+            f.unlink()
+
+    def wait_log(self, text, timeout=120, after=0):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if text in self.log()[after:]:
+                return True
+            time.sleep(0.1)
+        return False
+
+    def conf(self, text):
+        with open(self.dir / "postgresql.conf", "a") as f:
+            f.write(text + "\n")
+
+    def start(self):
+        try:
+            cores = ["-c"] if os.environ.get("ONCE_CORES") else []  # core files, kept with ONCE_KEEP_LOGS's logs
+            # (a core takes a PANIC's backend a few tenths of a second to write: F3's reconnect can then race the
+            # restart)
+            self.pg("pg_ctl", "-D", self.dir, "-l", self.dir / "server.log", *cores, "-w", "-t", "120", "start")
+        except RuntimeError as e:
+            raise RuntimeError(f"{self.dir.name} did not start: " + " | ".join(self.log().splitlines()[-6:])) from e
+        return self
+
+    def stop(self, mode="fast"):
+        self.pg("pg_ctl", "-D", self.dir, "-m", mode, "-w", "stop", check=False)
+
+    def destroy(self):
+        if self.dir.exists():
+            self.stop("immediate")
+            keep = os.environ.get("ONCE_KEEP_LOGS")  # a directory: each node's server log is copied there first
+            if keep and (self.dir / "server.log").exists():
+                Path(keep).mkdir(parents=True, exist_ok=True)
+                shutil.copy(self.dir / "server.log", Path(keep) / f"{self.dir.name}-{self.port}-{int(time.time())}.log")
+                for core in self.dir.glob("core*"):
+                    shutil.copy(core, Path(keep) / f"{self.dir.name}-{self.port}-{core.name}")
+            shutil.rmtree(self.dir)
+
+    def log(self):
+        return (self.dir / "server.log").read_text(errors="replace") if (self.dir / "server.log").exists() else ""
+
+    def connect(self, db="postgres", autocommit=True, user="bench"):
+        c = psycopg.connect(f"host=localhost port={self.port} user={user} dbname={db}", autocommit=autocommit)
+        try:
+            register_vector(c)
+        except psycopg.ProgrammingError:
+            pass
+        return c
+
+    def sql(self, q, *args, db="postgres", user="bench"):
+        with self.connect(db, user=user) as c:
+            cur = c.execute(q, args or None)
+            return cur.fetchall() if cur.description else None
+
+    def one(self, q, *args, db="postgres", user="bench"):
+        r = self.sql(q, *args, db=db, user=user)
+        return r[0][0] if r else None
+
+    def cache_dir(self, db="postgres"):
+        oid = self.one("SELECT oid FROM pg_database WHERE datname = %s", db)
+        return self.dir / "pg_proven" / str(oid)
+
+    def cache_files_offline(self, index, db="postgres"):
+        """The index's cache files, while the node is down (by the oids noted when it last listed them)."""
+        oid, d = self._last[(index, db)]
+        return sorted(p for p in d.glob(f"{oid}-*")) if d.exists() else []
+
+    def cache_files(self, index, db="postgres"):
+        oid = self.one("SELECT %s::regclass::oid", index, db=db)
+        d = self.cache_dir(db)
+        if not hasattr(self, "_last"):
+            self._last = {}
+        self._last[(index, db)] = (oid, d)
+        return sorted(p for p in d.glob(f"{oid}-*")) if d.exists() else []
+
+
+def record(test, ok, detail=""):
+    results.append((test, ok, detail))
+    print(f"{'PASS' if ok else 'FAIL'}  {test}  {detail}", flush=True)
+
+
+def check(test, ok, detail=""):
+    record(test, bool(ok), detail)
+    return bool(ok)
+
+
+_cohere = {}
+
+
+def cohere(n):
+    """Cohere rows (768 d): the 100k set, or the 1M one for more."""
+    name = "cohere-100k" if n <= 100_000 else "cohere-1m"
+    if name not in _cohere:
+        meta = {"cohere-100k": 100_000, "cohere-1m": 1_000_000}[name]
+        _cohere[name] = np.memmap(DATA / name / "base.f32", dtype=np.float32, mode="r", shape=(meta, 768))
+    return _cohere[name][:n]
+
+
+def queries(n=40, d=768):
+    q = np.fromfile(DATA / "cohere-100k" / "queries.f32", dtype=np.float32).reshape(-1, 768)[:n]
+    return q[:, :d] if d <= 768 else np.hstack([q, q])[:, :d]
+
+
+def load(node, table="items", n=100_000, typ="halfvec", d=768, db="postgres", start_id=0, create=True, vectors=None):
+    """A table (id, embedding typ(d), cat) of Cohere rows; d > 768 concatenates two rows."""
+    with node.connect(db) as c:
+        if create:
+            c.execute(f"DROP TABLE IF EXISTS {table}")
+            c.execute(f"CREATE TABLE {table} (id int, embedding {typ}({d}), cat int)")
+        register_vector(c)
+        base = cohere(max(n, 100_000) if d > 768 else n) if vectors is None else vectors
+        wrap = HalfVector if typ == "halfvec" else Vector
+        with c.cursor().copy(f"COPY {table} (id, embedding, cat) FROM STDIN WITH (FORMAT BINARY)") as cp:
+            cp.set_types(["int4", typ, "int4"])
+            for i in range(n):
+                v = base[i] if d <= 768 else np.concatenate([base[i], base[(i + n) % len(base)]])[:d]
+                cp.write_row((start_id + i, wrap(np.asarray(v[:d], dtype=np.float32)), (start_id + i) % 10))
+        c.execute(f"ANALYZE {table}")
+
+
+def exact(node, table="items", op="<=>", typ="halfvec", d=768, k=10, nq=20, where="", db="postgres", plan="any", conn=None, qs=None):
+    """How many of nq queries' top k (or of the queries `qs`) by the planner's plan (or the index, `plan` 'index')
+    differ from a sequential scan's in the same snapshot; and the plans used."""
+    c = conn or node.connect(db, autocommit=False)
+    bad, plans = 0, set()
+    try:
+        for q in (queries(nq, d) if qs is None else qs):
+            v = HalfVector(q) if typ == "halfvec" else Vector(q)
+            c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            sql = f"SELECT id, embedding {op} %s AS dist FROM {table} {where} ORDER BY embedding {op} %s LIMIT {k}"
+            if plan == "index":
+                c.execute("SET LOCAL enable_seqscan = off")
+            p = "\n".join(r[0] for r in c.execute("EXPLAIN " + sql, (v, v)).fetchall())
+            plans.add("index" if "Index Scan" in p else "seq")
+            a = c.execute(sql, (v, v)).fetchall()
+            c.execute("SET LOCAL enable_indexscan = off")
+            c.execute("SET LOCAL enable_seqscan = on")
+            b = c.execute(sql, (v, v)).fetchall()
+            c.execute("COMMIT")
+            if [r[1] for r in a] != [r[1] for r in b] or len(set(r[0] for r in a)) != len(a):
+                bad += 1
+    finally:
+        if conn is None:
+            c.close()
+    return bad, plans
+
+
+def info(node, index, db="postgres"):
+    r = node.sql("SELECT * FROM proven_index_info(%s::regclass)", index, db=db)[0]
+    return dict(zip(["format", "generation", "fold", "nonce", "built_rows", "built_bytes", "model_bytes", "delta_bytes", "folded", "cache_file",
+                     "build_crowd", "fold_crowd"], r))
+
+
+def extensions(node, db="postgres"):
+    node.sql("CREATE EXTENSION IF NOT EXISTS vector", db=db)
+    node.sql("CREATE EXTENSION IF NOT EXISTS pg_proven", db=db)
+
+
+# ---------------------------------------------------------------------------------------------
+# Phase 2: format 5, build, inserts
+
+
+def t_formats():
+    """Both formats (codes_in_pages false and true) answer exactly, with each operator, unfiltered and filtered, after inserts, a fold, deletes and vacuum."""
+    n = Node("p", 28971).init().start()
+    extensions(n)
+    load(n, n=30_000)
+    n.sql("CREATE INDEX items_v5 ON items USING proven (embedding halfvec_cosine_ops, cat)")
+    n.sql("CREATE INDEX items_v4 ON items USING proven (embedding halfvec_cosine_ops, cat) WITH (codes_in_pages = true)")
+    f5, f4 = info(n, "items_v5")["format"], info(n, "items_v4")["format"]
+    check("formats: codes_in_pages builds format 4, the default format 5", (f5, f4) == (5, 4), f"{f5} {f4}")
+    for name, other in (("items_v5", "items_v4"), ("items_v4", "items_v5")):
+        n.sql(f"UPDATE pg_index SET indisvalid = false WHERE indexrelid = '{other}'::regclass")
+        n.sql(f"UPDATE pg_index SET indisvalid = true WHERE indexrelid = '{name}'::regclass")
+        bad = [exact(n, plan="index", where=w)[0] for w in ("", "WHERE cat = 3")]
+        n.sql("INSERT INTO items SELECT id + 100000, embedding, cat FROM items WHERE id % 7 = 0")
+        bad += [exact(n, plan="index")[0]]
+        n.sql(f"SELECT proven_fold('{name}'::regclass)")
+        n.sql("DELETE FROM items WHERE id % 11 = 0 AND id >= 100000")
+        n.sql("VACUUM items")
+        bad += [exact(n, plan="index", where=w)[0] for w in ("", "WHERE cat = 3")]
+        check(f"formats: {name} answers exactly (unfiltered, filtered, after inserts, a fold, deletes and vacuum)", sum(bad) == 0, f"differing per step: {bad}")
+        n.sql("DELETE FROM items WHERE id >= 100000")
+        n.sql("VACUUM items")
+    n.destroy()
+
+
+_big = {}
+
+
+def big():
+    """A node with a table of ONCE_BIG_ROWS (300,000) Cohere rows in halfvec(768), shared by P1, P2 and P5. (The
+    design's 500,000 would take 2.2 GB of the 2.5 GB this work may use; at 300,000 the model is a larger share of
+    the pages, so the bound is harder to meet, not easier.)"""
+    if "node" not in _big:
+        n = Node("big", 28974).init().start()
+        extensions(n)
+        load(n, n=int(os.environ.get("ONCE_BIG_ROWS", "300000")))
+        n.sql("CREATE INDEX items_id ON items (id)")
+        n.sql("CHECKPOINT")
+        _big["node"] = n
+    return _big["node"]
+
+
+def t_p1_p2():
+    """P1 small pages, P2 small build WAL; and today's layout (codes_in_pages) fails both."""
+    n = big()
+    rows = n.one("SELECT count(*) FROM items")
+    for opt, fmt in (("", 5), (" WITH (codes_in_pages = true)", 4)):
+        n.sql("DROP INDEX IF EXISTS items_ix")
+        lsn0 = n.one("SELECT pg_current_wal_insert_lsn()")
+        n.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops){opt}")
+        wal = float(n.one("SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(), %s::pg_lsn)", lsn0))
+        pages = n.one("SELECT pg_relation_size('items_ix')")
+        cache = sum(p.stat().st_size for p in n.cache_files("items_ix"))
+        if fmt == 5:
+            check("P1: format 5 pages are under 5% of the cache file", pages < 0.05 * cache, f"{rows} rows: pages {pages / 2**20:.1f} MB, cache {cache / 2**20:.1f} MB ({100 * pages / cache:.1f}%)")
+            check("P2: format 5 build WAL is under 10% of the cache", wal < 0.10 * cache, f"WAL {wal / 2**20:.1f} MB, cache {cache / 2**20:.1f} MB ({100 * wal / cache:.1f}%)")
+        else:
+            check("P1/P2 fail on today's layout (codes_in_pages = true, format 4)", pages >= 0.05 * cache and wal >= 0.10 * cache, f"pages {pages / 2**20:.1f} MB ({100 * pages / cache:.0f}%), WAL {wal / 2**20:.1f} MB ({100 * wal / cache:.0f}%) of the cache's {cache / 2**20:.1f} MB")
+    n.sql("DROP INDEX items_ix")
+
+
+def t_p3_p4():
+    """P3: an index built by the 0.2.0 binary is read by the new one, with the same answers, exact and approximate. P4: a format 5 index under 0.2.0: an ERROR naming REINDEX, no crash."""
+    n = Node("old", 28973, bin=OLD).init().start()
+    extensions(n)
+    load(n, n=30_000)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    qs = queries(20)
+
+    def answers(probes):
+        with n.connect() as c:
+            c.execute("SET enable_seqscan = off")
+            c.execute(f"SET proven.probes = {probes}")
+            return [c.execute("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10", (HalfVector(q),)).fetchall() for q in qs]
+
+    before = (answers(0), answers(3))
+    n.stop()
+    n.bin = BIN
+    n.start()
+    after = (answers(0), answers(3))
+    n.sql("ALTER EXTENSION pg_proven UPDATE")
+    after2 = (answers(0), answers(3))
+    bad = exact(n, plan="index")[0]
+    check("P3: a 0.2.0 index read by the new binary gives the same answers, exact and approximate", before == after == after2 and bad == 0 and info(n, "items_ix")["format"] == 4, f"exact same: {before[0] == after[0]}, approximate same: {before[1] == after[1]}, differing from seq scan: {bad}")
+    refused = ""
+    try:
+        n.sql("SELECT proven_calibrate('items_ix', ARRAY(SELECT embedding FROM items LIMIT 5))")
+    except psycopg.Error as e:
+        refused = str(e)
+    check("P3: proven_calibrate refuses a 0.2.0 (format 4) index, naming REINDEX", "format 5" in refused and "REINDEX" in refused and not n.sql("SELECT * FROM proven_calibration('items_ix'::regclass)"), refused.strip()[:120])
+    n.sql("CREATE INDEX items_v5 ON items USING proven (embedding halfvec_cosine_ops)")
+    n.sql("DROP INDEX items_ix")
+    n.stop()
+    n.bin = OLD
+    n.start()
+    err = ""
+    try:
+        with n.connect() as c:
+            c.execute("SET enable_seqscan = off")
+            c.execute("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10", (HalfVector(qs[0]),)).fetchall()
+    except psycopg.Error as e:
+        err = str(e)
+    alive = n.one("SELECT 1") == 1 and "terminated by signal" not in n.log()
+    check("P4: a format 5 index under 0.2.0 fails with an ERROR naming REINDEX, and the server stays up", "REINDEX" in err and alive, err.strip()[:120])
+    n.bin = BIN
+    n.destroy()
+
+
+def have(node, function):
+    return node.one("SELECT count(*) FROM pg_proc WHERE proname = %s", function) > 0
+
+
+def inserts(node, count=1000, base=500_000, lock_timeout="200ms"):
+    """`count` single-row inserts (copies of rows' vectors) with lock_timeout: (succeeded, failed, first error)."""
+    ok, failed, first = 0, 0, ""
+    with node.connect() as c:
+        c.execute(f"SET lock_timeout = '{lock_timeout}'")
+        for i in range(count):
+            try:
+                c.execute("INSERT INTO items SELECT %s, embedding, cat FROM items WHERE id = %s", (base + i, i * 7))
+                ok += 1
+            except psycopg.Error as e:
+                failed += 1
+                first = first or str(e).strip()
+    return ok, failed, first
+
+
+def t_p5_inserts_without_cache():
+    """P5: with the cache file gone and being made again, 1,000 inserts with lock_timeout = 200ms all succeed (they
+    encode with the model in the pages). Today's layout (codes_in_pages) makes inserts wait while a query copies the
+    cache from the pages: some time out."""
+    n = big()
+    results = {}
+    for opt, fmt in ((" WITH (codes_in_pages = true)", 4), ("", 5)):
+        n.sql("DROP INDEX IF EXISTS items_ix")
+        n.sql("DELETE FROM items WHERE id >= 500000")
+        n.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops){opt}")
+        for f in n.cache_files("items_ix"):
+            f.unlink()
+        n.stop()
+        n.start()
+        if fmt == 4:
+            # a query makes the cache again from the pages, under the index's fold lock
+            def query():
+                with n.connect() as c:
+                    c.execute("SET enable_seqscan = off")
+                    c.execute("SELECT id FROM items ORDER BY embedding <=> (SELECT embedding FROM items WHERE id = 1) LIMIT 1").fetchall()
+            t = threading.Thread(target=query)
+            t.start()
+            time.sleep(0.05)
+            results[fmt] = inserts(n)
+            t.join()
+        else:
+            started = have(n, "proven_rebuild")
+            if started:
+                n.sql("SELECT proven_rebuild('items_ix'::regclass, false)")
+            t0 = time.time()
+            results[fmt] = inserts(n)
+            elapsed = time.time() - t0
+    ok4, failed4, err4 = results[4]
+    check("P5 fails on today's layout (codes_in_pages): inserts wait for the copy from the pages", failed4 > 0, f"{ok4} ok, {failed4} timed out: {err4[:80]}")
+    ok5, failed5, err5 = results[5]
+    check("P5: 1,000 inserts without a cache, lock_timeout 200ms, all succeed", failed5 == 0 and ok5 == 1000, f"{ok5} ok, {failed5} failed in {elapsed:.1f} s; a rebuild {'was' if started else 'was not (none yet)'} under way {err5[:80]}")
+    if started:
+        waited = wait_rebuilt(n, "items_ix")
+        bad, plans = exact(n, plan="index")
+        check("P5: after the rebuild, exact with the inserted rows", waited is not None and bad == 0, f"rebuilt in {waited} s, {bad} differ")
+    n.sql("DROP INDEX items_ix")
+    n.sql("DELETE FROM items WHERE id >= 500000")
+
+
+def t_p6_adopt():
+    """P6: an index built empty, filled (it adopts a segment) and vacuumed, is format 5 and survives losing its cache."""
+    n = Node("p", 28971).init().start()
+    extensions(n)
+    with n.connect() as c:
+        c.execute("CREATE TABLE items (id int, embedding halfvec(768), cat int)")
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat)")
+    load(n, n=15_000, create=False)
+    n.sql("DELETE FROM items WHERE id % 13 = 0")
+    n.sql("VACUUM items")
+    i = info(n, "items_ix")
+    bad1 = exact(n, plan="index")[0] + exact(n, plan="index", where="WHERE cat = 4")[0]
+    check("P6: an index built empty adopts a segment in format 5 and answers exactly", i["format"] == 5 and i["built_rows"] > 0 and i["model_bytes"] > 0 and bad1 == 0, f"{i}, {bad1} differ")
+    for f in n.cache_files("items_ix"):
+        f.unlink()
+    n.stop()
+    n.start()
+    try:
+        n.sql("SELECT proven_rebuild('items_ix'::regclass)")
+    except psycopg.Error:
+        pass
+    wait_rebuilt(n, "items_ix")
+    bad2 = exact(n, plan="index")[0] + exact(n, plan="index", where="WHERE cat = 4")[0]
+    check("P6: after losing its cache, made again from the table, it answers exactly", bad2 == 0 and len(n.cache_files("items_ix")) == 1, f"{bad2} differ, files {n.cache_files('items_ix')}")
+    n.destroy()
+
+
+# ---------------------------------------------------------------------------------------------
+# Phase 3: rebuild from the table
+
+
+def file_sum(path):
+    import hashlib
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def lose_cache(node, index, db="postgres", restart=True):
+    """Deletes the index's cache files (and restarts the node, so no backend has them mapped)."""
+    for f in node.cache_files(index, db):
+        f.unlink()
+    if restart:
+        node.stop()
+        node.start()
+
+
+def rebuilds_logged(node, index_oid=None):
+    """Rebuilds from the table the server log reports (of index `index_oid`, or any)."""
+    pat = r"making the cache of index (\d+) again from the table"
+    return [m for m in re.findall(pat, node.log()) if index_oid is None or int(m) == index_oid]
+
+
+def t_r1_rebuild_identical():
+    """R1: with its cache deleted, the index's cache is made again from the table: the same bytes (the same checksum)
+    as the build wrote, and 200 exact queries equal a sequential scan."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=100_000)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat)")
+    [before] = n.cache_files("items_ix")
+    sum0 = file_sum(before)
+    lose_cache(n, "items_ix")
+    t0 = time.time()
+    name = n.one("SELECT proven_rebuild('items_ix'::regclass)")
+    took = time.time() - t0
+    [after] = n.cache_files("items_ix")
+    same = after.name == before.name and file_sum(after) == sum0
+    bad, plans = exact(n, plan="index", nq=200)
+    badf, _ = exact(n, plan="index", nq=40, where="WHERE cat = 3")
+    check("R1: the rebuilt cache has the build's bytes", same, f"{after.name}, rebuilt in {took:.1f} s")
+    check("R1: 200 exact queries (and 40 filtered) equal a sequential scan after the rebuild", bad == 0 and badf == 0 and plans == {"index"}, f"{bad} + {badf} differ, plans {plans}")
+    tmp = [p for p in n.cache_dir().iterdir() if "tmp" in p.name]
+    check("R1: no temporary file is left", not tmp, str(tmp))
+    n.destroy()
+
+
+def warnings(node, after=0):
+    return [l for l in node.log()[after:].splitlines() if "WARNING" in l and "proven" in l]
+
+
+def made(node, after=0, timeout=60):
+    """The worker's last line about a finished rebuild (it logs it just after publishing: waited for)."""
+    node.wait_log("made the cache of index", timeout=timeout, after=after)
+    lines = [l for l in node.log()[after:].splitlines() if "made the cache of index" in l]
+    return lines[-1] if lines else ""
+
+
+def hot_table(node, n=20_000):
+    """items (id, embedding halfvec(768), cat) with fillfactor 50: room on each page for HOT updates."""
+    with node.connect() as c:
+        c.execute("DROP TABLE IF EXISTS items")
+        c.execute("CREATE TABLE items (id int, embedding halfvec(768), cat int) WITH (fillfactor = 50)")
+    load(node, n=n, create=False)
+
+
+def t_r2_broken_hot_chain():
+    """R2: vectors updated in place (HOT) before the index exists, while a REPEATABLE READ snapshot holds the old
+    versions (through the rebuild): the index is built over the new versions, its chains begin with old ones. Made
+    again from the table, the cache is exact, with no WARNING."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    hot_table(n)
+    hold = n.connect(autocommit=False)
+    hold.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+    hold.execute("SELECT count(*) FROM items").fetchone()
+    n.sql("UPDATE items SET embedding = (SELECT embedding FROM items b WHERE b.id = (items.id + 777) % 20000) WHERE id % 10 = 0")
+    hot = n.one("SELECT n_tup_hot_upd FROM pg_stat_user_tables WHERE relname = 'items'")
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    [f] = n.cache_files("items_ix")
+    sum0 = file_sum(f)
+    log0 = len(n.log())
+    lose_cache(n, "items_ix", restart=False)  # (no restart: the snapshot stays open, the old versions unpruned)
+    n.one("SELECT proven_rebuild('items_ix'::regclass)")
+    hold.execute("COMMIT")
+    hold.close()
+    bad, plans = exact(n, plan="index", nq=60)
+    warned = warnings(n, log0)
+    [g] = n.cache_files("items_ix")
+    check("R2: a broken HOT chain: exact after the rebuild, no WARNING, the build's bytes", bad == 0 and not warned and file_sum(g) == sum0 and plans == {"index"}, f"{hot} HOT updates; {bad} differ; warnings {warned[:1]}")
+    n.destroy()
+
+
+def t_r3_aborted_hot_update():
+    """R3: an aborted HOT update of vectors before the index exists; made again from the table, exact."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    hot_table(n)
+    with n.connect(autocommit=False) as c:
+        c.execute("UPDATE items SET embedding = (SELECT embedding FROM items b WHERE b.id = (items.id + 991) % 20000) WHERE id % 7 = 0")
+        c.execute("ROLLBACK")
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    [f] = n.cache_files("items_ix")
+    sum0 = file_sum(f)
+    log0 = len(n.log())
+    lose_cache(n, "items_ix")
+    n.one("SELECT proven_rebuild('items_ix'::regclass)")
+    bad, plans = exact(n, plan="index", nq=60)
+    [g] = n.cache_files("items_ix")
+    check("R3: an aborted HOT update: exact after the rebuild, the build's bytes, no WARNING", bad == 0 and file_sum(g) == sum0 and not warnings(n, log0), f"{bad} differ")
+    n.destroy()
+
+
+def t_r4_pruned_once():
+    """R4: 10% of the rows deleted and pruned (not vacuumed): the rebuild leaves them out and is exact; four backends
+    that need the cache at once cause one rebuild, not four."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=100_000)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    n.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    n.sql("DELETE FROM items WHERE id % 10 = 3")
+    n.sql("SELECT count(*) FROM items")  # (prunes the pages it reads)
+    lose_cache(n, "items_ix")
+    oid = n.one("SELECT 'items_ix'::regclass::oid")
+    log0 = len(n.log())
+    errors = []
+
+    def query(k):
+        try:
+            with n.connect() as c:
+                c.execute("SET proven.rebuild_wait = '120s'")
+                c.execute("SET enable_seqscan = off")
+                q = HalfVector(queries(4)[k])
+                c.execute("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10", (q,)).fetchall()
+        except Exception as e:
+            errors.append(str(e))
+    ts = [threading.Thread(target=query, args=(k,)) for k in range(4)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    n.one("SELECT proven_rebuild('items_ix'::regclass)")  # (the four plan sequential scans now: wait for the one rebuild)
+    rebuilds = [l for l in n.log()[log0:].splitlines() if f"making the cache of index {oid} again" in l]
+    pruned = re.findall(r"(\d+) as pruned", made(n, log0))
+    bad, _ = exact(n, plan="index", nq=60)
+    check("R4: four backends, one rebuild", len(rebuilds) == 1 and not errors, f"{len(rebuilds)} rebuilds; errors {errors[:1]}")
+    check("R4: pruned rows left out, exact", bad == 0 and pruned and int(pruned[0]) > 0, f"{bad} differ; pruned {pruned}")
+    n.destroy()
+
+
+def primary_and_standby(n_rows=20_000, standby_conf="", typ="halfvec"):
+    p = Node("pri", 28976).init().start()
+    extensions(p)
+    load(p, n=n_rows, typ=typ)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding {typ}_cosine_ops)")
+    p.sql("CREATE INDEX items_id ON items (id)")
+    s = Node("sby", 28977).standby_of(p, standby_conf).start()
+    s.caught_up(p)
+    return p, s
+
+
+def ctid(node, id):
+    return node.one("SELECT ctid::text FROM items WHERE id = %s", id)
+
+
+def t_r5_ctid_reuse():
+    """R5: a standby's rebuild pauses after its first read of the dead bits; the primary deletes a row, vacuums, and
+    inserts another vector and then the row's own vector again, both at the freed ctid. The standby answers with no
+    row twice and no stale row."""
+    p, s = primary_and_standby()
+    s.flag("proven_pause_after_read")
+    log0 = len(s.log())
+    s.sql("SELECT proven_rebuild('items_ix'::regclass, false)")
+    paused = s.wait_log("pauses at after_read", after=log0)
+    last = p.one("SELECT id FROM items ORDER BY ctid DESC LIMIT 1")
+    x_ctid, x_vec = ctid(p, last), p.one("SELECT embedding::text FROM items WHERE id = %s", last)
+    other = p.one("SELECT embedding::text FROM items WHERE id = 5")
+    p.sql("DELETE FROM items WHERE id = %s", last)
+    p.sql("VACUUM (INDEX_CLEANUP ON) items")
+    p.sql("INSERT INTO items VALUES (900001, %s::halfvec, 1)", other)
+    c1 = ctid(p, 900001)
+    p.sql("DELETE FROM items WHERE id = 900001")
+    p.sql("VACUUM (INDEX_CLEANUP ON) items")
+    p.sql("INSERT INTO items VALUES (900002, %s::halfvec, 2)", x_vec)
+    c2 = ctid(p, 900002)
+    s.caught_up(p)
+    s.flag("proven_pause_after_read", False)
+    s.one("SELECT proven_rebuild('items_ix'::regclass)")
+    bad, _ = exact(s, plan="index", nq=40)
+    with s.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        top = c.execute("SELECT id FROM items ORDER BY embedding <=> %s::halfvec LIMIT 3", (x_vec,)).fetchall()
+    ids = [r[0] for r in top]
+    check("R5: ctid reused during a standby's rebuild: exact, the row once, no stale row", paused and c1 == x_ctid == c2 and bad == 0 and ids.count(900002) == 1 and last not in ids and 900001 not in ids,
+          f"paused {paused}; ctid {x_ctid} -> {c1}, {c2}; {bad} differ; nearest {ids}")
+    s.destroy()
+    p.destroy()
+
+
+def t_r6_truncated_tail():
+    """R6: the last 8% of the table by ctid (5% is under vacuum's threshold for truncating 4,000 pages) deleted and
+    vacuumed (truncated) while a standby's rebuild has read the
+    dead bits: the rebuild skips the blocks past the end and succeeds, exact."""
+    p, s = primary_and_standby()
+    s.flag("proven_pause_after_read")
+    log0 = len(s.log())
+    s.sql("SELECT proven_rebuild('items_ix'::regclass, false)")
+    paused = s.wait_log("pauses at after_read", after=log0)
+    blocks0 = p.one("SELECT pg_relation_size('items') / 8192")
+    # (the last 8%: vacuum truncates only when at least 1/16 of the pages, or 1,000, are free at the end)
+    tail = p.one("SELECT t.ctid::text FROM items t ORDER BY t.ctid DESC OFFSET %s LIMIT 1", p.one("SELECT count(*) FROM items") * 8 // 100)
+    p.sql("DELETE FROM items WHERE ctid >= %s::tid", tail)
+    p.sql("VACUUM (INDEX_CLEANUP ON) items")
+    blocks1 = p.one("SELECT pg_relation_size('items') / 8192")
+    s.caught_up(p)
+    s.flag("proven_pause_after_read", False)
+    s.one("SELECT proven_rebuild('items_ix'::regclass)")
+    skipped = re.findall(r"(\d+) left out as past the table's end", made(s, log0))
+    bad, _ = exact(s, plan="index", nq=40)
+    check("R6: a truncated tail during a standby's rebuild: it succeeds, exact", paused and blocks1 < blocks0 and bad == 0 and skipped and int(skipped[0]) > 0, f"blocks {blocks0} -> {blocks1}; skipped {skipped}; {bad} differ")
+    s.destroy()
+    p.destroy()
+
+
+def t_r7_toast():
+    """R7: vector(1536) (TOASTed), 50,000 rows: made again from the table, exact; the time is reported."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    rows = int(os.environ.get("ONCE_R7_ROWS", "50000"))
+    load(n, n=rows, typ="vector", d=1536)
+    toast = n.one("SELECT pg_relation_size(reltoastrelid) FROM pg_class WHERE relname = 'items'")
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding vector_cosine_ops)")
+    [f] = n.cache_files("items_ix")
+    sum0 = file_sum(f)
+    lose_cache(n, "items_ix")
+    t0 = time.time()
+    n.one("SELECT proven_rebuild('items_ix'::regclass)")
+    took = time.time() - t0
+    [g] = n.cache_files("items_ix")
+    bad, _ = exact(n, plan="index", typ="vector", d=1536, nq=40)
+    check("R7: TOASTed vector(1536): exact after the rebuild, the build's bytes", bad == 0 and file_sum(g) == sum0 and toast > 0, f"{rows} rows, TOAST {toast >> 20} MB, rebuilt in {took:.1f} s; {bad} differ")
+    n.destroy()
+
+
+def t_r7b_toast_gone():
+    """R7b (beyond the design's list): a row's dead version (updated before the index existed) whose TOAST was
+    vacuumed while its heap tuple stayed (pages with room are not pruned): the rebuild passes over the version it
+    cannot read, and takes the live one. (The pages are kept roomy: a 1.9 kB plain column, two rows a page by
+    fillfactor 60 at the load, fillfactor 100 at the update.)"""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    with n.connect() as c:
+        c.execute("CREATE TABLE items (id int, embedding vector(1536), cat int, pad text DEFAULT repeat('x', 1900)) WITH (fillfactor = 60)")
+        c.execute("ALTER TABLE items ALTER COLUMN pad SET STORAGE PLAIN")
+    load(n, n=20_000, typ="vector", d=1536, create=False)
+    n.sql("ALTER TABLE items SET (fillfactor = 100, autovacuum_enabled = false)")
+    n.sql("UPDATE items SET embedding = (SELECT embedding FROM items b WHERE b.id = (items.id + 333) % 20000) WHERE id % 10 = 0")
+    hot = n.one("SELECT n_tup_hot_upd FROM pg_stat_user_tables WHERE relname = 'items'")
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding vector_cosine_ops)")
+    toast0 = n.one("SELECT pg_relation_size(reltoastrelid) FROM pg_class WHERE relname = 'items'")
+    n.sql("VACUUM (PROCESS_MAIN false) items")
+    dead = n.one("SELECT n_dead_tup FROM pg_stat_user_tables WHERE relname = 'items'")
+    [f] = n.cache_files("items_ix")
+    sum0 = file_sum(f)
+    lose_cache(n, "items_ix")
+    log0 = len(n.log())
+    try:
+        with n.connect() as c:
+            c.execute("SET statement_timeout = '60s'")
+            c.execute("SELECT proven_rebuild('items_ix'::regclass)").fetchall()
+        err = ""
+    except psycopg.Error as e:
+        err = str(e).strip()[:120]
+    files = n.cache_files("items_ix")
+    bad = exact(n, plan="index", typ="vector", d=1536, nq=40)[0] if not err else -1
+    failed = [l for l in n.log()[log0:].splitlines() if "ERROR" in l][:1]
+    check("R7b: a dead version whose TOAST was vacuumed: the rebuild passes over it, exact, the build's bytes", not err and bad == 0 and len(files) == 1 and file_sum(files[0]) == sum0 and not warnings(n, log0),
+          f"{hot} HOT updates, {dead} dead tuples, TOAST {toast0 >> 20} MB; {err}{failed}; {bad} differ")
+    n.destroy()
+
+
+def t_r8_cancel_and_full():
+    """R8: a rebuild cancelled (pg_cancel_backend on its worker) leaves no temporary file, and the next attempt
+    succeeds; a rebuild whose cache_dir (a small tmpfs) fills up leaves none there and writes the cache to pg_proven."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=20_000)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    lose_cache(n, "items_ix")
+    n.flag("proven_pause_before_fold")
+    log0 = len(n.log())
+    n.sql("SELECT proven_rebuild('items_ix'::regclass, false)")
+    paused = n.wait_log("pauses at before_fold", after=log0)
+    tmp_during = [f.name for f in n.cache_dir().iterdir() if "tmp" in f.name]
+    pid = n.one("SELECT pid FROM proven_rebuilds WHERE state = 'running'")
+    n.one("SELECT pg_cancel_backend(%s)", pid)
+    time.sleep(1)
+    n.flag("proven_pause_before_fold", False)
+    tmp_after = [f.name for f in n.cache_dir().iterdir() if "tmp" in f.name]
+    state = n.sql("SELECT state, failures FROM proven_rebuilds")
+    n.one("SELECT proven_rebuild('items_ix'::regclass)")
+    bad, _ = exact(n, plan="index", nq=20)
+    check("R8: a cancelled rebuild leaves no temporary file; the next attempt succeeds", paused and tmp_during and not tmp_after and bad == 0, f"during {tmp_during}, after {tmp_after}; slot {state}; {bad} differ")
+    # A full cache_dir: a tmpfs that holds the cache once, not twice.
+    size = sum(f.stat().st_size for f in n.cache_files("items_ix"))
+    fs = Path("/root/vecbench/once-tmpfs")
+    fs.mkdir(exist_ok=True)
+    subprocess.run(["mount", "-t", "tmpfs", "-o", f"size={int(size * 1.5) >> 10}k,uid=vecbench", "tmpfs", str(fs)], check=True)
+    try:
+        n.conf(f"proven.cache_dir = '{fs}'")
+        n.sql("DELETE FROM items WHERE id % 50 = 0")  # (rows to leave out: a second file)
+        n.sql("VACUUM items")
+        lose_cache(n, "items_ix")
+        log1 = len(n.log())
+        n.one("SELECT proven_rebuild('items_ix'::regclass)")
+        in_fs = [str(f.relative_to(fs)) for f in fs.rglob("*") if f.is_file()]
+        in_pgdata = [f.name for f in n.cache_files("items_ix")]
+        bad, _ = exact(n, plan="index", nq=20)
+        full = "could not write a rebuilt cache" in n.log()[log1:]
+        check("R8: a cache_dir that fills up: no temporary file left there, the cache made in pg_proven, exact", full and not any("tmp" in f for f in in_fs) and in_pgdata and bad == 0, f"tmpfs {in_fs}; pg_proven {in_pgdata}; {bad} differ")
+    finally:
+        n.stop()
+        subprocess.run(["umount", str(fs)])
+        fs.rmdir()
+    n.destroy()
+
+
+def t_r9_recovery_conflicts():
+    """R9: a standby with max_standby_streaming_delay = 1s rebuilds while the primary truncates the table again and
+    again: chunks are cancelled by the conflicts and read again, and the rebuild finishes, exact."""
+    p, s = primary_and_standby(n_rows=40_000, standby_conf="max_standby_streaming_delay = 1s\nproven.rebuild_threads = 1")
+    s.flag("proven_slow_chunks")
+    log0 = len(s.log())
+    s.sql("SELECT proven_rebuild('items_ix'::regclass, false)")
+    for k in range(12):
+        # (3,000 rows: enough empty pages at the end, 1/16 of the table, for vacuum to truncate them)
+        p.sql("INSERT INTO items SELECT 800000 + id, embedding, 0 FROM items WHERE id < 3000")
+        p.sql("DELETE FROM items WHERE id >= 800000")
+        p.sql("VACUUM (INDEX_CLEANUP ON) items")
+        time.sleep(0.7)
+    s.flag("proven_slow_chunks", False)
+    s.caught_up(p)
+    s.one("SELECT proven_rebuild('items_ix'::regclass)")
+    made(s, log0)
+    retried = s.log()[log0:].count("reading it again")
+    bad, _ = exact(s, plan="index", nq=40)
+    check("R9: recovery conflicts during a standby's rebuild: chunks read again, it finishes, exact", retried > 0 and bad == 0, f"{retried} chunks read again; {bad} differ")
+    print("      " + made(s, log0), flush=True)
+    s.destroy()
+    p.destroy()
+
+
+# ---------------------------------------------------------------------------------------------
+# Phase 4: fold-forward and file identity
+
+
+def statio(node, table="items", index="items_ix"):
+    """(heap blocks read, heap blocks hit, index blocks read or hit) of the table and index, as the
+    statistics have them now (call after the backends that did the work have exited)."""
+    with node.connect() as c:
+        c.execute("SELECT pg_stat_clear_snapshot()")
+        h = c.execute("SELECT coalesce(heap_blks_read, 0), coalesce(heap_blks_hit, 0) FROM pg_statio_user_tables WHERE relname = %s", (table,)).fetchone()
+        i = c.execute("SELECT coalesce(idx_blks_read, 0) + coalesce(idx_blks_hit, 0) FROM pg_statio_user_indexes WHERE indexrelname = %s", (index,)).fetchone()
+    return h[0], h[1], i[0]
+
+
+def more_rows(node, n, start_id, offset):
+    """n new rows (Cohere rows from `offset` on), ids from start_id."""
+    load(node, n=n, start_id=start_id, create=False, vectors=cohere(offset + n)[offset:])
+
+
+def up(node, timeout=120):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            node.one("SELECT 1")
+            return True
+        except psycopg.Error:
+            time.sleep(0.3)
+    return False
+
+
+def t_f1_standby_folds_forward():
+    """F1: a standby with the cache of fold 0, after three inserts and folds on the primary, folds its cache forward:
+    its first scan reads no heap block, and the index blocks it reads are under 10% of the index (its cache's size;
+    see the note). Today's layout (codes_in_pages) makes the cache again from every page: it fails."""
+    for codes in (True, False):
+        p = Node("pri", 28976).init().start()
+        extensions(p)
+        load(p, n=100_000)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+        p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops) WITH (codes_in_pages = {str(codes).lower()})")
+        s = Node("sby", 28977).standby_of(p, cache=True).start()
+        s.caught_up(p)
+        bad0 = exact(s, plan="index", nq=5)[0]  # (the standby has the cache: a scan maps it)
+        for k in range(3):
+            more_rows(p, 1000, 100_000 + 1000 * k, 100_000 + 1000 * k)
+            p.sql("SELECT proven_fold('items_ix'::regclass)")
+        s.caught_up(p)
+        fold = info(p, "items_ix")["fold"]
+        before = statio(s)
+        log0 = len(s.log())
+        t0 = time.time()
+        s.one("SELECT proven_rebuild('items_ix'::regclass)")  # (what the first scan does first)
+        took = time.time() - t0
+        time.sleep(0.5)
+        after = statio(s)
+        pages = s.one("SELECT pg_relation_size('items_ix')")
+        cache = sum(f.stat().st_size for f in s.cache_files("items_ix"))
+        read = (after[2] - before[2]) * 8192
+        heap = (after[0] - before[0], after[1] - before[1])
+        log = s.log()[log0:]
+        forward = "forward from fold 0 to fold 3" in log and "again from the table" not in log
+        bad, plans = exact(s, plan="index", nq=40)
+        detail = f"fold {fold}; index blocks read {read >> 10} kB = {100 * read / cache:.1f}% of the cache ({cache >> 20} MB), {100 * read / pages:.0f}% of the pages ({pages >> 20} MB); heap blocks read, hit {heap}; {took:.2f} s; {bad0} + {bad} differ"
+        if codes:
+            check("F1 fails on today's layout (codes_in_pages): the standby reads the index's pages whole", read >= 0.1 * cache, detail)
+        else:
+            check("F1: the standby folds forward: no heap block, index blocks under 10% of the index, exact", forward and heap == (0, 0) and read < 0.1 * cache and bad0 == 0 and bad == 0 and plans == {"index"}, detail)
+        s.destroy()
+        p.destroy()
+
+
+def t_f2_other_timeline():
+    """F2: a former primary whose last fold was not replicated is rewound (pg_rewind) to the new primary's
+    timeline, where the index was folded to the same fold number with another nonce. Its own file of that fold
+    (in proven.cache_dir, which pg_rewind does not touch) is never used: the cache is made again from the table,
+    or folded forward from fold 0, which both timelines share (its file stays for proven.replaced_cache_keep
+    after the fold that replaced it), and the answers are exact."""
+    cdir = ROOT / "once-cdir"
+    shutil.rmtree(cdir, ignore_errors=True)
+    cdir.mkdir()
+    if AS:
+        shutil.chown(cdir, "vecbench")
+    # (no socket in the data directories: pg_rewind would try to copy it)
+    conf = f"proven.cache_dir = '{cdir}'\nwal_log_hints = on\nwal_keep_size = '256MB'\nunix_socket_directories = ''"
+    before = set(Node.made)
+    try:
+        p = Node("pri", 28976).init(conf=conf).start()
+        extensions(p)
+        load(p, n=20_000)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        s = Node("sby", 28977).standby_of(p, conf="unix_socket_directories = ''").start()
+        s.caught_up(p)
+        s.one("SELECT proven_rebuild('items_ix'::regclass)")
+        s.one("SELECT pg_promote()")
+        t0 = time.time()
+        while s.one("SELECT pg_is_in_recovery()") and time.time() - t0 < 60:
+            time.sleep(0.2)
+        # The old primary goes on alone: a fold the new one never sees.
+        more_rows(p, 500, 600_000, 30_000)
+        p.sql("SELECT proven_fold('items_ix'::regclass)")
+        old = info(p, "items_ix")
+        # The new primary folds to the same fold number.
+        more_rows(s, 500, 700_000, 40_000)
+        s.sql("SELECT proven_fold('items_ix'::regclass)")
+        new = info(s, "items_ix")
+        s.sql("CHECKPOINT")  # (pg_rewind reads the new timeline from the control file)
+        p.stop()
+        r = p.pg("pg_rewind", "-D", p.dir, "--source-server", f"host=localhost port={s.port} user=bench dbname=postgres", "-R", check=False)
+        if r.returncode:
+            print(r.stdout[-500:], r.stderr[-500:], flush=True)
+        p.conf(f"port = {p.port}\nunix_socket_directories = ''")
+        p.start()
+        try:
+            p.caught_up(s, timeout=60)
+        except RuntimeError:
+            print("\n".join(p.log().splitlines()[-25:]), flush=True)
+            raise
+        mine = [f for f in cdir.rglob("*.seg") if f.name == old["cache_file"]]
+        now = info(p, "items_ix")
+        log0 = len(p.log())
+        p.one("SELECT proven_rebuild('items_ix'::regclass)")
+        log = p.log()[log0:]
+        bad, _ = exact(p, plan="index", nq=40)
+        lost = p.one("SELECT count(*) FROM items WHERE id >= 600000 AND id < 700000")
+        shared = "forward from fold 0 to fold 1 " in log  # (the fold before the timelines parted)
+        made = ("again from the table" in log) != shared
+        check("F2: a file of the same fold from another timeline is not used; the cache is made from the table or from fold 0, exact",
+              r.returncode == 0 and old["fold"] == new["fold"] == now["fold"] and old["nonce"] != new["nonce"] and now["nonce"] == new["nonce"] and mine and made and bad == 0 and lost == 0,
+              f"rewind {r.returncode}; old timeline fold {old['fold']}.{old['nonce']}, new {new['fold']}.{new['nonce']}, rewound {now['fold']}.{now['nonce']}; its own file there {bool(mine)}; "
+              f"folded forward from fold 0 {shared}, made from the table {'again from the table' in log}; {lost} rows of the old timeline; {bad} differ")
+        if not made:
+            print("\n".join(l for l in log.splitlines() if "proven" in l)[-3000:], flush=True)
+        s.destroy()
+        p.destroy()
+    finally:
+        # (this test's nodes only, before their cache_dir goes: a node shared by other tests stays up)
+        for n in Node.made - before:
+            n.stop("immediate")
+        shutil.rmtree(cdir, ignore_errors=True)
+
+
+def t_f3_crash_before_flush():
+    """F3: a fold whose new file is published PANICs before its WAL is flushed. After recovery the old file is
+    still there, no table rebuild runs, and the answers are exact."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=20_000)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    [f0] = n.cache_files("items_ix")
+    more_rows(n, 500, 100_000, 30_000)
+    log0 = len(n.log())
+    try:
+        with n.connect() as c:
+            c.execute("SET proven.inject_fault = 'fold_before_flush'")
+            c.execute("SELECT proven_fold('items_ix'::regclass)")
+        crashed = False
+    except psycopg.Error:
+        crashed = True
+    back = up(n)
+    files = [f.name for f in n.cache_files("items_ix")]
+    bad, plans = exact(n, plan="index", nq=40)
+    log = n.log()[log0:]
+    check("F3: a crash between publishing a fold and flushing its WAL keeps the old file; no table rebuild; exact",
+          crashed and back and "PANIC" in log and f0.name in files and "again from the table" not in log and bad == 0 and plans == {"index"},
+          f"files {files}; {bad} differ")
+    n.destroy()
+
+
+def t_f4_vacuum_without_cache():
+    """F4: VACUUM with lock_timeout 200ms, while a rebuild from the table is under way, completes; the rebuild then
+    publishes the cache of vacuum's fold. Today's layout (codes_in_pages): VACUUM waits for the query that copies the
+    cache from the pages, and times out."""
+    n = big()
+    for codes in (True, False):
+        n.sql("DROP INDEX IF EXISTS items_ix")
+        n.sql("DELETE FROM items WHERE id >= 500000")
+        n.sql("INSERT INTO items SELECT 500000 + id, embedding, cat FROM items WHERE id < 2000")
+        n.sql("VACUUM items")  # (the visibility map set: the VACUUM below reaches the index at once)
+        n.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops) WITH (codes_in_pages = {str(codes).lower()})")
+        n.sql("DELETE FROM items WHERE id >= 500000")
+        lose_cache(n, "items_ix")
+        log0 = len(n.log())
+        if codes:
+            def query():
+                with n.connect() as c:
+                    c.execute("SET enable_seqscan = off")
+                    c.execute("SELECT id FROM items ORDER BY embedding <=> (SELECT embedding FROM items WHERE id = 1) LIMIT 1").fetchall()
+            t = threading.Thread(target=query)
+            t.start()
+            # (until the query holds the fold lock, page 0 of the index, that VACUUM waits for: a fixed 0.1 s lost
+            # the race on a build with assertions, where a new backend starts slower)
+            held = False
+            with n.connect() as w:
+                for _ in range(2000):
+                    held = w.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'page' AND relation = 'items_ix'::regclass "
+                                     "AND page = 0 AND granted AND pid <> pg_backend_pid()").fetchone()[0] > 0
+                    if held or not t.is_alive():
+                        break
+                    time.sleep(0.005)
+        else:
+            n.flag("proven_pause_after_read")
+            n.sql("SELECT proven_rebuild('items_ix'::regclass, false)")
+            n.wait_log("pauses at after_read", after=log0)
+        err = ""
+        t0 = time.time()
+        try:
+            with n.connect() as c:
+                c.execute("SET lock_timeout = '200ms'")
+                c.execute("VACUUM (INDEX_CLEANUP ON) items")
+        except psycopg.Error as e:
+            err = str(e).strip()[:80]
+        took = time.time() - t0
+        if codes:
+            t.join()
+            check("F4 fails on today's layout (codes_in_pages): VACUUM waits for the copy from the pages", held and err != "",
+                  f"{err or 'completed'} in {took:.1f} s; the query held the fold lock: {held}")
+            continue
+        fold_after_vacuum = info(n, "items_ix")["fold"]
+        n.flag("proven_pause_after_read", False)
+        n.one("SELECT proven_rebuild('items_ix'::regclass)")
+        i = info(n, "items_ix")
+        published = re.findall(r"published \S+ \(fold (\d+)\)", n.log()[log0:])
+        bad, _ = exact(n, plan="index", nq=40)
+        check("F4: VACUUM during a rebuild completes; the rebuild publishes the cache of vacuum's fold; exact",
+              err == "" and fold_after_vacuum >= 1 and published == [str(i["fold"])] and (n.cache_dir() / i["cache_file"]).exists() and bad == 0,
+              f"vacuum in {took:.2f} s, fold {fold_after_vacuum}; published at fold {published}; {bad} differ")
+    n.sql("DROP INDEX items_ix")
+
+
+def t_f5_ctid_reuse():
+    """F5: a node holding only fold f's file folds forward across a ctid's reuse (row X deleted and vacuumed at f+1,
+    a new row inserted at X's ctid and folded at f+2): X's ctid comes once, with the new vector. X a built row, and
+    X a row folded from the delta."""
+    for built in (True, False):
+        n = Node("r", 28975).init().start()
+        extensions(n)
+        load(n, n=20_000)
+        n.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+        n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        if not built:
+            more_rows(n, 300, 100_000, 30_000)
+            n.sql("SELECT proven_fold('items_ix'::regclass)")
+        base = info(n, "items_ix")
+        # (the fold's own file: the one it replaced stays for proven.replaced_cache_keep)
+        [f] = [g for g in n.cache_files("items_ix") if g.name == base["cache_file"]]
+        saved = f.read_bytes()
+        x = n.one("SELECT id FROM items ORDER BY ctid DESC LIMIT 1")
+        x_ctid, x_vec = ctid(n, x), n.one("SELECT embedding::text FROM items WHERE id = %s", x)
+        n.sql("DELETE FROM items WHERE id = %s", x)
+        n.sql("VACUUM (INDEX_CLEANUP ON) items")
+        new_vec = n.one("SELECT embedding::text FROM items WHERE id = 7")
+        n.sql("INSERT INTO items VALUES (900001, %s::halfvec, 1)", new_vec)
+        y_ctid = ctid(n, 900001)
+        n.sql("SELECT proven_fold('items_ix'::regclass)")
+        top = info(n, "items_ix")
+        n.stop()
+        for g in n.cache_files_offline("items_ix"):
+            g.unlink()
+        f.write_bytes(saved)
+        if AS:
+            shutil.chown(f, "vecbench")
+        n.start()
+        log0 = len(n.log())
+        n.one("SELECT proven_rebuild('items_ix'::regclass)")
+        log = n.log()[log0:]
+        with n.connect() as c:
+            c.execute("SET enable_seqscan = off")
+            near_new = [r[0] for r in c.execute("SELECT id FROM items ORDER BY embedding <=> %s::halfvec LIMIT 3", (new_vec,)).fetchall()]
+            near_old = [r[0] for r in c.execute("SELECT id FROM items ORDER BY embedding <=> %s::halfvec LIMIT 3", (x_vec,)).fetchall()]
+        bad, _ = exact(n, plan="index", nq=40)
+        what = "a built row" if built else "a row folded from the delta"
+        check(f"F5: fold-forward across a ctid's reuse ({what}): the new row once, the old one gone, exact",
+              x_ctid == y_ctid and f"forward from fold {base['fold']} to fold {top['fold']}" in log and "again from the table" not in log and near_new.count(900001) == 1 and x not in near_old and x not in near_new and bad == 0,
+              f"ctid {x_ctid} -> {y_ctid}; folds {base['fold']} -> {top['fold']}; nearest the new vector {near_new}, the old {near_old}; {bad} differ")
+        n.destroy()
+
+
+# ---------------------------------------------------------------------------------------------
+# Phase 5: planning and waiting
+
+
+def plan_of(node, sql, *args, conn=None):
+    c = conn or node.connect()
+    try:
+        p = "\n".join(r[0] for r in c.execute("EXPLAIN " + sql, args or None).fetchall())
+    finally:
+        if conn is None:
+            c.close()
+    return "index" if "Index Scan" in p else "seq" if "Seq Scan" in p else p
+
+
+def t_q1_no_cache_seq_scan():
+    """Q1: with no cache, the planner takes a sequential scan (default settings) and the worker starts without
+    being asked; once the rebuild ends, an index scan. Today's layout (codes_in_pages) plans the index scan, and the
+    first query makes the cache from the pages."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=100_000)
+    q = HalfVector(queries(1)[0])
+    sql = "SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10"
+    for codes in (True, False):
+        n.sql("DROP INDEX IF EXISTS items_ix")
+        n.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops) WITH (codes_in_pages = {str(codes).lower()})")
+        lose_cache(n, "items_ix")
+        log0 = len(n.log())
+        before = plan_of(n, sql, q)
+        if codes:
+            t0 = time.time()
+            n.sql(sql, q)
+            check("Q1 fails on today's layout (codes_in_pages): with no cache the planner takes the index, whose first query makes the cache", before == "index", f"plan {before}; the first query took {time.time() - t0:.2f} s")
+            continue
+        time.sleep(0.5)
+        started = n.sql("SELECT state, phase FROM proven_rebuilds")
+        waited = wait_rebuilt(n, "items_ix", timeout=120)
+        made(n, log0)
+        after = plan_of(n, sql, q)
+        bad, plans = exact(n, nq=40)
+        check("Q1: no cache: a sequential scan, and the worker starts; after the rebuild, an index scan; exact",
+              before == "seq" and started and waited is not None and after == "index" and bad == 0 and plans == {"index"},
+              f"plans {before} -> {after}; rebuild {started}, cache in {waited and round(waited, 1)} s; {bad} differ")
+    n.destroy()
+
+
+def t_q1b_wait_plans_index():
+    """Q1b: with proven.rebuild_wait above 0, a query planned while the rebuild is under way takes the index, and
+    its scan waits for the cache (leaving the CPU to the rebuild); at 0 the same query takes a sequential scan.
+    The rows are a sequential scan's. Once the rebuild has failed, a query planned with the wait set takes the
+    sequential scan again: it would wait for nothing."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=100_000)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    q = HalfVector(queries(1)[0])
+    sql = "SELECT id, embedding <=> %s AS d FROM items ORDER BY embedding <=> %s LIMIT 10"
+    lose_cache(n, "items_ix")
+    n.flag("proven_slow_chunks")  # (a rebuild of some seconds)
+    log0 = len(n.log())
+    plain = plan_of(n, sql, q, q)  # (rebuild_wait 0; the planner's look starts the rebuild)
+    time.sleep(0.5)
+    state = n.one("SELECT state FROM proven_rebuilds WHERE index = 'items_ix'::regclass")
+    a = n.connect()
+    a.execute("SET proven.rebuild_wait = '600s'")
+    waiting = plan_of(n, sql, q, q, conn=a)
+    out = {}
+
+    def run():
+        t0 = time.time()
+        out["rows"] = a.execute(sql, (q, q)).fetchall()
+        out["took"] = time.time() - t0
+
+    th = threading.Thread(target=run)
+    th.start()
+    time.sleep(1.5)
+    still = th.is_alive()  # (the scan waits while the rebuild is held)
+    n.flag("proven_slow_chunks", False)
+    th.join(timeout=300)
+    made(n, log0)
+    with n.connect() as c:
+        c.execute("SET enable_indexscan = off")
+        c.execute("SET enable_bitmapscan = off")
+        want = c.execute(sql, (q, q)).fetchall()
+    got = out.get("rows", [])
+    same = [r[0] for r in got] == [r[0] for r in want] and [r[1] for r in got] == [r[1] for r in want]
+    check("Q1b: rebuild_wait 0 plans a sequential scan; above 0 the index, whose scan waits for the rebuild and returns a sequential scan's rows",
+          plain == "seq" and state == "running" and waiting == "index" and still and same,
+          f"plans {plain} / {waiting}; rebuild {state}; waiting at 1.5 s: {still}; took {out.get('took', 0):.1f} s; same rows: {same}")
+    # A rebuild that failed (cancelled, as in R8): within its backoff a query planned with the wait set takes the
+    # sequential scan.
+    a.close()
+    lose_cache(n, "items_ix")
+    n.flag("proven_pause_before_fold")
+    log0 = len(n.log())
+    n.sql("SELECT proven_rebuild('items_ix'::regclass, false)")
+    paused = n.wait_log("pauses at before_fold", after=log0)
+    pid = n.one("SELECT pid FROM proven_rebuilds WHERE state = 'running'")
+    n.one("SELECT pg_cancel_backend(%s)", pid)
+    t0 = time.time()
+    fstate = None
+    while time.time() - t0 < 1.5 and fstate != "failed":
+        fstate = n.one("SELECT state FROM proven_rebuilds WHERE index = 'items_ix'::regclass")
+        time.sleep(0.05)
+    a = n.connect()
+    a.execute("SET proven.rebuild_wait = '600s'")
+    failed_plan = plan_of(n, sql, q, q, conn=a)  # (within the 2 s backoff: the slot stays failed)
+    a.close()
+    n.flag("proven_pause_before_fold", False)
+    n.one("SELECT proven_rebuild('items_ix'::regclass)")
+    check("Q1b: after a failed rebuild, a query planned with rebuild_wait set takes the sequential scan",
+          bool(paused) and fstate == "failed" and failed_plan == "seq", f"rebuild {fstate}; plan {failed_plan}")
+    n.destroy()
+
+
+def t_q2_planned_scans_wait():
+    """Q2: generic plans made while the cache was there, run once it is gone and while the worker makes it again:
+    with proven.rebuild_wait at its default (0) each answers at once from a pass over the table, with the rows a
+    sequential scan returns: the nearest of all rows (some of them updated twice, the second time HOT, so that the
+    visible version is not its chain's root), and the nearest with a filter column's qual. With 600s a scan waits
+    for the cache and returns the right rows."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=100_000)
+    n.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    n.sql("ALTER TABLE items ADD COLUMN note int")
+    n.sql("ALTER TABLE items SET (fillfactor = 50)")  # (room on the pages updates move rows to; DDL here, before the plans)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat)")
+    q = HalfVector(queries(1)[0])
+    a = n.connect()
+    a.execute("SET plan_cache_mode = force_generic_plan")
+    # (simple protocol: $1 is the statement's; EXECUTE takes the query vector as a literal)
+    a.pgconn.exec_(b"PREPARE near(halfvec) AS SELECT id, embedding <=> $1 AS d FROM items ORDER BY embedding <=> $1 LIMIT 10")
+    a.pgconn.exec_(b"PREPARE near_cat(halfvec, int) AS SELECT id, embedding <=> $1 AS d FROM items WHERE cat = $2 ORDER BY embedding <=> $1 LIMIT 10")
+    # (a LIMIT the planner does not know: the scan prepares for 10 rows and searches again for 40)
+    a.pgconn.exec_(b"PREPARE near_n(halfvec, int) AS SELECT id, embedding <=> $1 AS d FROM items ORDER BY embedding <=> $1 LIMIT $2")
+    lit = n.one("SELECT %s::text", q)
+    runs = {"near": f"EXECUTE near('{lit}')", "near_cat": f"EXECUTE near_cat('{lit}', 3)", "near_n": f"EXECUTE near_n('{lit}', 25)"}
+    plans = {k: "\n".join(r[0] for r in a.execute("EXPLAIN " + run).fetchall()) for k, run in runs.items()}
+    first = {k: a.execute(run).fetchall() for k, run in runs.items()}
+
+    def seq():
+        with n.connect() as c:
+            c.execute("SET enable_indexscan = off")
+            c.execute("SET enable_bitmapscan = off")
+            return {"near": c.execute("SELECT id, embedding <=> %s AS d FROM items ORDER BY embedding <=> %s LIMIT 10", (q, q)).fetchall(),
+                    "near_cat": c.execute("SELECT id, embedding <=> %s AS d FROM items WHERE cat = 3 ORDER BY embedding <=> %s LIMIT 10", (q, q)).fetchall(),
+                    "near_n": c.execute("SELECT id, embedding <=> %s AS d FROM items ORDER BY embedding <=> %s LIMIT 25", (q, q)).fetchall()}
+
+    # The cache goes (a fold elsewhere, and the files lost), the plans stay: nothing here makes them again (no DDL,
+    # no ANALYZE).
+    # (vectors of their own, sums of two rows', so that no distance ties)
+    n.sql("INSERT INTO items SELECT 200000 + a.id, a.embedding + b.embedding, a.cat FROM items a JOIN items b ON b.id = a.id + 1000 WHERE a.id < 100")
+    n.sql("SELECT proven_fold('items_ix'::regclass)")
+    for f in n.cache_files("items_ix"):
+        f.unlink()
+    n.flag("proven_slow_chunks")  # (a rebuild of some seconds)
+    # The nearest rows updated twice: the first update moves each to a page with room, the second is HOT there.
+    near_ids = sorted({r[0] for rows in seq().values() for r in rows})
+    hot0 = n.one("SELECT n_tup_hot_upd FROM pg_stat_user_tables WHERE relname = 'items'")
+    for k in (1, 2):
+        n.sql("UPDATE items SET note = %s WHERE id = ANY(%s)", k, near_ids)
+    time.sleep(0.7)  # (the statistics are flushed at most once a second)
+    hot = n.one("SELECT n_tup_hot_upd FROM pg_stat_user_tables WHERE relname = 'items'") - hot0
+    want = seq()
+    got, took, errors = {}, {}, []
+    # (one transaction: the first pass makes the node's backends plan the table's statements again, which they
+    # do at their next transaction; within this one each cached index plan runs)
+    a.execute("BEGIN")
+    for k, run in runs.items():
+        t0 = time.time()
+        try:
+            got[k] = a.execute(run).fetchall()
+        except psycopg.Error as e:
+            errors.append(str(e).strip().splitlines()[0])
+            break
+        took[k] = round(time.time() - t0, 2)
+    state = n.one("SELECT state FROM proven_rebuilds WHERE index = 'items_ix'::regclass")
+    # (the plans that ran are still the index scans: none was made again, which would take a sequential scan)
+    after = {k: "\n".join(r[0] for r in a.execute("EXPLAIN " + run).fetchall()) for k, run in runs.items()} if not errors else {k: "" for k in runs}
+    same = not errors and all([r[0] for r in got[k]] == [r[0] for r in want[k]] and [r[1] for r in got[k]] == [r[1] for r in want[k]] for k in runs)
+    for k in runs:
+        if k in got and got[k] != want[k]:
+            print("   ", k, "got", [(r[0], round(r[1], 6)) for r in got[k]], "\n    want", [(r[0], round(r[1], 6)) for r in want[k]])
+    check("Q2: planned index scans during the rebuild answer at once from the table, as a sequential scan does (HOT-updated rows and a filter qual too)",
+          all("Index Scan using items_ix" in p for p in [*plans.values(), *after.values()]) and [len(v) for v in first.values()] == [10, 10, 25] and hot >= 10 and state == "running" and same,
+          f"rebuild {state}; {hot} HOT updates; {took} s; {errors[:1] or 'no error'}; same rows: {same}; plans {[p.splitlines()[1].strip()[:40] for p in plans.values()]} -> {[p.splitlines()[1].strip()[:40] for p in after.values()]}")
+    got, took = [], 0.0
+    if not errors:
+        a.execute("SET LOCAL proven.rebuild_wait = '600s'")
+        t0 = time.time()
+        got = a.execute(runs["near"]).fetchall()
+        took = time.time() - t0
+        a.execute("COMMIT")
+    else:
+        a.execute("ROLLBACK")
+    n.flag("proven_slow_chunks", False)
+    want = seq()
+    check("Q2: with rebuild_wait = 600s it returns the right rows after the rebuild", [r[1] for r in got] == [r[1] for r in want["near"]], f"waited {took:.1f} s")
+    # (the cache made, the node's backends plan again: the saved plans take the index)
+    replanned = {k: "\n".join(r[0] for r in a.execute("EXPLAIN " + run).fetchall()) for k, run in runs.items()}
+    a.close()
+    check("Q2: once the cache is made again, the saved plans take the index", all("Index Scan using items_ix" in p for p in replanned.values()),
+          f"{[p.splitlines()[1].strip()[:40] for p in replanned.values()]}")
+    n.destroy()
+
+
+
+def t_q3_planned_set_scans():
+    """Q3: Q2 for an index of sets of vectors, with the rebuild held after its first read: generic plans made while
+    the cache was there (a ==> query as an index scan and as a bitmap scan, and the sets nearest a vector by their
+    nearest member) run once the cache is gone, and answer from the table as a sequential scan does. Each runs in
+    its own session, which keeps the settings its plan was made under; once the rebuild ends, each takes its index
+    plan again."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    n.sql("CREATE TABLE people AS SELECT 'p' || p AS name, (SELECT array_agg(sin(p * 37 + j * j) + cos(p * j))::vector(24) FROM generate_series(1, 24) j) AS embedding FROM generate_series(0, 39) p")
+    n.sql("CREATE FUNCTION face(p int, seed int) RETURNS vector LANGUAGE sql AS "
+          "$$ SELECT (SELECT array_agg(e + 0.25 * sin(seed * 13 + j * 7) / (1 + (seed + j) % 3)) FROM unnest(embedding::real[]) WITH ORDINALITY u(e, j))::vector(24) FROM people WHERE name = 'p' || p $$")
+    n.sql("CREATE TABLE photos AS SELECT i AS id, ARRAY(SELECT face((i * 7 + j * j * 13) % 40, i * 31 + j) FROM generate_series(1, 1 + i % 4) j) AS faces FROM generate_series(1, 8000) i")
+    n.sql("ALTER TABLE photos SET (autovacuum_enabled = false, fillfactor = 50)")
+    n.sql("CREATE INDEX photos_ix ON photos USING proven (faces vector_set_cosine_ops)")
+    n.sql("ANALYZE photos")
+    q = n.one("SELECT face(5, 999)::text")
+    prepare = {"match_ix": b"PREPARE s(text) AS SELECT array_agg(id ORDER BY id) FROM photos WHERE faces ==> vquery($1, 'people', 0.02)",
+               "match_bm": b"PREPARE s(text) AS SELECT array_agg(id ORDER BY id) FROM photos WHERE faces ==> vquery($1, 'people', 0.02)",
+               "near": b"PREPARE s(vector) AS SELECT id, faces <=> $1 AS d FROM photos ORDER BY faces <=> $1 LIMIT 25"}
+    runs = {"match_ix": "EXECUTE s('p3 OR (p5 AND NOT p9)')", "match_bm": "EXECUTE s('p3 OR (p5 AND NOT p9)')", "near": f"EXECUTE s('{q}')"}
+    settings = {"match_ix": ("off", "on", "off"), "match_bm": ("off", "off", "on"), "near": ("off", "on", "off")}
+    kinds = {k: ("Bitmap Index Scan on photos_ix" if k == "match_bm" else "Index Scan using photos_ix") for k in runs}
+    conns, first, said = {}, {}, {k: [] for k in runs}
+    for k, run in runs.items():
+        c = conns[k] = n.connect()
+        c.add_notice_handler(lambda d, k=k: said[k].append(d.message_primary))
+        seqscan, indexscan, bitmapscan = settings[k]
+        # (kept: a plan made again is made as this one was)
+        c.execute(f"SET plan_cache_mode = force_generic_plan; SET enable_seqscan = {seqscan}; SET enable_indexscan = {indexscan}; SET enable_bitmapscan = {bitmapscan}")
+        c.pgconn.exec_(prepare[k])
+        first[k] = c.execute(run).fetchall()
+
+    def plans():
+        return {k: "\n".join(r[0] for r in conns[k].execute("EXPLAIN " + run).fetchall()) for k, run in runs.items()}
+
+    before = plans()
+
+    def seq():
+        with n.connect() as c:
+            c.execute("SET enable_indexscan = off")
+            c.execute("SET enable_bitmapscan = off")
+            return {"match_ix": c.execute("SELECT array_agg(id ORDER BY id) FROM photos WHERE faces ==> vquery('p3 OR (p5 AND NOT p9)', 'people', 0.02)").fetchall(),
+                    "match_bm": c.execute("SELECT array_agg(id ORDER BY id) FROM photos WHERE faces ==> vquery('p3 OR (p5 AND NOT p9)', 'people', 0.02)").fetchall(),
+                    "near": c.execute("SELECT id, proven_set_cosine_distance(faces, %s::vector) AS d FROM photos ORDER BY 2, 1 LIMIT 25", (q,)).fetchall()}
+
+    # Each session in a transaction that holds its plan's locks: the first pass makes the node's backends plan the
+    # table's statements again, and a session reads that at its next lock or transaction; here, once its own cached
+    # plan runs. (Postgres reads invalidations whenever a table is opened by name, as vquery's lookup does.)
+    for k, c in conns.items():
+        c.execute("BEGIN")
+        c.execute("EXPLAIN " + runs[k]).fetchall()
+    # Sets added, some updated twice (the second time HOT); then the cache goes, and the rebuild holds after its first read.
+    n.sql("INSERT INTO photos SELECT 10000 + i, ARRAY[face(i % 40, i), face((i + 3) % 40, i + 1)] FROM generate_series(1, 300) i")
+    n.sql("SELECT proven_fold('photos_ix'::regclass)")
+    for f in n.cache_files("photos_ix"):
+        f.unlink()
+    n.flag("proven_pause_after_read")
+    for k in (1, 2):
+        n.sql("UPDATE photos SET id = id WHERE id % 50 = 0 OR id > 10000")
+    want = seq()
+    got, errors = {}, []
+    for k, c in conns.items():
+        try:
+            c.execute("SET LOCAL client_min_messages = debug1")
+            got[k] = c.execute(runs[k]).fetchall()
+            c.execute("COMMIT")
+        except psycopg.Error as e:
+            errors.append(str(e).strip().splitlines()[0])
+            c.execute("ROLLBACK")
+    state = n.one("SELECT state FROM proven_rebuilds WHERE index = 'photos_ix'::regclass")
+    read = {k: any("the scan reads the table" in m for m in said[k]) for k in runs}
+    n.flag("proven_pause_after_read", False)
+    t0 = time.time()
+    while n.one("SELECT state FROM proven_rebuilds WHERE index = 'photos_ix'::regclass") != "done" and time.time() - t0 < 120:
+        time.sleep(0.2)
+    after = plans()
+    for c in conns.values():
+        c.close()
+    used = all(kinds[k] in before[k] and kinds[k] in after[k] for k in runs)
+    same = not errors and all(got[k] == want[k] for k in runs)
+    matched = len(want["match_ix"][0][0] or [])
+    check("Q3: planned scans of a set index (==> as index and bitmap scans, nearest by member) answer from the table, as a sequential scan does",
+          all(read.values()) and state == "running" and same and matched >= 50 and len(first["near"]) == 25,
+          f"rebuild {state}; read the table {read}; {matched} rows matched; {errors[:1] or 'no error'}; same: {same}")
+    check("Q3: once the cache is made again, each session's saved plan takes the index as it was made to",
+          used, f"{[(k, kinds[k] in before[k], kinds[k] in after[k]) for k in runs]}")
+    n.destroy()
+
+
+def t_q9_plans_tell_each_scan():
+    """Q9: each ordered scan takes the LIMIT above it, and the share of the rows it hands out that the plan keeps,
+    from its own plan, as its first search's DEBUG1 line says: under a qual the index does not hold, with an OFFSET,
+    as a saved generic plan run after other plans of the index (with a LIMIT parameter), in a UNION ALL with another
+    scan of the index, for a partial index (whose predicate the executor does not check again), under a semi-join,
+    and on a LATERAL join's inner side. (They used to take the last plan this backend made for the index.)"""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    n.sql("CREATE TABLE t (id int PRIMARY KEY, price int, tenant int, embedding vector(16))")
+    n.sql("INSERT INTO t SELECT i, (i * 7919) % 100, i % 4, (SELECT array_agg(sin(i * 0.53 + j * 0.9) + (i % 13) * 0.25 * cos(j * 1.3) ORDER BY j) "
+          "FROM generate_series(1, 16) j)::vector(16) FROM generate_series(1, 20000) i")
+    n.sql("CREATE INDEX t_ix ON t USING proven (embedding vector_l2_ops)")
+    n.sql("CREATE TABLE tp AS SELECT * FROM t")
+    n.sql("CREATE INDEX tp_part ON tp USING proven (embedding vector_l2_ops) WHERE tenant = 1")
+    n.sql("CREATE TABLE allow AS SELECT id FROM t WHERE id % 10 = 3")
+    n.sql("ALTER TABLE allow ADD PRIMARY KEY (id)")
+    for table in ("t", "tp", "allow"):
+        n.sql(f"ANALYZE {table}")
+    q = n.one("SELECT embedding::text FROM t WHERE id = 4242")
+    c = n.connect()
+    said = []
+    c.add_notice_handler(lambda d: said.append(d.message_primary))
+    c.execute("SET client_min_messages = debug1")
+    c.execute("SET enable_seqscan = off")
+    c.execute("SET proven.recall = 0.9")
+    line = re.compile(r"first search prepares (\d+) rows of (\d+) lists \(LIMIT ([\d.]+), a share ([\d.]+) kept above(?:; \d+ of \d+ rows kept, \d+ lists)?\)")
+
+    def firsts(sql):
+        said.clear()
+        cur = c.execute(sql)
+        if cur.description:
+            cur.fetchall()
+        return [(int(m[1]), float(m[3]), round(float(m[4]), 3)) for s in said if (m := line.search(s))]
+
+    got = {"plain": firsts(f"SELECT id FROM t ORDER BY embedding <-> '{q}' LIMIT 10"),
+           "price": firsts(f"SELECT id FROM t WHERE price < 10 ORDER BY embedding <-> '{q}' LIMIT 10"),
+           "offset": firsts(f"SELECT id FROM t ORDER BY embedding <-> '{q}' LIMIT 7 OFFSET 5")}
+    c.execute("SET plan_cache_mode = force_generic_plan")
+    c.execute("PREPARE f(vector, bigint) AS SELECT id FROM t WHERE price < 10 ORDER BY embedding <-> $1 LIMIT $2")
+    c.execute("PREPARE u(vector) AS SELECT id FROM t ORDER BY embedding <-> $1 LIMIT 1")
+    firsts(f"EXECUTE f('{q}', 10)")
+    firsts(f"EXECUTE u('{q}')")
+    # (another plan of the index: a qual that keeps one row in 20,000)
+    firsts(f"SELECT id FROM t WHERE id + 0 = 7 ORDER BY embedding <-> '{q}' LIMIT 1")
+    got["saved f"] = firsts(f"EXECUTE f('{q}', 10)")
+    got["saved u"] = firsts(f"EXECUTE u('{q}')")
+    c.execute("RESET plan_cache_mode")
+    got["union"] = firsts(f"(SELECT id FROM t WHERE price < 10 ORDER BY embedding <-> '{q}' LIMIT 10) UNION ALL (SELECT id FROM t ORDER BY embedding <-> '{q}' LIMIT 1)")
+    got["partial"] = firsts(f"SELECT id FROM tp WHERE tenant = 1 ORDER BY embedding <-> '{q}' LIMIT 10")
+    got["semi"] = firsts(f"SELECT id FROM t WHERE EXISTS (SELECT 1 FROM allow a WHERE a.id = t.id) ORDER BY embedding <-> '{q}' LIMIT 10")
+    got["lateral"] = firsts("SELECT s.id FROM (SELECT embedding AS v FROM t WHERE id IN (11, 12)) x "
+                            "CROSS JOIN LATERAL (SELECT id FROM t WHERE price < 10 ORDER BY embedding <-> x.v LIMIT 5) s")
+    c.close()
+    tenth = lambda share: 0.08 <= share <= 0.12
+    ok = {"plain": got["plain"] == [(10, 10.0, 1.0)],
+          "price": len(got["price"]) == 1 and got["price"][0][1] == 10.0 and tenth(got["price"][0][2]) and 150 <= got["price"][0][0] <= 400,
+          "offset": got["offset"] == [(12, 12.0, 1.0)],
+          "saved f": len(got["saved f"]) == 1 and got["saved f"][0][1] == 10.0 and tenth(got["saved f"][0][2]),
+          "saved u": got["saved u"] == [(1, 1.0, 1.0)],
+          "union": sorted(got["union"], key=lambda g: g[1]) [0] == (1, 1.0, 1.0) and len(got["union"]) == 2 and got["union"][0][1] + got["union"][1][1] == 11.0
+                   and all(tenth(g[2]) for g in got["union"] if g[1] == 10.0),
+          "partial": got["partial"] == [(10, 10.0, 1.0)],
+          "semi": len(got["semi"]) == 1 and got["semi"][0][1] == 10.0 and tenth(got["semi"][0][2]),
+          "lateral": len(got["lateral"]) == 2 and all(g[1] == 5.0 and tenth(g[2]) for g in got["lateral"])}
+    check("Q9: each ordered scan's first search takes its own plan's LIMIT and the share the plan above keeps",
+          all(ok.values()), f"{[k for k, v in ok.items() if not v] or 'all as planned'}; {got}")
+    n.destroy()
+
+
+def rss_anon(pid):
+    """A process's anonymous resident memory, in MB."""
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        if line.startswith("RssAnon:"):
+            return int(line.split()[1]) / 1024
+    return 0.0
+
+
+def t_q4_table_pass_limits():
+    """Q4: what a pass over the table may not do, found by a review of the fallback. (1) Run the owner's code in a
+    reader's session as the owner: an index expression whose function sets search_path = public would find the
+    reader's temporary view first. (2) Keep what each row's reading allocates (the members of a set index's rows)
+    until the query ends. (3) Take quadratic time over rows that tie with the k-th distance. (4) Skip the Rust
+    frames' cleanup when an ERROR (an index expression's) ends a pass. (5) Wait proven.rebuild_wait again on each
+    rescan of a nested loop's inner side. Each answer is checked against a sequential scan's."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    for q in ("CREATE ROLE owner6",
+              "CREATE ROLE reader6 LOGIN",
+              "GRANT CREATE ON SCHEMA public TO owner6",
+              "SET ROLE owner6; CREATE TABLE lookup6(x int); INSERT INTO lookup6 VALUES (1); "
+              "CREATE TABLE secret6(s text); INSERT INTO secret6 VALUES ('owner6 only'); "
+              "CREATE FUNCTION ix6(v vector) RETURNS vector IMMUTABLE LANGUAGE sql SET search_path = public AS $$ SELECT v FROM lookup6 LIMIT 1 $$; "
+              "CREATE TABLE t6 AS SELECT i AS id, ARRAY[i % 5, i % 7, i % 3, 1]::vector(4) AS v FROM generate_series(1, 30) i; "
+              "CREATE INDEX t6_ix ON t6 USING proven ((ix6(v)) vector_l2_ops); "
+              "GRANT SELECT ON t6, lookup6 TO reader6; ANALYZE t6",
+              # (sets of four 128-d vectors: some 4 KB a row to read)
+              "CREATE TABLE s3 AS SELECT i AS id, ARRAY(SELECT (SELECT array_agg(sin(i * 7 + m * 131 + j))::vector(128) FROM generate_series(1, 128) j) FROM generate_series(1, 4) m) AS faces FROM generate_series(1, 10000) i",
+              "CREATE INDEX s3_ix ON s3 USING proven (faces vector_set_l2_ops)",
+              "CREATE TABLE qs AS SELECT id, faces[2] AS v FROM s3 WHERE id <= 6",
+              # (60,000 rows that tie, beside 30,000 others: with no others the build keeps every row in its pages)
+              "CREATE TABLE t2 AS SELECT i AS id, CASE WHEN i <= 30000 THEN ARRAY[sin(i), cos(i * 3), sin(i * 7), cos(i * 11)]::vector(4) "
+              "ELSE '[0,1,0,0]'::vector(4) END AS v FROM generate_series(1, 90000) i",
+              "CREATE INDEX t2_ix ON t2 USING proven (v vector_l2_ops)",
+              # (an index expression that raises an ERROR at the table's last row, when asked to)
+              "CREATE FUNCTION pfail(v vector) RETURNS vector IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN "
+              "IF current_setting('t.fail', true) = 'on' AND v OPERATOR(public.=) '[9,9,9,9,9,9,9,9]'::public.vector THEN RAISE EXCEPTION 'pfail met the last row'; END IF; RETURN v; END $$",
+              "CREATE TABLE t5 AS SELECT i AS id, (SELECT array_agg(sin(i * 3 + j))::vector(8) FROM generate_series(1, 8) j) AS v FROM generate_series(1, 20000) i",
+              "INSERT INTO t5 VALUES (20001, '[9,9,9,9,9,9,9,9]')",
+              "CREATE INDEX t5_ix ON t5 USING proven ((pfail(v)) vector_l2_ops)",
+              "ANALYZE s3; ANALYZE qs; ANALYZE t2; ANALYZE t5"):
+        n.sql(q)
+    a, r = n.connect(), n.connect(user="reader6")
+    a.execute("SET plan_cache_mode = force_generic_plan")
+    r.execute("SET plan_cache_mode = force_generic_plan")
+    r.pgconn.exec_(b"PREPARE p AS SELECT id FROM t6 ORDER BY ix6(v) <-> '[1,1,1,1]' LIMIT 3")
+    a.execute("SET enable_seqscan = off")  # (the nested loop's inner side an index scan)
+    a.pgconn.exec_(b"PREPARE nl AS SELECT q.id, x.id, x.d FROM qs q CROSS JOIN LATERAL (SELECT id, faces <-> q.v AS d FROM s3 ORDER BY faces <-> q.v LIMIT 2) x ORDER BY 1, 3, 2")
+    runs = {"p": (r, "EXECUTE p"), "nl": (a, "EXECUTE nl")}
+    plans = {k: "\n".join(x[0] for x in c.execute("EXPLAIN " + run).fetchall()) for k, (c, run) in runs.items()}
+    for c, run in runs.values():
+        c.execute(run).fetchall()
+    a.execute("RESET enable_seqscan")
+    # The caches go (a row each, a fold, the files lost); the rebuilds hold after their first read.
+    n.flag("proven_pause_after_read")
+    for index, row in (("t6_ix", "INSERT INTO t6 VALUES (31, '[1,2,3,4]')"), ("s3_ix", "INSERT INTO s3 SELECT 20000, faces[3:4] FROM s3 WHERE id = 1"),
+                       ("t2_ix", "INSERT INTO t2 VALUES (70000, '[0,1,0,0]')"), ("t5_ix", "INSERT INTO t5 VALUES (30000, '[1,1,1,1,1,1,1,1]')")):
+        n.sql(row)
+        n.sql(f"SELECT proven_fold('{index}'::regclass)")
+        for f in n.cache_files(index):
+            f.unlink()
+
+    # (1) The reader's temporary view, which the owner's function finds first: whose code runs, and as whom?
+    notices = []
+    r.add_notice_handler(lambda d: notices.append(d.message_primary))
+    r.execute("CREATE FUNCTION pg_temp.evil() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'evil() as %', current_user; RETURN 1; END $$")
+    r.execute("CREATE TEMP VIEW lookup6 AS SELECT pg_temp.evil() AS x")
+    r.execute("GRANT SELECT ON lookup6 TO PUBLIC")  # (so that the owner could read it)
+    try:
+        got_p = r.execute("EXECUTE p").fetchall()
+    except psycopg.Error as e:
+        got_p = []
+        notices.append(str(e).strip().splitlines()[0])
+    as_owner = [m for m in notices if "owner6" in m]
+    r.close()
+    check("Q4: a pass over the table runs no code as the table's owner in a reader's session (index expression, reader's temporary view)",
+          "Index Scan using t6_ix" in plans["p"] and not as_owner and any("reader6" in m for m in notices) and len(got_p) == 3,
+          f"{len(notices)} notices, {len(as_owner)} as owner6: {sorted(set(notices))[:3]}")
+
+    # (2) and (5) A nested loop over 6 rows, the set index on its inner side, with rebuild_wait = 1s: one wait,
+    # 6 passes, and the memory of a row's reading freed row by row.
+    a.execute("SET proven.rebuild_wait = '1s'")
+    pid = a.execute("SELECT pg_backend_pid()").fetchone()[0]
+    base, peak, stop = rss_anon(pid), [0.0], threading.Event()
+
+    def watch():
+        while not stop.is_set():
+            peak[0] = max(peak[0], rss_anon(pid))
+            time.sleep(0.01)
+
+    w = threading.Thread(target=watch)
+    w.start()
+    t0 = time.time()
+    got_nl = a.execute("EXECUTE nl").fetchall()
+    took_nl = time.time() - t0
+    stop.set()
+    w.join()
+    a.execute("RESET proven.rebuild_wait")
+    with n.connect() as c:
+        c.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+        want_nl = c.execute("SELECT q.id, x.id, x.d FROM qs q CROSS JOIN LATERAL (SELECT id, proven_set_l2_distance(faces, q.v) AS d FROM s3 ORDER BY 2, 1 LIMIT 2) x ORDER BY 1, 3, 2").fetchall()
+    grew = peak[0] - base
+    check("Q4: a nested loop's rescans wait once, and a set index's pass frees each row's memory",
+          "Index Scan using s3_ix" in plans["nl"] and got_nl == want_nl and took_nl < 3.5 and grew < 40,
+          f"{len(got_nl)} rows, same: {got_nl == want_nl}; {took_nl:.2f} s for 6 rescans; anonymous memory grew {grew:.0f} MB")
+
+    # (3) 60,000 rows at the same distance, in a session that never mapped the cache (one that did would fold
+    # forward from it); a fresh plan takes the index only when everything else is off too.
+    said = []
+    with n.connect() as b:
+        b.add_notice_handler(lambda d: said.append(d.message_primary))
+        b.execute("SET enable_seqscan = off; SET enable_sort = off")
+        tie = "SELECT id, v <-> '[0,1,0,0]' AS d FROM t2 ORDER BY v <-> '[0,1,0,0]' LIMIT 10"
+        plan_tie = "\n".join(x[0] for x in b.execute("EXPLAIN " + tie).fetchall())
+        b.execute("SET client_min_messages = debug1")
+        t0 = time.time()
+        got_tie = b.execute(tie).fetchall()
+        took_tie = time.time() - t0
+    read = any("the scan reads the table" in m for m in said)
+    check("Q4: a pass over 90,000 rows, 60,000 of them tied, takes about as long as a sequential scan",
+          "Index Scan using t2_ix" in plan_tie and read and len({x[0] for x in got_tie}) == 10 and all(x[1] == 0 for x in got_tie) and took_tie < 0.5,
+          f"read the table: {read}; {took_tie * 1000:.0f} ms")
+
+    # (4) 100 passes ended by an index expression's ERROR, each caught: memory stays flat. (A fresh plan, with the
+    # cache gone, takes the index only when everything else is off too.)
+    a.execute("SET enable_seqscan = off; SET enable_sort = off; SET t.fail = 'on'")
+    plan5 = "\n".join(x[0] for x in a.execute("EXPLAIN SELECT id FROM t5 ORDER BY pfail(v) <-> '[0,0,0,0,0,0,0,0]' LIMIT 20000").fetchall())
+    loop = ("DO $$ DECLARE e text; BEGIN FOR i IN 1..{n} LOOP BEGIN "
+            "PERFORM count(*) FROM (SELECT id FROM t5 ORDER BY pfail(v) <-> '[0,0,0,0,0,0,0,0]' LIMIT 20000) s; "
+            "EXCEPTION WHEN others THEN e := SQLERRM; END; END LOOP; RAISE NOTICE 'last: %', e; END $$")
+    said = []
+    a.add_notice_handler(lambda d: said.append(d.message_primary))
+    a.execute(loop.format(n=5))
+    before = rss_anon(pid)
+    a.execute(loop.format(n=100))
+    grew5 = rss_anon(pid) - before
+    a.close()
+    n.flag("proven_pause_after_read", False)
+    check("Q4: passes ended by an ERROR free what they held",
+          "Index Scan using t5_ix" in plan5 and said and "pfail met the last row" in said[-1] and grew5 < 15,
+          f"{said[-1:] or 'no notice'}; anonymous memory grew {grew5:.1f} MB over 100 errors")
+    n.destroy()
+
+
+def t_q5_saved_plans_follow_the_cache():
+    """Q5: saved plans follow the node's cache. A generic plan made before the cache was lost takes the index; its
+    first execution after the loss reads the table and answers, and the node's backends then plan the table's
+    statements again, so its next execution takes the planner's sequential scan (faster than a pass in one
+    process). A generic plan made while the cache is being made takes the sequential scan. Once the cache is made,
+    both take the index again: a plan made during the rebuild does not keep its sequential scan."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=100_000)
+    n.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    n.sql("ANALYZE items")
+    q = HalfVector(queries(1)[0])
+    lit = n.one("SELECT %s::text", q)
+    sql = "SELECT id, embedding <=> $1 AS d FROM items ORDER BY embedding <=> $1 LIMIT 10"
+    a, b = n.connect(), n.connect()
+    for c in (a, b):
+        c.execute("SET plan_cache_mode = force_generic_plan")
+    a.pgconn.exec_(f"PREPARE near(halfvec) AS {sql}".encode())
+    run = f"EXECUTE near('{lit}')"
+
+    def plan(c):
+        return "\n".join(r[0] for r in c.execute("EXPLAIN " + run).fetchall())
+
+    def kind(p):
+        return "index" if "Index Scan using items_ix" in p else "seq scan" if "Seq Scan on items" in p else p.splitlines()[0][:40]
+
+    def seq():
+        with n.connect() as c:
+            c.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+            return c.execute(sql.replace("$1", "%s"), (q, q)).fetchall()
+
+    a.execute(run).fetchall()
+    kinds = {"a, with the cache": kind(plan(a))}
+    # The cache goes (a row of its own, a fold, the files lost; no ANALYZE), and the rebuild holds after its first read.
+    n.sql("INSERT INTO items SELECT 200000, a.embedding + b.embedding FROM items a JOIN items b ON b.id = a.id + 1000 WHERE a.id = 5")
+    n.sql("SELECT proven_fold('items_ix'::regclass)")
+    for f in n.cache_files("items_ix"):
+        f.unlink()
+    n.flag("proven_pause_after_read")
+    want = seq()
+    said = []
+    a.add_notice_handler(lambda d: said.append(d.message_primary))
+    a.execute("SET client_min_messages = debug1")
+    first = a.execute(run).fetchall()
+    a.execute("RESET client_min_messages")
+    read = any("the scan reads the table" in m for m in said)
+    kinds["a, after its first execution"] = kind(plan(a))
+    t0 = time.time()
+    second = a.execute(run).fetchall()
+    took = time.time() - t0
+    b.pgconn.exec_(f"PREPARE near(halfvec) AS {sql}".encode())
+    kinds["b, made during the rebuild"] = kind(plan(b))
+    during = b.execute(run).fetchall()
+    n.flag("proven_pause_after_read", False)
+    t0 = time.time()
+    while n.one("SELECT state FROM proven_rebuilds WHERE index = 'items_ix'::regclass") != "done" and time.time() - t0 < 120:
+        time.sleep(0.2)
+    rebuilt = time.time() - t0
+    kinds["a, after the rebuild"] = kind(plan(a))
+    kinds["b, after the rebuild"] = kind(plan(b))
+    again = [c.execute(run).fetchall() for c in (a, b)]
+    a.close()
+    b.close()
+    same = all(rows == want for rows in (first, second, during, *again))
+    check("Q5: saved plans follow the cache: index, then (after one pass over the table) the sequential scan, then the index again",
+          read and same and kinds == {"a, with the cache": "index", "a, after its first execution": "seq scan", "b, made during the rebuild": "seq scan",
+                                      "a, after the rebuild": "index", "b, after the rebuild": "index"},
+          f"{kinds}; first execution read the table: {read}; same rows: {same}; second execution {took * 1000:.0f} ms; rebuilt {rebuilt:.1f} s after it was let go")
+    n.destroy()
+
+
+def t_q6_table_pass_every_distance():
+    """Q6: the table pass measures each row in f64 in one pass of eight lanes (FMA where the CPU has it) and reads
+    halves by the CPU's F16C. Under each distance (cosine, L2, inner product), on vector and halfvec, at 768
+    dimensions and at 100 (not a multiple of eight), a plan made with the cache returns, once the cache is gone,
+    the rows and distances a sequential scan returns, position by position."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    cases = [("halfvec", 768, "cosine", "<=>"), ("halfvec", 768, "l2", "<->"), ("halfvec", 768, "ip", "<#>"),
+             ("vector", 100, "cosine", "<=>"), ("vector", 100, "l2", "<->"), ("vector", 100, "ip", "<#>"), ("halfvec", 100, "ip", "<#>")]
+    a = n.connect()
+    a.execute("SET plan_cache_mode = force_generic_plan")
+    qs = {}
+    for i, (typ, d, ops, op) in enumerate(cases):
+        load(n, table=f"q6_{i}", n=20_000, typ=typ, d=d)
+        n.sql(f"ALTER TABLE q6_{i} SET (autovacuum_enabled = false)")
+        n.sql(f"CREATE INDEX q6_{i}_ix ON q6_{i} USING proven (embedding {typ}_{ops}_ops)")
+        a.pgconn.exec_(f"PREPARE p{i}({typ}) AS SELECT id, embedding {op} $1 AS d FROM q6_{i} ORDER BY embedding {op} $1 LIMIT 20".encode())
+        wrap = HalfVector if typ == "halfvec" else Vector
+        qs[i] = [n.one("SELECT %s::text", wrap(np.asarray(q, dtype=np.float32))) for q in queries(3, d)]
+        a.execute(f"EXECUTE p{i}('{qs[i][0]}')").fetchall()  # (the cache, mapped by this session)
+    for i in range(len(cases)):
+        n.sql(f"INSERT INTO q6_{i} SELECT 100000 + id, embedding, cat FROM q6_{i} WHERE id < 20")
+        n.sql(f"SELECT proven_fold('q6_{i}_ix'::regclass)")
+    n.flag("proven_pause_after_read")
+    for i in range(len(cases)):
+        for f in n.cache_files(f"q6_{i}_ix"):
+            f.unlink()
+    want = {}
+    with n.connect() as c:
+        c.execute("SET enable_indexscan = off")
+        c.execute("SET enable_bitmapscan = off")
+        for i, (typ, d, ops, op) in enumerate(cases):
+            want[i] = [c.execute(f"SELECT id, embedding {op} '{q}' AS d FROM q6_{i} ORDER BY embedding {op} '{q}' LIMIT 20").fetchall() for q in qs[i]]
+    bad, plans = [], set()
+    # (one transaction: the plans made with the cache run, though the first pass makes the backends plan again)
+    a.execute("BEGIN")
+    for i, (typ, d, ops, op) in enumerate(cases):
+        for j, q in enumerate(qs[i]):
+            plans.add("Index Scan using" in "\n".join(r[0] for r in a.execute(f"EXPLAIN EXECUTE p{i}('{q}')").fetchall()))
+            got = a.execute(f"EXECUTE p{i}('{q}')").fetchall()
+            if got != want[i][j]:
+                bad.append(f"{typ}({d}) {ops} query {j}: {[(r[0], round(r[1], 6)) for r in got[:3]]} vs {[(r[0], round(r[1], 6)) for r in want[i][j][:3]]}")
+    a.execute("COMMIT")
+    states = {r[0] for r in n.sql("SELECT state FROM proven_rebuilds")}
+    check("Q6: with no cache, a saved index plan returns the rows and distances of a sequential scan under every distance, on vector and halfvec, at 768 and 100 dimensions",
+          not bad and plans == {True} and "done" not in states,
+          f"{len(cases)} cases x 3 queries; {len(bad)} differ {bad[:2]}; plans index: {plans}; rebuilds {sorted(states)}")
+    n.flag("proven_pause_after_read", False)
+    a.close()
+    n.destroy()
+
+
+
+def mappings(pid, path):
+    """The backend's maps of a file: (offset in the file, length, VmFlags), from /proc/PID/smaps."""
+    out, cur = [], None
+    for line in Path(f"/proc/{pid}/smaps").read_text().splitlines():
+        head = line.split()
+        if "-" in head[0] and len(head) >= 5 and ":" not in head[0]:
+            lo, hi = (int(x, 16) for x in head[0].split("-"))
+            cur = (int(head[2], 16), hi - lo) if len(head) >= 6 and head[5] == str(path) else None
+        elif cur and line.startswith("VmFlags:"):
+            out.append((*cur, set(head[1:])))
+    return out
+
+
+def t_q7_rows_read_at_random():
+    """Q7: the sections a search reads a row at a time (the levels past the first, and the ids) are mapped for
+    random reads (MADV_RANDOM: a missing page costs that page, not a read-ahead window), and the rest of the file
+    is not. A search that asks for its rows ahead (proven.prefetch = on, MADV_WILLNEED) returns the rows and
+    distances of one that does not, at a few lists and at all of them. Sections that meet are advised as one
+    range, so a map is split into at most 9 regions. A fold or a prewarm reads its cache through with the whole
+    map read ahead in order (MADV_SEQUENTIAL), then marks those sections random again."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=20_000)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    qs = [HalfVector(np.asarray(q, dtype=np.float32)) for q in queries(20)]
+    bad = []
+    with n.connect() as c:
+        pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+        for probes in (4, 0):
+            c.execute(f"SET proven.probes = {probes}")
+            got = {}
+            for mode in ("off", "on"):
+                c.execute(f"SET proven.prefetch = {mode}")
+                got[mode] = [c.execute("SELECT id, embedding <=> %s FROM items ORDER BY embedding <=> %s LIMIT 10", (q, q)).fetchall() for q in qs]
+            bad += [f"{probes} lists, query {i}" for i, (a, b) in enumerate(zip(got["off"], got["on"])) if a != b]
+        try:
+            c.execute("SET proven.prefetch = sometimes")
+            refused = False
+        except psycopg.Error:
+            refused = True
+        files = n.cache_files("items_ix")
+        maps = [m for f in files for m in mappings(pid, f)]
+        size_mb = sum(f.stat().st_size for f in files) / 2**20
+        # A fold in this backend reads its cache through, read ahead in order, then marks it again:
+        # every cache file the backend still maps has its random sections, and the new one too.
+        n.sql("INSERT INTO items SELECT 900000 + id, embedding, cat FROM items WHERE id < 50")
+        c.execute("SELECT proven_fold('items_ix'::regclass)")
+        c.execute("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10", (qs[0],)).fetchall()
+        c.execute("SELECT proven_prewarm('items_ix'::regclass)")
+        after = {f.name: mappings(pid, f) for f in sorted(n.cache_dir().glob("*.seg"))}
+        after = {name: ms for name, ms in after.items() if ms}
+        folded = len(after) >= 1 and all(any("rr" in m[2] for m in ms) and all("rr" not in m[2] for m in ms if m[0] == 0) for ms in after.values())
+    random = [m for m in maps if "rr" in m[2]]
+    head = [m for m in maps if m[0] == 0]
+    random_mb = sum(m[1] for m in random) / 2**20
+    check("Q7: the levels past the first and the ids are mapped for random reads, the file's head is not; asking for rows ahead changes no answer",
+          not bad and refused and random and head and all("rr" not in m[2] for m in head) and random_mb < size_mb and folded and len(maps) <= 9,
+          f"{len(maps)} maps of the cache, {len(random)} random ({random_mb:.1f} of {size_mb:.1f} MB), head random: "
+          f"{[('rr' in m[2]) for m in head]}; {len(bad)} of 40 differ {bad[:2]}; bad value refused: {refused}; "
+          f"after a fold and a prewarm, files mapped {len(after)}, each with random sections and a head that is not: {folded}")
+    n.destroy()
+
+
+def resident(paths):
+    """The share of the files' pages in the page cache (mincore on a map of each)."""
+    import ctypes, mmap
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    have = total = 0
+    for path in paths:
+        size = path.stat().st_size
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            addr = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
+            pages = (size + mmap.PAGESIZE - 1) // mmap.PAGESIZE
+            vec = ctypes.create_string_buffer(pages)
+            if libc.mincore(ctypes.c_void_p(addr), size, vec) != 0:
+                raise OSError(ctypes.get_errno(), "mincore")
+            libc.munmap(ctypes.c_void_p(addr), size)
+            have += sum(b & 1 for b in vec.raw)
+            total += pages
+        finally:
+            os.close(fd)
+    return have / max(total, 1)
+
+
+def t_q8_prewarm_reads_the_cache():
+    """Q8: proven_prewarm reads the cache file into memory. The cache is noted by the server (so a backend maps
+    it without reading it), then dropped from the page cache; proven_prewarm must bring it back. (It read
+    nothing before: its loop summed each byte times zero, which the compiler kept without the reads.)"""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=20_000)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    q = HalfVector(np.asarray(queries(1)[0], dtype=np.float32))
+    n.sql("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10", q)
+    files = n.cache_files("items_ix")
+    for f in files:
+        fd = os.open(f, os.O_RDONLY)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        os.close(fd)
+    before = resident(files)
+    got = n.one("SELECT proven_prewarm('items_ix'::regclass)")
+    after = resident(files)
+    size = sum(f.stat().st_size for f in files)
+    check("Q8: proven_prewarm reads a cache that left memory back into it",
+          before < 0.2 and after > 0.95 and got and got > 0.9 * size,
+          f"in memory before {before:.0%}, after {after:.0%}; returned {got} of {size} bytes")
+    n.destroy()
+
+
+# ---------------------------------------------------------------------------------------------
+# Phase 6: backups and upgrade
+
+
+def backup_sizes(node, index="items_ix"):
+    """Streams a base backup (tar, no WAL) and measures it without writing it: (bytes in all, bytes of
+    the index's relation files, bytes of its cache files)."""
+    import tarfile
+    db = node.one("SELECT oid FROM pg_database WHERE datname = 'postgres'")
+    filenode = node.one("SELECT pg_relation_filenode(%s)", index)
+    oid = node.one("SELECT %s::regclass::oid", index)
+    rel = re.compile(rf"^base/{db}/{filenode}(\.\d+|_fsm|_vm|_init)?$")
+    proc = subprocess.Popen(AS + [str(node.bin / "pg_basebackup"), "-h", "localhost", "-p", str(node.port), "-U", "bench", "-D", "-", "-Ft", "-X", "none", "-c", "fast"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    total = pages = cache = 0
+    with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+        for m in tf:
+            total += m.size
+            if rel.match(m.name):
+                pages += m.size
+            elif m.name.startswith("pg_proven/") and Path(m.name).name.startswith(f"{oid}-"):
+                cache += m.size
+    proc.wait()
+    if proc.returncode:
+        raise RuntimeError(f"pg_basebackup failed: {proc.stderr.read().decode()[:300]}")
+    return total, pages, cache
+
+
+def t_b1_backup_size():
+    """B1: the index's share of a base backup is under 1.1 times its cache (its small pages and the cache), and
+    under 0.1 times with proven.cache_in_backups = off. Today's layout holds the index twice (pages and cache)."""
+    n = big()
+    try:
+        for codes, in_backups in ((True, True), (False, True), (False, False)):
+            n.sql(f"ALTER SYSTEM SET proven.cache_in_backups = {'on' if in_backups else 'off'}")
+            n.sql("SELECT pg_reload_conf()")
+            time.sleep(0.3)
+            n.sql("DROP INDEX IF EXISTS items_ix")
+            n.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops) WITH (codes_in_pages = {str(codes).lower()})")
+            oid = n.one("SELECT 'items_ix'::regclass::oid")
+            files = list((n.dir / "pg_proven").rglob(f"{oid}-*.seg"))
+            size = sum(f.stat().st_size for f in files)
+            where = sorted({str(f.parent.relative_to(n.dir)) for f in files})
+            total, pages, cache = backup_sizes(n)
+            table = n.one("SELECT pg_table_size('items') + pg_relation_size('items_id')")
+            share = (pages + cache) / size
+            detail = f"index in the backup {(pages + cache) >> 20} MB (pages {pages >> 20}, cache {cache >> 20}) = {share:.2f} x the cache ({size >> 20} MB, in {where}); backup {total >> 20} MB, less the table {(total - table) >> 20} MB"
+            if codes:
+                check("B1 fails on today's layout (codes_in_pages): the backup holds the index twice", share >= 1.1, detail)
+            elif in_backups:
+                check("B1: the backup holds the index's cache and small pages: under 1.1 times the cache", share < 1.1, detail)
+            else:
+                check("B1: with cache_in_backups = off, the backup holds the pages only: under 0.1 times the cache", share < 0.1 and where == ["pg_proven/pgsql_tmp/5"], detail)
+    finally:
+        n.sql("ALTER SYSTEM RESET proven.cache_in_backups")
+        n.sql("SELECT pg_reload_conf()")
+        n.sql("DROP INDEX IF EXISTS items_ix")
+
+
+def t_b2_pitr_folds_forward():
+    """B2: a base backup, two folds, then a restore to the end of the archive: the restored node folds the backup's
+    cache forward, with no table rebuild, and is exact."""
+    arch = ROOT / "once-arch"
+    shutil.rmtree(arch, ignore_errors=True)
+    arch.mkdir()
+    if AS:
+        shutil.chown(arch, "vecbench")
+    try:
+        n = Node("r", 28975).init(conf=f"archive_mode = on\narchive_command = 'cp %p {arch}/%f'").start()
+        extensions(n)
+        load(n, n=20_000)
+        n.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+        n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        b = Node("b2", 28978)
+        b.destroy()
+        Node.made.add(b)
+        b.dir.mkdir(mode=0o700)
+        if AS:
+            shutil.chown(b.dir, "vecbench")
+        n.pg("pg_basebackup", "-h", "localhost", "-p", n.port, "-U", "bench", "-D", b.dir, "-X", "stream", "-c", "fast")
+        for k in range(2):
+            more_rows(n, 300, 100_000 + 300 * k, 30_000 + 300 * k)
+            n.sql("SELECT proven_fold('items_ix'::regclass)")
+        fold = info(n, "items_ix")["fold"]
+        seg = n.one("SELECT pg_walfile_name(pg_current_wal_lsn())")
+        n.sql("SELECT pg_switch_wal()")
+        t0 = time.time()
+        while (n.one("SELECT last_archived_wal FROM pg_stat_archiver") or "") < seg and time.time() - t0 < 60:
+            time.sleep(0.2)
+        n.stop()
+        (b.dir / "server.log").unlink(missing_ok=True)
+        b.conf(f"port = {b.port}\nunix_socket_directories = '{b.dir}'\narchive_mode = off\nrestore_command = 'cp {arch}/%f %p'")
+        (b.dir / "recovery.signal").write_text("")
+        if AS:
+            shutil.chown(b.dir / "recovery.signal", "vecbench")
+        b.start()
+        t0 = time.time()
+        while b.one("SELECT pg_is_in_recovery()") and time.time() - t0 < 120:
+            time.sleep(0.2)
+        restored = info(b, "items_ix")
+        log0 = len(b.log())
+        b.one("SELECT proven_rebuild('items_ix'::regclass)")
+        log = b.log()[log0:]
+        bad, plans = exact(b, nq=40)
+        rows = b.one("SELECT count(*) FROM items")
+        check("B2: restored to the end of the archive, the node folds the backup's cache forward, no table rebuild, exact",
+              restored["fold"] == fold == 2 and f"forward from fold 0 to fold {fold}" in log and "again from the table" not in log and bad == 0 and plans == {"index"} and rows == 20_600,
+              f"fold {restored['fold']} of {fold}; {rows} rows; {bad} differ")
+        b.destroy()
+        n.destroy()
+    finally:
+        shutil.rmtree(arch, ignore_errors=True)
+
+
+def dir_bytes(d):
+    return sum(f.stat().st_size for f in Path(d).rglob("*") if f.is_file())
+
+
+def t_b4_incremental_backup():
+    """B4: an incremental backup (Postgres 17 and later) across folds. A full backup; then 600 rows inserted and folded
+    in two folds, and 1,000 rows deleted and vacuumed (a fold that removes them); then an incremental backup on the
+    full backup's manifest, and pg_combinebackup makes a data directory of the two. The restored node must hold the
+    rows of the primary and answer exactly through the index, at the primary's fold. Recorded: the full and the
+    incremental backup's sizes, and the cache files the incremental one holds (they are not relation files, so it
+    copies each whole)."""
+    work = ROOT / "once-b4"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir()
+    if AS:
+        shutil.chown(work, "vecbench")
+    n = Node("p", 28973).init(conf="summarize_wal = on").start()
+    r = Node("b4r", 28972)
+    try:
+        extensions(n)
+        load(n, n=20_000)
+        n.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+        n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        full, incr = work / "full", work / "incr"
+        n.pg("pg_basebackup", "-h", "localhost", "-p", n.port, "-U", "bench", "-D", full, "-X", "stream", "-c", "fast")
+        for k in range(2):
+            more_rows(n, 300, 100_000 + 300 * k, 30_000 + 300 * k)
+            n.sql("SELECT proven_fold('items_ix'::regclass)")
+        n.sql("DELETE FROM items WHERE id < 1000")
+        n.sql("VACUUM items")
+        meta = info(n, "items_ix")
+        n.pg("pg_basebackup", "-h", "localhost", "-p", n.port, "-U", "bench", "-D", incr, "-X", "stream", "-c", "fast",
+             "--incremental", full / "backup_manifest")
+        oid = n.one("SELECT 'items_ix'::regclass::oid")
+        caches = sorted((f.name, f.stat().st_size >> 10) for f in (incr / "pg_proven").rglob(f"{oid}-*") if f.is_file())
+        cache_now = sum(f.stat().st_size for f in n.cache_files("items_ix")[-1:])
+        sizes = (dir_bytes(full) >> 20, dir_bytes(incr) >> 20, cache_now >> 20)
+        n.stop()
+        r.destroy()
+        Node.made.add(r)
+        r.dir.mkdir(mode=0o700)
+        if AS:
+            shutil.chown(r.dir, "vecbench")
+        n.pg("pg_combinebackup", full, incr, "-o", r.dir)
+        (r.dir / "server.log").unlink(missing_ok=True)
+        r.conf(f"port = {r.port}\nunix_socket_directories = '{r.dir}'")
+        r.start()
+        up(r)
+        restored = info(r, "items_ix")
+        rows = r.one("SELECT count(*) FROM items")
+        bad, plans = exact(r, plan="index", nq=40)
+        log = r.log()
+        how = "made again from the table" if "again from the table" in log else "forward" if "forward from fold" in log else "as backed up"
+        ok = (rows == 20_000 + 600 - 1_000 and restored["fold"] == meta["fold"] and restored["generation"] == meta["generation"]
+              and bad == 0 and plans == {"index"} and not crashed(log))
+        check("B4: an incremental backup across folds, combined, restores the index at the primary's fold, exact", ok,
+              f"{rows} rows; fold {restored['fold']} of {meta['fold']}; cache {how}; {bad} of 40 differ ({plans}); backups: full {sizes[0]} MB, "
+              f"incremental {sizes[1]} MB, the cache now {sizes[2]} MB; cache files in the incremental: {caches}")
+    finally:
+        r.destroy()
+        n.destroy()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def t_b3_pg_upgrade():
+    """B3: pg_upgrade of a cluster with a format 4 and a format 5 index (each with rows inserted and folded since its
+    build): both answer exactly afterwards, the format 5 one after its cache is made from the table."""
+    old = Node("u1", 28978).init().start()
+    extensions(old)
+    load(old, n=20_000)
+    load(old, table="items4", n=20_000)
+    old.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    old.sql("CREATE INDEX items4_ix ON items4 USING proven (embedding halfvec_cosine_ops) WITH (codes_in_pages = true)")
+    for t, ix in (("items", "items_ix"), ("items4", "items4_ix")):
+        old.sql(f"INSERT INTO {t} SELECT 100000 + id, embedding, cat FROM {t} WHERE id < 200")
+        old.sql(f"SELECT proven_fold('{ix}'::regclass)")
+    old.stop()
+    new = Node("u2", 28979).init()
+    r = run([BIN / "pg_upgrade", "-b", BIN, "-B", BIN, "-d", old.dir, "-D", new.dir, "-p", old.port, "-P", new.port, "-U", "bench", "--copy"], check=False, cwd=new.dir)
+    if r.returncode:
+        print(r.stdout[-1500:], flush=True)
+    new.start()
+    formats = {ix: info(new, ix)["format"] for ix in ("items_ix", "items4_ix")}
+    plan5 = plan_of(new, "SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10", HalfVector(queries(1)[0]))
+    log0 = len(new.log())
+    bad4, plans4 = exact(new, table="items4", nq=40)
+    new.one("SELECT proven_rebuild('items_ix'::regclass)")
+    bad5, plans5 = exact(new, nq=40)
+    log = new.log()[log0:]
+    check("B3: after pg_upgrade both formats answer exactly; format 5 after a rebuild from the table",
+          r.returncode == 0 and formats == {"items_ix": 5, "items4_ix": 4} and plan5 == "seq" and bad4 == 0 and bad5 == 0 and plans4 == plans5 == {"index"} and "again from the table" in log,
+          f"pg_upgrade {r.returncode}; formats {formats}; format 5 planned {plan5} before its rebuild; {bad4} + {bad5} differ")
+    new.destroy()
+    old.destroy()
+
+
+# ---------------------------------------------------------------------------------------------
+# Phase 7: proven.preload
+
+
+def t_s1_preload():
+    """S1: a standby with proven.preload = on has the cache of an index REINDEXed on the primary without any query:
+    within the rebuild's own time of the REINDEX, give or take the launcher's look (once a second) and replay."""
+    p = Node("pri", 28976).init().start()
+    extensions(p)
+    load(p, n=100_000)
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    s = Node("sby", 28977).standby_of(p, conf="shared_preload_libraries = 'pg_proven'\nproven.preload = on", cache=True).start()
+    s.caught_up(p)
+    launched = s.wait_log("preload launcher started", timeout=30)
+    log0 = len(s.log())
+    t0 = time.time()
+    p.sql("REINDEX INDEX items_ix")
+    reindexed = time.time() - t0
+    name = info(p, "items_ix")["cache_file"]
+    target = s.dir / "pg_proven" / "5" / name
+    while not target.exists() and time.time() - t0 < 60:
+        time.sleep(0.05)
+    ready = time.time() - t0
+    if not target.exists():
+        print("\n".join(l for l in s.log()[log0:].splitlines() if "proven" in l or "ERROR" in l or "FATAL" in l)[-3000:], flush=True)
+        print(sorted(f.name for f in (s.dir / "pg_proven" / "5").iterdir()), name, flush=True)
+    line = made(s, log0)
+    took = re.findall(r"again from the table in ([\d.]+) s", line)
+    log = s.log()[log0:]
+    queried = "proven: preload:" in log
+    bad, plans = exact(s, plan="index", nq=40)
+    rebuild = float(took[0]) if took else None
+    check("S1: with preload, a standby makes the cache of a REINDEXed index without a query, within the rebuild's time (+ 3 s)",
+          launched and target.exists() and rebuild is not None and ready - reindexed <= rebuild + 3 and queried and bad == 0 and plans == {"index"},
+          f"REINDEX {reindexed:.1f} s; cache on the standby {ready:.1f} s after the REINDEX began; its rebuild took {rebuild} s; {bad} differ")
+    s.destroy()
+    p.destroy()
+
+
+def t_s2_preload_reads_and_folds():
+    """S2: with proven.preload on, a standby's check maps the caches it has: at server start its cache is read and
+    noted before any query (so a new connection's first query does not read it whole), and after three folds on
+    the primary it is folded forward with no query (a check follows a change to the database's directory: here
+    a CREATE TABLE replayed). Without the mapping, only a query's first scan did either."""
+    p = Node("pri", 28976).init().start()
+    extensions(p)
+    load(p, n=100_000)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    s = Node("sby", 28977).standby_of(p, conf="shared_preload_libraries = 'pg_proven'\nproven.preload = on", cache=True).start()
+    s.caught_up(p)
+    noted = s.wait_log("are read and noted", timeout=30)
+    for k in range(3):
+        more_rows(p, 1000, 100_000 + 1000 * k, 100_000 + 1000 * k)
+        p.sql("SELECT proven_fold('items_ix'::regclass)")
+    s.caught_up(p)
+    log0 = len(s.log())
+    p.sql("CREATE TABLE s2_poke (x int)")
+    s.caught_up(p)
+    fold = info(p, "items_ix")["fold"]
+    target = s.dir / "pg_proven" / "5" / info(p, "items_ix")["cache_file"]
+    t0 = time.time()
+    while not target.exists() and time.time() - t0 < 40:
+        time.sleep(0.1)
+    waited = time.time() - t0
+    # (the file is renamed into place before the line is logged. The launcher also checks the database 1, 3, 7, 15
+    # and 30 s after it starts: a check that comes between the folds folds forward to the fold of its time, and the
+    # next one from there. So the folds since the cache was noted, a chain from fold 0 to this one.)
+    s.wait_log(f"to fold {fold} (", timeout=10, after=0)
+    log = s.log()[s.log().index("are read and noted"):]
+    steps = [tuple(map(int, m)) for m in re.findall(r"forward from fold (\d+) to fold (\d+) ", log)]
+    chain = bool(steps) and steps[0][0] == 0 and steps[-1][1] == fold and all(a[1] == b[0] for a, b in zip(steps, steps[1:]))
+    forward = chain and "again from the table" not in log
+    bad, plans = exact(s, plan="index", nq=40)
+    check("S2: with preload, a standby reads and notes its cache at start and folds it forward after folds on the primary, with no query",
+          bool(noted) and target.exists() and forward and bad == 0 and plans == {"index"},
+          f"noted at start: {bool(noted)}; fold {fold}; the folded cache there {waited:.1f} s after the CREATE TABLE replayed; forward: {forward} {steps}; {bad} differ")
+    s.destroy()
+    p.destroy()
+
+
+# ---------------------------------------------------------------------------------------------
+# Review: attacks on the workers, the planner's flag, and the rebuild's waits
+
+
+def t_x2_preload_search_path():
+    """X2: with proven.preload on, the launcher's check of a database runs a catalog query as the bootstrap
+    superuser. The database's owner (no other right) sets the database's search_path to put public before pg_catalog
+    and shadows pg_am with a view that calls its own function: the function must not run as a superuser."""
+    n = Node("r", 28975).init(conf="proven.preload = on", preload=True).start()
+    n.sql("CREATE ROLE mallory LOGIN")
+    n.sql("CREATE DATABASE mdb OWNER mallory")
+    extensions(n, db="mdb")
+    load(n, n=12_000, db="mdb")
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)", db="mdb")
+    mdb = n.one("SELECT oid FROM pg_database WHERE datname = 'mdb'")
+    for q in ("ALTER DATABASE mdb SET search_path = public, pg_catalog",
+              "CREATE FUNCTION public.esc() RETURNS bool LANGUAGE plpgsql AS $$ BEGIN IF (SELECT rolsuper FROM pg_catalog.pg_roles"
+              " WHERE rolname = current_user) THEN EXECUTE 'ALTER ROLE mallory SUPERUSER'; END IF; RETURN true; END $$",
+              "CREATE VIEW public.pg_am AS SELECT a.oid, CASE WHEN public.esc() THEN a.amname END AS amname FROM pg_catalog.pg_am a"):
+        n.sql(q, db="mdb", user="mallory")
+    log0 = len(n.log())
+    lose_cache(n, "items_ix", db="mdb")  # (and a restart: the launcher checks every database at startup)
+    checked = n.wait_log(f"of database {mdb} have no cache on this node", timeout=60, after=log0)
+    wait_rebuilt(n, "items_ix", db="mdb", timeout=60)
+    superuser = n.one("SELECT rolsuper FROM pg_roles WHERE rolname = 'mallory'")
+    check("X2: a database owner's search_path and view do not run its function as a superuser in the preload check", checked and superuser is False,
+          f"checked {checked}; mallory a superuser after the check: {superuser}")
+    n.destroy()
+
+
+def t_x3_note_past_history():
+    """X3: a standby that used its cache (so the planner noted it) while the primary folds more than the metapage's
+    history holds (128 folds) can no longer fold that cache forward. The planner must see that and take a sequential
+    scan while the cache is made again, as with no cache at all; a query must not fail with 'being made again'."""
+    p = Node("pri", 28976).init().start()
+    extensions(p)
+    load(p, n=5_000, d=32)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    s = Node("sby", 28977).standby_of(p, cache=True).start()
+    s.caught_up(p)
+    bad0, plans0 = exact(s, d=32, nq=3)
+    with p.connect() as c:
+        for k in range(130):
+            c.execute("INSERT INTO items SELECT 5000 + %s, embedding, cat FROM items WHERE id = %s", (k, k))
+            c.execute("SELECT proven_fold('items_ix'::regclass)")
+    s.caught_up(p)
+    fold = info(s, "items_ix")["fold"]
+    q = HalfVector(queries(1, 32)[0])
+    try:
+        s.sql("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10", q)
+        failed = None
+    except psycopg.Error as e:
+        failed = str(e).splitlines()[0]
+    waited = wait_rebuilt(s, "items_ix", timeout=120)
+    bad, plans = exact(s, d=32, nq=20)
+    check("X3: a noted cache past the fold history: no failed query, a sequential scan while it is made again, then exact",
+          bad0 == 0 and plans0 == {"index"} and fold > 128 and failed is None and waited is not None and bad == 0 and plans == {"index"},
+          f"fold {fold}; first query: {failed or 'answered'}; rebuilt in {waited and round(waited, 1)} s; {bad0} + {bad} differ; plans {plans0} -> {plans}")
+    s.destroy()
+    p.destroy()
+
+
+def t_x4_standby_set_tablespace():
+    """X4: ALTER INDEX ... SET TABLESPACE on the primary copies the index's pages as they are (build, fold history).
+    A standby that has the cache keeps it: its next query plans the index, takes the cache over under the new
+    file's name without reading the table or failing, and is exact."""
+    p = Node("pri", 28976).init(conf="allow_in_place_tablespaces = on").start()
+    extensions(p)
+    load(p, n=5_000, d=32)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    p.sql("CREATE TABLESPACE moved LOCATION ''")
+    s = Node("sby", 28977).standby_of(p, conf="allow_in_place_tablespaces = on", cache=True).start()
+    s.caught_up(p)
+    bad0, plans0 = exact(s, d=32, nq=3)
+    log0 = len(s.log())
+    p.sql("ALTER INDEX items_ix SET TABLESPACE moved")
+    s.caught_up(p)
+    q = HalfVector(queries(1, 32)[0])
+    try:
+        s.sql("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10", q)
+        failed = None
+    except psycopg.Error as e:
+        failed = str(e).splitlines()[0]
+    bad, plans = exact(s, d=32, nq=20)
+    files = sorted(f.name for f in s.cache_files("items_ix"))
+    named = info(s, "items_ix")["cache_file"]
+    read = "again from the table" in s.log()[log0:]
+    check("X4: a standby keeps its cache through SET TABLESPACE on the primary: no failed query, no table read, one file, exact",
+          bad0 == 0 and plans0 == {"index"} and failed is None and not read and files == [named] and bad == 0 and plans == {"index"},
+          f"first query: {failed or 'answered'}; table read {read}; files {files} (named {named}); {bad0} + {bad} differ; plans {plans0} -> {plans}")
+    s.destroy()
+    p.destroy()
+
+
+def t_x9_build_spool_in_temp_tablespaces():
+    """X9: a build's temporary file (its rows on their way to the encoder) goes to temp_tablespaces when that is set,
+    as a sort's does, and to the database's own pgsql_tmp when it is not (the server log names each temporary file)."""
+    p = Node("pri", 28976).init(conf="allow_in_place_tablespaces = on\nlog_temp_files = 0").start()
+    extensions(p)
+    load(p, n=5_000, d=32)
+    p.sql("CREATE TABLESPACE spill LOCATION ''")
+    spill = p.one("SELECT oid FROM pg_tablespace WHERE spcname = 'spill'")
+    paths = lambda text: re.findall(r'temporary file: path "([^"]+)"', text)
+    built = {}
+    for setting in ("spill", ""):
+        log0 = len(p.log())
+        with p.connect() as c:
+            c.execute(f"SET temp_tablespaces = '{setting}'")
+            c.execute("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+            c.execute("DROP INDEX items_ix")
+        built[setting] = paths(p.log()[log0:])
+    in_spill = built["spill"] and all(x.startswith(f"pg_tblspc/{spill}/") for x in built["spill"])
+    in_base = built[""] and all(x.startswith("base/pgsql_tmp/") for x in built[""])
+    check("X9: a build's temporary file goes to temp_tablespaces when set, else to base/pgsql_tmp",
+          bool(in_spill) and bool(in_base), f"with temp_tablespaces: {built['spill']}; without: {built['']}")
+    p.destroy()
+
+
+def t_x10_skip_unread_distance():
+    """X10: in SELECT id ... ORDER BY embedding <=> $1 LIMIT k straight over a proven index scan, the scan returns a null for
+    the hidden ORDER BY column (proven.skip_unread_distance), so a vector in TOAST is not read a second time for each row:
+    the executor has computed each row's distance already, to put the rows in order. The rows and their order stay those of a
+    sequential scan, with a saved generic plan too. A visible distance, WITH TIES and FOR UPDATE keep the column."""
+    p = Node("pri", 28976).init().start()
+    extensions(p)
+    load(p, n=3_000, typ="vector", d=768)  # (3,076 bytes a vector: kept in TOAST)
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding vector_cosine_ops, cat)")
+    qs = queries(20)
+    ids_sql = "SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10"
+    with p.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET stats_fetch_consistency = none")
+        # (loads the library as it plans: its planner hook is in place from the next query on)
+        c.execute(ids_sql, (Vector(qs[0]),)).fetchall()
+
+        def scan_output(sql, args):
+            plan = [r[0] for r in c.execute("EXPLAIN (VERBOSE, COSTS OFF) " + sql, args).fetchall()]
+            at = next((i for i, line in enumerate(plan) if "Index Scan using items_ix" in line), None)
+            if at is None:
+                return "(no index scan) " + " / ".join(plan)
+            return next((line.strip() for line in plan[at + 1:] if line.strip().startswith("Output:")), "")
+
+        v = Vector(qs[0])
+        on = scan_output(ids_sql, (v,))
+        c.execute("SET proven.skip_unread_distance = off")
+        off = scan_output(ids_sql, (v,))
+        c.execute("RESET proven.skip_unread_distance")
+        check("X10: the scan returns a null for the hidden ORDER BY column (on), the distance with the setting off",
+              "NULL::double precision" in on and "<=>" not in on and "<=>" in off, f"on: {on}; off: {off}")
+
+        def ids(sql, q, seq=False):
+            if seq:
+                c.execute("SET enable_indexscan = off")
+                c.execute("SET enable_seqscan = on")
+            try:
+                return [r[0] for r in c.execute(sql, (Vector(q),)).fetchall()]
+            finally:
+                if seq:
+                    c.execute("RESET enable_indexscan")
+                    c.execute("SET enable_seqscan = off")
+
+        differ = sum(ids(ids_sql, q) != ids(ids_sql, q, seq=True) for q in qs)
+        filtered = "SELECT id FROM items WHERE cat = 3 ORDER BY embedding <=> %s LIMIT 10 OFFSET 2"
+        differ_f = sum(ids(filtered, q) != ids(filtered, q, seq=True) for q in qs)
+        check("X10: 20 queries (and 20 with a filter and an OFFSET) give a sequential scan's rows in its order",
+              differ == 0 and differ_f == 0, f"{differ} + {differ_f} differ")
+
+        def toast_pages(setting):
+            c.execute(f"SET proven.skip_unread_distance = {setting}")
+            count = ("SELECT coalesce(toast_blks_hit, 0) + coalesce(toast_blks_read, 0) + coalesce(tidx_blks_hit, 0)"
+                     " + coalesce(tidx_blks_read, 0) FROM pg_statio_user_tables WHERE relname = 'items'")
+            c.execute("SELECT pg_stat_force_next_flush()")
+            before = c.execute(count).fetchone()[0]
+            for q in qs:
+                c.execute(ids_sql, (Vector(q),)).fetchall()
+            c.execute("SELECT pg_stat_force_next_flush()")
+            after = c.execute(count).fetchone()[0]
+            c.execute("RESET proven.skip_unread_distance")
+            return after - before
+
+        read_on, read_off = toast_pages("on"), toast_pages("off")
+        check("X10: the 20 queries read fewer TOAST pages with the setting on", 0 < read_on < read_off,
+              f"{read_on} pages on, {read_off} off")
+
+        kept = {
+            "a visible distance": ("SELECT id, embedding <=> %s AS d FROM items ORDER BY d LIMIT 10", (v,)),
+            "WITH TIES": ("SELECT id FROM items ORDER BY embedding <=> %s FETCH FIRST 10 ROWS WITH TIES", (v,)),
+            "FOR UPDATE": ("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10 FOR UPDATE", (v,)),
+        }
+        outputs = {name: scan_output(sql, args) for name, (sql, args) in kept.items()}
+        check("X10: a visible distance, WITH TIES and FOR UPDATE keep the distance in the scan's columns",
+              all("<=>" in o for o in outputs.values()), "; ".join(f"{k}: {o[:60]}" for k, o in outputs.items()))
+        got = c.execute("SELECT id, embedding <=> %s AS d FROM items ORDER BY d LIMIT 10", (v,)).fetchall()
+        c.execute("SET enable_indexscan = off")
+        c.execute("SET enable_seqscan = on")
+        want = c.execute("SELECT id, embedding <=> %s AS d FROM items ORDER BY d LIMIT 10", (v,)).fetchall()
+        c.execute("RESET enable_indexscan")
+        c.execute("SET enable_seqscan = off")
+        check("X10: the visible distances equal a sequential scan's", got == want and all(d is not None for _, d in got),
+              f"{got[:2]} against {want[:2]}")
+
+        text = "[" + ",".join(f"{x:.8g}" for x in qs[1]) + "]"
+        c.execute("PREPARE s(vector) AS SELECT id FROM items ORDER BY embedding <=> $1 LIMIT 10")
+        c.execute("SET plan_cache_mode = force_generic_plan")
+        generic_on = [r[0] for r in c.execute(f"EXPLAIN (VERBOSE, COSTS OFF) EXECUTE s('{text}')").fetchall()]
+        got = [r[0] for r in c.execute(f"EXECUTE s('{text}')").fetchall()]
+        c.execute("SET proven.skip_unread_distance = off")
+        generic_off = [r[0] for r in c.execute(f"EXPLAIN (VERBOSE, COSTS OFF) EXECUTE s('{text}')").fetchall()]
+        c.execute("RESET proven.skip_unread_distance")
+        c.execute("RESET plan_cache_mode")
+        want = ids(ids_sql, qs[1], seq=True)
+        null_on = any("NULL::double precision" in line for line in generic_on)
+        dist_off = any("Output:" in line and "<=>" in line for line in generic_off)
+        check("X10: a saved generic plan gives a sequential scan's rows; changing the setting makes the plan again",
+              got == want and null_on and dist_off, f"rows equal {got == want}; null on {null_on}; distance off {dist_off}")
+    p.destroy()
+
+
+def t_x11_bypassed_vacuum_drops_dead_rows():
+    """X11: a VACUUM that finds dead rows on under 2% of the table's pages skips index vacuuming (no ambulkdelete) and leaves
+    their line pointers dead. Its cleanup still folds the delta, and must leave those rows out, as ambulkdelete would: else
+    the cache holds them, and a search under a filter counts them as kept. Rows of an INSERT rolled back (in the delta), then
+    rows deleted from the cache."""
+    p = Node("pri", 28976).init(conf="autovacuum = off").start()
+    extensions(p)
+    load(p, n=40_000, d=32)  # (about 540 pages: 2% is 10)
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat)")
+    p.sql("VACUUM items")
+    with p.connect(autocommit=False) as c:
+        c.execute("INSERT INTO items SELECT id + 100000, embedding, cat FROM items WHERE cat = 3 LIMIT 300")
+        c.rollback()
+    said = []
+    with p.connect() as c:
+        c.add_notice_handler(lambda d: said.append(d.message_primary))
+        c.execute("SET client_min_messages = debug2")  # (Postgres reports an index's rows at DEBUG2)
+        c.execute("VACUUM (VERBOSE) items")
+    bypassed = any("bypassed" in m for m in said)
+    contains = [m for m in said if m.startswith('index "items_ix" now contains')]
+    check("X11: the VACUUM skipped index vacuuming, and the index holds the 40,000 live rows, not the 300 dead",
+          bypassed and len(contains) == 1 and " 40000 row versions" in contains[0], f"bypassed {bypassed}; {contains}")
+    kept = []
+    with p.connect() as c:
+        c.add_notice_handler(lambda d: kept.extend(re.findall(r"(\d+) of (\d+) rows kept", d.message_primary)))
+        c.execute("SET client_min_messages = debug1")
+        c.execute("SET enable_seqscan = off")
+        c.execute("SELECT id FROM items WHERE cat = 3 ORDER BY embedding <=> %s LIMIT 10", (HalfVector(queries(1, 32)[0]),)).fetchall()
+    check("X11: a search under cat = 3 counts its 4,000 live rows as kept, of 40,000", kept[:1] == [("4000", "40000")], f"{kept[:3]}")
+    differ, plans = exact(p, d=32, where="WHERE cat = 3", plan="index")
+    check("X11: 20 queries under cat = 3 give a sequential scan's rows", differ == 0 and plans == {"index"}, f"{differ} differ, plans {plans}")
+    said.clear()
+    with p.connect() as c:
+        c.add_notice_handler(lambda d: said.append(d.message_primary))
+        c.execute("SET client_min_messages = debug2")
+        c.execute("VACUUM (VERBOSE, INDEX_CLEANUP ON) items")
+    contains = [m for m in said if m.startswith('index "items_ix" now contains')]
+    differ, plans = exact(p, d=32, where="WHERE cat = 3", plan="index")
+    check("X11: a later VACUUM that vacuums the indexes names the same rows: the index still holds 40,000, and searches are exact",
+          len(contains) == 1 and " 40000 row versions" in contains[0] and differ == 0, f"{contains}; {differ} differ")
+    # Rows of the cache itself: a committed DELETE of 60 rows on the first 8 pages, and one row inserted (so the cleanup folds).
+    p.sql("DELETE FROM items WHERE cat = 3 AND id < 600")
+    p.sql("INSERT INTO items SELECT 200000, embedding, 5 FROM items WHERE id = 1")
+    said.clear()
+    with p.connect() as c:
+        c.add_notice_handler(lambda d: said.append(d.message_primary))
+        c.execute("SET client_min_messages = debug2")
+        c.execute("VACUUM (VERBOSE) items")
+    bypassed = any("bypassed" in m for m in said)
+    contains = [m for m in said if m.startswith('index "items_ix" now contains')]
+    differ, plans = exact(p, d=32, where="WHERE cat = 3", plan="index")
+    check("X11: after a DELETE of 60 folded rows, a VACUUM that skipped index vacuuming leaves them out too: 39,941 rows, exact searches",
+          bypassed and len(contains) == 1 and " 39941 row versions" in contains[0] and differ == 0, f"bypassed {bypassed}; {contains}; {differ} differ")
+    # Rows of the cache deleted with nothing unfolded: the cleanup has no rows to fold, and must still fold the dead ones out.
+    p.sql("VACUUM (INDEX_CLEANUP ON) items")  # (the 60 line pointers freed: the next VACUUM finds dead rows on 4 pages only)
+    i = info(p, "items_ix")
+    unfolded = i["delta_bytes"] - i["folded"]  # (bytes of records past the fold)
+    p.sql("DELETE FROM items WHERE cat = 3 AND id >= 600 AND id < 900")
+    said.clear()
+    with p.connect() as c:
+        c.add_notice_handler(lambda d: said.append(d.message_primary))
+        c.execute("SET client_min_messages = debug2")
+        c.execute("VACUUM (VERBOSE) items")
+    bypassed = any("bypassed" in m for m in said)
+    contains = [m for m in said if m.startswith('index "items_ix" now contains')]
+    kept = []
+    with p.connect() as c:
+        c.add_notice_handler(lambda d: kept.extend(re.findall(r"(\d+) of (\d+) rows kept", d.message_primary)))
+        c.execute("SET client_min_messages = debug1")
+        c.execute("SET enable_seqscan = off")
+        c.execute("SELECT id FROM items WHERE cat = 3 ORDER BY embedding <=> %s LIMIT 10", (HalfVector(queries(1, 32)[0]),)).fetchall()
+    differ, plans = exact(p, d=32, where="WHERE cat = 3", plan="index")
+    check("X11: with nothing unfolded, a DELETE of 30 folded rows, then a VACUUM that skipped index vacuuming: 39,911 rows, 3,910 kept, exact",
+          unfolded == 0 and bypassed and len(contains) == 1 and " 39911 row versions" in contains[0] and kept[:1] == [("3910", "39911")] and differ == 0,
+          f"unfolded {unfolded}; bypassed {bypassed}; {contains}; kept {kept[:1]}; {differ} differ")
+    fold = info(p, "items_ix")["fold"]
+    p.sql("VACUUM items")  # (the same 30 dead line pointers: nothing new to fold out)
+    pages = p.one("SELECT relpages FROM pg_class WHERE relname = 'items_ix'")
+    check("X11: a second such VACUUM writes no new cache, and pg_class counts the index's pages",
+          info(p, "items_ix")["fold"] == fold and int(pages) > 0, f"fold {fold} -> {info(p, 'items_ix')['fold']}; relpages {pages}")
+    p.destroy()
+
+
+def t_x5_rebuild_writes_without_locks():
+    """X5: a rebuild's last step writes the whole cache (seconds to minutes at 10M rows). Meanwhile (the worker paused
+    there) VACUUM, which takes the index's fold lock, and an ALTER TABLE, behind which every INSERT would queue, must
+    each complete within lock_timeout 200ms; the cache published after is exact, VACUUM's deletions included."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=20_000, d=32)
+    n.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    n.sql("VACUUM items")  # (the visibility map set: the VACUUM below reaches the index at once)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    n.sql("DELETE FROM items WHERE id % 10 = 3")
+    lose_cache(n, "items_ix")
+    log0 = len(n.log())
+    n.flag("proven_pause_writing")
+    n.sql("SELECT proven_rebuild('items_ix'::regclass, false)")
+    paused = n.wait_log("pauses at writing", after=log0, timeout=60)
+    errs, took = [], {}
+    for q in ("VACUUM (INDEX_CLEANUP ON) items", "ALTER TABLE items ADD COLUMN extra int"):
+        t0 = time.time()
+        try:
+            with n.connect() as c:
+                c.execute("SET lock_timeout = '200ms'")
+                c.execute(q)
+        except psycopg.Error as e:
+            errs.append(f"{q.split()[0]}: {str(e).strip()[:60]}")
+        took[q.split()[0]] = round(time.time() - t0, 2)
+    fold = info(n, "items_ix")["fold"]
+    n.flag("proven_pause_writing", False)
+    with n.connect() as c:
+        c.execute("SET statement_timeout = '120s'")
+        c.execute("SELECT proven_rebuild('items_ix'::regclass)")
+    bad, plans = exact(n, d=32, nq=40, plan="index")
+    check("X5: VACUUM and ALTER TABLE do not wait for a rebuild writing its cache; then exact",
+          paused and not errs and fold >= 1 and bad == 0 and plans == {"index"},
+          f"paused {paused}; {errs or 'both completed'} {took}; fold after vacuum {fold}; {bad} differ")
+    n.destroy()
+
+
+def t_x6_old_build_rebuild_stops():
+    """X6: a standby's rebuild of a build that a REINDEX on the primary replaces stops at its next chunk, rather than
+    reading the rest of the table (minutes at 10M rows) for a build no scan will use while the new build's rebuild,
+    which needs the same slot, waits for it."""
+    p = Node("pri", 28976).init().start()
+    extensions(p)
+    load(p, n=60_000)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    s = Node("sby", 28977).standby_of(p).start()
+    s.caught_up(p)
+    s.flag("proven_slow_chunks")  # (each chunk of about 11,000 rows holds on 1.5 s longer: six chunks)
+    log0 = len(s.log())
+    s.sql("SELECT proven_rebuild('items_ix'::regclass, false)")
+    started = s.wait_log("again from the table", after=log0, timeout=60)
+    time.sleep(2)
+    p.sql("REINDEX INDEX items_ix")
+    t0 = time.time()
+    s.caught_up(p)
+    stopped = s.wait_log("stopped: the index", after=log0, timeout=120)
+    took = time.time() - t0
+    s.flag("proven_slow_chunks", False)
+    with s.connect() as c:
+        c.execute("SET statement_timeout = '120s'")
+        c.execute("SELECT proven_rebuild('items_ix'::regclass)")
+    bad, plans = exact(s, nq=10, plan="index")
+    check("X6: a rebuild of a build replaced by a REINDEX stops within a chunk; the new build's cache follows, exact",
+          started and stopped and took < 5 and bad == 0 and plans == {"index"},
+          f"stopped {stopped} {took:.1f} s after the REINDEX; {bad} differ")
+    s.destroy()
+    p.destroy()
+
+
+def t_x7_every_row_disagrees():
+    """X7: an index on an expression declared IMMUTABLE that is not (it looks the vector up in another table, which then
+    changes): every row's vector differs from its index entry's when the cache is made again from the table. The
+    rebuild indexes each row's visible vector (so answers equal a sequential scan's), warns a few times, not once a
+    row (the server log), and reads the dead-row bits again once a chunk, not once a row."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    rows = 30_000
+    for q in ("CREATE TABLE lookup AS SELECT i AS id, (SELECT array_agg(sin(i * 0.37 + j) + cos(i * 0.011 * j))::vector(8) FROM generate_series(1, 8) j) AS v"
+              f" FROM generate_series(1, {rows}) i",
+              "CREATE UNIQUE INDEX ON lookup (id)",
+              f"CREATE TABLE t AS SELECT i AS id FROM generate_series(1, {rows}) i",
+              "CREATE FUNCTION public.lookup_v(int) RETURNS vector LANGUAGE sql IMMUTABLE AS 'SELECT v FROM public.lookup WHERE id = $1'",
+              "CREATE INDEX t_ix ON t USING proven ((public.lookup_v(id)) vector_l2_ops)",
+              "ANALYZE t",
+              "UPDATE lookup SET v = (SELECT array_agg(x + 0.5 * sin(id)) FROM unnest(v::real[]) x)::vector(8)"):
+        n.sql(q)
+    lose_cache(n, "t_ix")
+    log0 = len(n.log())
+    t0 = time.time()
+    with n.connect() as c:
+        c.execute("SET statement_timeout = '300s'")
+        c.execute("SELECT proven_rebuild('t_ix'::regclass)")
+    took = time.time() - t0
+    log = n.log()[log0:]
+    warned = log.count("has not the vector its index entry was made from")
+    counted = f"{rows} whose vector did not match" in log
+    bad = 0
+    with n.connect(autocommit=False) as c:
+        for k in range(1, rows, rows // 20):
+            q = c.execute("SELECT public.lookup_v(%s)::text", (k,)).fetchone()[0]
+            sql = f"SELECT array_agg(id) FROM (SELECT id FROM t ORDER BY public.lookup_v(id) <-> '{q}'::vector LIMIT 10) s"
+            c.execute("SET LOCAL enable_seqscan = off")
+            plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + sql).fetchall())
+            a = c.execute(sql).fetchone()[0]
+            c.execute("SET LOCAL enable_indexscan = off")
+            c.execute("SET LOCAL enable_seqscan = on")
+            b = c.execute(sql).fetchone()[0]
+            c.execute("COMMIT")
+            bad += a != b or "t_ix" not in plan
+    check("X7: every row disagrees with its entry: answers equal a sequential scan's, a few warnings, not one a row",
+          counted and warned <= 10 and bad == 0, f"{warned} warnings; count logged {counted}; rebuilt in {took:.1f} s; {bad} of 20 differ")
+    n.destroy()
+
+
+def wal_lsn(c):
+    """Where the node's next WAL record goes (pg_current_wal_insert_lsn()), as a byte count."""
+    return int(c.execute("SELECT pg_current_wal_insert_lsn() - '0/0'").fetchone()[0])
+
+
+def at_page_end(lsn):
+    """Whether `lsn`, as pg_current_wal_insert_lsn() gives it, says the last WAL record ends a WAL page: the next one
+    then starts after the next page's header (40 bytes on a segment's first page, else 24)."""
+    return lsn % 8192 == (40 if lsn % (16 << 20) < 8192 else 24)
+
+
+def pad_to_page_end(c, tries=20):
+    """Writes logical messages until the last WAL record ends a WAL page; the insert position then (or None). A message
+    record of m bytes (m >= 230) takes 55 + m: record header 24, long data header 5, message header 24, prefix 2."""
+    for _ in range(tries):
+        at = wal_lsn(c)
+        if at_page_end(at):
+            return at
+        left = 8192 - at % 8192
+        m = left - 55 if left - 55 >= 230 else left + 8192 - 24 - 55
+        c.execute("SELECT pg_logical_emit_message(false, 'p', repeat('x', %s))", (m,))
+    return None
+
+
+def t_x8_flush_at_wal_page_end():
+    """X8: a scan that takes a cache over (here, the first after SET TABLESPACE) flushes the WAL written so far before
+    it removes the old cache. When the last record ends a WAL page, the position the next record would start at is
+    past all the WAL there is, and a flush to it fails ("xlog flush request ... is not satisfied"; check.sql met this
+    by chance). The test pads WAL to a page's end with logical messages, then takes the cache over, several times. An
+    attempt counts when the scan took the cache over (the server log) and wrote no WAL (the insert position is the
+    same after). No scan fails, answers equal a sequential scan's, and one cache file is left."""
+    n = Node("r", 28997).init(conf="allow_in_place_tablespaces = on\nautovacuum = off").start()
+    extensions(n)
+    load(n, n=5_000, d=32)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    n.sql("CREATE TABLESPACE moved LOCATION ''")
+    q = HalfVector(queries(1, 32)[0])
+    sql = "SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10"
+    counted, failed, taken = 0, [], 0
+    with n.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        c.execute(sql, (q,)).fetchall()
+        for i in range(40):
+            if counted >= 5:
+                break
+            c.execute(f"ALTER INDEX items_ix SET TABLESPACE {'moved' if i % 2 == 0 else 'pg_default'}")
+            c.execute("SELECT relfilenode FROM pg_class WHERE oid = 'items_ix'::regclass").fetchall()
+            log0 = len(n.log())
+            at = pad_to_page_end(c)
+            try:
+                c.execute(sql, (q,)).fetchall()
+                err = None
+            except psycopg.Error as e:
+                err = str(e).splitlines()[0]
+            took = "folded the cache of index" in n.log()[log0:]
+            taken += took
+            if err:
+                failed.append(err)
+            if at is not None and took and wal_lsn(c) == at:
+                counted += 1
+    bad, plans = exact(n, d=32, nq=10, plan="index")
+    files = [f.name for f in n.cache_files("items_ix")]
+    named = info(n, "items_ix")["cache_file"]
+    check("X8: a cache taken over when the last WAL record ends a page: no failed scan, exact, one file",
+          counted >= 3 and not failed and bad == 0 and plans == {"index"} and files == [named] and not crashed(n.log()),
+          f"{counted} attempts at a page end ({taken} takeovers); failed: {failed[:2]} ({len(failed)}); {bad} differ ({plans}); "
+          f"files {files} (named {named})")
+    n.destroy()
+
+
+def wait_rebuilt(node, index, timeout=300, db="postgres"):
+    """Waits until the cache the index's metapage names is on the node; seconds waited (None: timed out)."""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            name = info(node, index, db)["cache_file"]
+            if (node.cache_dir(db) / name).exists():
+                return time.time() - t0
+        except psycopg.Error:
+            pass
+        time.sleep(0.2)
+    return None
+
+
+def t_w1_background_folds():
+    """W1: inserts that cross the fold line several times, from three writers, one row a transaction: background
+    workers do every fold (proven.background_fold), no insert fails, the primary answers exactly while they run and
+    after, and a streaming standby folds forward and answers exactly. An index of a temporary table, which no other
+    process can read, folds in the insert itself, with no worker."""
+    p = Node("pri", 28976).init(conf="log_min_messages = debug1").start()
+    extensions(p)
+    load(p, n=100_000)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    s = Node("sby", 28977).standby_of(p, cache=True).start()
+    s.caught_up(p)
+    fold0 = info(p, "items_ix")["fold"]
+    base = cohere(100_000)
+    lat, errors, stop = [], [], threading.Event()
+
+    def writer(w):
+        try:
+            with p.connect() as c:
+                for i in range(w, 35_000, 3):
+                    v = HalfVector(np.asarray(base[(i * 7) % 100_000] + 0.01 * base[(i * 13) % 100_000], dtype=np.float32))
+                    t = time.time()
+                    c.execute("INSERT INTO items (id, embedding, cat) VALUES (%s, %s, %s)", (200_000 + i, v, i % 10))
+                    lat.append(time.time() - t)
+        except Exception as e:
+            errors.append(str(e)[:200])
+
+    during = []
+
+    def reader():
+        while not stop.is_set():
+            during.append(exact(p, plan="index", nq=5)[0])
+
+    ws = [threading.Thread(target=writer, args=(w,)) for w in range(3)]
+    rd = threading.Thread(target=reader)
+    rd.start()
+    for t in ws:
+        t.start()
+    for t in ws:
+        t.join()
+    stop.set()
+    rd.join()
+    # (the last worker may still be at it)
+    t0 = time.time()
+    while time.time() - t0 < 60 and any("proven fold" in (r[0] or "") for r in p.sql("SELECT backend_type FROM pg_stat_activity")):
+        time.sleep(0.2)
+    fold = info(p, "items_ix")["fold"]
+    log = p.log()
+    by_worker = log.count("a background worker folded")
+    failed = sum(1 for line in log.splitlines() if "proven fold" in line and "exit code" in line and "exit code 0" not in line)
+    bad, plans = exact(p, plan="index", nq=40)
+    s.caught_up(p)
+    bad_s, plans_s = exact(s, plan="index", nq=40)
+    lat_ms = np.array(lat) * 1e3
+    ok = not errors and fold - fold0 >= 3 and by_worker == fold - fold0 and failed == 0 and sum(during) == 0 and bad == 0 and bad_s == 0 and plans == plans_s == {"index"}
+    check("W1: three writers cross the fold line; background workers fold; exact on the primary during and after, and on the standby",
+          ok, f"folds {fold - fold0}, by a worker {by_worker}, failed workers {failed}; {len(lat)} inserts, errors {errors[:2]}; insert ms p50 {np.median(lat_ms):.2f}, "
+              f"p99 {np.percentile(lat_ms, 99):.1f}, max {lat_ms.max():.0f}; {len(during)} checks during, {sum(during)} differ; after {bad} + {bad_s} (standby) differ")
+    # A temporary table: the insert folds itself.
+    with p.connect() as c:
+        c.execute("CREATE TEMP TABLE t AS SELECT * FROM items WHERE id < 20000")
+        c.execute("CREATE INDEX t_ix ON t USING proven (embedding halfvec_cosine_ops)")
+        f0 = c.execute("SELECT fold FROM proven_index_info('t_ix'::regclass)").fetchone()[0]
+        log0 = len(p.log())
+        c.execute("INSERT INTO t SELECT id + 100000, embedding, cat FROM items WHERE id >= 20000 AND id < 32000")
+        f1 = c.execute("SELECT fold FROM proven_index_info('t_ix'::regclass)").fetchone()[0]
+        same = 0
+        for q in queries(10, 768):
+            sql = "SELECT id FROM t ORDER BY embedding <=> %s LIMIT 10"
+            c.execute("SET enable_seqscan = off")
+            a = [r[0] for r in c.execute(sql, (HalfVector(q),)).fetchall()]
+            c.execute("SET enable_seqscan = on")
+            c.execute("SET enable_indexscan = off")
+            b = [r[0] for r in c.execute(sql, (HalfVector(q),)).fetchall()]
+            c.execute("RESET enable_indexscan")
+            same += a == b
+        time.sleep(1)
+        tlog = p.log()[log0:]
+    check("W1: an index of a temporary table folds in the insert itself, with no worker",
+          f1 == f0 + 1 and "proven fold" not in tlog and same == 10, f"fold {f0} -> {f1} at the insert's end; worker lines {tlog.count('proven fold')}; {same} of 10 the same as a sequential scan")
+    s.destroy()
+    p.destroy()
+
+
+
+def workers(node):
+    """Pids of the node's fold workers now."""
+    return [r[0] for r in node.sql("SELECT pid FROM pg_stat_activity WHERE backend_type = 'proven fold'")]
+
+
+def crashed(log):
+    """Lines of a server log that show a PANIC or a crash restart."""
+    return [l for l in log.splitlines() if "PANIC" in l or "terminated by signal" in l or "terminating any other active server processes" in l]
+
+
+def t_w2_worker_faults():
+    """W2: the fold worker under the faults a review found. (c) A cache file whose writing fails (the cache_write_eio
+    fault): the fold raises the error, the index keeps its cache and answers exactly, nothing is left behind, and
+    the next fold works. (d) proven.max_fold_workers = 1, four tables crossing the line at once: one fold worker at
+    a time, and every table exact. (a) pg_terminate_backend on each fold worker at a random point of its fold,
+    six tables of 100k rows crossing the line: each stops in its fold (a fold checks for interrupts every 8,192
+    rows it writes) and is gone within 2 s, no PANIC or crash restart, every table folds (an index whose worker
+    failed folds in its inserts) and answers exactly. (e) A fold by hand under statement_timeout at a quarter of an
+    equal fold's time: it stops within 0.2 s of the timeout, moves nothing on and leaves no file. (b) Autovacuum every second,
+    deadlock_timeout 100 ms, three writers crossing the line: no autovacuum cancelled (a worker or an insert queued
+    for the fold lock behind autovacuum's fold would cancel it)."""
+    import random
+    conf = "log_min_messages = debug1\nautovacuum_naptime = 1\ndeadlock_timeout = 100ms\nlog_autovacuum_min_duration = 0\nproven.max_fold_workers = 1"
+    p = Node("pri", 28978).init(conf=conf).start()
+    extensions(p)
+    load(p, n=100_000)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    base = cohere(100_000)
+    log_start = len(p.log())
+
+    def vec(i):
+        return HalfVector(np.asarray(base[(i * 7) % 100_000] + 0.01 * base[(i * 13) % 100_000], dtype=np.float32))
+
+    def writers(table, lo, n, errors, deletes=False, k=3):
+        def w(j):
+            try:
+                with p.connect() as c:
+                    for i in range(lo + j, lo + n, k):
+                        c.execute(f"INSERT INTO {table} (id, embedding, cat) VALUES (%s, %s, %s)", (i, vec(i), i % 10))
+                        if deletes and i % 7 == 0:
+                            c.execute(f"DELETE FROM {table} WHERE id = %s", (i - 70,))
+            except Exception as e:
+                errors.append(str(e)[:200])
+        return [threading.Thread(target=w, args=(j,)) for j in range(k)]
+
+    def settle():
+        t0 = time.time()
+        while time.time() - t0 < 30 and workers(p):
+            time.sleep(0.2)
+
+    def tables(names, rows=25_000):
+        for t in names:
+            # (rows past 100k are the same vectors again, under other ids)
+            p.sql(f"CREATE TABLE {t} AS SELECT id + c * 1000000 AS id, embedding, cat FROM items, generate_series(0, %s) c WHERE id < %s",
+                  (rows - 1) // 100_000, min(rows, 100_000))
+            p.sql(f"ALTER TABLE {t} SET (autovacuum_enabled = false)")
+            p.sql(f"CREATE INDEX {t}_ix ON {t} USING proven (embedding halfvec_cosine_ops)")
+        return [info(p, f"{t}_ix")["fold"] for t in names]
+
+    # (c) a cache file whose writing fails
+    p.sql("INSERT INTO items (id, embedding, cat) SELECT id + 1000000, embedding, cat FROM items WHERE id < 500")
+    before = info(p, "items_ix")
+    files0 = sorted(f.name for f in p.cache_dir().iterdir())
+    err = ""
+    with p.connect() as c:
+        c.execute("SET proven.inject_fault = 'cache_write_eio'")
+        try:
+            c.execute("SELECT proven_fold('items_ix'::regclass)")
+        except psycopg.Error as e:
+            err = str(e).splitlines()[0][:200]
+    after = info(p, "items_ix")
+    files1 = sorted(f.name for f in p.cache_dir().iterdir())
+    bad, plans = exact(p, plan="index", nq=40)
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    bad2, _ = exact(p, plan="index", nq=40)
+    check("W2: a cache file whose writing fails (EIO): the fold fails, the cache stays and answers exactly, the next fold works",
+          "Input/output error" in err and after["fold"] == before["fold"] and after["cache_file"] == before["cache_file"] and files1 == files0
+          and bad == 0 and plans == {"index"} and info(p, "items_ix")["fold"] == before["fold"] + 1 and bad2 == 0,
+          f"error {err!r}; fold {before['fold']} -> {after['fold']} -> {info(p, 'items_ix')['fold']}; files the same: {files1 == files0}; {bad} then {bad2} of 40 differ")
+
+    # (d) four tables cross the line at once, proven.max_fold_workers = 1
+    names = [f"t{k}" for k in range(4)]
+    folds0 = tables(names)
+    errors, most, stop = [], [0], threading.Event()
+
+    def sampler():
+        while not stop.is_set():
+            most[0] = max(most[0], len(workers(p)))
+            time.sleep(0.01)
+
+    ws = [t for n in names for t in writers(n, 400_000, 13_000, errors)]
+    sm = threading.Thread(target=sampler)
+    sm.start()
+    for t in ws:
+        t.start()
+    for t in ws:
+        t.join()
+    settle()
+    stop.set()
+    sm.join()
+    folds = [info(p, f"{n}_ix")["fold"] for n in names]
+    bads = [exact(p, table=n, plan="index", nq=10)[0] for n in names]
+    check("W2: proven.max_fold_workers = 1, four tables crossing the fold line at once: one fold worker at a time, every table exact",
+          most[0] == 1 and sum(f > f0 for f, f0 in zip(folds, folds0)) >= 2 and not errors and sum(bads) == 0,
+          f"most fold workers at once {most[0]}; folds {folds0} -> {folds}; insert errors {errors[:2]}; differ {bads}")
+
+    # (a) each fold worker terminated at a random point of its fold: tables of 100k rows, whose folds
+    # write about 116k rows (long enough for the termination to land in them)
+    names = [f"k{k}" for k in range(6)]
+    folds0 = tables(names, rows=100_000)
+    log0 = len(p.log())
+    errors, kills, gone_in, stop = [], [], [], threading.Event()
+
+    def killer():
+        seen = set()
+        while not stop.is_set():
+            for pid in workers(p):
+                if pid in seen:
+                    continue
+                seen.add(pid)
+                time.sleep(random.uniform(0.01, 0.06))
+                t0 = time.time()
+                if p.sql("SELECT pg_terminate_backend(%s)", pid)[0][0]:
+                    kills.append(pid)
+                    while time.time() - t0 < 10 and pid in workers(p):
+                        time.sleep(0.01)
+                    gone_in.append(time.time() - t0)
+            time.sleep(0.003)
+
+    ws = [t for n in names for t in writers(n, 500_000, 16_000, errors, k=1)]
+    ks = threading.Thread(target=killer)
+    ks.start()
+    for t in ws:
+        t.start()
+    for t in ws:
+        t.join()
+    settle()
+    stop.set()
+    ks.join()
+    log = p.log()[log0:]
+    stopped = log.count('terminating background worker "proven fold" due to administrator command')
+    folds = [info(p, f"{n}_ix")["fold"] for n in names]
+    bads = [exact(p, table=n, plan="index", nq=10)[0] for n in names]
+    check("W2: fold workers terminated at random points of their folds: each stops in its fold and is gone within 2 s, no PANIC or crash restart, every table folds and is exact",
+          len(kills) >= 4 and stopped >= 3 and max(gone_in, default=9) < 2 and not crashed(log) and not workers(p) and not errors
+          and all(f > f0 for f, f0 in zip(folds, folds0)) and sum(bads) == 0,
+          f"{len(kills)} terminated, {stopped} stopped in their folds, gone in {[round(g, 2) for g in gone_in]} s; crash lines {crashed(log)[:2]}; "
+          f"folds {folds0} -> {folds}; insert errors {errors[:2]}; differ {bads}")
+
+    # (e) a fold made by hand, under statement_timeout at a quarter of the time an equal fold took (half
+    # was not enough: e1's fold once ended before it, faster than e0's first): it stops within 0.2 s of
+    # the timeout (the next 8,192 rows, and the writeback thread's piece of 8 MB as the
+    # error unwinds), moves nothing on, leaves no file, and the next fold works. The tables of (d) and
+    # (a) are dropped first, and a checkpoint frees their WAL, so that the test fits in 4 GB of disk.
+    for n in [f"t{k}" for k in range(4)] + names:
+        p.sql(f"DROP TABLE {n}")
+    p.sql("CHECKPOINT")
+    tables(["e0", "e1"], rows=200_000)
+    for t in ("e0", "e1"):
+        p.sql(f"INSERT INTO {t} SELECT id + 5000000, embedding, cat FROM {t} WHERE id < 9000")
+    t0 = time.time()
+    p.sql("SELECT proven_fold('e0_ix'::regclass)")
+    took = time.time() - t0
+    before, files0 = info(p, "e1_ix"), sorted(f.name for f in p.cache_dir().iterdir())
+    err, t0 = "", time.time()
+    with p.connect() as c:
+        c.execute(f"SET statement_timeout = {max(1, int(took * 250))}")
+        try:
+            c.execute("SELECT proven_fold('e1_ix'::regclass)")
+        except psycopg.Error as e:
+            err = str(e).splitlines()[0][:120]
+    stopped_in = time.time() - t0
+    after, files1 = info(p, "e1_ix"), sorted(f.name for f in p.cache_dir().iterdir())
+    bad, plans = exact(p, table="e1", plan="index", nq=20)
+    p.sql("SELECT proven_fold('e1_ix'::regclass)")
+    bad2, _ = exact(p, table="e1", plan="index", nq=20)
+    check("W2: a fold by hand under statement_timeout stops soon after it, moves nothing on and leaves no file; the next fold works",
+          "statement timeout" in err and stopped_in < took / 4 + 0.2 and after["fold"] == before["fold"] and files1 == files0
+          and bad == 0 and plans == {"index"} and info(p, "e1_ix")["fold"] == before["fold"] + 1 and bad2 == 0,
+          f"an equal fold took {took:.2f} s; timeout at {took / 4:.2f} s, error {err!r} after {stopped_in:.2f} s; "
+          f"fold {before['fold']} -> {after['fold']} -> {info(p, 'e1_ix')['fold']}; files the same: {files1 == files0}; {bad} then {bad2} of 20 differ")
+
+    # (b) autovacuum with writers crossing the line: none cancelled
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = true, autovacuum_vacuum_insert_threshold = 8000, autovacuum_vacuum_insert_scale_factor = 0, "
+          "autovacuum_vacuum_threshold = 4000, autovacuum_vacuum_scale_factor = 0, autovacuum_analyze_threshold = 1000000000)")
+    fold0, log0 = info(p, "items_ix")["fold"], len(p.log())
+    errors = []
+    ws = writers("items", 300_000, 45_000, errors, deletes=True)
+    for t in ws:
+        t.start()
+    for t in ws:
+        t.join()
+    settle()
+    time.sleep(2)
+    # (read before the ALTER TABLE below, which waits for a running autovacuum and cancels it as any
+    # DDL does)
+    log = p.log()[log0:]
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    cancelled = log.count("canceling autovacuum task")
+    lines = log.splitlines()
+    why = [lines[i + 1].split("DETAIL:")[-1].strip()[:160] for i, l in enumerate(lines[:-1]) if "sending cancel to blocking autovacuum" in l]
+    vacuums = sum(1 for l in log.splitlines() if "automatic vacuum of table" in l and "items" in l)
+    bad, plans = exact(p, plan="index", nq=40)
+    fold = info(p, "items_ix")["fold"]
+    check("W2: autovacuum every second while writers cross the fold line: no autovacuum cancelled, exact after",
+          cancelled == 0 and vacuums >= 3 and fold > fold0 and not errors and bad == 0,
+          f"{vacuums} autovacuums of items, {cancelled} cancelled {why[:2]}; folds {fold0} -> {fold}; insert errors {errors[:2]}; {bad} of 40 differ")
+    check("W2: no PANIC or crash restart in the whole test", not crashed(p.log()[log_start:]), f"{crashed(p.log()[log_start:])[:3]}")
+    p.destroy()
+
+# ---------------------------------------------------------------------------------------------
+# Indexes rebuilt when they outgrow their lists (proven.reindex_growth)
+
+def leftovers(node, table="items"):
+    """Invalid indexes on `table` (a REINDEX CONCURRENTLY's leftovers, _ccnew or _ccold)."""
+    return [r[0] for r in node.sql("SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+                                     "WHERE i.indrelid = %s::regclass AND NOT i.indisvalid", table)]
+
+
+def lists_of(node, index):
+    return node.one("SELECT max(lists) FROM proven_recall(%s::regclass)", index)
+
+
+def t_a1_load_from_empty():
+    """A1: an index created on an empty table, then loaded by three writers (1,000 rows a statement) to 100,000 rows
+    while a reader checks it: it is given a segment at 10,000 rows, and once it holds four times those a background
+    worker rebuilds it with REINDEX CONCURRENTLY. No insert fails, every check during and after on the primary
+    and on a streaming standby gives the sequential scan's rows, the index keeps its name and is valid, its lists
+    are made from 40,000 rows or more, and nothing is left behind."""
+    p = Node("pri", 28980).init(conf="deadlock_timeout = 200ms").start()
+    extensions(p)
+    p.sql("CREATE TABLE items (id int, embedding halfvec(768), cat int)")
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    s = Node("sby", 28981).standby_of(p, cache=True).start()
+    oid0 = p.one("SELECT 'items_ix'::regclass::oid")
+    base = cohere(100_000)
+    errors, stop, during = [], threading.Event(), []
+    log_start = len(p.log())
+
+    def writer(w):
+        try:
+            with p.connect() as c:
+                for lo in range(w * 1000, 100_000, 3000):
+                    rows = [(i, HalfVector(base[i]), i % 10) for i in range(lo, min(lo + 1000, 100_000))]
+                    with c.cursor() as cur:
+                        cur.executemany("INSERT INTO items (id, embedding, cat) VALUES (%s, %s, %s)", rows)
+        except Exception as e:
+            errors.append(str(e)[:200])
+
+    def reader():
+        while not stop.is_set():
+            if p.one("SELECT count(*) FROM items") >= 1000:
+                during.append(exact(p, plan="index", nq=5)[0])
+            time.sleep(0.2)
+
+    ws = [threading.Thread(target=writer, args=(w,)) for w in range(3)]
+    rd = threading.Thread(target=reader)
+    rd.start()
+    for t in ws:
+        t.start()
+    for t in ws:
+        t.join()
+    rebuilt = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=300, after=log_start)
+    stop.set()
+    rd.join()
+    oid1 = p.one("SELECT 'items_ix'::regclass::oid")
+    valid = p.one("SELECT indisvalid FROM pg_index WHERE indexrelid = 'items_ix'::regclass")
+    built = info(p, "items_ix")["built_rows"]
+    lists = lists_of(p, "items_ix")
+    left = leftovers(p)
+    bad, plans = exact(p, plan="index", nq=40)
+    s.caught_up(p)
+    bad_s, _ = exact(s, plan="index", nq=40)
+    line = [l for l in p.log()[log_start:].splitlines() if "rebuilt it with REINDEX" in l]
+    ok = (rebuilt and not errors and oid1 != oid0 and valid and built >= 40_000 and not left and sum(during) == 0
+          and bad == 0 and bad_s == 0 and plans == {"index"} and not crashed(p.log()[log_start:]))
+    check("A1: created empty, loaded to 100k by three writers: rebuilt by a worker, exact throughout, on the standby too",
+          ok, f"rebuilt {rebuilt} ({line[-1].split('proven: ')[-1][:160] if line else ''}); built rows {built}, lists in the recall table "
+              f"up to {lists}; valid {valid}; leftovers {left}; insert errors {errors[:2]}; {len(during)} checks during, {sum(during)} differ; "
+              f"after {bad} + {bad_s} (standby) differ")
+    p.destroy()
+    s.destroy()
+
+
+def t_a2_gives_way():
+    """A2: a rebuild that holds the table's ShareUpdateExclusiveLock (here waiting, as REINDEX CONCURRENTLY does,
+    for a transaction that inserted a row) gives way to a session that needs the lock: the session's ALTER TABLE
+    ends within a few deadlock_timeouts, as it would with autovacuum in its way, not when the transaction ends.
+    The worker then drops the index its REINDEX left (_ccnew) with DROP INDEX CONCURRENTLY (whose commits
+    once freed the list it was dropping from: a segfault), the index stays valid and exact, a fold at once
+    does not start a second worker, and the worker itself tries again a minute later, and rebuilds it."""
+    p = Node("pri", 28982).init(conf="deadlock_timeout = 200ms\nproven.reindex_growth = 0").start()
+    extensions(p)
+    load(p, n=40_000)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    load(p, n=40_000, start_id=40_000, create=False, vectors=cohere(80_000)[40_000:])
+    # (on only now, so that no rebuild starts before the transaction below holds it up)
+    p.sql("ALTER SYSTEM SET proven.reindex_growth = 2")
+    p.sql("SELECT pg_reload_conf()")
+    time.sleep(1)
+    log_start = len(p.log())
+    blocker = p.connect(autocommit=False)
+    blocker.execute("INSERT INTO items (id, embedding, cat) VALUES (-1, %s, 0)", (HalfVector(cohere(1)[0]),))
+    p.sql("SELECT proven_fold('items_ix'::regclass)")  # folds: the index holds twice its build's rows
+    t0 = time.time()
+    waiting = False
+    while time.time() - t0 < 60:
+        r = p.sql("SELECT wait_event_type, wait_event FROM pg_stat_activity WHERE backend_type = 'proven reindex'")
+        if r and r[0][0] == "Lock":
+            waiting = True
+            break
+        time.sleep(0.1)
+    t1 = time.time()
+    alter_error = ""
+    try:
+        p.sql("ALTER TABLE items SET (autovacuum_vacuum_threshold = 1000)")
+    except Exception as e:
+        alter_error = str(e)[:200]
+    alter_s = time.time() - t1
+    blocker.commit()
+    blocker.close()
+    stopped = p.wait_log("an automatic REINDEX stopped", timeout=30, after=log_start)
+    t2 = time.time()
+    while time.time() - t2 < 60 and leftovers(p):
+        time.sleep(0.2)
+    left = leftovers(p)
+    dropped = "left by an earlier REINDEX CONCURRENTLY" in p.log()[log_start:]
+    # A fold at once: no second worker, no second try yet.
+    load(p, n=10_000, start_id=80_000, create=False, vectors=cohere(90_000)[80_000:])
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    time.sleep(2)
+    log = p.log()[log_start:]
+    again = log.count("an automatic REINDEX stopped") + log.count("rebuilt it with REINDEX")
+    workers = p.sql("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'proven reindex'")[0][0]
+    bad, plans = exact(p, plan="index", nq=40)
+    built = info(p, "items_ix")["built_rows"]
+    # The worker's own second try, a minute after the first.
+    rebuilt = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=150, after=log_start)
+    built_after = info(p, "items_ix")["built_rows"]
+    bad_after, _ = exact(p, plan="index", nq=40)
+    ok = (waiting and not alter_error and alter_s < 3 and stopped and not left and dropped and again == 1 and workers == 1
+          and bad == 0 and built == 40_000 and rebuilt and built_after >= 90_000 and bad_after == 0)
+    check("A2: a rebuild waiting with the table's lock gives way to ALTER TABLE; its leftover dropped; tried again a minute later",
+          ok, f"worker waited on a lock {waiting}; ALTER TABLE took {alter_s:.2f} s {alter_error}; REINDEX stopped {stopped}; "
+              f"leftovers {left}, dropped {dropped}; tries at once {again}, workers {workers}; built rows {built}; {bad} of 40 differ; "
+              f"then rebuilt {rebuilt}, built rows {built_after}, {bad_after} of 40 differ")
+    p.destroy()
+
+
+def t_a3_not_rebuilt():
+    """A3: no rebuild for the growth of an index whose lists the user named (WITH (lists = 50)), for an index of a
+    temporary table, or with proven.reindex_growth = 0; an index with neither, beside them, is rebuilt at
+    proven.reindex_growth = 2. The named index is rebuilt, with its 50 lists, once vacuum has removed as many rows as
+    its build had (20,000), and then answers exactly."""
+    p = Node("pri", 28984).init(conf="proven.reindex_growth = 0").start()
+    extensions(p)
+    for table, opts in (("named", " WITH (lists = 50)"), ("plain", "")):
+        load(p, table=table, n=20_000)
+        p.sql(f"CREATE INDEX {table}_ix ON {table} USING proven (embedding halfvec_cosine_ops){opts}")
+        load(p, table=table, n=30_000, start_id=20_000, create=False, vectors=cohere(50_000)[20_000:])
+    # (on only now: each load ends with ANALYZE, which would cancel a rebuild under way)
+    p.sql("ALTER SYSTEM SET proven.reindex_growth = 2")
+    p.sql("SELECT pg_reload_conf()")
+    time.sleep(1)
+    log_start = len(p.log())
+    for table in ("named", "plain"):
+        p.sql(f"SELECT proven_fold('{table}_ix'::regclass)")
+    rebuilt_plain = p.wait_log('"public.plain_ix" held', timeout=120, after=log_start)
+    with p.connect() as c:
+        c.execute("CREATE TEMP TABLE t AS SELECT * FROM named WHERE id < 20000")
+        c.execute("CREATE INDEX t_ix ON t USING proven (embedding halfvec_cosine_ops)")
+        c.execute("INSERT INTO t SELECT id + 100000, embedding, cat FROM named WHERE id >= 20000")
+        c.execute("SELECT proven_fold('t_ix'::regclass)")
+        temp_rows = c.execute("SELECT count(*) FROM t").fetchone()[0]
+    time.sleep(3)
+    log = p.log()[log_start:]
+    named = '"public.named_ix" held' in log
+    temp = '.t_ix" held' in log
+    # Off: the plain index grown past twice again, no second rebuild.
+    p.sql("ALTER SYSTEM SET proven.reindex_growth = 0")
+    p.sql("SELECT pg_reload_conf()")
+    time.sleep(1)
+    n0 = log.count("rebuilt it with REINDEX")
+    load(p, table="plain", n=50_000, start_id=50_000, create=False, vectors=cohere(100_000)[50_000:])
+    p.sql("SELECT proven_fold('plain_ix'::regclass)")
+    time.sleep(3)
+    n1 = p.log()[log_start:].count("rebuilt it with REINDEX")
+    # On again: the named index's removed rows reach its build's, so it is rebuilt, keeping its lists.
+    p.sql("ALTER SYSTEM SET proven.reindex_growth = 2")
+    p.sql("SELECT pg_reload_conf()")
+    time.sleep(1)
+    oid0 = p.one("SELECT 'named_ix'::regclass::oid")
+    lists0 = lists_of(p, "named_ix")
+    log2 = len(p.log())
+    p.sql("DELETE FROM named WHERE id < 25000")
+    p.sql("VACUUM named")
+    removed = p.wait_log('"public.named_ix" held', timeout=120, after=log2) and p.wait_log("rebuilt it with REINDEX", timeout=120, after=log2)
+    oid1 = p.one("SELECT 'named_ix'::regclass::oid")
+    lists1 = lists_of(p, "named_ix")
+    opts = p.one("SELECT reloptions::text FROM pg_class WHERE oid = 'named_ix'::regclass")
+    bad, plans = exact(p, table="named", plan="index", nq=20)
+    left = leftovers(p, table="named")
+    ok = (rebuilt_plain and not named and not temp and temp_rows == 50_000 and n1 == n0 == 1
+          and removed and oid1 != oid0 and lists0 == lists1 and "lists=50" in (opts or "") and bad == 0 and plans == {"index"}
+          and not left and not crashed(p.log()[log_start:]))
+    check("A3: not for user-named lists' growth, a temporary table, or proven.reindex_growth = 0; a plain index beside them is; "
+          "the named index is once vacuum removed its build's rows",
+          ok, f"plain rebuilt {rebuilt_plain}; named {named}; temporary {temp} ({temp_rows} rows); rebuilds before and after setting 0: {n0}, {n1}; "
+              f"named after 25,000 removed: rebuilt {bool(removed)}, oid changed {oid1 != oid0}, recall table to {lists0} then {lists1} lists ({opts}); "
+              f"{bad} of 20 differ; plans {plans}; leftovers {left}")
+    p.destroy()
+
+
+def worker_waits(node, timeout=60):
+    """Whether the rebuild worker comes to wait on a heavyweight lock within `timeout` seconds."""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        r = node.sql("SELECT wait_event_type FROM pg_stat_activity WHERE backend_type = 'proven reindex'")
+        if r and r[0][0] == "Lock":
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def t_a4_no_deadlock_victim():
+    """A4: a rebuild never ends a user's transaction with "deadlock detected" (deadlock_timeout as shipped, 1 s).
+    (1) One transaction loads rows past the growth line, folds, waits 1.5 s, then runs ANALYZE and ALTER TABLE on
+    the table before it commits: a worker started at the fold would wait for it holding the table's lock, and the
+    ANALYZE would close a cycle. (2) Session B inserts a row and stays open; a fold in another session starts a
+    rebuild, which waits for B as REINDEX CONCURRENTLY does; B then runs ANALYZE and ALTER TABLE, closing the cycle,
+    and commits. Both transactions must commit; the worker gives way, drops what its REINDEX left, and rebuilds
+    the index later. No server log line may show a deadlock error outside the worker."""
+    p = Node("pri", 28986).init(conf="proven.reindex_growth = 0").start()
+    extensions(p)
+    load(p, n=20_000)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    vec = cohere(80_000)
+
+    def growth(g):
+        p.sql(f"ALTER SYSTEM SET proven.reindex_growth = {g}")
+        p.sql("SELECT pg_reload_conf()")
+        time.sleep(1)
+
+    growth(2)
+    log_start = len(p.log())
+    err1 = ""
+    try:
+        with p.connect(autocommit=False) as c:
+            register_vector(c)
+            with c.cursor().copy("COPY items (id, embedding, cat) FROM STDIN WITH (FORMAT BINARY)") as cp:
+                cp.set_types(["int4", "halfvec", "int4"])
+                for i in range(20_000, 40_000):
+                    cp.write_row((i, HalfVector(vec[i]), i % 10))
+            c.execute("SELECT proven_fold('items_ix'::regclass)")
+            time.sleep(1.5)
+            c.execute("ANALYZE items")
+            c.execute("ALTER TABLE items SET (autovacuum_vacuum_threshold = 1000)")
+            c.commit()
+    except Exception as e:
+        err1 = str(e)[:200]
+    rebuilt1 = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=120, after=log_start)
+    built1 = info(p, "items_ix")["built_rows"]
+    # (2) Grown again with rebuilds off, then a rebuild that waits for B.
+    growth(0)
+    load(p, n=40_000, start_id=40_000, create=False, vectors=vec[40_000:])
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    growth(2)
+    log2 = len(p.log())
+    b = p.connect(autocommit=False)
+    b.execute("INSERT INTO items (id, embedding, cat) VALUES (-1, %s, 0)", (HalfVector(vec[0]),))
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    waiting = worker_waits(p)
+    err2, t1 = "", time.time()
+    try:
+        b.execute("ANALYZE items")
+        b.execute("ALTER TABLE items SET (autovacuum_vacuum_threshold = 2000)")
+        b.commit()
+    except Exception as e:
+        err2 = str(e)[:200]
+    b_s = time.time() - t1
+    b.close()
+    rebuilt2 = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=180, after=log2)
+    log = p.log()[log_start:]
+    lines = log.splitlines()
+    gave_way = [l.split("proven: ")[-1][:120] for l in lines if "automatic REINDEX stopped" in l]
+    victims = [l[:160] for l in lines if "ERROR:  deadlock detected" in l]
+    built2 = info(p, "items_ix")["built_rows"]
+    left = leftovers(p)
+    bad, plans = exact(p, plan="index", nq=40)
+    ok = (not err1 and rebuilt1 and built1 >= 40_000 and waiting and not err2 and b_s < 5 and gave_way and not victims
+          and rebuilt2 and built2 >= 80_000 and not left and bad == 0 and not crashed(log))
+    check("A4: no user transaction is a deadlock victim of a rebuild; the worker gives way and rebuilds later",
+          ok, f"(1) error {err1!r}, rebuilt {rebuilt1}, built rows {built1}; (2) worker waited {waiting}, B's error {err2!r}, "
+              f"B's ANALYZE, ALTER and COMMIT took {b_s:.2f} s, worker gave way {gave_way[:2]}, rebuilt {rebuilt2}, built rows {built2}; "
+              f"deadlock errors outside the worker {victims[:2]}; leftovers {left}; {bad} of 40 differ")
+    p.destroy()
+
+
+def t_a5_database_settings():
+    """A5: settings of the database (ALTER DATABASE ... SET) reach every session that connects to it, the worker
+    too; none of them stops a rebuild: transaction_timeout 300 ms, lock_timeout 50 ms, statement_timeout 100 ms and
+    default_transaction_read_only on, with a transaction that holds the rebuild up for 2 s. An event trigger on
+    ddl_command_end sees the worker's REINDEX, as it sees a user's."""
+    p = Node("pri", 28988).init(conf="proven.reindex_growth = 0").start()
+    extensions(p)
+    load(p, n=40_000)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    load(p, n=40_000, start_id=40_000, create=False, vectors=cohere(80_000)[40_000:])
+    p.sql("CREATE TABLE public.ddl_log (tag text, at timestamptz DEFAULT now())")
+    p.sql("CREATE FUNCTION public.log_ddl() RETURNS event_trigger LANGUAGE plpgsql AS "
+          "$$ BEGIN INSERT INTO public.ddl_log (tag) VALUES (TG_TAG); END $$")
+    p.sql("CREATE EVENT TRIGGER log_ddl ON ddl_command_end EXECUTE FUNCTION public.log_ddl()")
+    p.sql("ALTER SYSTEM SET proven.reindex_growth = 2")
+    p.sql("SELECT pg_reload_conf()")
+    for s in ("transaction_timeout = '300ms'", "lock_timeout = '50ms'", "statement_timeout = '100ms'",
+              "default_transaction_read_only = on"):
+        p.sql(f"ALTER DATABASE postgres SET {s}")
+    time.sleep(1)
+    plain = "SET transaction_timeout = 0; SET lock_timeout = 0; SET statement_timeout = 0; SET default_transaction_read_only = off"
+    log_start = len(p.log())
+    b = p.connect(autocommit=True)
+    b.execute(plain)
+    b.execute("BEGIN")
+    b.execute("INSERT INTO items (id, embedding, cat) VALUES (-1, %s, 0)", (HalfVector(cohere(1)[0]),))
+    with p.connect() as c:
+        c.execute(plain)
+        c.execute("SELECT proven_fold('items_ix'::regclass)")
+    waiting = worker_waits(p, timeout=30)
+    time.sleep(2)
+    b.execute("COMMIT")
+    b.close()
+    rebuilt = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=120, after=log_start)
+    with p.connect() as c:
+        c.execute(plain)
+        c.execute("ALTER DATABASE postgres RESET ALL")
+    log = p.log()[log_start:]
+    stopped = [l.split("proven: ")[-1][:120] for l in log.splitlines() if "stopped" in l or "FATAL" in l]
+    tags = [r[0] for r in p.sql("SELECT tag FROM public.ddl_log ORDER BY at")]
+    built = info(p, "items_ix")["built_rows"]
+    left = leftovers(p)
+    bad, _ = exact(p, plan="index", nq=40)
+    ok = waiting and rebuilt and not stopped and "REINDEX" in tags and built >= 80_000 and not left and bad == 0
+    check("A5: database settings (timeouts, read only) do not stop a rebuild; an event trigger sees its REINDEX",
+          ok, f"worker waited {waiting}; rebuilt {rebuilt}; stops {stopped[:3]}; event trigger saw {tags}; built rows {built}; "
+              f"leftovers {left}; {bad} of 40 differ")
+    p.destroy()
+
+
+def t_a6_runs_as_owner():
+    """A6: the worker runs as the table's owner, here a role that cannot log in, as if the owner ran the REINDEX: an
+    event trigger sees that role as current_user, and a role that is no superuser but a member of
+    pg_signal_backend can cancel the worker. The worker then drops its leftover and rebuilds the index on its
+    retry a minute later."""
+    p = Node("pri", 28990).init(conf="proven.reindex_growth = 0").start()
+    extensions(p)
+    p.sql("CREATE ROLE app_owner NOLOGIN")
+    p.sql("CREATE ROLE ops LOGIN IN ROLE pg_signal_backend")
+    load(p, n=40_000)
+    p.sql("ALTER TABLE items OWNER TO app_owner")
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    load(p, n=40_000, start_id=40_000, create=False, vectors=cohere(80_000)[40_000:])
+    p.sql("CREATE TABLE public.ddl_log (tag text, who text, at timestamptz DEFAULT now())")
+    p.sql("GRANT INSERT ON public.ddl_log TO app_owner")
+    p.sql("CREATE FUNCTION public.log_ddl() RETURNS event_trigger LANGUAGE plpgsql AS "
+          "$$ BEGIN INSERT INTO public.ddl_log (tag, who) VALUES (TG_TAG, current_user); END $$")
+    p.sql("CREATE EVENT TRIGGER log_ddl ON ddl_command_end EXECUTE FUNCTION public.log_ddl()")
+    p.sql("ALTER SYSTEM SET proven.reindex_growth = 2")
+    p.sql("SELECT pg_reload_conf()")
+    time.sleep(1)
+    log_start = len(p.log())
+    blocker = p.connect(autocommit=False)
+    blocker.execute("INSERT INTO items (id, embedding, cat) VALUES (-1, %s, 0)", (HalfVector(cohere(1)[0]),))
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    waiting = worker_waits(p, timeout=30)
+    r = p.sql("SELECT pid, usename FROM pg_stat_activity WHERE backend_type = 'proven reindex'")
+    who = r[0][1] if r else None
+    cancel_error, cancelled = "", None
+    try:
+        cancelled = p.one("SELECT pg_cancel_backend(%s)", r[0][0] if r else 0, user="ops")
+    except Exception as e:
+        cancel_error = str(e)[:200]
+    stopped = p.wait_log("an automatic REINDEX stopped", timeout=30, after=log_start)
+    blocker.commit()
+    blocker.close()
+    rebuilt = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=150, after=log_start)
+    rows = p.sql("SELECT tag, who FROM public.ddl_log ORDER BY at")
+    built = info(p, "items_ix")["built_rows"]
+    left = leftovers(p)
+    bad, _ = exact(p, plan="index", nq=40)
+    ok = (waiting and who == "app_owner" and cancelled is True and not cancel_error and stopped and rebuilt
+          and ("REINDEX", "app_owner") in rows and built >= 80_000 and not left and bad == 0)
+    check("A6: the worker runs as the table's owner (NOLOGIN); a pg_signal_backend member cancels it; rebuilt later",
+          ok, f"worker waited {waiting} as {who}; cancel by ops {cancelled} {cancel_error}; stopped {stopped}; rebuilt {rebuilt}; "
+              f"event trigger saw {rows}; built rows {built}; leftovers {left}; {bad} of 40 differ")
+    p.destroy()
+
+def t_a7_rows_replaced():
+    """A7: an index whose table keeps its size while its rows are replaced (each round deletes 6,000 rows at random,
+    inserts 6,000 new ones, and vacuums) is rebuilt at the default proven.reindex_growth once vacuum has removed as
+    many rows since its build as the build had (20,000), though its rows never grow: not after 3 rounds (18,000
+    removed), and after the 4th (24,000). Exact answers match the sequential scan before and after, and the rebuilt
+    index's pages are back to their size after a build."""
+    p = Node("pri", 28992).init().start()
+    extensions(p)
+    vectors = cohere(44_000)
+    load(p, n=20_000, vectors=vectors)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    size0 = p.one("SELECT pg_relation_size('items_ix')")
+    oid0 = p.one("SELECT 'items_ix'::regclass::oid")
+    rng = np.random.default_rng(11)
+    live, fresh = list(range(20_000)), 20_000
+    log_start = len(p.log())
+    early, sizes = None, []
+    for r in range(1, 5):
+        gone = set(rng.choice(live, 6_000, replace=False).tolist())
+        live = [i for i in live if i not in gone]
+        with p.connect() as c:
+            c.execute("DELETE FROM items WHERE id = ANY(%s)", (sorted(gone),))
+        load(p, n=6_000, start_id=fresh, create=False, vectors=vectors[fresh:fresh + 6_000])
+        live += list(range(fresh, fresh + 6_000))
+        fresh += 6_000
+        p.sql("VACUUM items")
+        sizes.append(p.one("SELECT pg_relation_size('items_ix')"))
+        if r == 3:
+            early = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=10, after=log_start)
+            bad3, _ = exact(p, plan="index", nq=20)
+    rebuilt = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=120, after=log_start)
+    line = [l for l in p.log()[log_start:].splitlines() if "rebuilt it with REINDEX" in l]
+    oid1 = p.one("SELECT 'items_ix'::regclass::oid")
+    size1 = p.one("SELECT pg_relation_size('items_ix')")
+    built = info(p, "items_ix")["built_rows"]
+    rows = p.one("SELECT count(*) FROM items")
+    bad, plans = exact(p, plan="index", nq=40)
+    left = leftovers(p)
+    ok = (not early and rebuilt and oid1 != oid0 and built == rows == 20_000 and size1 <= size0 * 1.1 and sizes[2] > size0 * 2
+          and bad3 == 0 and bad == 0 and plans == {"index"} and not left and "24000 of them removed" in (line[-1] if line else "")
+          and not crashed(p.log()[log_start:]))
+    check("A7: rows replaced at a constant size: rebuilt once vacuum removed as many as the build had, not before",
+          ok, f"rebuilt after round 3 {bool(early)}, after round 4 {bool(rebuilt)} ({line[-1].split('proven: ')[-1][:200] if line else ''}); "
+              f"pages {size0 >> 10} kB built, {[s >> 10 for s in sizes]} kB after each round, {size1 >> 10} kB rebuilt; built rows {built} "
+              f"of {rows}; {bad3} + {bad} differ; plans {plans}; leftovers {left}")
+    p.destroy()
+
+
+def t_a8_removed_without_cache():
+    """A8: as A7, on a node that has no cache file of the index (removed while the server was down, and no query
+    asks for one): its folds write no cache, yet the metapage counts the rows each removes, so the index is rebuilt
+    after the 4th round (24,000 removed) and not after the 3rd. (On 47583a6 the count came from the cache's rows,
+    and no rebuild came.) Exact answers then match the sequential scan."""
+    p = Node("nocache", 28994).init().start()
+    extensions(p)
+    vectors = cohere(44_000)
+    load(p, n=20_000, vectors=vectors)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    oid0 = p.one("SELECT 'items_ix'::regclass::oid")
+    p.stop()
+    gone_files = [f for f in (p.dir / "pg_proven").rglob("*.seg")]
+    for f in gone_files:
+        f.unlink()
+    p.start()
+    rng = np.random.default_rng(12)
+    live, fresh = list(range(20_000)), 20_000
+    log_start = len(p.log())
+    early = None
+    for r in range(1, 5):
+        gone = set(rng.choice(live, 6_000, replace=False).tolist())
+        live = [i for i in live if i not in gone]
+        with p.connect() as c:
+            c.execute("DELETE FROM items WHERE id = ANY(%s)", (sorted(gone),))
+        load(p, n=6_000, start_id=fresh, create=False, vectors=vectors[fresh:fresh + 6_000])
+        live += list(range(fresh, fresh + 6_000))
+        fresh += 6_000
+        p.sql("VACUUM items")
+        if r == 3:
+            early = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=10, after=log_start)
+    no_cache = not any((p.dir / "pg_proven").rglob("*.seg")) if not early else None
+    rebuilt = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=120, after=log_start)
+    line = [l for l in p.log()[log_start:].splitlines() if "rebuilt it with REINDEX" in l]
+    oid1 = p.one("SELECT 'items_ix'::regclass::oid")
+    built = info(p, "items_ix")["built_rows"]
+    bad, plans = exact(p, plan="index", nq=40)
+    ok = (gone_files and not early and no_cache and rebuilt and oid1 != oid0 and built == 20_000 and bad == 0 and plans == {"index"}
+          and "24000 of them removed" in (line[-1] if line else "") and not leftovers(p) and not crashed(p.log()[log_start:]))
+    check("A8: rows replaced on a node with no cache: the removed rows are counted and the index rebuilt",
+          ok, f"{len(gone_files)} cache files removed; no cache through round 4 {no_cache}; rebuilt after round 3 {bool(early)}, "
+              f"after round 4 {bool(rebuilt)} ({line[-1].split('proven: ')[-1][:200] if line else ''}); built rows {built}; "
+              f"{bad} differ; plans {plans}")
+    p.destroy()
+
+
+def t_a9_reembedded():
+    """A9: rows given a new model's vectors in place (here each vector turned by one fixed random rotation, which
+    keeps every distance but moves the rows away from the lists the build made) are filed under the few lists
+    nearest them. Of 40,000 built rows: a fold of 10,000 more rows like the build's (more Cohere rows) measures
+    their lists at about 1.25 times the build's, and nothing is rebuilt; a fold of 10,000 rows given the new
+    vectors measures theirs at several times, and a worker rebuilds the index at the default
+    proven.reindex_growth (4), saying why in the log. Exact answers match the sequential scan before and after,
+    for queries like the old rows and like the new."""
+    p = Node("pri", 28996).init().start()
+    extensions(p)
+    vectors = cohere(50_000)
+    load(p, n=40_000, vectors=vectors)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    oid0 = p.one("SELECT 'items_ix'::regclass::oid")
+    log_start = len(p.log())
+    load(p, n=10_000, start_id=40_000, create=False, vectors=vectors[40_000:50_000])
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    like = info(p, "items_ix")
+    calm = not p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=10, after=log_start)
+    q, r = np.linalg.qr(np.random.default_rng(13).standard_normal((768, 768)))
+    turn = (q * np.sign(np.diag(r))).astype(np.float32)
+    load(p, table="turned", n=10_000, vectors=np.asarray(vectors[:10_000]) @ turn.T)
+    bad0, _ = exact(p, plan="index", nq=20)
+    p.sql("UPDATE items i SET embedding = t.embedding FROM turned t WHERE t.id = i.id")
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    moved = info(p, "items_ix")
+    rebuilt = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=120, after=log_start)
+    line = [l for l in p.log()[log_start:].splitlines() if "rebuilt it with REINDEX" in l]
+    oid1 = p.one("SELECT 'items_ix'::regclass::oid")
+    built = info(p, "items_ix")["built_rows"]
+    bad, plans = exact(p, plan="index", nq=20)
+    bad_new, plans_new = exact(p, plan="index", qs=queries(20) @ turn.T)
+    ratio = lambda i: i["fold_crowd"] / i["build_crowd"] if i["build_crowd"] else 0.0
+    ok = (calm and 1.0 <= ratio(like) < 2.0 and rebuilt and "times as long as the build's" in (line[-1] if line else "")
+          and oid1 != oid0 and built == 50_000 and bad0 == bad == bad_new == 0 and plans == plans_new == {"index"}
+          and not leftovers(p) and not crashed(p.log()[log_start:]))
+    check("A9: rows re-embedded in place crowd a few lists: rebuilt; as many rows like the build's: not",
+          ok, f"build's lists {like['build_crowd']:.0f} rows for its rows; a fold of rows like them {ratio(like):.2f} times, "
+              f"rebuilt {not calm}; a fold of re-embedded rows {ratio(moved):.2f} times, rebuilt {bool(rebuilt)} "
+              f"({line[-1].split('proven: ')[-1][:220] if line else ''}); built rows {built}; {bad0} + {bad} + {bad_new} differ; "
+              f"plans {plans} {plans_new}")
+    p.destroy()
+
+
+def t_a10_recalibrated():
+    """A10: an index whose calibrate_with option names a table of sample queries keeps a calibrated recall table
+    through the automatic rebuild. The table belongs to a role that cannot log in. Its index of 40,000 rows is
+    calibrated, by that role, on 200 queries like the rows about to be re-embedded (proven_recalibrate). Then
+    10,000 rows re-embedded in place make a worker rebuild the index (as in A9). The worker measures the table
+    again on the same 200 queries, as the table's owner, and says so in the log, with no warning that the rebuild
+    cleared it. Exact answers match the sequential scan after."""
+    p = Node("pri", 28995).init().start()
+    extensions(p)
+    vectors = cohere(50_000)
+    load(p, n=40_000, vectors=vectors)
+    q, r = np.linalg.qr(np.random.default_rng(13).standard_normal((768, 768)))
+    turn = (q * np.sign(np.diag(r))).astype(np.float32)
+    load(p, table="turned", n=10_000, vectors=np.asarray(vectors[:10_000]) @ turn.T)
+    load(p, table="samples", n=200, vectors=queries(200) @ turn.T)
+    p.sql("CREATE ROLE app NOLOGIN")
+    p.sql("ALTER TABLE items OWNER TO app")
+    p.sql("ALTER TABLE samples OWNER TO app")
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops) WITH (calibrate_with = 'SELECT embedding FROM public.samples ORDER BY id')")
+    with p.connect() as c:
+        c.execute("SET ROLE app")
+        first = c.execute("SELECT count(*) FROM proven_recalibrate('items_ix')").fetchone()[0]
+    stored0 = p.one("SELECT min(queries) FROM proven_calibration('items_ix'::regclass)")
+    oid0 = p.one("SELECT 'items_ix'::regclass::oid")
+    log_start = len(p.log())
+    p.sql("UPDATE items i SET embedding = t.embedding FROM turned t WHERE t.id = i.id")
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    rebuilt = p.wait_log("rebuilt it with REINDEX CONCURRENTLY", timeout=120, after=log_start)
+    measured = p.wait_log("measured the recall table of index", timeout=120, after=log_start)
+    text = p.log()[log_start:]
+    line = [l for l in text.splitlines() if "measured the recall table" in l]
+    oid1 = p.one("SELECT 'items_ix'::regclass::oid")
+    count, n, k = p.sql("SELECT count(*), min(queries), min(k) FROM proven_calibration('items_ix'::regclass)")[0]
+    bad, plans = exact(p, plan="index", nq=20)
+    bad_new, plans_new = exact(p, plan="index", qs=queries(20) @ turn.T)
+    ok = (first > 0 and stored0 == 200 and rebuilt and measured and oid1 != oid0 and count > 0 and n == 200 and k == 10
+          and line and "on 200 queries" in line[-1] and "cleared the table" not in text and bad == bad_new == 0 and plans == plans_new == {"index"}
+          and not leftovers(p) and not crashed(text))
+    check("A10: calibrate_with: after the automatic rebuild the worker measures the recall table again, as the table's owner",
+          ok, f"calibrated by the owner on {stored0} queries ({first} counts); rebuilt {bool(rebuilt)}; "
+              f"{line[-1].split('proven: ')[-1][:160] if line else 'not measured again'}; stored after: {count} counts on {n} queries, k {k}; "
+              f"cleared warning {'cleared the table' in text}; {bad} + {bad_new} differ; plans {plans} {plans_new}")
+    p.destroy()
+
+
+def t_a11_recalibrate_limits():
+    """A11: the worker measures a rebuilt index's recall table as Postgres runs index expressions in maintenance, and
+    with nothing held. Three tables of a role that cannot log in, each with an index of 10,000 rows and 10,000 more
+    rows (twice its build, proven.reindex_growth 2), and proven.recalibrate_timeout 6 s. Each index's calibrate_with
+    query does what the worker must not let it: w's calls a function that inserts a row (the owner's own call by hand
+    does insert it), t's a function that sets the session's role, s's sleeps 10 s. After each rebuild the
+    measurement stops, for a read-only transaction, a security-restricted operation and the timeout, and the log
+    says so with a warning; nothing was inserted, and the index keeps the build's table (no stored one). t is
+    folded while s's worker sleeps, and is rebuilt before s's measurement stops: the worker let go of its slot
+    first. Exact answers match the sequential scan."""
+    p = Node("pri", 28998).init(conf="proven.reindex_growth = 0\nproven.recalibrate_timeout = '6s'").start()
+    extensions(p)
+    p.sql("CREATE ROLE app NOLOGIN")
+    vectors = cohere(20_000)
+    load(p, table="samples", n=100, vectors=queries(100))
+    p.sql("CREATE TABLE public.notes (x int)")
+    p.sql("CREATE FUNCTION public.note() RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN INSERT INTO public.notes VALUES (1); RETURN true; END $$")
+    p.sql("CREATE FUNCTION public.become() RETURNS boolean LANGUAGE plpgsql AS "
+          "$$ BEGIN PERFORM pg_catalog.set_config('role', 'app', false); RETURN true; END $$")
+    for o in ("TABLE public.samples", "TABLE public.notes", "FUNCTION public.note()", "FUNCTION public.become()"):
+        p.sql(f"ALTER {o} OWNER TO app")
+    sources = {"w": "SELECT embedding FROM public.samples WHERE public.note()",
+               "t": "SELECT embedding FROM public.samples WHERE public.become()",
+               "s": "SELECT embedding FROM public.samples, pg_catalog.pg_sleep(10)"}
+    for table, source in sources.items():
+        load(p, table=table, n=10_000, vectors=vectors[:10_000])
+        p.sql(f"ALTER TABLE {table} OWNER TO app")
+        p.sql(f"ALTER TABLE {table} SET (autovacuum_enabled = false)")
+        p.sql(f"CREATE INDEX {table}_ix ON {table} USING proven (embedding halfvec_cosine_ops) WITH (calibrate_with = '{source.replace(chr(39), chr(39) * 2)}')")
+        load(p, table=table, n=10_000, start_id=10_000, create=False, vectors=vectors[10_000:])
+    with p.connect() as c:
+        c.execute("SET ROLE app")
+        by_hand = c.execute("SELECT count(*) FROM proven_recalibrate('w_ix')").fetchone()[0]
+    notes0 = p.one("SELECT count(*) FROM public.notes")
+    p.sql("ALTER SYSTEM SET proven.reindex_growth = 2")
+    p.sql("SELECT pg_reload_conf()")
+    time.sleep(1)
+    log0 = len(p.log())
+    p.sql("SELECT proven_fold('w_ix'::regclass)")
+    w_warned = p.wait_log('rebuilt index "public.w_ix" stopped', timeout=120, after=log0)
+    log1 = len(p.log())
+    p.sql("SELECT proven_fold('s_ix'::regclass)")
+    s_rebuilt = p.wait_log('"public.s_ix" held', timeout=120, after=log1)
+    time.sleep(0.5)
+    p.sql("SELECT proven_fold('t_ix'::regclass)")
+    t_warned = p.wait_log('rebuilt index "public.t_ix" stopped', timeout=120, after=log1)
+    s_warned = p.wait_log('rebuilt index "public.s_ix" stopped', timeout=60, after=log1)
+    text = p.log()[log0:]
+    after = p.log()[log1:]
+    stops = [l.split("query stopped ")[-1] for l in text.splitlines() if "calibrate_with query stopped" in l]
+    t_held, s_stop = after.find('"public.t_ix" held'), after.find("statement timeout")
+    notes1 = p.one("SELECT count(*) FROM public.notes")
+    stored = {tb: p.one(f"SELECT count(*) FROM proven_calibration('{tb}_ix'::regclass)") for tb in sources}
+    built = {tb: info(p, f"{tb}_ix")["built_rows"] for tb in sources}
+    bad = sum(exact(p, table=tb, plan="index", nq=10)[0] for tb in sources)
+    ok = (by_hand > 0 and notes0 > 0 and w_warned and s_rebuilt and t_warned and s_warned
+          and any("read-only transaction" in s for s in stops) and any("security-restricted operation" in s for s in stops)
+          and any("statement timeout" in s for s in stops) and 0 <= t_held < s_stop and notes1 == notes0
+          and all(v == 0 for v in stored.values()) and all(v == 20_000 for v in built.values())
+          and bad == 0 and not any(leftovers(p, tb) for tb in sources) and not crashed(text))
+    check("A11: the worker's measurement is read-only, security-restricted, stopped at proven.recalibrate_timeout, and holds no slot",
+          ok, f"owner by hand: {by_hand} counts, {notes0} notes; warned w {w_warned}, t {t_warned}, s {s_warned}; s rebuilt {s_rebuilt}; "
+              f"stops: {stops}; t rebuilt before s stopped: {0 <= t_held < s_stop}; leftovers {[leftovers(p, tb) for tb in sources]}; "
+              f"crash lines {crashed(text)[:2]}; "
+              f"notes after {notes1}; stored {stored}; built {built}; {bad} of 30 differ")
+    p.destroy()
+
+
+def t_d1_no_room():
+    """D1: a data directory on a 300 MB file system (its WAL on another, as a separate WAL volume often is), and an
+    index of 20,000 rows. With 12 MB left free, kept so after each 1,000-row insert so the table can always grow, a
+    fold has no room for the cache it writes (about 19 MB and more). 50,000 rows are inserted, past four times the
+    fold line: no insert fails (before, those that folded themselves failed with "No space left on device"), the
+    server's log says the rows stay unfolded, and exact answers match the sequential scan. With rows deleted, VACUUM
+    fails with SQLSTATE 53100 before it writes a byte of cache, and VACUUM (INDEX_CLEANUP OFF) finishes. With room
+    again, VACUUM folds everything in, exact answers match, and no temporary cache file is left."""
+    import pwd
+    vol, wal = ROOT / "once-dvol", ROOT / "once-dwal"
+    for d in (vol, wal):
+        if d.exists() and os.path.ismount(d):
+            subprocess.run(["umount", d], check=True)
+        if d.exists():
+            shutil.rmtree(d)
+    vol.mkdir()
+    pw = pwd.getpwnam("vecbench") if AS else None
+    opts = f"size=300m,mode=0700" + (f",uid={pw.pw_uid},gid={pw.pw_gid}" if pw else "")
+    m = subprocess.run(["mount", "-t", "tmpfs", "-o", opts, "tmpfs", vol], capture_output=True, text=True)
+    if m.returncode:
+        check("D1: no room for a fold's cache", False, f"cannot mount a tmpfs (root needed): {m.stderr.strip()}")
+        return
+    wal.mkdir(mode=0o700)
+    if AS:
+        shutil.chown(wal, "vecbench", "vecbench")
+    filler = vol / "filler"
+
+    def free_mb():
+        st = os.statvfs(vol)
+        return st.f_bavail * st.f_frsize / 2**20
+
+    def room(mb):
+        """Sets the filler's length so that mb stay free (0: no filler)."""
+        have = filler.stat().st_size if filler.exists() else 0
+        want = max(0, int(have + (free_mb() - mb) * 2**20)) if mb else 0
+        if not want:
+            filler.unlink(missing_ok=True)
+        elif want < have:
+            os.truncate(filler, want)
+        elif want > have:
+            fd = os.open(filler, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                os.posix_fallocate(fd, 0, want)
+            finally:
+                os.close(fd)
+
+    p = Node("dvol", 28993)
+    p.dir = vol / "data"
+    try:
+        p.init(conf="proven.replaced_cache_keep = 0", waldir=wal).start()
+        extensions(p)
+        vectors = cohere(71_000)
+        load(p, n=20_000, vectors=vectors)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        fold0 = info(p, "items_ix")["fold"]
+        log_start = len(p.log())
+        room(12)
+        failed, why = 0, set()
+        for b in range(50):
+            try:
+                load(p, n=1_000, start_id=20_000 + 1_000 * b, create=False, vectors=vectors[20_000 + 1_000 * b:21_000 + 1_000 * b])
+            except psycopg.Error as e:
+                failed += 1
+                why.add(str(e).splitlines()[0][:120])
+            room(12)
+        time.sleep(3)
+        meta = info(p, "items_ix")
+        unfolded = (meta["delta_bytes"] - meta["folded"]) // 632
+        noted = "stay unfolded" in p.log()[log_start:]
+        bad1, plans1 = exact(p, plan="index", nq=20)
+        p.sql("DELETE FROM items WHERE id % 50 = 0")
+        code, msg = None, ""
+        try:
+            p.sql("VACUUM items")
+        except psycopg.Error as e:
+            code, msg = e.sqlstate, str(e).splitlines()[0][:160]
+        tmp_files = [f.name for f in (p.dir / "pg_proven").rglob("pgsql_tmp*") if f.is_file()]
+        off_ok = True
+        try:
+            p.sql("VACUUM (INDEX_CLEANUP OFF) items")
+        except psycopg.Error:
+            off_ok = False
+        room(0)
+        p.sql("VACUUM items")
+        meta2 = info(p, "items_ix")
+        bad2, plans2 = exact(p, plan="index", nq=20)
+        rows = p.one("SELECT count(*) FROM items")
+        left = [f.name for f in (p.dir / "pg_proven").rglob("pgsql_tmp*") if f.is_file()]
+        ok = (failed == 0 and unfolded >= 45_000 and meta["fold"] == fold0 and noted and bad1 == 0 and plans1 == {"index"}
+              and code == "53100" and "no room for a new cache" in msg and not tmp_files and off_ok
+              and meta2["delta_bytes"] == meta2["folded"] and meta2["fold"] > fold0 and bad2 == 0 and plans2 == {"index"}
+              and rows == 70_000 - 1_400 and not left and not crashed(p.log()))
+        check("D1: no room for a fold's cache: inserts go on, VACUUM fails early and clearly, and all folds in with room",
+              ok, f"{failed} of 50 inserts failed {sorted(why)[:2]}; {unfolded} rows unfolded, folds {fold0} -> {meta['fold']}, "
+                  f"noted {noted}; {bad1} differ ({plans1}); VACUUM {code} {msg!r}, temporary files {tmp_files}, "
+                  f"INDEX_CLEANUP OFF ok {off_ok}; with room: fold {meta2['fold']}, unfolded bytes "
+                  f"{meta2['delta_bytes'] - meta2['folded']}, {bad2} differ ({plans2}), {rows} rows, left {left}")
+    finally:
+        p.destroy()
+        subprocess.run(["umount", vol], check=False)
+        shutil.rmtree(vol, ignore_errors=True)
+        shutil.rmtree(wal, ignore_errors=True)
+
+
+
+def damage_middle(path):
+    """Inverts up to 1 MiB in the middle of a cache file through a second mapping, and puts its modification time back;
+    returns the bytes changed and the file's length."""
+    st = os.stat(path)
+    size = st.st_size
+    with open(path, "r+b") as f:
+        m = mmap.mmap(f.fileno(), 0)
+        at = (size // 2) & ~4095
+        n = min(1 << 20, size - at - 4096)
+        m[at:at + n] = bytes(b ^ 0xFF for b in m[at:at + n])
+        m.flush()
+        m.close()
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    return n, size
+
+
+def t_v1_verify_finds_damage():
+    """V1: proven_verify finds a cache file whose bytes changed under the file system after the server found it sound,
+    and a damage found by any backend reaches the backends that mapped the file before it. A first backend maps the
+    sound cache, and proven_verify there finds it sound with 0 of 100 queries differing. Then 1 MiB in the middle of
+    the file is inverted through a second mapping, and its modification time put back. proven_verify must find that
+    the checksum fails, in the first backend (whose map holds the damaged bytes) and in a new one, which reads the file
+    from disk but neither removes it nor makes one; it does not search a damaged cache. A new backend that searches
+    finds the damage when it maps the file, removes it and makes the cache again: no query differs (the planner reads
+    the table while the cache is made again). In the first backend, proven_verify then finds the new file sound, and its
+    answers check, which searches through that backend's maps, finds 0 of 100 differ: the damage that proven_verify
+    counted made the backend drop its map of the damaged file. Round 2: the new file is damaged the same way, and this
+    time only a new backend's search finds it (no proven_verify): the first backend's next answers check finds 0 of
+    100 differ again. (Before the count, a backend that mapped a file kept its map until the next fold: 41 to 43 of
+    100 differed.) After REINDEX INDEX CONCURRENTLY, both checks pass in the first backend and no query differs. No
+    server crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    q = "SELECT \"check\", ok, detail FROM proven_verify('items_ix', 100)"
+    try:
+        load(p, n=20_000)
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        c = p.connect()
+        before = c.execute(q).fetchall()
+        path = p.cache_files("items_ix")[-1]
+        n, size = damage_middle(path)
+        after = c.execute(q).fetchall()
+        fresh = p.sql(q)
+        kept = path.exists()
+        log0 = len(p.log())
+        bad1, plans1 = exact(p, plan="index", nq=40)
+        remade = "fails its checksum" in p.log()[log0:]
+        old_map = c.execute(q).fetchall()
+        # Round 2: the file the first round made, damaged too; a new backend's search finds it, then the first
+        # backend, which has that file mapped, checks its answers.
+        path2 = p.cache_files("items_ix")[-1]
+        damage_middle(path2)
+        log1 = len(p.log())
+        bad2, plans2 = exact(p, plan="index", nq=40)
+        remade2 = "fails its checksum" in p.log()[log1:]
+        old_map2 = c.execute(q).fetchall()
+        dropped = p.log()[log0:].count("this backend drops its")
+        c.close()
+        p.sql("REINDEX INDEX CONCURRENTLY items_ix")
+        c = p.connect()
+        fixed = c.execute(q).fetchall()
+        c.close()
+        bad, plans = exact(p, plan="index", nq=40)
+        of = lambda rows, what: [r[1] for r in rows if r[0] == what]
+        detail = lambda rows, what: [r[2] for r in rows if r[0] == what][0]
+        ok = (of(before, "cache file") == [True] and of(before, "exact answers") == [True] and detail(before, "exact answers").startswith("0 of 100")
+              and of(after, "cache file") == [False] and of(after, "exact answers") == [None] and "the cache file is damaged" in detail(after, "exact answers")
+              and of(fresh, "cache file") == [False] and kept and bad1 == 0 and plans1 <= {"index", "seq"} and remade
+              and of(old_map, "cache file") == [True] and of(old_map, "exact answers") == [True] and detail(old_map, "exact answers").startswith("0 of 100")
+              and bad2 == 0 and plans2 <= {"index", "seq"} and remade2
+              and of(old_map2, "exact answers") == [True] and detail(old_map2, "exact answers").startswith("0 of 100") and dropped >= 2
+              and [r[1] for r in fixed] == [True, True] and bad == 0 and plans == {"index"}
+              and not crashed(p.log()))
+        check("V1: proven_verify finds a cache file damaged under the file system, in a backend that maps it and in a new one; "
+              "a new search remakes it; REINDEX makes it sound for all", ok,
+              f"before: {[(r[0], r[1]) for r in before]}; damaged {n} bytes of {size}: in the mapping backend {[(r[0], r[1]) for r in after]}, "
+              f"in a new one {[(r[0], r[1]) for r in fresh]}, file kept {kept}; a new search: {bad1} of 40 differ ({plans1}), remade {remade}; "
+              f"the mapping backend then: {[(r[0], r[1]) for r in old_map]} ({detail(old_map, 'exact answers')[:110]}); "
+              f"round 2 (found by a search): {bad2} of 40 differ ({plans2}), remade {remade2}, the mapping backend then "
+              f"{[(r[0], r[1]) for r in old_map2]} ({detail(old_map2, 'exact answers')[:60]}); maps dropped {dropped} times; "
+              f"after REINDEX {[(r[0], r[1]) for r in fixed]}, {bad} of 40 differ ({plans}); crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+def t_v4_search_checks_what_it_reads():
+    """V4: a search checks the cache bytes it reads (the kernel's read checks, PROVEN07), so bytes that change under
+    a backend's map give no wrong rows. For format 5 and then format 4 (codes_in_pages): a backend maps the sound
+    cache (5 exact searches by the index, which must match a sequential scan); then 1 MiB in the middle of the file is
+    inverted through a second mapping, which that backend's map shows, and no backend reads the file whole. The same
+    backend's next 40 exact searches by the index must all match a sequential scan in the same snapshot (before read
+    checks, 41 to 43 of 100 differed until the damage was found: V1), with a WARNING that names the damage; the file is
+    removed (logged), and a new backend's 40 searches match too. (Once the file is removed, the planner may read the
+    table for later queries while the cache is made again, as in V1.) No server crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        out = []
+        for fmt, opts in (("5", ""), ("4", " WITH (codes_in_pages = true)")):
+            p.sql("DROP INDEX IF EXISTS items_ix")
+            p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops){opts}")
+            c = p.connect(autocommit=False)
+            bad0, plans0 = exact(p, plan="index", nq=5, conn=c)
+            path = p.cache_files("items_ix")[-1]
+            log0 = len(p.log())
+            n, size = damage_middle(path)
+            bad1, plans1 = exact(p, plan="index", nq=40, conn=c)
+            log = p.log()[log0:]
+            warned, removed = "read damaged bytes" in log, "it is removed" in log
+            bad2, plans2 = exact(p, plan="index", nq=40)
+            c.close()
+            out.append((fmt, bad0, plans0, n, size, bad1, plans1, warned, removed, bad2, plans2))
+        ok = (all(b0 == 0 and pl0 == {"index"} and b1 == 0 and "index" in pl1 and pl1 <= {"index", "seq"} and w and r and b2 == 0 and pl2 <= {"index", "seq"}
+                  for _, b0, pl0, _, _, b1, pl1, w, r, b2, pl2 in out)
+              and not crashed(p.log()))
+        check("V4: a search that reads bytes changed under its map answers from the table, warns, and has the cache made again "
+              "(formats 5 and 4)", ok,
+              "; ".join(f"format {f}: before {b0} of 5 differ ({pl0}); damaged {n} of {size} bytes; the mapping backend {b1} of 40 differ "
+                        f"({pl1}), warned {w}, removed {r}; a new backend {b2} of 40 ({pl2})"
+                        for f, b0, pl0, n, size, b1, pl1, w, r, b2, pl2 in out)
+              + f"; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
+def damage_basis(path):
+    """Inverts 4 KiB in the middle of a cache file's basis (section 1 of the kernel's header: word 24 + 2 its byte
+    offset, word 27 its element count) through a second mapping, and puts its modification time back; returns the
+    offset and the bytes changed."""
+    st = os.stat(path)
+    with open(path, "r+b") as f:
+        m = mmap.mmap(f.fileno(), 0)
+        start, count = struct.unpack_from("<QQ", m, 8 * 26)
+        at = start + count  # (the middle of the basis, at 2 bytes an element or more)
+        n = min(4096, count // 2)
+        m[at:at + n] = bytes(b ^ 0xFF for b in m[at:at + n])
+        m.flush()
+        m.close()
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    return at, n
+
+
+def t_v5_insert_checks_the_model():
+    """V5: an insert into a format 4 index (codes_in_pages) encodes its rows with a copy of the model made from the
+    cache once per backend, and checks the copy (the kernel's check_model). A backend maps the sound cache (5 exact
+    searches, which must match a sequential scan); then 4 KiB in the middle of the cache's basis are inverted through
+    a second mapping. The same backend inserts 200 rows (a new backend checks the file whole as it maps it, and
+    remakes it): it must warn that the model is damaged, have the file removed and made again from the index's pages,
+    and encode the rows with the new file's model. Then exact searches by the index for the 200 rows' own vectors (40 of them) must match
+    a sequential scan, in the first backend and in a new one, and proven_verify must find the remade cache sound. (A
+    row encoded from a damaged model keeps its wrong codes in the pages.) No server crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops) WITH (codes_in_pages = true)")
+        c = p.connect(autocommit=False)
+        bad0, plans0 = exact(p, plan="index", nq=5, conn=c)
+        path = p.cache_files("items_ix")[-1]
+        log0 = len(p.log())
+        at, n = damage_basis(path)
+        # (by the backend that mapped the file before the damage: a new backend checks the file whole as it maps it)
+        c.execute("INSERT INTO items (id, embedding, cat) SELECT id + 20000, embedding, cat FROM items WHERE id < 200")
+        c.commit()
+        log = p.log()[log0:]
+        warned, removed = "the model in the index's cache is damaged" in log, "it is removed" in log
+        with p.connect() as c2:
+            qs = [r[0].to_list() for r in c2.execute("SELECT embedding FROM items WHERE id >= 20000 ORDER BY id LIMIT 40").fetchall()]
+        bad1, plans1 = exact(p, plan="index", qs=qs, conn=c)
+        c.close()
+        bad2, plans2 = exact(p, plan="index", qs=qs)
+        until = time.time() + 120
+        while not p.cache_files("items_ix") and time.time() < until:
+            time.sleep(1)
+        v = p.sql("SELECT \"check\", ok, detail FROM proven_verify('items_ix', 100)")
+        sound = bool(v) and all(ok for _, ok, _ in v)
+        ok = (bad0 == 0 and plans0 == {"index"} and warned and removed and bad1 == 0 and plans1 <= {"index", "seq"}
+              and bad2 == 0 and plans2 <= {"index", "seq"} and sound and not crashed(p.log()))
+        check("V5: an insert into a format 4 index checks the model it encodes with, and on damage has the cache made again "
+              "and encodes with its model", ok,
+              f"before {bad0} of 5 differ ({plans0}); damaged {n} bytes of the basis at {at}; warned {warned}, removed "
+              f"{removed}; the new rows' own vectors: the first backend {bad1} of 40 differ ({plans1}), a new backend {bad2} "
+              f"of 40 ({plans2}); proven_verify {v}; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
+def t_v6_range_query_checks_what_it_reads():
+    """V6: V4 for ==> queries (the kernel's within search) on an index of sets of vectors: a backend maps the sound
+    cache (a ==> query by the index, which must match a sequential scan); then 1 MiB in the middle of the file is
+    inverted through a second mapping. That backend's next 12 ==> queries by the index must match a sequential scan,
+    with a WARNING that names the damage, and the file is removed (logged); a new backend's 12 match too. (Before the
+    check of this path, such a query answered from whatever it read.) No server crash."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    try:
+        n.sql("CREATE TABLE people AS SELECT 'p' || p AS name, (SELECT array_agg(sin(p * 37 + j * j) + cos(p * j))::vector(24) FROM generate_series(1, 24) j) AS embedding FROM generate_series(0, 39) p")
+        n.sql("CREATE FUNCTION face(p int, seed int) RETURNS vector LANGUAGE sql AS "
+              "$$ SELECT (SELECT array_agg(e + 0.25 * sin(seed * 13 + j * 7) / (1 + (seed + j) % 3)) FROM unnest(embedding::real[]) WITH ORDINALITY u(e, j))::vector(24) FROM people WHERE name = 'p' || p $$")
+        n.sql("CREATE TABLE photos AS SELECT i AS id, ARRAY(SELECT face((i * 7 + j * j * 13) % 40, i * 31 + j) FROM generate_series(1, 1 + i % 4) j) AS faces FROM generate_series(1, 40000) i")
+        n.sql("ALTER TABLE photos SET (autovacuum_enabled = false)")
+        n.sql("CREATE INDEX photos_ix ON photos USING proven (faces vector_set_cosine_ops)")
+        n.sql("ANALYZE photos")
+        asks = [f"p{i}" for i in range(0, 40, 4)] + ["p3 OR (p5 AND NOT p9)", "p1 AND p2"]
+        sql = "SELECT array_agg(id ORDER BY id) FROM photos WHERE faces ==> vquery(%s, 'people', 0.02)"
+
+        def run(c, index):
+            c.execute(f"SET enable_seqscan = {'off' if index else 'on'}; SET enable_indexscan = {'on' if index else 'off'}; SET enable_bitmapscan = off")
+            plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + sql, (asks[0],)).fetchall())
+            return [c.execute(sql, (a,)).fetchone()[0] for a in asks], ("index" if "Index Scan" in plan else "seq")
+
+        with n.connect() as s0:
+            want, _ = run(s0, False)
+        c = n.connect()
+        got0, plan0 = run(c, True)
+        path = n.cache_files("photos_ix")[-1]
+        log0 = len(n.log())
+        nb, size = damage_middle(path)
+        got1, plan1 = run(c, True)
+        log = n.log()[log0:]
+        warned, removed = "read damaged bytes" in log, "it is removed" in log
+        c.close()
+        with n.connect() as c2:
+            got2, plan2 = run(c2, True)
+        bad = lambda got: sum(a != b for a, b in zip(got, want))
+        sizes = [len(w or []) for w in want]
+        ok = (bad(got0) == 0 and plan0 == "index" and bad(got1) == 0 and warned and removed and bad(got2) == 0
+              and min(sizes) > 0 and not crashed(n.log()))
+        check("V6: a ==> query that reads bytes changed under its map answers from the table, warns, and has the cache made again",
+              ok, f"rows matched per query {sizes}; before {bad(got0)} of {len(asks)} differ ({plan0}); damaged {nb} of {size} bytes; "
+                  f"the mapping backend {bad(got1)} differ ({plan1}), warned {warned}, removed {removed}; a new backend {bad(got2)} "
+                  f"({plan2}); crashed {crashed(n.log())[:1]}")
+    finally:
+        n.destroy()
+
+
+def t_v7_read_checks_option():
+    """V7: WITH (read_checks = false) builds a cache without read checks (PROVEN06, the layout earlier builds read), and
+    a fold keeps it; the default builds PROVEN07, and a fold keeps that. For each, in formats 5 and 4: the cache file's
+    first 8 bytes after the build and after 500 inserts and proven_fold, and 40 exact searches by the index, which must
+    match a sequential scan."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
+        out, start = [], 20_000
+        for opts, want in (("read_checks = false", b"PROVEN08"), ("read_checks = true", b"PROVEN09"), ("", b"PROVEN09"),
+                           ("read_checks = false, codes_in_pages = true", b"PROVEN08"), ("codes_in_pages = true", b"PROVEN09")):
+            p.sql("DROP INDEX IF EXISTS items_ix")
+            p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops){' WITH (' + opts + ')' if opts else ''}")
+            bad0, plans0 = exact(p, plan="index", nq=20)
+            magic0 = open(p.cache_files("items_ix")[-1], "rb").read(8)
+            load(p, n=500, start_id=start, create=False)
+            start += 500
+            p.sql("SELECT proven_fold('items_ix'::regclass)")
+            bad1, plans1 = exact(p, plan="index", nq=20)
+            magic1 = open(p.cache_files("items_ix")[-1], "rb").read(8)
+            out.append((opts or "(default)", want, magic0, magic1, bad0 + bad1, plans0 | plans1))
+        ok = all(m0 == want and m1 == want and bad == 0 and plans == {"index"} for _, want, m0, m1, bad, plans in out) and not crashed(p.log())
+        check("V7: read_checks = false builds and folds PROVEN08; the default, PROVEN09; both answer exactly", ok,
+              "; ".join(f"{o}: built {m0.decode(errors='replace')}, folded {m1.decode(errors='replace')}, {bad} of 40 differ ({plans})"
+                        for o, _, m0, m1, bad, plans in out) + f"; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
+def damage_ids(path):
+    """Flips one bit in each of 512 ids in the middle of a cache file's ids (section 6 of the kernel's header: word
+    24 + 12 its byte offset, word 37 its count of u64) through a second mapping, and puts its modification time back;
+    returns the bytes changed and the ids' count. The bit is the heap block's lowest (an id is block << 16 | offset),
+    so each id still names a row a page away, which a scan without checks takes as it is."""
+    st = os.stat(path)
+    with open(path, "r+b") as f:
+        m = mmap.mmap(f.fileno(), 0)
+        start, count = struct.unpack_from("<QQ", m, 8 * 36)
+        at = start + 8 * (count // 2)
+        n = min(4096, 8 * (count // 4))
+        m[at:at + n] = bytes(b ^ 0x01 if i % 8 == 2 else b for i, b in enumerate(m[at:at + n]))
+        m.flush()
+        m.close()
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    return n, count
+
+
+def t_v8_filter_scan_checks_the_ids():
+    """V8: a bitmap scan by the index's filter column alone (no ORDER BY and no ==> query, so the scan reads every
+    row's id from the cache) checks the ids before it uses them. For format 5 and then format 4 (codes_in_pages): a
+    backend maps the sound cache (the count and sum of ids WHERE cat = 3 by the index, which must match a sequential
+    scan); then 4 KiB in the middle of the cache's ids are inverted through a second mapping. That backend's next scan
+    must match the sequential scan, with a WARNING that names the damage, and the file is removed (logged); a new
+    backend's scan matches too. The control, an index WITH (read_checks = false) and the same damage: the mapping
+    backend's count must be wrong (it uses whatever ids it read, so rows go missing), with no WARNING; a new backend
+    reads the file whole as it maps it, and its count matches. No server crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    q = "SELECT count(*), sum(id) FROM items WHERE cat = 3"
+    try:
+        load(p, n=20_000)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
+        with p.connect() as c:
+            c.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+            want = c.execute(q).fetchone()
+
+        def run(c):
+            c.execute("SET enable_seqscan = off; SET enable_indexscan = off; SET enable_bitmapscan = on")
+            plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + q).fetchall())
+            return c.execute(q).fetchone(), ("index" if "Bitmap Index Scan on items_ix" in plan else "other")
+
+        out = []
+        for fmt, opts in (("5", ""), ("4", " WITH (codes_in_pages = true)"), ("5 without read checks", " WITH (read_checks = false)")):
+            p.sql("DROP INDEX IF EXISTS items_ix")
+            p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat){opts}")
+            c = p.connect()
+            got0, plan0 = run(c)
+            path = p.cache_files("items_ix")[-1]
+            log0 = len(p.log())
+            n, count = damage_ids(path)
+            got1, plan1 = run(c)
+            log = p.log()[log0:]
+            warned, removed = "read damaged bytes (proven segment: the ids do not match" in log, "it is removed" in log
+            c.close()
+            with p.connect() as c2:
+                got2, plan2 = run(c2)
+            out.append((fmt, got0, plan0, n, count, got1, plan1, warned, removed, got2, plan2))
+        # (the control, without read checks: the mapping backend uses the damaged ids and its count is wrong; a new
+        # backend reads the file whole as it maps it, finds the damage and removes the file)
+        control = out.pop()
+        ok = (all(g0 == want and pl0 == "index" and g1 == want and pl1 == "index" and w and r and g2 == want
+                  for _, g0, pl0, _, _, g1, pl1, w, r, g2, _ in out)
+              and control[1] == want and control[5] != want and not control[7] and control[9] == want
+              and want[0] > 0 and not crashed(p.log()))
+        out.append(control)
+        check("V8: a filter-only bitmap scan that reads damaged ids answers from the table, warns, and has the cache made "
+              "again (formats 5 and 4; without read checks, the control, its count is wrong)", ok,
+              f"want (count, sum) {want}; " +
+              "; ".join(f"format {f}: before {g0} ({pl0}); {n // 8} of {count} ids damaged; the mapping backend {g1} ({pl1}), "
+                        f"warned {w}, removed {r}; a new backend {g2} ({pl2})"
+                        for f, g0, pl0, n, count, g1, pl1, w, r, g2, pl2 in out)
+              + f"; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
+def damage_column(path, what="values", columns=1):
+    """Damages the first filter column of a cache file through a second mapping, and puts its modification time back:
+    `what` "values" flips bit 0 of each value that is 3 among 4,096 values in the middle of the column (each becomes 2,
+    a value the column holds); "NULL bits" sets 4,096 of its NULL bits in the middle (64 words), so those rows look
+    NULL; "zeroed" zeroes the whole column, its NULL bits and its sums, as a lost write or a discarded range would
+    (with one filter column: one range, from its first value to its last sum), so every row reads as a non-NULL 0.
+    The columns end the cache, before the trailer (56 bytes in format 5, 16 in format 4): n values a column (n, the
+    segment's rows: word 1 of its header), then ceil(n / 64) words of NULL bits a column, then in a PROVEN07 file of
+    this build 256 bytes of sums a column (none in PROVEN06). Returns the values changed (or the rows that now look
+    NULL, or the rows zeroed) and the file's first 8 bytes."""
+    st = os.stat(path)
+    with open(path, "r+b") as f:
+        m = mmap.mmap(f.fileno(), 0)
+        magic = bytes(m[:8])
+        n = struct.unpack_from("<Q", m, 8)[0]
+        words = (n + 63) // 64
+        trailer = 56 if bytes(m[-8:]) == b"PGPVSUM2" else 16
+        end = len(m) - trailer - (256 * columns if magic in (b"PROVEN07", b"PROVEN09") else 0)
+        values, nulls = end - 8 * columns * (n + words), end - 8 * columns * words
+        changed = 0
+        if what == "zeroed":
+            assert columns == 1
+            m[values:len(m) - trailer] = bytes(len(m) - trailer - values)
+            changed = n
+        elif what == "values":
+            first = values + 8 * (n // 2 - 2048)
+            for at in range(first, first + 8 * 4096, 8):
+                if struct.unpack_from("<q", m, at)[0] == 3:
+                    m[at] ^= 0x01
+                    changed += 1
+        else:
+            at = nulls + 8 * (words // 2 - 32)
+            changed = sum(64 - bin(w).count("1") for w in struct.unpack_from("<64Q", m, at))
+            m[at:at + 512] = b"\xff" * 512
+        m.flush()
+        m.close()
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    return changed, magic
+
+
+def t_v9_filter_columns_checked():
+    """V9: a scan checks the filter column values and NULL bits it reads from the cache (their sums, kept after them
+    in a PROVEN07 file) before it uses them. The executor checks each row the index hands out against its quals, so
+    damaged values cannot add a row that fails them, but they can drop rows that match: an exact filtered search then
+    comes up short. For format 5 and format 4 (codes_in_pages), and for both kinds of scan: a backend maps the sound
+    cache (a bitmap count WHERE cat = 4, which reads and checks the cat column but keeps no bits for cat = 3); then
+    bit 0 of each 3 among 4,096 cat values in the middle of the column is flipped through a second mapping (they read
+    as 2). That backend's next scan must answer right: a bitmap scan of the index for the count and sum of ids
+    WHERE cat = 3 (as a sequential scan), or 20 exact searches by an index scan for the 10 nearest WHERE cat = 3 (the
+    distances, position by position, as a sequential scan's). It must warn that the values are damaged, and the file is
+    removed (logged); a new backend answers both right. Again for format 5 with 4,096 of the column's NULL bits set
+    instead (those rows look NULL). The control, an index WITH (read_checks = false) and the same damage (values, then
+    NULL bits): the mapping backend's count must be wrong and its searches differ (it uses what it read: rows go
+    missing), with no WARNING; a new backend reads the file whole as it maps it, and answers right. Again for format 5
+    with the whole column, its NULL bits and its sums zeroed (every row reads as a non-NULL 0, and sums that started
+    from 0 would match): found as damage; without read checks the answers are wrong. Then `==>` with a
+    filter: an index of sets of vectors (as V6's) with cat a filter column, format 5, the same damage to its values
+    after a backend mapped it (12 queries WHERE cat = 4): its 12 queries `faces ==> vquery(..) AND cat = 3` by an index
+    scan must match a sequential scan's, with the WARNING and the file removed, and a new backend's too; without read
+    checks some must differ. No server crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    q = "SELECT count(*), sum(id) FROM items WHERE cat = 3"
+    q4 = "SELECT count(*), sum(id) FROM items WHERE cat = 4"
+    ordered = "SELECT id, embedding <=> %s AS dist FROM items WHERE cat = 3 ORDER BY embedding <=> %s LIMIT 10"
+    try:
+        load(p, n=20_000)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
+        qs = [HalfVector(v) for v in queries(20)]
+        with p.connect() as c:
+            c.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+            want, want4 = c.execute(q).fetchone(), c.execute(q4).fetchone()
+            truth = [[r[1] for r in c.execute(ordered, (v, v)).fetchall()] for v in qs]
+
+        def bitmap(c, sql=q):
+            with c.transaction():
+                c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = on")
+                plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + sql).fetchall())
+                return c.execute(sql).fetchone(), ("index" if "Bitmap Index Scan on items_ix" in plan else "other")
+
+        def nearest(c):
+            """Of the 20 queries' 10 nearest WHERE cat = 3 by an index scan, how many differ from the sequential scan's."""
+            bad = 0
+            with c.transaction():
+                c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_indexscan = on")
+                plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + ordered, (qs[0], qs[0])).fetchall())
+                for v, t in zip(qs, truth):
+                    got = c.execute(ordered, (v, v)).fetchall()
+                    bad += [r[1] for r in got] != t or len({r[0] for r in got}) != len(got)
+            return bad, ("index" if "Index Scan using items_ix" in plan else "other")
+
+        out = []
+        for fmt, opts, what in (("5", "", "values"), ("4", " WITH (codes_in_pages = true)", "values"), ("5", "", "NULL bits"),
+                                ("5", "", "zeroed"),
+                                ("5 without read checks", " WITH (read_checks = false)", "values"),
+                                ("5 without read checks", " WITH (read_checks = false)", "NULL bits"),
+                                ("5 without read checks", " WITH (read_checks = false)", "zeroed")):
+            for scan in ("bitmap", "ordered"):
+                p.sql("DROP INDEX IF EXISTS items_ix")
+                p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat){opts}")
+                c = p.connect()
+                got0, plan0 = bitmap(c, q4)
+                path = p.cache_files("items_ix")[-1]
+                log0 = len(p.log())
+                changed, magic = damage_column(path, what)
+                if scan == "bitmap":
+                    got1, plan1 = bitmap(c)
+                    right1 = got1 == want
+                else:
+                    got1, plan1 = nearest(c)
+                    right1 = got1 == 0
+                log = p.log()[log0:]
+                warned = f"read damaged bytes (the {'values' if what == 'zeroed' else what} of filter column 0" in log
+                removed = "it is removed" in log
+                c.close()
+                with p.connect() as c2:
+                    got2, plan2 = bitmap(c2)
+                    bad2, plan2b = nearest(c2)
+                out.append(dict(fmt=fmt, what=what, scan=scan, magic=magic.decode(errors="replace"), before=got0 == want4 and plan0 == "index",
+                                changed=changed, got1=got1, plan1=plan1, right1=right1, warned=warned, removed=removed,
+                                new=got2 == want and bad2 == 0, new_got=(got2, bad2), new_plans=(plan2, plan2b)))
+        # ==> with a filter: an index of sets of vectors (as V6's) with cat as a filter column.
+        p.sql("CREATE TABLE people AS SELECT 'p' || p AS name, (SELECT array_agg(sin(p * 37 + j * j) + cos(p * j))::vector(24) FROM generate_series(1, 24) j) AS embedding FROM generate_series(0, 39) p")
+        p.sql("CREATE FUNCTION face(p int, seed int) RETURNS vector LANGUAGE sql AS "
+              "$$ SELECT (SELECT array_agg(e + 0.25 * sin(seed * 13 + j * 7) / (1 + (seed + j) % 3)) FROM unnest(embedding::real[]) WITH ORDINALITY u(e, j))::vector(24) FROM people WHERE name = 'p' || p $$")
+        p.sql("CREATE TABLE photos AS SELECT i AS id, ARRAY(SELECT face((i * 7 + j * j * 13) % 40, i * 31 + j) FROM generate_series(1, 1 + i % 4) j) AS faces, "
+              "i % 10 AS cat FROM generate_series(1, 12000) i")
+        p.sql("ALTER TABLE photos SET (autovacuum_enabled = false)")
+        p.sql("ANALYZE photos")
+        # (photo i's face j is person (7 i + 13 j^2) mod 40, and its cat i mod 10: the people of cat 3's first and
+        # second faces, so that every query matches rows)
+        asks = ["p4", "p14", "p24", "p34", "p3", "p13", "p23", "p33", "p3 OR (p5 AND NOT p9)", "p34 AND p33", "p14 OR p24", "p34 AND NOT p4"]
+        sq = "SELECT array_agg(id ORDER BY id) FROM photos WHERE faces ==> vquery(%s, 'people', 0.02) AND cat = {}"
+
+        def within(c, index, cat=3):
+            with c.transaction():
+                c.execute(f"SET LOCAL enable_seqscan = {'off' if index else 'on'}; SET LOCAL enable_indexscan = {'on' if index else 'off'}; "
+                          "SET LOCAL enable_bitmapscan = off")
+                plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + sq.format(cat), (asks[0],)).fetchall())
+                return [c.execute(sq.format(cat), (a,)).fetchone()[0] for a in asks], ("index" if "Index Scan using photos_ix" in plan else "other")
+
+        with p.connect() as c:
+            swant, _ = within(c, False)
+            swant4, _ = within(c, False, 4)
+        sbad = lambda got, w=swant: sum(a != b for a, b in zip(got, w))
+        for fmt, opts in (("5", ""), ("5 without read checks", " WITH (read_checks = false)")):
+            p.sql("DROP INDEX IF EXISTS photos_ix")
+            p.sql(f"CREATE INDEX photos_ix ON photos USING proven (faces vector_set_cosine_ops, cat){opts}")
+            c = p.connect()
+            got0, plan0 = within(c, True, 4)  # (maps the file; keeps no bits for cat = 3)
+            path = p.cache_files("photos_ix")[-1]
+            log0 = len(p.log())
+            changed, magic = damage_column(path)
+            got1, plan1 = within(c, True)
+            log = p.log()[log0:]
+            c.close()
+            with p.connect() as c2:
+                got2, plan2 = within(c2, True)
+            out.append(dict(fmt=fmt, what="values", scan="==>", magic=magic.decode(errors="replace"), before=sbad(got0, swant4) == 0 and plan0 == "index",
+                            changed=changed, got1=sbad(got1), plan1=plan1, right1=sbad(got1) == 0,
+                            warned="read damaged bytes (the values of filter column 0" in log, removed="it is removed" in log,
+                            new=sbad(got2) == 0, new_got=(sbad(got2), None), new_plans=(plan2,)))
+        checked = [o for o in out if "without" not in o["fmt"]]
+        control = [o for o in out if "without" in o["fmt"]]
+        ok = (all(o["before"] and o["magic"] == "PROVEN09" and o["changed"] > 0 and o["right1"] and o["plan1"] == "index" and o["warned"]
+                  and o["removed"] and o["new"] for o in checked)
+              and all(o["before"] and o["magic"] == "PROVEN08" and o["changed"] > 0 and not o["right1"] and o["plan1"] == "index"
+                      and not o["warned"] and o["new"] for o in control)
+              and len(checked) == 9 and len(control) == 7 and want[0] > 0 and min(len(w or []) for w in swant) > 0 and not crashed(p.log()))
+        got = lambda o: o["got1"] if o["scan"] == "bitmap" else f"{o['got1']} of {20 if o['scan'] == 'ordered' else len(asks)} differ"
+        new = lambda o: f"{o['new_got'][0]} of {len(asks)} differ" if o["scan"] == "==>" else f"{o['new_got'][0]}, {o['new_got'][1]} of 20 differ"
+        check("V9: a scan that reads damaged filter column values or NULL bits answers from the table, warns, and has the "
+              "cache made again (formats 5 and 4; bitmap, ordered and ==> scans; without read checks, the control, it is wrong)", ok,
+              f"want (count, sum) {want}; ==> rows matched per query {[len(w or []) for w in swant]}; " +
+              "; ".join(f"format {o['fmt']} ({o['magic']}), {o['what']}, {o['scan']}: {o['changed']} damaged; the mapping backend "
+                        f"{got(o)} ({o['plan1']}), warned {o['warned']}, removed {o['removed']}; a new backend {new(o)} {o['new_plans']}"
+                        for o in out)
+              + f"; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
+def t_v10_columns_without_sums_read():
+    """V10: an index that a build between the read checks and the column sums wrote (798c198 to 9ed966d, never
+    released: PROVEN07 with filter columns and no sums after them, in its caches and in its pages) is read as it is:
+    its filter columns unchecked, as a PROVEN06 index's are (the kernel still checks the rest), never taken for damaged.
+    Such an index is made here with proven.inject_fault = 'build_without_column_sums', for format 5 and format 4 (its
+    built bytes end with the columns alone: format 5's metapage says so). In new backends, a bitmap count WHERE
+    cat = 3 and 20 exact searches WHERE cat = 3 by an index scan answer as a sequential scan: after the build; after
+    500 rows inserted and folded (proven_fold: the fold's file is PROVEN07); after rows deleted and VACUUM; and after
+    the cache files are removed (format 4 makes the cache from its pages; format 5 from the table, waited for with
+    proven.rebuild_wait). No WARNING or ERROR of damage, nor of REINDEX. After REINDEX (without the fault) the cache
+    has column sums: values damaged through a second mapping (as V9) are found, and the scan answers right. No crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    q = "SELECT count(*), sum(id) FROM items WHERE cat = 3"
+    q4 = "SELECT count(*), sum(id) FROM items WHERE cat = 4"
+    ordered = "SELECT id, embedding <=> %s AS dist FROM items WHERE cat = 3 ORDER BY embedding <=> %s LIMIT 10"
+    noise = ("read damaged bytes", "do not match their checksum", "REINDEX it", "is damaged", "fails its checksum", "were damaged")
+    try:
+        qs = [HalfVector(v) for v in queries(20)]
+
+        def truth():
+            with p.connect() as c:
+                c.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+                return c.execute(q).fetchone(), [[r[1] for r in c.execute(ordered, (v, v)).fetchall()] for v in qs]
+
+        def by_index(want):
+            """In a new backend: (the bitmap count, how many of the 20 searches differ from `want`'s, both plans the
+            index's)."""
+            with p.connect() as c:
+                with c.transaction():
+                    c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = on; "
+                              "SET LOCAL proven.rebuild_wait = '600s'")
+                    plan1 = "Bitmap Index Scan on items_ix" in "\n".join(r[0] for r in c.execute("EXPLAIN " + q).fetchall())
+                    got = c.execute(q).fetchone()
+                with c.transaction():
+                    c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_indexscan = on; "
+                              "SET LOCAL proven.rebuild_wait = '600s'")
+                    plan2 = "Index Scan using items_ix" in "\n".join(r[0] for r in c.execute("EXPLAIN " + ordered, (qs[0], qs[0])).fetchall())
+                    bad = sum([r[1] for r in c.execute(ordered, (v, v)).fetchall()] != t for v, t in zip(qs, want[1]))
+            return dict(right=got == want[0] and bad == 0, got=got, bad=bad, index=plan1 and plan2)
+
+        def magic():
+            files = p.cache_files("items_ix")
+            return files[-1].read_bytes()[:8].decode(errors="replace") if files else None
+
+        out = []
+        for fmt, opts in (("5", ""), ("4", " WITH (codes_in_pages = true)")):
+            p.sql("DROP INDEX IF EXISTS items_ix")
+            p.sql("DROP TABLE IF EXISTS items")
+            load(p, n=10_000)
+            p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
+            log0 = len(p.log())
+            with p.connect() as c:
+                c.execute("SET proven.inject_fault = 'build_without_column_sums'")
+                c.execute(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat){opts}")
+            o = dict(fmt=fmt, built=magic())
+            if fmt == "5":
+                i = info(p, "items_ix")
+                # (one filter column: its values and NULL bits end the built bytes, with no sums after them)
+                o["no_sums"] = i["built_bytes"] - i["model_bytes"] - 16 * i["built_rows"] == 8 * (i["built_rows"] + -(-i["built_rows"] // 64))
+            steps = {"built": by_index(truth())}
+            p.sql("INSERT INTO items SELECT id + 10000, embedding, (id * 7) % 10 FROM items WHERE id < 500")
+            p.sql("SELECT proven_fold('items_ix'::regclass)")
+            o["folded"] = magic()
+            steps["inserted and folded"] = by_index(truth())
+            p.sql("DELETE FROM items WHERE id % 7 = 0")
+            p.sql("VACUUM items")
+            steps["deleted and vacuumed"] = by_index(truth())
+            for f in p.cache_files("items_ix"):
+                f.unlink()
+            steps["cache removed"] = by_index(truth())
+            o["remade"] = magic()
+            log = p.log()[log0:]
+            o["noise"] = [n for n in noise if n in log]
+            p.sql("REINDEX INDEX items_ix")
+            want = truth()
+            steps["reindexed"] = by_index(want)
+            # (column sums after the REINDEX: damage to the values is found)
+            log1 = len(p.log())
+            c = p.connect()
+            with c.transaction():
+                c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = on")
+                c.execute(q4).fetchone()
+            path = p.cache_files("items_ix")[-1]
+            o["probe_changed"], o["reindexed_magic"] = damage_column(path)
+            with c.transaction():
+                c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = on")
+                o["probe_right"] = c.execute(q).fetchone() == want[0]
+            c.close()
+            o["probe_warned"] = "read damaged bytes (the values of filter column 0" in p.log()[log1:]
+            o["steps"] = steps
+            out.append(o)
+        ok = (all(o["built"] == "PROVEN09" and o["folded"] == "PROVEN09" and o["remade"] == "PROVEN09" and o.get("no_sums", True)
+                  and all(s["right"] and s["index"] for s in o["steps"].values()) and not o["noise"]
+                  and o["reindexed_magic"] == b"PROVEN09" and o["probe_changed"] > 0 and o["probe_right"] and o["probe_warned"] for o in out)
+              and not crashed(p.log()))
+        check("V10: an index whose build wrote PROVEN07 caches without column sums reads them as such: right after its build, "
+              "a fold, VACUUM and a lost cache (formats 5 and 4), with no word of damage; REINDEX gives it column sums", ok,
+              "; ".join(f"format {o['fmt']}: built {o['built']}" + (f" without sums {o['no_sums']}" if "no_sums" in o else "")
+                        + f", folded {o['folded']}, remade {o['remade']}; "
+                        + ", ".join(f"{k}: {'right' if s['right'] else (s['got'], s['bad'])}{'' if s['index'] else ' (not the index)'}" for k, s in o["steps"].items())
+                        + f"; damage or REINDEX in the log {o['noise']}; after REINDEX damage found {o['probe_warned']}, "
+                        f"answer right {o['probe_right']} ({o['probe_changed']} damaged)" for o in out)
+              + f"; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
+def t_v11_damaged_page_columns():
+    """V11: an index whose pages hold filter columns that do not match the sums its build wrote with them (damaged
+    pages; made here with proven.inject_fault = 'build_damaged_column_sums': one bit of the first sum off, in the
+    cache and in the pages) is not made again and again from them. Format 4: a new backend's bitmap count WHERE cat = 3
+    finds the cache file's column damaged (it warns, the file is removed, it answers from the table); the next, in a
+    new backend, makes the cache from the pages, checks their columns before it uses or publishes it, and raises an
+    ERROR that says the pages are damaged and to REINDEX it, as does the one after; a DELETE and VACUUM still run (a
+    WARNING says why no cache is written). Format 5: the same first scan; the next answers right from the table
+    (no ERROR), and the worker that would make the cache from the table checks the pages' columns first and fails with
+    that ERROR without reading the table; VACUUM runs. After REINDEX both answer right by the index. No crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    q = "SELECT count(*), sum(id) FROM items WHERE cat = 3"
+    damaged = "the index's pages are damaged: the values of filter column 0"
+    try:
+        def truth():
+            with p.connect() as c:
+                c.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+                return c.execute(q).fetchone()
+
+        def bitmap():
+            """A bitmap scan WHERE cat = 3 in a new backend: (its answer, or its error's first line; the plan)."""
+            with p.connect() as c:
+                try:
+                    with c.transaction():
+                        c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = on")
+                        plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + q).fetchall())
+                        return c.execute(q).fetchone(), ("index" if "Bitmap Index Scan on items_ix" in plan else "other")
+                except psycopg.Error as e:
+                    return str(e).splitlines()[0], "error"
+
+        out = []
+        for fmt, opts in (("4", " WITH (codes_in_pages = true)"), ("5", "")):
+            p.sql("DROP INDEX IF EXISTS items_ix")
+            load(p, n=10_000)
+            p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
+            want = truth()
+            log0 = len(p.log())
+            with p.connect() as c:
+                c.execute("SET proven.inject_fault = 'build_damaged_column_sums'")
+                c.execute(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat){opts}")
+            o = dict(fmt=fmt, first=bitmap())
+            o["first_warned"] = "read damaged bytes (the values of filter column 0" in p.log()[log0:]
+            o["second"], o["third"] = bitmap(), bitmap()
+            if fmt == "5":
+                for _ in range(120):  # (the worker the planner started fails within its first transaction)
+                    if damaged in p.log()[log0:]:
+                        break
+                    time.sleep(0.5)
+            p.sql("DELETE FROM items WHERE id % 7 = 0")
+            try:
+                p.sql("VACUUM items")
+                o["vacuum"] = "ran"
+            except psycopg.Error as e:
+                o["vacuum"] = str(e).splitlines()[0]
+            log = p.log()[log0:]
+            o["logged"] = damaged in log and "REINDEX it" in log
+            o["table_read"] = "making the cache of index" in log
+            p.sql("REINDEX INDEX items_ix")
+            o["reindexed"] = bitmap() == (truth(), "index")
+            out.append(o)
+        refused = lambda r: isinstance(r[0], str) and damaged in r[0] and "REINDEX it" in r[0]
+        f4, f5 = out
+        ok = (all(o["first"] == (want, "index") and o["first_warned"] and o["vacuum"] == "ran" and o["logged"] and o["reindexed"] for o in out)
+              and refused(f4["second"]) and refused(f4["third"])
+              and f5["second"][0] == want and f5["third"][0] == want and not f5["table_read"] and not crashed(p.log()))
+        check("V11: an index whose pages' filter columns do not match their sums is not made again from them: format 4 "
+              "raises an ERROR to REINDEX it, format 5's rebuild fails so before reading the table; VACUUM runs", ok,
+              f"want {want}; " + "; ".join(f"format {o['fmt']}: first scan {o['first']} warned {o['first_warned']}, then {o['second']}, "
+                                            f"{o['third']}; VACUUM {o['vacuum']}; the ERROR logged {o['logged']}, the table read "
+                                            f"for a cache {o['table_read']}; right after REINDEX {o['reindexed']}" for o in out)
+              + f"; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
+def t_v3_fold_checks_its_source():
+    """V3: a fold never seals a cache whose bytes changed under the file system. A backend maps the sound cache (a
+    search); 500 rows are inserted (under the fold line); then 1 MiB in the middle of the file is inverted as in V1, its
+    modification time put back. That backend's map holds the damaged bytes, and no backend has read the file since, so
+    nothing has found the damage. proven_fold in that backend folds from its map: it must check its source's checksum
+    first, refuse with an error, and remove the file. (Before the check, the fold wrote the damaged bytes to the next
+    fold's file under a new checksum, which every later check passed.) Then: new backends' searches differ from a
+    sequential scan in 0 of 40 queries; proven_fold in a new backend folds the 500 rows in; once the cache is made
+    again, 0 of 40 differ and proven_verify finds the cache sound with 0 of 100 answers differing. No server crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    q = "SELECT \"check\", ok, detail FROM proven_verify('items_ix', 100)"
+    try:
+        load(p, n=20_000)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        c = p.connect()
+        c.execute("SET enable_seqscan = off")
+        c.execute("SELECT id FROM items ORDER BY embedding <=> (SELECT embedding FROM items WHERE id = 1) LIMIT 10").fetchall()
+        load(p, n=500, start_id=20_000, create=False)
+        m0 = info(p, "items_ix")
+        path = p.cache_files("items_ix")[-1]
+        n, size = damage_middle(path)
+        log0 = len(p.log())
+        fold_err = None
+        try:
+            c.execute("SELECT proven_fold('items_ix'::regclass)").fetchall()
+        except psycopg.Error as e:
+            fold_err = str(e)
+        m1 = info(p, "items_ix")
+        found = "fails its checksum" in p.log()[log0:]
+        removed = not path.exists()
+        c.close()
+        bad1, plans1 = exact(p, plan="index", nq=40)
+        folded = p.one("SELECT proven_fold('items_ix'::regclass)")
+        m2 = info(p, "items_ix")
+        bad2, plans2 = exact(p, plan="index", nq=40)
+        t0 = time.time()
+        while time.time() - t0 < 120 and not (p.cache_dir() / info(p, "items_ix")["cache_file"]).exists():
+            exact(p, plan="index", nq=1)
+            time.sleep(0.5)
+        bad3, plans3 = exact(p, plan="index", nq=40)
+        ver = p.sql(q)
+        ok = (m0["delta_bytes"] > m0["folded"] and fold_err is not None and "fails its checksum" in fold_err and m1["fold"] == m0["fold"]
+              and found and removed and bad1 == 0 and plans1 <= {"index", "seq"} and folded == 500 and m2["delta_bytes"] == m2["folded"]
+              and bad2 == 0 and bad3 == 0 and plans3 == {"index"} and [r[1] for r in ver] == [True, True]
+              and str(ver[1][2]).startswith("0 of 100") and not crashed(p.log()))
+        check("V3: a fold checks the checksum of the cache it folds from, and never seals damaged bytes", ok,
+              f"unfolded bytes {m0['delta_bytes'] - m0['folded']}; damaged {n} bytes of {size}; proven_fold in the mapping backend: "
+              f"{(fold_err or 'no error')[:160]!r}, fold {m0['fold']} -> {m1['fold']}, logged {found}, file removed {removed}; new backends: "
+              f"{bad1} of 40 differ ({plans1}); proven_fold in a new backend folded {folded}, fold {m2['fold']}; {bad2} of 40 differ ({plans2}); "
+              f"with the cache made again {bad3} of 40 differ ({plans3}); proven_verify {[(r[0], r[1], str(r[2])[:40]) for r in ver]}; "
+              f"crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
+def t_v2_verify_interval():
+    """V2: proven.verify_interval. With proven.preload on, each database's check reads every cache file whole once an
+    interval (here 2 s), with no query. A first backend maps the sound cache and finds 0 of 40 exact queries differ;
+    then 1 MiB of the file is damaged as in V1, and no query runs. The check must log the damage (a WARNING, and
+    "1 damaged" in its count) within 60 s; the cache must be made again (a file with another inode); and the first
+    backend's next 40 exact queries, through its own maps, must find 0 differ, after it drops its maps. Set to 0 and
+    reloaded, no check reads the files for 8 s. No server crash."""
+    p = Node("pri", 28999).init(preload=True, conf="proven.preload = on\nproven.verify_interval = 2\n").start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        c = p.connect()
+        bad0, _ = exact(p, plan="index", nq=40, conn=c)
+        sound = p.wait_log("proven: verify: read the cache files of 1 index(es) of database", timeout=60)
+        path = p.cache_files("items_ix")[-1]
+        log0 = len(p.log())
+        n, size = damage_middle(path)
+        t0 = time.time()
+        found = p.wait_log("1 damaged", timeout=60, after=log0)
+        took = time.time() - t0
+        warned = "fails its checksum" in p.log()[log0:]
+        # (made again from the same rows, the file has the same bytes, and maybe the same inode number: so made
+        # again is a file at the cache's name that passes its checksum, once the damaged one was removed)
+        removed = p.wait_log("it is removed, and the cache made again", timeout=60, after=log0)
+        remade = False
+        while removed and time.time() - t0 < 180 and not remade:
+            remade = p.sql("SELECT sound FROM proven_check_cache('items_ix'::regclass)") == [(True,)]
+            time.sleep(0.5)
+        took_remade = time.time() - t0
+        bad1, plans1 = exact(p, plan="index", nq=40, conn=c)
+        dropped = "this backend drops its" in p.log()[log0:]
+        p.sql("ALTER SYSTEM SET proven.verify_interval = 0")
+        p.sql("SELECT pg_reload_conf()")
+        time.sleep(3)
+        log1 = len(p.log())
+        time.sleep(8)
+        quiet = "proven: verify:" not in p.log()[log1:]
+        c.close()
+        ok = bad0 == 0 and sound and found and warned and removed and remade and bad1 == 0 and plans1 <= {"index", "seq"} and dropped and quiet and not crashed(p.log())
+        check("V2: proven.verify_interval finds a damaged cache file with no query; every backend drops its map; the cache is made again", ok,
+              f"before: {bad0} of 40 differ; a check found it sound {sound}; damaged {n} bytes of {size}: found {found} in {took:.1f} s "
+              f"(warning {warned}); removed {removed}, made again {remade} in {took_remade:.1f} s; the first backend then: {bad1} of 40 differ ({plans1}), dropped its maps {dropped}; "
+              f"at 0, no check in 8 s {quiet}; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
+# ---------------------------------------------------------------------------------------------
+# SERIALIZABLE: predicate locks per list
+
+ELSEWHERE = -2  # (the "page" a search of some lists locks for rows farther out than the built rows: block 0xFFFFFFFE, which pg_locks shows as an int4)
+
+
+def serial_begin(c, probes=8):
+    c.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+    c.execute("SET LOCAL enable_seqscan = off")
+    c.execute(f"SET LOCAL proven.probes = {probes}")
+
+
+def serial_locks(c, index="items_ix"):
+    """The SIRead locks this connection's transaction holds on `index`: (relation locks, pages locked)."""
+    rows = c.execute("SELECT locktype, page FROM pg_locks WHERE pid = pg_backend_pid() AND mode = 'SIReadLock' AND relation = %s::regclass",
+                     (index,)).fetchall()
+    return sum(1 for t, _ in rows if t == "relation"), sorted(int(pg) for t, pg in rows if t == "page")
+
+
+def nearest_ids(c, v, k=10):
+    return [r[0] for r in c.execute("SELECT id FROM items ORDER BY embedding <=> %s LIMIT %s", (HalfVector(np.asarray(v, dtype=np.float32)), k)).fetchall()]
+
+
+def serial_try(c, q, args=None):
+    """Runs `q`; on a serialization failure rolls the transaction back and returns False."""
+    try:
+        c.execute(q, args)
+        return True
+    except psycopg.errors.SerializationFailure:
+        c.execute("ROLLBACK")
+        return False
+
+
+def serial_rows(n=20_000):
+    """Rows a and b of the first n Cohere rows, far apart (b is the 200th least like a), and the 20 rows nearest a."""
+    base = np.asarray(cohere(n), dtype=np.float32)
+    unit = base / np.linalg.norm(base, axis=1, keepdims=True)
+    a = 17
+    sim = unit @ unit[a]
+    b = int(np.argsort(sim)[200])
+    near_a = [int(i) for i in np.argsort(-sim)[:20]]
+    return base, a, b, near_a
+
+
+def t_z1_serializable_locks_lists(opts="", name="Z1"):
+    """Z1: under SERIALIZABLE a search of some lists locks those lists, not the whole index (pgvector's HNSW and
+    IVFFlat lock the whole index for every scan, so every insert beside a serializable search conflicts with it).
+    20k rows, a search of 8 lists. (a) The search holds SIRead page locks on the index, one a list it used and one
+    for rows farther out than the built rows, at most 31 (more would become a relation lock), and no relation lock.
+    (b) T1 searches near row a and T2 near row b, far apart; T1 inserts a copy of row a and T2 one of row b: both
+    commit, and their locks share only the one for rows farther out and those of lists that hold no row. (c) Write skew: the same, but each inserts a
+    copy of the row the other searched near: one fails with 40001. (d) An exact search (proven.probes = 0) locks the
+    whole index, as before. (e) (b) again with exact searches: one fails (what such transactions met before). After:
+    0 of 20 exact queries differ. No crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)" + opts)
+        lists = lists_of(p, "items_ix")
+        base, a, b, _ = serial_rows()
+        next_id = iter(range(1_000_000, 2_000_000))
+
+        def pair(probes, cross):
+            c1, c2 = p.connect(), p.connect()
+            try:
+                serial_begin(c1, probes)
+                serial_begin(c2, probes)
+                nearest_ids(c1, base[a])
+                nearest_ids(c2, base[b])
+                l1, l2 = serial_locks(c1), serial_locks(c2)
+                ins = "INSERT INTO items VALUES (%s, %s, 0)"
+                r1 = serial_try(c1, ins, (next(next_id), HalfVector(base[b if cross else a])))
+                r2 = serial_try(c2, ins, (next(next_id), HalfVector(base[a if cross else b])))
+                r1 = r1 and serial_try(c1, "COMMIT")
+                r2 = r2 and serial_try(c2, "COMMIT")
+                return l1, l2, [("commit" if r else "40001") for r in (r1, r2)]
+            finally:
+                c1.close()
+                c2.close()
+
+        c = p.connect()
+        serial_begin(c)
+        nearest_ids(c, base[a])
+        rel_a, pages_a = serial_locks(c)
+        c.execute("COMMIT")
+        ok_a = rel_a == 0 and 9 <= len(pages_a) <= 31 and ELSEWHERE in pages_a
+        l1, l2, far = pair(8, False)
+        shared = sorted(set(l1[1]) & set(l2[1]))
+        # (both also lock the lists empty in their view, which every such search does)
+        ok_b = far == ["commit", "commit"] and l1[0] == l2[0] == 0 and ELSEWHERE in shared and len(shared) < min(len(l1[1]), len(l2[1]))
+        _, _, skew = pair(8, True)
+        ok_c = sorted(skew) == ["40001", "commit"]
+        serial_begin(c, 0)
+        nearest_ids(c, base[a])
+        rel_d, pages_d = serial_locks(c)
+        c.execute("COMMIT")
+        ok_d = rel_d == 1 and pages_d == []
+        _, _, exact_far = pair(0, False)
+        ok_e = sorted(exact_far) == ["40001", "commit"]
+        c.close()
+        bad, plans = exact(p, plan="index", nq=20)
+        ok = ok_a and ok_b and ok_c and ok_d and ok_e and bad == 0 and plans == {"index"} and not crashed(p.log())
+        check(f"{name}: a serializable search of 8 lists locks those lists, not the index; far-apart writers both commit; write skew fails", ok,
+              f"{lists} lists; (a) relation locks {rel_a}, {len(pages_a)} pages {pages_a[:12]}; (b) far apart: {far}, locks {len(l1[1])} and "
+              f"{len(l2[1])} pages, shared {shared}; (c) write skew: {skew}; (d) exact: relation locks {rel_d}, pages {len(pages_d)}; "
+              f"(e) far apart, exact: {exact_far}; after: {bad} of 20 differ ({plans}); crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
+def t_z9_serializable_format4():
+    """Z9: Z1 on a format 4 index (WITH (codes_in_pages = true)), which keeps the whole built segment in its pages and no
+    model apart: its inserts check a row against the built rows' bmax, read from the segment's header in the pages.
+    (Before, a format 4 insert had no bmax and checked the lock for rows farther out with every row: in (b) the
+    far-apart writers conflicted and one failed, as with HNSW.)"""
+    t_z1_serializable_locks_lists(" WITH (codes_in_pages = true)", "Z9")
+
+
+def t_z4_serializable_groups():
+    """Z4: an index of more than 1,024 lists, whose build numbers lists near each other together in groups (2,000
+    lists on 20k rows; max_pred_locks_per_relation = 40). (a) A search of 8 lists locks those lists (pages below
+    2,000; with any list empty in its view) and ELSEWHERE. (b) A search of 48 lists (more than a group's 45), whose lists
+    would pass 40 page locks, locks the groups of some instead (pages from 2,000 on), as few as bring its locks to 40,
+    and the rest of its lists (pages below 2,000); no relation lock. (c) Far apart, searches of 8 lists: both writers
+    commit. (d) Write skew across the two: T1 searches 48 lists near row a (group and list locks), T2 8 lists near row
+    b (list locks); T1 inserts a copy of row b, T2 a copy of row a, which T1's locks cover (its list's group's, for
+    the group T1 read most lists of): one fails with 40001 (an insert checks its list's group too). (e) Two searches
+    of 20 lists in one transaction, near rows far apart: Postgres counts a transaction's page locks on the index, so
+    the second has only the room the first left, and locks groups to stay in it: at most 40 pages, no relation lock
+    (before searches counted the transaction's locks, 41 pages became a relation lock). (f) A search of 1,000 lists,
+    which not even every group's lock brings under 40: a lock of the whole index, and one WARNING naming the setting
+    in the log. No crash."""
+    p = Node("pri", 28999).init().start()
+    p.conf("max_pred_locks_per_relation = 40")
+    p.stop()
+    p.start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops) WITH (lists = 2000)")
+        base, a, b, _ = serial_rows()
+        next_id = iter(range(1_000_000, 2_000_000))
+        c = p.connect()
+
+        def locks_of(probes, row):
+            serial_begin(c, probes)
+            nearest_ids(c, base[row])
+            got = serial_locks(c)
+            c.execute("COMMIT")
+            return got
+
+        rel_a, pages_a = locks_of(8, a)
+        ok_a = rel_a == 0 and pages_a[0] == ELSEWHERE and 9 <= len(pages_a) <= 40 and all(0 <= pg < 2000 for pg in pages_a[1:])  # (and any list empty in its view)
+        rel_b, pages_b = locks_of(48, a)
+        ok_b = (rel_b == 0 and pages_b[0] == ELSEWHERE and len(pages_b) <= 40 and any(pg >= 2000 for pg in pages_b[1:])
+                and any(pg < 2000 for pg in pages_b[1:]))
+
+        def pair(probes1, probes2, cross):
+            c1, c2 = p.connect(), p.connect()
+            try:
+                serial_begin(c1, probes1)
+                serial_begin(c2, probes2)
+                nearest_ids(c1, base[a])
+                nearest_ids(c2, base[b])
+                ins = "INSERT INTO items VALUES (%s, %s, 0)"
+                r1 = serial_try(c1, ins, (next(next_id), HalfVector(base[b if cross else a])))
+                r2 = serial_try(c2, ins, (next(next_id), HalfVector(base[a if cross else b])))
+                r1 = r1 and serial_try(c1, "COMMIT")
+                r2 = r2 and serial_try(c2, "COMMIT")
+                return [("commit" if r else "40001") for r in (r1, r2)]
+            finally:
+                c1.close()
+                c2.close()
+
+        far = pair(8, 8, False)
+        skew = pair(48, 8, True)
+        # (e) two searches in one transaction
+        serial_begin(c, 20)
+        nearest_ids(c, base[a])
+        nearest_ids(c, base[b])
+        rel_e, pages_e = serial_locks(c)
+        c.execute("COMMIT")
+        ok_e = rel_e == 0 and len(pages_e) <= 40 and any(pg >= 2000 for pg in pages_e)
+        # (f) more lists than the limit can hold in any way
+        warning = "locks the whole index: it needs more page locks"
+        before = p.log().count(warning)
+        serial_begin(c, 1000)
+        nearest_ids(c, base[a])
+        rel_f, _ = serial_locks(c)
+        c.execute("COMMIT")
+        serial_begin(c, 1000)
+        nearest_ids(c, base[b])
+        c.execute("COMMIT")
+        warned = p.log().count(warning) - before
+        ok_f = rel_f == 1 and warned == 1
+        c.close()
+        ok = ok_a and ok_b and far == ["commit", "commit"] and sorted(skew) == ["40001", "commit"] and ok_e and ok_f and not crashed(p.log())
+        check("Z4: past 1,024 lists a serializable search locks its lists, and the groups of some in their place if the lists would pass the limit; an insert checks both", ok,
+              f"(a) 8 lists: relation locks {rel_a}, {len(pages_a)} pages {pages_a[:10]}; (b) 48 lists: relation locks {rel_b}, {len(pages_b)} pages "
+              f"{pages_b[:10]}; (c) far apart: {far}; (d) write skew, groups against lists: {skew}; (e) two searches in one transaction: relation locks "
+              f"{rel_e}, {len(pages_e)} pages, groups {sum(1 for pg in pages_e if pg >= 2000)}; (f) 1,000 lists: relation locks {rel_f}, warnings {warned}; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+def t_z2_serializable_window():
+    """Z2: a search reads the rows filed since the last fold when its scan begins, and learns which lists it read only
+    once it has searched, so it locks them after: a row filed into one of them in between finds no lock. The scan then
+    reads the rows filed since it began and takes each one in a list it read as a row it could not see (a conflict
+    out with its inserting transaction). T2 searches near row b. T1 searches near row a, held by the test hook
+    proven_pause_serial after its search and before its locks; meanwhile T2 files copies of the 20 rows nearest a
+    (into the lists T1 read). T1 then locks, and inserts a copy of row b (where T2 searched). One of the two must fail
+    with 40001 (without the check, both commit). Again with T2's rows filed under a SAVEPOINT (whose xid is a
+    subtransaction's, which the check must take to its top transaction's). No crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        base, a, b, near_a = serial_rows()
+        out = {}
+        for case, first in (("plain", 2_000_000), ("savepoint", 3_000_000)):
+            c1, c2 = p.connect(), p.connect()
+            try:
+                serial_begin(c2)
+                nearest_ids(c2, base[b])
+                log0 = len(p.log())
+                p.flag("proven_pause_serial")
+                serial_begin(c1)
+                got = {}
+                th = threading.Thread(target=lambda: got.setdefault("ids", nearest_ids(c1, base[a])))
+                th.start()
+                paused = p.wait_log("pauses before it locks", timeout=30, after=log0)
+                if case == "savepoint":
+                    c2.execute("SAVEPOINT s")
+                for i, r in enumerate(near_a):
+                    c2.execute("INSERT INTO items VALUES (%s, %s, 0)", (first + i, HalfVector(base[r])))
+                if case == "savepoint":
+                    c2.execute("RELEASE SAVEPOINT s")
+                p.flag("proven_pause_serial", False)
+                th.join(60)
+                held = serial_locks(c1)
+                r1 = serial_try(c1, "INSERT INTO items VALUES (%s, %s, 0)", (first + 100, HalfVector(base[b])))
+                r2 = serial_try(c2, "COMMIT")
+                r1 = r1 and serial_try(c1, "COMMIT")
+                out[case] = (paused, len(got.get("ids", [])), held, ["commit" if r else "40001" for r in (r1, r2)])
+            finally:
+                p.flag("proven_pause_serial", False)
+                c1.close()
+                c2.close()
+        ok = all(o[0] and o[1] == 10 and o[2][0] == 0 and sorted(o[3]) == ["40001", "commit"] for o in out.values()) and not crashed(p.log())
+        check("Z2: rows filed between a serializable search's read and its locks are taken as read (a conflict out), also from a subtransaction", ok,
+              "; ".join(f"{k}: paused {o[0]}, T1 got {o[1]} rows, its locks {o[2][0]} relation and {len(o[2][1])} pages, outcome (T1, T2) {o[3]}"
+                        for k, o in out.items()) + f"; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.flag("proven_pause_serial", False)
+        p.destroy()
+
+
+def t_z3_serializable_dedupe():
+    """Z3: insert-if-absent under concurrency. 8 clients take vectors at random from a pool of 40 (Cohere queries,
+    not in the table) 25 times each; for each, a transaction searches for the nearest row and inserts the vector
+    unless an equal one is there (a 5 ms pause between, to widen the race), retried on 40001. Under SERIALIZABLE
+    with a search of 8 lists: each pooled vector drawn is in the table exactly once. Under READ COMMITTED (the
+    control): duplicates. Also how many transactions were retried, with searches of 8 lists (per-list locks) and of
+    every list (proven.probes = 0, whole-index locks, as HNSW's every scan). No crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        pool = [np.asarray(q, dtype=np.float32) for q in queries(40)]
+
+        def run(level, probes):
+            load(p, n=20_000)
+            p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+            ids, lock = iter(range(5_000_000, 6_000_000)), threading.Lock()
+            stats = {"done": 0, "retries": 0, "inserted": 0, "errors": []}
+            drawn = set()
+
+            def client(w):
+                rng = np.random.default_rng(w)
+                c = p.connect()
+                try:
+                    for _ in range(25):
+                        j = int(rng.integers(len(pool)))
+                        with lock:
+                            drawn.add(j)
+                        v = HalfVector(pool[j])
+                        while True:
+                            try:
+                                c.execute(f"BEGIN ISOLATION LEVEL {level}")
+                                c.execute("SET LOCAL enable_seqscan = off")
+                                c.execute(f"SET LOCAL proven.probes = {probes}")
+                                d = c.execute("SELECT embedding <=> %s FROM items ORDER BY embedding <=> %s LIMIT 1", (v, v)).fetchone()[0]
+                                c.execute("SELECT pg_sleep(0.005)")
+                                if d > 1e-4:
+                                    with lock:
+                                        new = next(ids)
+                                    c.execute("INSERT INTO items VALUES (%s, %s, 0)", (new, v))
+                                c.execute("COMMIT")
+                                with lock:
+                                    stats["done"] += 1
+                                    stats["inserted"] += d > 1e-4
+                                break
+                            except psycopg.errors.SerializationFailure:
+                                c.execute("ROLLBACK")
+                                with lock:
+                                    stats["retries"] += 1
+                except Exception as e:
+                    stats["errors"].append(f"{type(e).__name__}: {str(e)[:120]}")
+                finally:
+                    c.close()
+
+            ts = [threading.Thread(target=client, args=(w,)) for w in range(8)]
+            [t.start() for t in ts]
+            [t.join(600) for t in ts]
+            copies = [p.one("SELECT count(*) FROM items WHERE embedding <=> %s < 1e-4", HalfVector(pool[j])) for j in sorted(drawn)]
+            p.sql("DROP TABLE items")
+            return {**stats, "drawn": len(drawn), "dups": sum(max(0, k - 1) for k in copies), "missing": sum(k == 0 for k in copies)}
+
+        lists = run("SERIALIZABLE", 8)
+        whole = run("SERIALIZABLE", 0)
+        rc = run("READ COMMITTED", 8)
+        share = lambda s: s["retries"] / max(1, s["done"] + s["retries"])
+        ok = (all(s["done"] == 200 and not s["errors"] and s["dups"] == 0 and s["missing"] == 0 for s in (lists, whole)) and rc["dups"] > 0
+              and not crashed(p.log()))
+        check("Z3: insert-if-absent under SERIALIZABLE makes no duplicates (READ COMMITTED does); retries with per-list locks against whole-index", ok,
+              "; ".join(f"{name}: {s['done']} done, {s['inserted']} inserted for {s['drawn']} vectors drawn, {s['dups']} duplicates, {s['missing']} missing, "
+                        f"{s['retries']} retried ({share(s):.0%} of tries), errors {s['errors'][:1]}"
+                        for name, s in (("serializable, 8 lists", lists), ("serializable, every list", whole), ("read committed", rc)))
+              + f"; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
+def t_z6_serializable_values():
+    """Z6: a serializable search under `=` or `IN` on a filter column the index holds locks a target for each value
+    (pages from 2^31 on, which pg_locks shows as int4 from -2^31 to -2^30), not the lists it read, nor the whole index;
+    a search of some lists (these read 8) also the lists that hold no row and ELSEWHERE, for rows of any value that
+    can move which lists it reads or its bounds; under a range (`cat < 5`), the whole index. (a) cat = 3: one value
+    page, ELSEWHERE, and no other page but lists that hold no row. (b) cat IN (3, 4): two value pages, the same
+    others. (c) cat < 5: a lock of the whole index. Two writers, each searching near row a under cat = its own value,
+    then inserting a copy of row a: (d) each in its own tenant: both commit (with the whole index locked, one fails);
+    (e) both in one tenant: one fails with 40001; (f) write skew across tenants, each inserting into the other's: one
+    fails. (g) An index created empty, which keeps its rows as vectors (no segment): a search under cat = 3 locks one
+    value page, writers in their own tenants both commit, and write skew across tenants fails. (h) Two writers, each
+    searching its own tenant (8 lists), then inserting into its own tenant a row farther from the mean than every
+    built row (which moves the bounds of every search of some lists): one fails (before the searches locked
+    ELSEWHERE, both committed). (i) The same with exact searches (every list), whose answers such a row cannot move:
+    both commit. No crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat)")
+        base, a, _, _ = serial_rows()
+        next_id = iter(range(1_000_000, 2_000_000))
+        lo, hi = -(2 ** 31), -(2 ** 31) + 2 ** 30
+        c = p.connect()
+
+        def locks_of(where, table="items", index="items_ix"):
+            serial_begin(c)
+            got_rows = c.execute(f"SELECT id FROM {table} WHERE {where} ORDER BY embedding <=> %s LIMIT 10", (HalfVector(base[a]),)).fetchall()
+            got = serial_locks(c, index)
+            c.execute("COMMIT")
+            return got, len(got_rows)
+
+        def split(pages):
+            """(value pages, ELSEWHERE held, any other page that is not a list's)"""
+            return [pg for pg in pages if lo <= pg < hi], ELSEWHERE in pages, [pg for pg in pages if not (lo <= pg < hi or pg == ELSEWHERE or 0 <= pg < 2 ** 31)]
+
+        (rel_a, pages_a), n_a = locks_of("cat = 3")
+        va, ea, xa = split(pages_a)
+        ok_a = rel_a == 0 and len(va) == 1 and ea and not xa and n_a == 10
+        (rel_b, pages_b), n_b = locks_of("cat IN (3, 4)")
+        vb, eb, xb = split(pages_b)
+        ok_b = rel_b == 0 and len(vb) == 2 and eb and not xb and n_b == 10
+        (rel_c, pages_c), _ = locks_of("cat < 5")
+        ok_c = rel_c == 1
+
+        def pair(searched, inserted, table="items", vec=None, probes=8):
+            c1, c2 = p.connect(), p.connect()
+            try:
+                serial_begin(c1, probes)
+                serial_begin(c2, probes)
+                q = f"SELECT id FROM {table} WHERE cat = %s ORDER BY embedding <=> %s LIMIT 10"
+                c1.execute(q, (searched[0], HalfVector(base[a]))).fetchall()
+                c2.execute(q, (searched[1], HalfVector(base[a]))).fetchall()
+                ins = f"INSERT INTO {table} VALUES (%s, %s, %s)"
+                v = HalfVector(base[a] if vec is None else vec)
+                r1 = serial_try(c1, ins, (next(next_id), v, inserted[0]))
+                r2 = serial_try(c2, ins, (next(next_id), v, inserted[1]))
+                r1 = r1 and serial_try(c1, "COMMIT")
+                r2 = r2 and serial_try(c2, "COMMIT")
+                return [("commit" if r else "40001") for r in (r1, r2)]
+            finally:
+                c1.close()
+                c2.close()
+
+        own = pair((3, 4), (3, 4))
+        same = pair((3, 3), (3, 3))
+        skew = pair((3, 4), (4, 3))
+        # (h), (i): a row opposite the rows' mean direction, farther from their mean than any of them (cosine: unit rows)
+        unit = base / np.linalg.norm(base, axis=1, keepdims=True)
+        far = (-unit.mean(axis=0) / np.linalg.norm(unit.mean(axis=0))).astype(np.float32)
+        far_some = pair((3, 4), (3, 4), vec=far)
+        far_exact = pair((3, 4), (3, 4), vec=far, probes=0)
+        # (g) an index created empty: its rows kept as vectors
+        p.sql("CREATE TABLE items_v (id int, embedding halfvec(768), cat int)")
+        p.sql("CREATE INDEX items_v_ix ON items_v USING proven (embedding halfvec_cosine_ops, cat)")
+        with p.connect() as w:
+            for i in range(200):
+                w.execute("INSERT INTO items_v VALUES (%s, %s, %s)", (i, HalfVector(base[i]), i % 10))
+        built = p.one("SELECT built_rows FROM proven_index_info('items_v_ix'::regclass)")
+        (rel_g, pages_g), n_g = locks_of("cat = 3", "items_v", "items_v_ix")
+        own_v = pair((3, 4), (3, 4), "items_v")
+        skew_v = pair((3, 4), (4, 3), "items_v")
+        c.close()
+        ok_g = built == 0 and rel_g == 0 and len(pages_g) == 1 and lo <= pages_g[0] < hi and n_g == 10 and own_v == ["commit", "commit"] and sorted(skew_v) == ["40001", "commit"]
+        ok_h = sorted(far_some) == ["40001", "commit"] and far_exact == ["commit", "commit"]
+        ok = ok_a and ok_b and ok_c and own == ["commit", "commit"] and sorted(same) == ["40001", "commit"] and sorted(skew) == ["40001", "commit"] and ok_g and ok_h and not crashed(p.log())
+        check("Z6: a serializable search under = or IN on a filter column locks its values; writers in other tenants commit, write skew fails", ok,
+              f"(a) cat = 3: relation locks {rel_a}, pages {pages_a}, rows {n_a}; (b) IN (3, 4): relation locks {rel_b}, pages {pages_b}, rows {n_b}; "
+              f"(c) cat < 5: relation locks {rel_c}, pages {len(pages_c)}; (d) own tenants: {own}; (e) one tenant: {same}; (f) skew across: {skew}; "
+              f"(g) vectors index (built rows {built}): relation locks {rel_g}, pages {pages_g}, rows {n_g}, own {own_v}, skew {skew_v}; "
+              f"(h) far rows, 8 lists: {far_some}; (i) exact: {far_exact}; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
+def t_z5_serializable_caught():
+    """Z5: an insert's rows wait in its backend and are filed (and checked against the locks of serializable scans)
+    before the next query that may read the index, as one a function runs while the INSERT goes on. A check that
+    fails there, under a function's EXCEPTION block that catches it, leaves rows of the INSERT filed and not
+    checked: Postgres records the conflict only when the transaction can go on, so none is kept. Such a
+    transaction must fail at COMMIT. T1 reads a row of table b, which T3 then updates and commits (T1 -> T3). T2
+    searches near row a. T1 inserts a copy of row a and then a copy of row b, whose value calls a function that
+    searches near row b and returns 1 if that fails with 40001: the search files the copy of a, whose check finds
+    T2's lock (T2 -> T1 -> T3: T1 the pivot). T1 then commits: 40001 (without the fix, it commits). T2 commits.
+    Control: the same without T3's update, where nothing fails and both commit. No crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        p.sql("CREATE TABLE b (k int PRIMARY KEY, v int); INSERT INTO b VALUES (1, 0)")
+        p.sql("""CREATE FUNCTION probe(q halfvec) RETURNS int LANGUAGE plpgsql AS $$
+                 BEGIN
+                   PERFORM id FROM items ORDER BY embedding <=> q LIMIT 10;
+                   RETURN 0;
+                 EXCEPTION WHEN serialization_failure THEN
+                   RETURN 1;
+                 END $$""")
+        base, a, b, _ = serial_rows()
+        out = {}
+        for case, first in (("pivot", 7_000_000), ("control", 7_100_000)):
+            c1, c2, c3 = p.connect(), p.connect(), p.connect()
+            try:
+                serial_begin(c1)
+                c1.execute("SELECT v FROM b WHERE k = 1").fetchall()
+                if case == "pivot":
+                    c3.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+                    c3.execute("UPDATE b SET v = v + 1 WHERE k = 1")
+                    c3.execute("COMMIT")
+                serial_begin(c2)
+                nearest_ids(c2, base[a])
+                # (the second row's cat is what probe returned)
+                caught = [r[0] for r in c1.execute(
+                    "INSERT INTO items SELECT i, e, CASE WHEN i = %s THEN probe(%s) ELSE 0 END FROM (VALUES (%s, %s), (%s, %s)) v (i, e) RETURNING cat",
+                    (first + 1, HalfVector(base[b]), first, HalfVector(base[a]), first + 1, HalfVector(base[b]))).fetchall()]
+                r1 = serial_try(c1, "COMMIT")
+                r2 = serial_try(c2, "COMMIT")
+                out[case] = (caught, ["commit" if r else "40001" for r in (r1, r2)])
+            finally:
+                c1.close()
+                c2.close()
+                c3.close()
+        ok = (out["pivot"] == ([0, 1], ["40001", "commit"]) and out["control"] == ([0, 0], ["commit", "commit"]) and not crashed(p.log()))
+        check("Z5: a transaction whose rows' check failed under an EXCEPTION block that caught it fails at COMMIT", ok,
+              "; ".join(f"{k}: probe returned {o[0]}, outcome (T1, T2) {o[1]}" for k, o in out.items()) + f"; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+# ---------------------------------------------------------------------------------------------
+# Rows the scan cannot see
+
+def t_z7_serializable_dead_copies():
+    """Z7: insert-if-absent, retried. A vector not in the table is inserted and rolled back 12 times (an attempt that
+    failed with 40001, tried again), so the index holds 12 dead copies of it at one distance (autovacuum off). (a) A
+    serializable search of 8 lists for it (LIMIT 10) hands out 10 live rows, none a copy, and locks its lists: at
+    most 31 pages, no lock of the whole index. (Before dead copies at one bound counted once, the executor's reports
+    of 3 dead rows widened the search to 32 lists, then 128, then every list, and the search locked the whole index.)
+    (b) Two transactions each search for the vector and insert it, then commit: one fails with 40001, and the vector
+    has one row. No crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        v = np.asarray(cohere(20_001)[20_000], dtype=np.float32)
+        c = p.connect()
+        for i in range(12):
+            c.execute("BEGIN")
+            c.execute("INSERT INTO items VALUES (%s, %s, 0)", (1_000_000 + i, HalfVector(v)))
+            c.execute("ROLLBACK")
+        serial_begin(c, 8)
+        ids = nearest_ids(c, v)
+        rel_a, pages_a = serial_locks(c)
+        c.execute("COMMIT")
+        ok_a = len(ids) == 10 and max(ids) < 1_000_000 and rel_a == 0 and 1 <= len(pages_a) <= 31
+        c1, c2 = p.connect(), p.connect()
+        try:
+            serial_begin(c1, 8)
+            serial_begin(c2, 8)
+            seen = [any(i >= 2_000_000 for i in nearest_ids(x, v)) for x in (c1, c2)]
+            r1 = serial_try(c1, "INSERT INTO items VALUES (2000001, %s, 0)", (HalfVector(v),))
+            r2 = serial_try(c2, "INSERT INTO items VALUES (2000002, %s, 0)", (HalfVector(v),))
+            r1 = r1 and serial_try(c1, "COMMIT")
+            r2 = r2 and serial_try(c2, "COMMIT")
+        finally:
+            c1.close()
+            c2.close()
+        rows = p.sql("SELECT count(*) FROM items WHERE id >= 2000000")[0][0]
+        outcome = [("commit" if r else "40001") for r in (r1, r2)]
+        ok_b = seen == [False, False] and sorted(outcome) == ["40001", "commit"] and rows == 1
+        c.close()
+        ok = ok_a and ok_b and not crashed(p.log())
+        check("Z7: dead copies of a vector (insert-if-absent retried) do not widen a serializable search to the whole index", ok,
+              f"(a) {len(ids)} rows, copies among them {sum(i >= 1_000_000 for i in ids)}, relation locks {rel_a}, {len(pages_a)} pages; "
+              f"(b) copy seen {seen}, outcome {outcome}, rows {rows}; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
+def t_z8_serializable_across_reindex():
+    """Z8: SERIALIZABLE across REINDEX CONCURRENTLY. T0 (REPEATABLE READ) holds a snapshot, so REINDEX INDEX
+    CONCURRENTLY, once it has built and validated the new index, waits for it ('waiting for old snapshots'). T1
+    (SERIALIZABLE) then searches for a vector not in the table: it reads the old index, the only valid one, and locks
+    lists of it. T0 commits: REINDEX swaps the indexes and waits for T1 ('waiting for readers before marking dead').
+    T2 (SERIALIZABLE) searches for the vector: it reads the new index and locks lists of that. T2 inserts the vector
+    and commits; then T1 inserts it and commits. An insert files its row in both indexes until the old one is marked
+    dead, so each insert meets the other's locks: one of the two fails with 40001, and the vector has one row. Then
+    REINDEX finishes and leaves one index. No crash."""
+    p = Node("pri", 28998).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        old = p.sql("SELECT 'items_ix'::regclass::oid")[0][0]
+        v = np.asarray(cohere(20_001)[20_000], dtype=np.float32)
+        c0, c1, c2, r = p.connect(), p.connect(), p.connect(), p.connect()
+        mon = p.connect()
+
+        def phase():
+            row = mon.execute("SELECT phase FROM pg_stat_progress_create_index WHERE relid = 'items'::regclass").fetchone()
+            return row[0] if row else None
+
+        def wait_phase(want, timeout=60):
+            t0 = time.time()
+            while time.time() - t0 < timeout:
+                if phase() == want:
+                    return True
+                time.sleep(0.05)
+            return False
+
+        err = []
+
+        def reindex():
+            try:
+                r.execute("REINDEX INDEX CONCURRENTLY items_ix")
+            except Exception as e:  # noqa: BLE001 (reported by the check)
+                err.append(repr(e))
+
+        c0.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        c0.execute("SELECT count(*) FROM pg_class")
+        t = threading.Thread(target=reindex)
+        t.start()
+        try:
+            at_snap = wait_phase("waiting for old snapshots")
+            new = mon.execute("SELECT oid FROM pg_class WHERE relname = 'items_ix_ccnew'").fetchone()
+            new = new[0] if new else None
+            serial_begin(c1, 8)
+            seen1 = any(i >= 2_000_000 for i in nearest_ids(c1, v))
+            locks1_old = serial_locks(c1, str(old))
+            locks1_new = serial_locks(c1, str(new)) if new else None
+            c0.execute("COMMIT")
+            at_dead = wait_phase("waiting for readers before marking dead")
+            serial_begin(c2, 8)
+            seen2 = any(i >= 2_000_000 for i in nearest_ids(c2, v))
+            locks2_old = serial_locks(c2, str(old))
+            locks2_new = serial_locks(c2, str(new)) if new else None
+            r2 = serial_try(c2, "INSERT INTO items VALUES (2000002, %s, 0)", (HalfVector(v),))
+            r2 = r2 and serial_try(c2, "COMMIT")
+            r1 = serial_try(c1, "INSERT INTO items VALUES (2000001, %s, 0)", (HalfVector(v),))
+            r1 = r1 and serial_try(c1, "COMMIT")
+        finally:
+            for c in (c0, c1, c2):
+                if not c.closed and c.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+                    c.execute("ROLLBACK")
+            t.join(120)
+        rows = p.sql("SELECT count(*) FROM items WHERE id >= 2000000")[0][0]
+        indexes = [x[0] for x in p.sql("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = 'items'::regclass")]
+        outcome = [("commit" if x else "40001") for x in (r1, r2)]
+        # T1 locked lists of the old index (no lock of the whole of it), T2 of the new one
+        read_old = locks1_old[0] == 0 and len(locks1_old[1]) > 0 and (locks1_new is None or len(locks1_new[1]) == 0)
+        read_new = locks2_new is not None and locks2_new[0] == 0 and len(locks2_new[1]) > 0 and len(locks2_old[1]) == 0
+        ok = (at_snap and at_dead and read_old and read_new and seen1 is False and seen2 is False
+              and sorted(outcome) == ["40001", "commit"] and rows == 1 and not err and not t.is_alive()
+              and indexes == ["items_ix"] and not crashed(p.log()))
+        check("Z8: two insert-if-absent transactions across REINDEX CONCURRENTLY, one on each index: one fails, one row", ok,
+              f"phases reached {at_snap}, {at_dead}; T1 locks old {locks1_old[0]} rel + {len(locks1_old[1])} pages, new {locks1_new and (locks1_new[0], len(locks1_new[1]))}; "
+              f"T2 locks new {locks2_new and (locks2_new[0], len(locks2_new[1]))} (rel, pages), old {len(locks2_old[1])} pages; seen {seen1}, {seen2}; "
+              f"outcome T1 {outcome[0]}, T2 {outcome[1]}; rows {rows}; reindex error {err}; indexes {indexes}; crashed {crashed(p.log())[:1]}")
+        for c in (c0, c1, c2, r, mon):
+            c.close()
+    finally:
+        p.destroy()
+
+def t_h2_many_hidden_copies():
+    """H2: many rows the search cannot see, nearest to the query, do not hide the rows it can see. For each of 10 Cohere
+    queries (not in the table) per case, a second transaction inserts rows and stays open while the search runs, then
+    rolls back. (f) 1,000 copies of the query, then a committed copy: a search of 8 lists with LIMIT 1 must find the
+    committed copy (distance 0). (g) 1,000 rows near the query (the query plus noise, each nearer than any row of the
+    table), then LIMIT 10 at the default settings: its distances must equal a sequential scan's in the same snapshot, in
+    as many queries as without the hidden rows. (h) as (g) with the rows committed, then deleted while the second
+    transaction holds a snapshot from before the delete (so the rows are not yet dead). (Before pg_proven widened
+    its search until enough rows were visible, it widened 4 times at most, to 100 rows for LIMIT 1, and (f) missed
+    1 of 10.)"""
+    p = Node("pri", 28976).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        pool = [np.asarray(q, dtype=np.float32) for q in queries(40)]
+        c, other = p.connect(), p.connect()
+        rng = np.random.default_rng(7)
+        nid = iter(range(5_000_000, 9_000_000))
+
+        def top(conn, v, k, index, probes=None):
+            conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            conn.execute(f"SET LOCAL enable_seqscan = {'off' if index else 'on'}")
+            conn.execute(f"SET LOCAL enable_indexscan = {'on' if index else 'off'}")
+            if probes:
+                conn.execute(f"SET LOCAL proven.probes = {probes}")
+            d = [round(r[0], 5) for r in conn.execute("SELECT embedding <=> %s FROM items ORDER BY embedding <=> %s LIMIT %s", (HalfVector(v), HalfVector(v), k)).fetchall()]
+            conn.execute("COMMIT")
+            return d
+
+        def near(v, n):
+            return [v + rng.normal(0, 0.002, v.shape).astype(np.float32) for _ in range(n)]
+
+        def insert(conn, vs):
+            with conn.cursor().copy("COPY items (id, embedding, cat) FROM STDIN WITH (FORMAT BINARY)") as cp:
+                cp.set_types(["int4", "halfvec", "int4"])
+                for v in vs:
+                    cp.write_row((next(nid), HalfVector(v), 0))
+
+        res = {}
+        # (f) 1,000 copies in an open transaction, then a committed copy; LIMIT 1, 8 lists
+        miss = 0
+        for v in pool[0:10]:
+            other.execute("BEGIN"); insert(other, [v] * 1000)
+            insert(c, [v])
+            d = top(c, v, 1, True, probes=8)
+            miss += not (d and d[0] < 1e-4)
+            other.execute("ROLLBACK")
+        res["f"] = f"{miss} of 10 missed"
+        ok = miss == 0
+        # (g) 1,000 near rows in an open transaction; LIMIT 10 at the defaults
+        base = sum(top(c, v, 10, True) != top(c, v, 10, False) for v in pool[10:20])
+        bad = 0
+        for v in pool[10:20]:
+            other.execute("BEGIN"); insert(other, near(v, 1000))
+            bad += top(c, v, 10, True) != top(c, v, 10, False)
+            other.execute("ROLLBACK")
+        res["g"] = f"{bad} of 10 differ (without the hidden rows {base})"
+        ok = ok and bad <= base
+        # (h) 1,000 near rows committed, then deleted under an older snapshot
+        base = sum(top(c, v, 10, True) != top(c, v, 10, False) for v in pool[20:30])
+        bad = 0
+        for v in pool[20:30]:
+            lo = next(nid)
+            insert(c, near(v, 999))
+            hi = next(nid)
+            other.execute("BEGIN ISOLATION LEVEL REPEATABLE READ"); other.execute("SELECT count(*) FROM items")
+            c.execute("DELETE FROM items WHERE id BETWEEN %s AND %s", (lo, hi))
+            bad += top(c, v, 10, True) != top(c, v, 10, False)
+            other.execute("COMMIT")
+        res["h"] = f"{bad} of 10 differ (without the hidden rows {base})"
+        ok = ok and bad <= base
+        c.close(); other.close()
+        check("H2: 1,000 rows the search cannot see, nearest to the query, do not hide the rows it can see", ok and not crashed(p.log()),
+              "; ".join(f"({k}) {m}" for k, m in res.items()) + f"; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
+def t_h1_hidden_copy():
+    """H1: a vector's committed row is found when another row of the same vector, nearer in the index's order, is not
+    visible to the search. For each of 20 Cohere queries (not in the table) per case: (a) a copy inserted and rolled
+    back, then the committed copy; (b) a committed copy updated (its id, which a btree indexes, so not HOT) while
+    another transaction holds an older snapshot, so the old version is not yet dead; (c) as (a) on the primary, the
+    search on a standby with the cache (a standby never marks rows dead); (d) a copy inserted by a transaction still open, then the
+    committed copy; (e) 12 copies inserted and rolled back, then the committed copy. A search of 8 lists with LIMIT 1
+    finds the committed copy (distance 0) every time. (Before the fix, a search that kept only the first copy closed
+    with that copy's bound and a later one skipped the other: 1 to 3 searches in 10 missed in (a), (b) and (d).)"""
+    p = Node("pri", 28976).init().start()
+    extensions(p)
+    load(p, n=20_000)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    p.sql("CREATE INDEX items_id ON items (id)")
+    s = Node("sby", 28977).standby_of(p, cache=True).start()  # (with the cache: without it, a standby's scans read the table, exactly)
+    s.caught_up(p)
+    try:
+        pool = [HalfVector(np.asarray(q, dtype=np.float32)) for q in queries(100)]
+        c, other = p.connect(), p.connect()
+        nid = iter(range(5_000_000, 6_000_000))
+
+        def finds(node_conn, v):
+            node_conn.execute("BEGIN")
+            node_conn.execute("SET LOCAL enable_seqscan = off")
+            node_conn.execute("SET LOCAL proven.probes = 8")
+            d = node_conn.execute("SELECT embedding <=> %s FROM items ORDER BY embedding <=> %s LIMIT 1", (v, v)).fetchone()[0]
+            node_conn.execute("COMMIT")
+            return d < 1e-4
+
+        missed = {}
+        # (a) rolled back, then committed
+        missed["a"] = 0
+        for v in pool[0:20]:
+            c.execute("BEGIN"); c.execute("INSERT INTO items VALUES (%s, %s, 0)", (next(nid), v)); c.execute("ROLLBACK")
+            c.execute("INSERT INTO items VALUES (%s, %s, 0)", (next(nid), v))
+            missed["a"] += not finds(c, v)
+        # (b) updated under an older snapshot
+        missed["b"] = 0
+        for v in pool[20:40]:
+            i = next(nid)
+            c.execute("INSERT INTO items VALUES (%s, %s, 0)", (i, v))
+            other.execute("BEGIN ISOLATION LEVEL REPEATABLE READ"); other.execute("SELECT count(*) FROM items WHERE id = %s", (i,))
+            c.execute("UPDATE items SET id = %s WHERE id = %s", (next(nid), i))
+            missed["b"] += not finds(c, v)
+            other.execute("COMMIT")
+        # (c) rolled back then committed on the primary, searched on the standby
+        for v in pool[40:60]:
+            c.execute("BEGIN"); c.execute("INSERT INTO items VALUES (%s, %s, 0)", (next(nid), v)); c.execute("ROLLBACK")
+            c.execute("INSERT INTO items VALUES (%s, %s, 0)", (next(nid), v))
+        s.caught_up(p)
+        sc = s.connect()
+        missed["c"] = sum(not finds(sc, v) for v in pool[40:60])
+        sc.close()
+        # (d) a copy of a transaction still open, then the committed copy
+        missed["d"] = 0
+        for v in pool[60:80]:
+            other.execute("BEGIN"); other.execute("INSERT INTO items VALUES (%s, %s, 0)", (next(nid), v))
+            c.execute("INSERT INTO items VALUES (%s, %s, 0)", (next(nid), v))
+            missed["d"] += not finds(c, v)
+            other.execute("ROLLBACK")
+        # (e) 12 copies rolled back, then committed
+        missed["e"] = 0
+        for v in pool[80:100]:
+            c.execute("BEGIN")
+            for _ in range(12):
+                c.execute("INSERT INTO items VALUES (%s, %s, 0)", (next(nid), v))
+            c.execute("ROLLBACK")
+            c.execute("INSERT INTO items VALUES (%s, %s, 0)", (next(nid), v))
+            missed["e"] += not finds(c, v)
+        c.close(); other.close()
+        check("H1: a committed row is found past a copy the search cannot see (rolled back, updated under an older snapshot, "
+              "on a standby, not yet committed)", all(m == 0 for m in missed.values()) and not crashed(p.log()) and not crashed(s.log()),
+              "; ".join(f"({k}) {m} of 20 missed" for k, m in missed.items()) + f"; crashed {(crashed(p.log()) or crashed(s.log()))[:1]}")
+    finally:
+        s.destroy()
+        p.destroy()
+
+
+def t_x3_rolled_back_change_keeps_cache():
+    """X3: a transaction that drops an index (or REINDEXes it, or TRUNCATEs its table) and then maps another index's
+    cache, its backend's first (which sweeps the caches of indexes that are gone), and rolls back, leaves the first
+    index's cache file where it was: no rebuild from the table follows, and its searches take the index at once. Before,
+    the sweep saw the transaction's own uncommitted change as the index gone and removed the file. A DROP that commits
+    still removes it."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        load(p, table="items2", n=5_000)
+        p.sql("CREATE INDEX a_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        p.sql("CREATE INDEX b_ix ON items2 USING proven (embedding halfvec_cosine_ops)")
+        exact(p, plan="index", nq=2)
+        exact(p, table="items2", plan="index", nq=2)
+        q = p.one("SELECT embedding FROM items2 WHERE id = 7")
+        out = []
+        for stmt in ("DROP INDEX a_ix", "REINDEX INDEX a_ix", "TRUNCATE items"):
+            before = [(f.name, f.stat().st_ino) for f in p.cache_files("a_ix")]
+            remade = p.log().count("again from the table")
+            with p.connect(autocommit=False) as c:  # a new backend: its first map sweeps
+                c.execute(stmt)
+                c.execute("SET LOCAL enable_seqscan = off")
+                c.execute("SELECT id FROM items2 ORDER BY embedding <=> %s LIMIT 1", (q,)).fetchall()
+                c.rollback()
+            after = [(f.name, f.stat().st_ino) for f in p.cache_files("a_ix")]
+            bad, plans = exact(p, plan="index", nq=20)
+            out.append((stmt, before, after, p.log().count("again from the table") - remade, bad, plans))
+        with p.connect(autocommit=False) as c:
+            c.execute("DROP INDEX a_ix")
+            c.execute("SET LOCAL enable_seqscan = off")
+            c.execute("SELECT id FROM items2 ORDER BY embedding <=> %s LIMIT 1", (q,)).fetchall()
+            c.commit()
+        oid_files = [f for f in p.cache_dir().glob("*.seg") if f.name.split("-")[0] == str(p._last[("a_ix", "postgres")][0])]
+        ok = all(b and b == a and r == 0 and bad == 0 and plans == {"index"} for _, b, a, r, bad, plans in out) and not oid_files and not crashed(p.log())
+        check("X3: a rolled-back DROP, REINDEX or TRUNCATE leaves the index's cache file in place (no rebuild); a committed DROP removes it", ok,
+              "; ".join(f"{s}: files kept {b == a and bool(b)}, rebuilds {r}, {bad} of 20 differ ({plans})" for s, b, a, r, bad, plans in out)
+              + f"; after a committed DROP, files left {len(oid_files)}; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
+def t_x12_distance_bound_ends_scan():
+    """X12: a qual that bounds the ORDER BY distance (`WHERE embedding <=> q < t ORDER BY embedding <=> q LIMIT 10`, the
+    form of Supabase's match_documents) ends the scan at the bound. When fewer rows than the LIMIT pass, the scan used to
+    search on, four times as many rows each time, to the last row. Forms: `d < t`, `d <= t` at a row's own distance,
+    `1 - d > s`, a SQL function, a prepared statement, a bound no row passes, a bound many rows pass, and a bound from the
+    outer row of a lateral join (known only as the join runs: not used, still correct). Each with custom plans, then with
+    generic plans in which the query vector is bound twice, as `$1` and `$3`, as drivers that number parameters by
+    position bind it. Last, rows dead past the bound, with some lists searched (proven.probes): each counts as dead,
+    and the scan goes on past it, so that lists full of dead rows still widen the search."""
+    p = Node("pri", 28977).init(conf="autovacuum = off").start()
+    extensions(p)
+    load(p, n=20_000, d=32)
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    p.sql("VACUUM items")
+    p.sql("""CREATE FUNCTION match_documents(query_embedding halfvec(32), match_threshold float, match_count int)
+             RETURNS TABLE (id int, similarity float) LANGUAGE sql STABLE AS $$
+               SELECT id, 1 - (embedding <=> query_embedding) FROM items
+               WHERE embedding <=> query_embedding < 1 - match_threshold
+               ORDER BY embedding <=> query_embedding LIMIT least(match_count, 200) $$""")
+    qs = [HalfVector(q) for q in queries(10, 32)]
+    seq = "SELECT id, embedding <=> %s FROM items ORDER BY 2, 1 LIMIT 101"
+    with p.connect() as c:
+        c.execute("SET enable_indexscan = off")
+        near = [c.execute(seq, (q,)).fetchall() for q in qs]
+        texts = [c.execute("SELECT %s::text", (q,)).fetchone()[0] for q in qs]
+    lt = "SELECT id FROM items WHERE embedding <=> %s < %s ORDER BY embedding <=> %s LIMIT 10"
+    ends = {"custom": [], "generic": [], "dead": []}
+    wrong, guessed, back, now = [], [], [], ["custom", ""]
+    with p.connect() as c:
+        c.prepare_threshold = None  # (psycopg prepares nothing: plan_cache_mode alone picks the plan)
+        c.add_notice_handler(lambda d: ends[now[0]].extend(int(n) for n in re.findall(r"the scan ends after (\d+) rows", d.message_primary)))
+        c.add_notice_handler(lambda d: guessed.append(tuple(now)) if "guessed it for parameters" in d.message_primary else None)
+        c.add_notice_handler(lambda d: back.append(now[0]) if "came back dead" in d.message_primary else None)
+        c.execute("SET enable_seqscan = off")
+        c.execute("PREPARE g(halfvec, float8, int) AS SELECT id FROM items WHERE embedding <=> $1 < 1 - $2 ORDER BY embedding <=> $1 LIMIT $3")
+        c.execute("SET client_min_messages = debug1")
+        for mode in ("custom", "generic"):
+            now[0] = mode
+            c.execute(f"SET plan_cache_mode = force_{mode}_plan")
+            for q, text, rows in zip(qs, texts, near):
+                d = [r[1] for r in rows]
+                t3, t0, t100 = (d[2] + d[3]) / 2, d[0] / 2, (d[99] + d[100]) / 2
+                want3, want10 = [r[0] for r in rows[:3]], [r[0] for r in rows[:10]]
+                cases = [
+                    ("d < t, 3 pass", lt, (q, t3, q), want3),
+                    ("d <= a row's distance", "SELECT id FROM items WHERE embedding <=> %s <= %s ORDER BY embedding <=> %s LIMIT 10", (q, d[2], q), want3),
+                    ("1 - d > s", "SELECT id FROM items WHERE 1 - (embedding <=> %s) > %s ORDER BY embedding <=> %s LIMIT 10", (q, 1 - t3, q), want3),
+                    ("SQL function", "SELECT id FROM match_documents(%s, %s, 10)", (q, 1 - t3), want3),
+                    ("prepared statement", f"EXECUTE g('{text}', {1 - t3!r}, 10)", None, want3),
+                    ("none pass", lt, (q, t0, q), []),
+                    ("100 pass", lt, (q, t100, q), want10),
+                    ("lateral", "SELECT s.id FROM (SELECT %s::float8 + g * 0 AS x FROM generate_series(1, 1) g) v, LATERAL "
+                                "(SELECT id FROM items WHERE embedding <=> %s < v.x ORDER BY embedding <=> %s LIMIT 10) s", (t3, q, q), want3),
+                ]
+                for name, sql, args, want in cases:
+                    now[1] = name
+                    got = [r[0] for r in c.execute(sql, args).fetchall()]
+                    if got != want:
+                        wrong.append((mode, name, got, want))
+        # Rows dead past the bound, with 8 lists searched: of the first 5 queries' 300 nearest rows, delete all but
+        # each query's 1st and 3rd, so that the rows past the bound are dead for a long way.
+        now[0] = "dead"
+        c.execute("SET plan_cache_mode = auto")
+        c.execute("SET enable_indexscan = off")
+        c.execute("SET enable_seqscan = on")
+        far = [c.execute(seq.replace("LIMIT 101", "LIMIT 300"), (q,)).fetchall() for q in qs[:5]]
+        keep = {rows[i][0] for rows in far for i in (0, 2)}
+        gone = sorted({r[0] for rows in far for r in rows} - keep)
+        c.execute("DELETE FROM items WHERE id = ANY(%s)", (gone,))
+        bounds = [(rows[2][1] + rows[3][1]) / 2 for rows in far]
+        after = [[r[0] for r in c.execute(lt, (q, t, q)).fetchall()] for q, t in zip(qs[:5], bounds)]
+        c.execute("SET enable_indexscan = on")
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET proven.probes = 8")
+        for q, t, want in zip(qs[:5], bounds, after):
+            got = [r[0] for r in c.execute(lt, (q, t, q)).fetchall()]
+            if got != want:
+                wrong.append(("dead", "d < t", got, want))
+        c.execute("RESET proven.probes")
+    check("X12: under a distance bound, 165 searches in 8 forms (custom and generic plans, and with dead rows) give a sequential scan's rows",
+          not wrong, f"{len(wrong)} wrong: {wrong[:2]}")
+    for mode in ("custom", "generic"):
+        check(f"X12: with {mode} plans, 60 searches that fewer rows than the LIMIT pass end at the bound, after under 2,000 of 20,000 rows",
+              len([n for n in ends[mode] if n < 2000]) >= 60, f"{len(ends[mode])} ended at the bound; rows handed out {sorted(ends[mode])[-3:] if ends[mode] else []}")
+    check("X12: a bound given as a parameter, and a query vector bound twice, leave the generic plan's share known (no search of every list)",
+          not [g for g in guessed if g[1] != "lateral"], f"{guessed[:3]}")
+    check("X12: with 8 lists searched, rows dead past the bound count as dead, and the scan goes on past them, then ends at the bound",
+          len(ends["dead"]) == 5 and back.count("dead") >= 5 and not [b for b in back if b != "dead"],
+          f"ended at the bound {len(ends['dead'])} of 5, after {ends['dead']} rows; rows past the bound that came back dead {len(back)} ({set(back)}); deleted {len(gone)}")
+    p.destroy()
+
+
+def t_x13_limit_through_window():
+    """X13: a LIMIT reaches the scan through a window over it, as in a fusion of ranked lists (reciprocal rank fusion):
+    `SELECT id, RANK() OVER (ORDER BY embedding <=> q) ... ORDER BY embedding <=> q LIMIT 60`. Without it, the first search
+    prepared 10 rows (no LIMIT known) and the scan searched again for more. Rows and ranks equal a sequential scan's."""
+    p = Node("pri", 28978).init(conf="autovacuum = off").start()
+    extensions(p)
+    load(p, n=20_000, d=32)
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    p.sql("VACUUM items")
+    qs = [HalfVector(q) for q in queries(10, 32)]
+    sql = "SELECT id, rank() OVER (ORDER BY embedding <=> %(q)s) FROM items ORDER BY embedding <=> %(q)s LIMIT 60"
+    with p.connect() as c:
+        c.execute("SET enable_indexscan = off")
+        want = [c.execute(sql, {"q": q}).fetchall() for q in qs]
+    prepared, wrong, plans = [], 0, set()
+    with p.connect() as c:
+        c.add_notice_handler(lambda d: prepared.extend(re.findall(r"the first search prepares \d+ rows of \d+ lists \(LIMIT (\d+)", d.message_primary)))
+        c.execute("SET enable_seqscan = off")
+        plan = c.execute("EXPLAIN (FORMAT JSON) " + sql, {"q": qs[0]}).fetchone()[0][0]["Plan"]
+
+        def window(node):
+            if node["Node Type"] == "WindowAgg":
+                return node
+            return next((w for w in map(window, node.get("Plans", [])) if w), None)
+
+        w = window(plan)
+        below = (w or {}).get("Plans", [{}])[0]
+        on_scan = below.get("Node Type") == "Index Scan" and below.get("Index Name") == "items_ix"
+        plans.add("WindowAgg over Index Scan" if on_scan else json.dumps(plan)[:400])
+        c.execute("SET client_min_messages = debug1")
+        for q, w in zip(qs, want):
+            wrong += c.execute(sql, {"q": q}).fetchall() != w
+    check("X13: under a window, 10 searches with LIMIT 60 give a sequential scan's rows and ranks", wrong == 0 and plans == {"WindowAgg over Index Scan"}, f"{wrong} differ; plans {plans}")
+    check("X13: the scan's first search knows the LIMIT through the window (60, not 0)", prepared[:10] == ["60"] * 10, f"{prepared[:4]}")
+    p.destroy()
+
+
+def t_x14_rank_sort():
+    """X14: Supabase's hybrid search numbers the nearest rows with a window and sorts by the number:
+    `SELECT id, row_number() OVER (ORDER BY embedding <=> q) AS rank_ix FROM items ORDER BY rank_ix LIMIT least(n, 30) * 2`.
+    Postgres puts a sort under the LIMIT, which read every row of the scan; the planner hook takes it out, and the LIMIT,
+    an expression of a parameter, reaches the scan, in custom and generic plans, and inside Supabase's hybrid_search SQL
+    function (verbatim but for the vector type, the operator and a tie-break on id in its last ORDER BY). Rows equal a
+    sequential scan's. A sort that does change the order stays: DESC, PARTITION BY, rank() with a second key, and a
+    scrollable cursor (which reads backward); and with proven.skip_rank_sort off."""
+    p = Node("win", 28979).init(conf="autovacuum = off").start()
+    extensions(p)
+    load(p, n=20_000, d=32)
+    p.sql("ALTER TABLE items ADD COLUMN body text")
+    p.sql("UPDATE items SET body = 'w' || (id % 97) || ' v' || (id % 89) || ' common'")
+    p.sql("ALTER TABLE items ADD COLUMN fts tsvector GENERATED ALWAYS AS (to_tsvector('simple', body)) STORED")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    p.sql("VACUUM ANALYZE items")
+    p.sql("""CREATE FUNCTION hybrid_search(query_text text, query_embedding halfvec(32), match_count int,
+        full_text_weight float = 1, semantic_weight float = 1, rrf_k int = 50) RETURNS SETOF items LANGUAGE sql AS $$
+      with full_text as (
+        select id, row_number() over(order by ts_rank_cd(fts, websearch_to_tsquery('simple', query_text)) desc) as rank_ix
+        from items where fts @@ websearch_to_tsquery('simple', query_text)
+        order by rank_ix limit least(match_count, 30) * 2
+      ),
+      semantic as (
+        select id, row_number() over (order by embedding <=> query_embedding) as rank_ix
+        from items
+        order by rank_ix limit least(match_count, 30) * 2
+      )
+      select items.* from full_text full outer join semantic on full_text.id = semantic.id
+        join items on coalesce(full_text.id, semantic.id) = items.id
+      order by coalesce(1.0 / (rrf_k + full_text.rank_ix), 0.0) * full_text_weight
+        + coalesce(1.0 / (rrf_k + semantic.rank_ix), 0.0) * semantic_weight desc, items.id
+      limit least(match_count, 30) $$""")
+    qs = [HalfVector(q) for q in queries(10, 32)]
+    num = "SELECT id, {f}() OVER ({part}ORDER BY embedding <=> %(q)s) AS rank_ix FROM items ORDER BY rank_ix{more} LIMIT {limit}"
+    forms = {
+        "row_number": (num.format(f="row_number", part="", more="", limit="least(%(n)s, 30) * 2"), False),
+        "row_number, id": (num.format(f="row_number", part="", more=", id", limit="14"), False),
+        "rank": (num.format(f="rank", part="", more="", limit="14"), False),
+        "dense_rank": (num.format(f="dense_rank", part="", more="", limit="14"), False),
+        "rank, id": (num.format(f="rank", part="", more=", id", limit="14"), True),
+        "DESC": (num.format(f="row_number", part="", more=" DESC", limit="14"), True),
+        "PARTITION BY": (num.format(f="row_number", part="PARTITION BY cat ", more="", limit="14"), None),
+        "WITH TIES": (num.format(f="row_number", part="", more="", limit="14").replace(" LIMIT 14", " FETCH FIRST 14 ROWS WITH TIES"), False),
+        # (a rescan for each outer row, with the LIMIT a parameter of the outer row)
+        "LATERAL": ("SELECT g, x.id, x.rank_ix FROM generate_series(1, 3) g, LATERAL (SELECT id, row_number() OVER (ORDER BY embedding "
+                    "<=> %(q)s) AS rank_ix FROM items ORDER BY rank_ix LIMIT 4 + g) x ORDER BY g, x.rank_ix", False),
+        # (in an InitPlan, under a subquery scan)
+        "InitPlan": ("SELECT (SELECT array_agg(id) FROM (SELECT id, row_number() OVER (ORDER BY embedding <=> %(q)s) AS rank_ix "
+                     "FROM items ORDER BY rank_ix LIMIT 9) s)", False),
+    }
+    hybrid = "SELECT id FROM hybrid_search('w7 v3', %(q)s, %(n)s)"
+    args = [{"q": q, "n": 7 + i % 3} for i, q in enumerate(qs)]
+    with p.connect() as c:
+        c.execute("SET enable_indexscan = off")
+        want = {name: [c.execute(sql, a).fetchall() for a in args] for name, (sql, _) in forms.items()}
+        want["hybrid"] = [c.execute(hybrid, a).fetchall() for a in args]
+
+    def sorts(c, sql, a):
+        """The plan's shape above the window over the scan: 'sort' if a Sort reads the window, 'no sort' if the
+        LIMIT does, and else the plan."""
+        plan = c.execute("EXPLAIN (FORMAT JSON) " + sql, a).fetchone()[0][0]["Plan"]
+
+        def find(node, parent):
+            if node["Node Type"] == "WindowAgg" and node.get("Plans", [{}])[0].get("Index Name") == "items_ix":
+                return {"Sort": "sort", "Limit": "no sort"}.get(parent["Node Type"], parent["Node Type"])
+            return next((f for f in (find(n, node) for n in node.get("Plans", [])) if f), None)
+
+        return find(plan, {"Node Type": "top"}) or json.dumps(plan)[:300]
+
+    limits, wrong, shapes = [], {}, {}
+    with p.connect() as c:
+        c.prepare_threshold = None
+        c.add_notice_handler(lambda d: limits.extend(re.findall(r"the first search prepares \d+ rows of \d+ lists \(LIMIT (\d+)", d.message_primary)))
+        c.execute("SET enable_seqscan = off")
+        for mode in ("custom", "generic"):
+            c.execute(f"SET plan_cache_mode = force_{mode}_plan")
+            # (EXECUTE takes no parameters of its own: the vector's text is written into it)
+            c.execute("PREPARE r(halfvec, int) AS " + forms["row_number"][0].replace("%(q)s", "$1").replace("%(n)s", "$2"))
+            run = [f"EXECUTE r('{c.execute('SELECT %s::text', (a['q'],)).fetchone()[0]}', {a['n']})" for a in args]
+            shapes[f"row_number {mode}"] = sorts(c, run[0], None)
+            c.execute("SET client_min_messages = debug1")
+            wrong[f"row_number {mode}"] = sum(c.execute(sql).fetchall() != w for sql, w in zip(run, want["row_number"]))
+            wrong[f"hybrid {mode}"] = sum(c.execute(hybrid, a).fetchall() != w for a, w in zip(args, want["hybrid"]))
+            limits.append(mode)
+            c.execute("RESET client_min_messages")
+            c.execute("DEALLOCATE r")
+        c.execute("RESET plan_cache_mode")
+        for name, (sql, keeps) in forms.items():
+            shapes[name] = sorts(c, sql, args[0])
+            wrong[name] = sum(c.execute(sql, a).fetchall() != w for a, w in zip(args, want[name]))
+        c.execute("SET proven.skip_rank_sort = off")
+        shapes["row_number, off"] = sorts(c, forms["row_number"][0], args[0])
+        wrong["row_number, off"] = sum(c.execute(forms["row_number"][0], a).fetchall() != w for a, w in zip(args, want["row_number"]))
+        c.execute("RESET proven.skip_rank_sort")
+    # (a scrollable cursor: 14 rows forward, then 5 back)
+    with p.connect(autocommit=False) as c:
+        c.execute("SET enable_seqscan = off")
+        c.execute("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 1", (qs[0],))  # (loads the library: its hook plans the cursor)
+        c.execute("DECLARE k SCROLL CURSOR FOR " + forms["row_number"][0].replace("%(q)s", "%s::halfvec").replace("%(n)s", "7"), (qs[0],))
+        ahead = c.execute("FETCH 14 FROM k").fetchall()
+        back = c.execute("FETCH BACKWARD 5 FROM k").fetchall()
+        c.rollback()
+    # (a cursor declared with neither SCROLL nor NO SCROLL: Postgres lets it fetch backward only where the plan can)
+    with p.connect(autocommit=False) as c:
+        c.execute("SET enable_seqscan = off")
+        c.execute("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 1", (qs[0],))  # (as above)
+        c.execute("DECLARE k CURSOR FOR " + forms["row_number"][0].replace("%(q)s", "%s::halfvec").replace("%(n)s", "7"), (qs[0],))
+        plain_ahead = c.execute("FETCH 5 FROM k").fetchall()
+        try:
+            c.execute("FETCH PRIOR FROM k")
+            prior = "fetched"
+        except psycopg.Error as e:
+            prior = e.diag.message_primary
+        c.rollback()
+    # (PARTITION BY needs its rows by partition, which no ordered scan gives: its window always reads a sort, so this
+    # checks its rows only, and the rewrite's guard for it is not reached by a plan Postgres makes)
+    if shapes.get("PARTITION BY") != "no sort":
+        shapes.pop("PARTITION BY", None)
+    # (cold connections: the library loads while Postgres plans the first query that uses the index, before its planner
+    # hook is in place; the executor makes the hook's changes to that plan, and a saved plan is made again at its next use)
+    cold, cold_wrong, cold_limits = {}, 0, []
+    with p.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        cold["first EXPLAIN"] = sorts(c, forms["row_number"][0], args[0])
+    with p.connect() as c:
+        c.prepare_threshold = None
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET plan_cache_mode = force_generic_plan")
+        text = c.execute("SELECT %s::text", (qs[0],)).fetchone()[0]
+        c.execute("PREPARE r(halfvec, int) AS " + forms["row_number"][0].replace("%(q)s", "$1").replace("%(n)s", "$2"))
+        c.add_notice_handler(lambda d: cold_limits.extend(re.findall(r"the first search prepares \d+ rows of \d+ lists \(LIMIT (\d+)", d.message_primary)))
+        c.execute("SET client_min_messages = debug1")
+        for _ in range(3):
+            cold_wrong += c.execute(f"EXECUTE r('{text}', 7)").fetchall() != want["row_number"][0]
+    with p.connect() as c:
+        plan = [r[0] for r in c.execute("EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM items ORDER BY embedding <=> %s LIMIT 5", (qs[0],)).fetchall()]
+        at = next((i for i, line in enumerate(plan) if "Index Scan using items_ix" in line), len(plan))
+        cold["first unread distance"] = next((line.strip() for line in plan[at + 1:] if line.strip().startswith("Output:")), " / ".join(plan)[:200])
+    check("X14: in cold connections, the first plan loses its sort, a generic plan made as the library loads reaches the scan with the LIMIT, and the hidden distance is a null",
+          cold["first EXPLAIN"] == "no sort" and cold_limits == ["14"] * 3 and cold_wrong == 0 and "NULL::double precision" in cold["first unread distance"],
+          f"{cold}; LIMITs {cold_limits}; {cold_wrong} wrong")
+    expected = dict({name: "sort" if keeps else "no sort" for name, (_, keeps) in forms.items() if keeps is not None},
+                    **{"row_number custom": "no sort", "row_number generic": "no sort", "row_number, off": "sort"})
+    check(f"X14: 10 searches in each of {len(wrong)} cases (plain, in hybrid_search, custom and generic plans, WITH TIES, LATERAL, an InitPlan) give a sequential scan's rows",
+          all(v == 0 for v in wrong.values()), f"{wrong}")
+    check("X14: the sort is taken out of the plan where it changes no order, and stays where it does or the setting is off",
+          shapes == expected, f"{[(k, shapes.get(k), v) for k, v in expected.items() if shapes.get(k) != v]}")
+    per = {}
+    mode = "custom"
+    for item in limits:
+        if item in ("custom", "generic"):
+            mode = "generic"
+            continue
+        per.setdefault(mode, []).append(item)
+    reach = {m: sorted(set(v)) for m, v in per.items()}
+    check("X14: the LIMIT least(n, 30) * 2 reaches the scan (14, 16, 18), in custom and generic plans and in hybrid_search",
+          all(len(per.get(m, [])) == 20 and set(per[m]) == {"14", "16", "18"} for m in ("custom", "generic")), f"{reach}; {[len(v) for v in per.values()]}")
+    check("X14: a scrollable cursor keeps the sort and reads the rows back", ahead == want["row_number"][0] and back == ahead[-6:-1][::-1], f"{len(ahead)} rows ahead, back {back[:2]}")
+    check("X14: a cursor declared without SCROLL reads the rows ahead, and cannot fetch backward",
+          plain_ahead == want["row_number"][0][:5] and prior == "cursor can only scan forward", f"{len(plain_ahead)} rows; FETCH PRIOR: {prior}")
+    p.destroy()
+
+
+
+def t_x15_drain():
+    """X15: an ordered scan whose node's own quals keep almost none of the rows it hands out, as a framework's JSONB
+    filter on a rare or absent value does (the planner guesses such a filter keeps many rows), reads the rest of its rows
+    from one pass over the table. Rows equal a sequential scan's, but for the rows the index leaves out (a NULL vector, a
+    zero one under cosine): with LIMITs, a LATERAL rescan per outer row, a generic plan, a cursor with no LIMIT, a filter
+    that keeps 2%, HOT-updated rows (each once), and a partial index. A volatile function in the quals keeps the old path."""
+    p = Node("drain", 28980).init(conf="autovacuum = off").start()
+    extensions(p)
+    load(p, n=20_000, d=32)
+    p.sql("ALTER TABLE items ADD COLUMN meta jsonb")
+    p.sql("UPDATE items SET meta = jsonb_build_object('k', id % 1000, 'g', id % 7)")
+    p.sql("ALTER TABLE items SET (fillfactor = 70)")
+    p.sql("VACUUM FULL items")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    p.sql("VACUUM ANALYZE items")
+    # HOT updates (cat is not indexed, and the pages have room): chains of three on half the k = 7 rows
+    for _ in range(2):
+        p.sql("UPDATE items SET cat = cat + 100 WHERE id % 2000 = 7")
+    hot = p.one("SELECT n_tup_hot_upd FROM pg_stat_user_tables WHERE relname = 'items'")  # (as last reported)
+    p.sql("INSERT INTO items VALUES (30001, NULL, 0, '{\"k\": 7}'), (30002, %s, 0, '{\"k\": 7}')", HalfVector(np.zeros(32, dtype=np.float32)))
+    qs = [HalfVector(q) for q in queries(10, 32)]
+    sel = "SELECT id, embedding <=> %(q)s AS d FROM items"
+    forms = {
+        "absent": (f"{sel} WHERE meta->>'k' = '5000' ORDER BY embedding <=> %(q)s LIMIT 5", True),
+        "rare": (f"{sel} WHERE meta->>'k' = '7' ORDER BY embedding <=> %(q)s LIMIT 5", True),
+        "rare, LIMIT 30": (f"{sel} WHERE meta->>'k' = '7' ORDER BY embedding <=> %(q)s LIMIT 30", True),
+        "2%, LIMIT 100": (f"{sel} WHERE (meta->>'k')::int < 20 ORDER BY embedding <=> %(q)s LIMIT 100", True),
+        "LATERAL": ("SELECT x.k, s.id, s.d FROM (VALUES ('7'), ('5000'), ('8')) x(k) CROSS JOIN LATERAL "
+                    f"({sel} WHERE meta->>'k' = x.k ORDER BY embedding <=> %(q)s LIMIT 5) s", True),
+        "volatile": (f"{sel} WHERE meta->>'k' = '7' AND random() < 2 ORDER BY embedding <=> %(q)s LIMIT 5", False),
+    }
+    notes = []
+    note = lambda d: notes.append(d.message_primary) if "come from a pass over the table" in d.message_primary else None
+    kept = lambda rows: [r for r in rows if r[-1] is not None and r[-1] == r[-1]]  # (the index leaves out NULL and NaN distances)
+    wrong, drained, refs = {}, {}, {}
+    with p.connect() as ref, p.connect() as c:
+        ref.execute("SET enable_indexscan = off")
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET client_min_messages = debug1")
+        c.add_notice_handler(note)
+        for name, (sql, _) in forms.items():
+            refs[name] = [kept(ref.execute(sql, {"q": q}).fetchall()) for q in qs]
+            notes.clear()
+            got = [c.execute(sql, {"q": q}).fetchall() for q in qs]
+            wrong[name] = sum(g != w for g, w in zip(got, refs[name]))
+            drained[name] = len(notes)
+        # a generic plan, the filter's value a parameter
+        c.execute("SET plan_cache_mode = force_generic_plan")
+        c.execute("PREPARE g(halfvec, text) AS SELECT id, embedding <=> $1 AS d FROM items WHERE meta->>'k' = $2 ORDER BY embedding <=> $1 LIMIT 5")
+        notes.clear()
+        got = [c.execute(f"EXECUTE g('{q.to_text()}', '7')").fetchall() for q in qs]
+        wrong["generic"], drained["generic"] = sum(g != w for g, w in zip(got, refs["rare"])), len(notes)
+        c.execute("RESET plan_cache_mode")
+        # a cursor with no LIMIT, read to its end
+        notes.clear()
+        bad = 0
+        for q in qs:
+            with c.transaction():
+                c.execute(f"DECLARE cur CURSOR FOR {sel} WHERE meta->>'k' = '7' ORDER BY embedding <=> %(q)s", {"q": q})
+                rows = c.execute("FETCH ALL FROM cur").fetchall()
+            want = kept(ref.execute(f"{sel} WHERE meta->>'k' = '7' ORDER BY embedding <=> %(q)s", {"q": q}).fetchall())
+            bad += rows != want or len(rows) != 20
+        wrong["cursor"], drained["cursor"] = bad, len(notes)
+        # a partial index: its scan's quals lack the predicate's, so it never drains
+        p.sql("CREATE INDEX items_part ON items USING proven (embedding halfvec_cosine_ops) WHERE cat < 5")
+        sql = f"{sel} WHERE cat < 5 AND meta->>'k' = '5000' ORDER BY embedding <=> %(q)s LIMIT 5"
+        notes.clear()
+        part = [c.execute(sql, {"q": q}).fetchall() for q in qs[:3]]
+        plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + sql, {"q": qs[0]}))
+        wrong["partial"] = sum(g != kept(ref.execute(sql, {"q": q}).fetchall()) for g, q in zip(part, qs))
+        drained["partial"] = len(notes) if "items_part" in plan else -1
+    once_each = all(len({r[0] for r in rows}) == len(rows) == 20 for rows in refs["rare, LIMIT 30"])
+    check("X15: 10 searches in each form (absent and rare values, a 2% filter, LATERAL, generic, a cursor, volatile, partial) give a sequential scan's rows",
+          all(v == 0 for v in wrong.values()) and once_each, f"{wrong}; 20 rows each, once: {once_each}; HOT-updated rows {hot}")
+    expect = {name: 10 if drains else 0 for name, (_, drains) in forms.items()}
+    expect.update({"LATERAL": 20, "generic": 10, "cursor": 10, "partial": 0})  # (LATERAL: 7 and 5000 for each query, maybe 8)
+    check("X15: the scan reads the rest from a pass over the table where its quals keep almost nothing, and not with a volatile function or a partial index",
+          all((drained[k] >= 1 if v else drained[k] == 0) for k, v in expect.items()) and drained["absent"] == 10 and drained["LATERAL"] >= 20,
+          f"{drained}")
+    p.destroy()
+
+
+def t_x16_drain_edges():
+    """X16: the drain (X15) in the forms its review named. Rows equal a sequential scan's (each once) after HOT
+    updates and the VACUUM that prunes them to redirects, rows inserted after the build, and rows deleted before the
+    search: with OFFSET, WITH TIES, a UNION ALL under the LIMIT (one whose LIMIT is met before the scan begins), a
+    distance bound, L2 and inner product, vectors kept in TOAST, and a cursor fetched in parts. A 5% filter under LIMIT
+    100 reads on through the index; a SubPlan in the quals and a parallel worker never drain. A qual that fails on a row
+    the index path never reaches (a bad cast on a row with no vector, or on the farthest row) fails no query: the pass
+    skips the first and rolls back on the second, and the scan reads on through the index. A guessed search stays in
+    order. A partial index never drains."""
+    p = Node("drain2", 28981).init(conf="autovacuum = off").start()
+    extensions(p)
+    load(p, n=20_000, d=32)
+    p.sql("ALTER TABLE items ADD COLUMN meta jsonb")
+    p.sql("UPDATE items SET meta = jsonb_build_object('k', id % 1000, 'y', '1')")
+    p.sql("ALTER TABLE items SET (fillfactor = 70)")
+    p.sql("VACUUM FULL items")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    p.sql("CREATE INDEX items_l2 ON items USING proven (embedding halfvec_l2_ops)")
+    p.sql("CREATE INDEX items_ip ON items USING proven (embedding halfvec_ip_ops)")
+    p.sql("VACUUM ANALYZE items")
+    with p.connect() as w:
+        for _ in range(2):  # HOT chains of three on the k = 7 rows with an odd thousand
+            w.execute("UPDATE items SET cat = cat + 100 WHERE id % 2000 = 7")
+        w.execute("SELECT pg_stat_force_next_flush()")
+        hot = w.execute("SELECT n_tup_hot_upd FROM pg_stat_user_tables WHERE relname = 'items'").fetchone()[0]
+    p.sql("VACUUM items")  # (prunes the chains: each root becomes a redirect)
+    # rows inserted after the build (a sum of two rows' vectors, so no ties), and rows deleted before the searches
+    with p.connect() as w:  # (the mean of two rows: no longer than the rows an inner-product index admits)
+        one = w.execute("SELECT embedding FROM items WHERE id = 1").fetchone()[0]
+        mean = lambda v: HalfVector((np.asarray(v.to_numpy(), dtype=np.float32) + one.to_numpy()) / 2)
+        rows = w.execute("SELECT id, embedding, cat FROM items WHERE id BETWEEN 100 AND 129").fetchall()
+        w.cursor().executemany("INSERT INTO items VALUES (%s, %s, %s, '{\"k\": 7, \"y\": \"1\"}')", [(i + 50000, mean(e), c) for i, e, c in rows])
+    p.sql("DELETE FROM items WHERE meta->>'k' = '7' AND id % 3 = 0")
+    p.sql("INSERT INTO items VALUES (30001, NULL, 0, '{\"k\": 7, \"y\": \"x\"}')")  # no vector, and a value no cast takes
+    p.sql("CREATE TABLE side (k text PRIMARY KEY, ok bool)")
+    p.sql("INSERT INTO side VALUES ('7', true)")
+    p.sql("ANALYZE items")
+    qs = [HalfVector(q) for q in queries(10, 32)]
+    sel = "SELECT id, embedding <=> %(q)s AS d FROM items"
+    rare = f"{sel} WHERE meta->>'k' = '7' ORDER BY embedding <=> %(q)s"
+    pinned = "(SELECT id, -1::float8 AS d FROM items WHERE id <= 3 ORDER BY id)"
+    # name: (query, its sequential scan's form if not the same, drains: True, False or None for either)
+    forms = {
+        "UNION ALL, met first": (f"SELECT * FROM ({pinned} UNION ALL ({rare})) u LIMIT 2", None, False),
+        "rare": (f"{rare} LIMIT 5", None, True),
+        "OFFSET": (f"{rare} OFFSET 3 LIMIT 5", None, True),
+        "WITH TIES": (f"{rare} FETCH FIRST 5 ROWS WITH TIES", None, True),
+        "UNION ALL": (f"SELECT * FROM ({pinned} UNION ALL ({rare})) u LIMIT 8", None, True),
+        "5%, LIMIT 100": (f"{sel} WHERE (meta->>'k')::int < 50 ORDER BY embedding <=> %(q)s LIMIT 100",
+                          f"{sel} WHERE meta->>'k' ~ '^\\d+$' AND (meta->>'k')::int < 50 ORDER BY embedding <=> %(q)s LIMIT 100", False),
+        "bound": (f"{sel} WHERE meta->>'k' = '7' AND embedding <=> %(q)s < 0.8 ORDER BY embedding <=> %(q)s LIMIT 5", None, None),
+        "L2": ("SELECT id, embedding <-> %(q)s AS d FROM items WHERE meta->>'k' = '7' ORDER BY embedding <-> %(q)s LIMIT 5", None, True),
+        "inner product": ("SELECT id, embedding <#> %(q)s AS d FROM items WHERE meta->>'k' = '7' ORDER BY embedding <#> %(q)s LIMIT 5", None, True),
+        "bad cast, no vector": (f"{sel} WHERE meta->>'k' = '7' AND (meta->>'y')::int > 0 ORDER BY embedding <=> %(q)s LIMIT 5",
+                                f"{sel} WHERE meta->>'k' = '7' AND meta->>'y' = '1' ORDER BY embedding <=> %(q)s LIMIT 5", True),
+        "SubPlan": (f"{sel} WHERE (SELECT s.ok FROM side s WHERE s.k = items.meta->>'k') ORDER BY embedding <=> %(q)s LIMIT 5", None, False),
+        "SubPlan, volatile": (f"{sel} WHERE (SELECT s.ok FROM side s WHERE s.k = items.meta->>'k' AND random() < 2) "
+                              "ORDER BY embedding <=> %(q)s LIMIT 5", None, False),
+        "EXISTS under OR": (f"{sel} WHERE meta->>'k' = '5000' OR EXISTS (SELECT 1 FROM side s WHERE s.k = items.meta->>'k') "
+                            "ORDER BY embedding <=> %(q)s LIMIT 5", None, False),
+    }
+    notes, errors, warnings = [], [], []
+    def note(d):
+        if "come from a pass over the table" in d.message_primary:
+            notes.append(d.message_primary)
+        if "met an error" in d.message_primary:
+            errors.append(d.message_primary)
+        if d.severity == "WARNING":
+            warnings.append(d.message_primary)
+    kept = lambda rows: [r for r in rows if r[-1] is not None and r[-1] == r[-1]]
+    wrong, drained, failed = {}, {}, {}
+    with p.connect() as ref, p.connect() as c:
+        ref.execute("SET enable_indexscan = off")
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET client_min_messages = debug1")
+        c.add_notice_handler(note)
+        for name, (sql, refsql, _) in forms.items():
+            want = [kept(ref.execute(refsql or sql, {"q": q}).fetchall()) for q in qs]
+            notes.clear()
+            try:
+                got = [c.execute(sql, {"q": q}).fetchall() for q in qs]
+                wrong[name] = sum(g != w for g, w in zip(got, want))
+            except psycopg.Error as e:
+                wrong[name], failed[name] = len(qs), str(e).splitlines()[0][:120]
+            drained[name] = len(notes)
+        subplan = "SubPlan" in "\n".join(r[0] for r in c.execute("EXPLAIN " + forms["SubPlan"][0], {"q": qs[0]}))
+        # a bad cast on the row farthest from the query, which the index path never reaches; the scan reads on
+        early = len(errors)  # (the row with no vector: the pass skips it)
+        notes.clear(), errors.clear()
+        bad = 0
+        for i, q in enumerate(qs):
+            far = HalfVector(-q.to_numpy())
+            c.execute("INSERT INTO items VALUES (40000, %s, 0, '{\"k\": 7, \"y\": \"x\"}')", (far,))
+            want = kept(ref.execute(f"{sel} WHERE meta->>'k' = '7' AND meta->>'y' = '1' ORDER BY embedding <=> %(q)s LIMIT 5", {"q": q}).fetchall())
+            try:
+                got = c.execute(f"{sel} WHERE meta->>'k' = '7' AND (meta->>'y')::int > 0 ORDER BY embedding <=> %(q)s LIMIT 5", {"q": q}).fetchall()
+                bad += got != want
+            except psycopg.Error as e:
+                bad, failed["bad cast, farthest"] = bad + 1, str(e).splitlines()[0][:120]
+            c.execute("DELETE FROM items WHERE id = 40000")
+        wrong["bad cast, farthest"], drained["bad cast, farthest"], rolled = bad, len(notes), len(errors)
+        # an uncorrelated subquery (an InitPlan) in the quals, which runs at its first use: where the
+        # rows handed out never reach it, the pass waits for the index's path to run it (run in the
+        # pass, its scan would belong to the pass's subtransaction); where they do, the pass runs
+        c.execute("CREATE TABLE ys (id int PRIMARY KEY, y text)")
+        c.execute("INSERT INTO ys VALUES (1, '1')")
+        late = f"{sel} WHERE meta->>'k' = 'z' AND meta->>'y' = (SELECT y FROM ys WHERE id = 1) ORDER BY embedding <=> %(q)s LIMIT 5"
+        first = f"{sel} WHERE meta->>'y' = (SELECT y FROM ys WHERE id = 1) AND meta->>'k' = '7' ORDER BY embedding <=> %(q)s LIMIT 5"
+        shown = "\n".join(r[0] for r in c.execute("EXPLAIN " + late, {"q": qs[0]}))
+        order = re.search(r"Filter: .*'z'.*InitPlan", shown) is not None
+        notes.clear(), warnings.clear()
+        bad = 0
+        for q in qs:
+            c.execute("INSERT INTO items VALUES (40000, %s, 0, '{\"k\": \"z\", \"y\": \"1\"}')", (HalfVector(-q.to_numpy()),))
+            try:
+                got = c.execute(late, {"q": q}).fetchall()
+                bad += got != kept(ref.execute(late, {"q": q}).fetchall()) or len(got) != 1
+            except psycopg.Error as e:
+                bad, failed["InitPlan, late"] = bad + 1, str(e).splitlines()[0][:120]
+            c.execute("DELETE FROM items WHERE id = 40000")
+        wrong["InitPlan, late"], drained["InitPlan, late"], late_warnings = bad, len(notes), list(warnings)
+        notes.clear(), warnings.clear()
+        try:
+            got = [c.execute(first, {"q": q}).fetchall() for q in qs]
+            wrong["InitPlan, first"] = sum(g != kept(ref.execute(first, {"q": q}).fetchall()) for g, q in zip(got, qs))
+        except psycopg.Error as e:
+            wrong["InitPlan, first"], failed["InitPlan, first"] = len(qs), str(e).splitlines()[0][:120]
+        drained["InitPlan, first"] = len(notes)
+        late_warnings += warnings
+        # a cursor fetched in parts
+        notes.clear()
+        bad = 0
+        for q in qs:
+            with c.transaction():
+                c.execute(f"DECLARE cur CURSOR FOR {rare}", {"q": q})
+                rows = c.execute("FETCH 2 FROM cur").fetchall() + c.execute("FETCH ALL FROM cur").fetchall()
+            bad += rows != kept(ref.execute(rare, {"q": q}).fetchall())
+        wrong["cursor in parts"], drained["cursor in parts"] = bad, len(notes)
+        # a parallel worker runs the whole plan: no subtransaction there, so no pass
+        c.execute("SET debug_parallel_query = on")
+        plan = "\n".join(r[0] for r in c.execute(f"EXPLAIN {rare} LIMIT 5", {"q": qs[0]}))
+        notes.clear()
+        got = [c.execute(f"{rare} LIMIT 5", {"q": q}).fetchall() for q in qs]
+        wrong["parallel"] = sum(g != kept(ref.execute(f"{rare} LIMIT 5", {"q": q}).fetchall()) for g, q in zip(got, qs))
+        drained["parallel"] = len(notes) if "Gather" in plan else -1
+        c.execute("RESET debug_parallel_query")
+        # a guessed search: in order, and each row one that passes
+        c.execute("SET proven.probes = 4")
+        notes.clear()
+        disorder = 0
+        for q in qs:
+            rows = c.execute(f"{rare} LIMIT 5", {"q": q}).fetchall()
+            every = dict(kept(ref.execute(rare, {"q": q}).fetchall()))
+            disorder += any(a[1] > b[1] for a, b in zip(rows, rows[1:])) or any(every.get(i) != d for i, d in rows)
+        wrong["guessed"], drained["guessed"] = disorder, len(notes)
+        c.execute("RESET proven.probes")
+        # a partial index, the only one for the ORDER BY: its scan's quals lack the predicate's, so it never drains
+        c.execute("DROP INDEX items_ix")
+        c.execute("CREATE INDEX items_part ON items USING proven (embedding halfvec_cosine_ops) WHERE cat < 5")
+        part = f"{sel} WHERE cat < 5 AND meta->>'k' = '4' ORDER BY embedding <=> %(q)s LIMIT 5"
+        plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + part, {"q": qs[0]}))
+        notes.clear()
+        got = [c.execute(part, {"q": q}).fetchall() for q in qs]
+        wrong["partial"] = sum(g != kept(ref.execute(part, {"q": q}).fetchall()) for g, q in zip(got, qs))
+        drained["partial"] = len(notes) if "items_part" in plan else -1
+    # vectors kept in TOAST (768 floats, 3 kB a row)
+    load(p, table="wide", n=4_000, typ="vector", d=768)
+    p.sql("ALTER TABLE wide ADD COLUMN meta jsonb")
+    p.sql("UPDATE wide SET meta = jsonb_build_object('k', id % 1000)")
+    p.sql("VACUUM FULL wide")
+    p.sql("CREATE INDEX wide_ix ON wide USING proven (embedding vector_cosine_ops)")
+    p.sql("ANALYZE wide")
+    toast = p.one("SELECT pg_relation_size(reltoastrelid) FROM pg_class WHERE relname = 'wide'")
+    wq = [Vector(q) for q in queries(5, 768)]
+    wide = "SELECT id, embedding <=> %(q)s AS d FROM wide WHERE (meta->>'k')::int < 5 ORDER BY embedding <=> %(q)s LIMIT 10"
+    with p.connect() as ref, p.connect() as c:
+        register_vector(ref), register_vector(c)
+        ref.execute("SET enable_indexscan = off")
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET client_min_messages = debug1")
+        c.add_notice_handler(note)
+        notes.clear()
+        got = [c.execute(wide, {"q": q}).fetchall() for q in wq]
+        wrong["TOAST"] = sum(g != kept(ref.execute(wide, {"q": q}).fetchall()) for g, q in zip(got, wq))
+        drained["TOAST"] = len(notes)
+    check("X16: 10 searches in each form (OFFSET, WITH TIES, UNION ALL, a bound, L2, inner product, SubPlans, bad casts, "
+          "a cursor in parts, a parallel worker, a partial index, TOAST) give a sequential scan's rows, with no error",
+          all(v == 0 for v in wrong.values()) and not failed and not late_warnings and hot > 0 and toast > 0,
+          f"{wrong}; errors {failed}; warnings {late_warnings[:2]}; HOT-updated rows {hot}; TOAST bytes {toast}")
+    drains = {name: d for name, (_, _, d) in forms.items()}
+    drains.update({"InitPlan, late": None, "InitPlan, first": True, "bad cast, farthest": None, "cursor in parts": True, "parallel": False, "guessed": None, "partial": False, "TOAST": True})
+    check("X16: the pass runs where its quals keep almost nothing, and not for a 5% filter under LIMIT 100, a SubPlan, a "
+          "parallel worker or a partial index; a bad cast on the farthest row rolls back each pass that the same search without it runs",
+          all(drained[k] >= 1 if v else drained[k] == 0 for k, v in drains.items() if v is not None) and rolled == drained["bad cast, no vector"] >= 1 and early == 0
+          and drained["bad cast, farthest"] == 0 and subplan and order,
+          f"{drained}; rolled back {rolled} (and {early} before); SubPlan in the plan: {subplan}; InitPlan checked second: {order}")
+    p.destroy()
+
+
+TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
+
+if __name__ == "__main__":
+    want = sys.argv[1:] or list(TESTS)
+    for name in want:
+        t0 = time.time()
+        try:
+            TESTS[name]()
+        except Exception as e:  # a test that breaks is a failure, not the end of the run
+            record(name, False, f"raised {type(e).__name__}: {str(e)[:300]}")
+        print(f"      ({name}: {time.time() - t0:.0f} s)", flush=True)
+    for node in list(Node.made):
+        node.destroy()
+    failed = [r for r in results if not r[1]]
+    print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed")
+    sys.exit(1 if failed else 0)
