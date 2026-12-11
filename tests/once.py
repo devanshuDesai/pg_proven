@@ -5597,6 +5597,89 @@ def t_x14_rank_sort():
     p.destroy()
 
 
+
+def t_x15_drain():
+    """X15: an ordered scan whose node's own quals keep almost none of the rows it hands out, as a framework's JSONB
+    filter on a rare or absent value does (the planner guesses such a filter keeps many rows), reads the rest of its rows
+    from one pass over the table. Rows equal a sequential scan's, but for the rows the index leaves out (a NULL vector, a
+    zero one under cosine): with LIMITs, a LATERAL rescan per outer row, a generic plan, a cursor with no LIMIT, a filter
+    that keeps 2%, HOT-updated rows (each once), and a partial index. A volatile function in the quals keeps the old path."""
+    p = Node("drain", 28980).init(conf="autovacuum = off").start()
+    extensions(p)
+    load(p, n=20_000, d=32)
+    p.sql("ALTER TABLE items ADD COLUMN meta jsonb")
+    p.sql("UPDATE items SET meta = jsonb_build_object('k', id % 1000, 'g', id % 7)")
+    p.sql("ALTER TABLE items SET (fillfactor = 70)")
+    p.sql("VACUUM FULL items")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    p.sql("VACUUM ANALYZE items")
+    # HOT updates (cat is not indexed, and the pages have room): chains of three on half the k = 7 rows
+    for _ in range(2):
+        p.sql("UPDATE items SET cat = cat + 100 WHERE id % 2000 = 7")
+    hot = p.one("SELECT n_tup_hot_upd FROM pg_stat_user_tables WHERE relname = 'items'")  # (as last reported)
+    p.sql("INSERT INTO items VALUES (30001, NULL, 0, '{\"k\": 7}'), (30002, %s, 0, '{\"k\": 7}')", HalfVector(np.zeros(32, dtype=np.float32)))
+    qs = [HalfVector(q) for q in queries(10, 32)]
+    sel = "SELECT id, embedding <=> %(q)s AS d FROM items"
+    forms = {
+        "absent": (f"{sel} WHERE meta->>'k' = '5000' ORDER BY embedding <=> %(q)s LIMIT 5", True),
+        "rare": (f"{sel} WHERE meta->>'k' = '7' ORDER BY embedding <=> %(q)s LIMIT 5", True),
+        "rare, LIMIT 30": (f"{sel} WHERE meta->>'k' = '7' ORDER BY embedding <=> %(q)s LIMIT 30", True),
+        "2%, LIMIT 100": (f"{sel} WHERE (meta->>'k')::int < 20 ORDER BY embedding <=> %(q)s LIMIT 100", True),
+        "LATERAL": ("SELECT x.k, s.id, s.d FROM (VALUES ('7'), ('5000'), ('8')) x(k) CROSS JOIN LATERAL "
+                    f"({sel} WHERE meta->>'k' = x.k ORDER BY embedding <=> %(q)s LIMIT 5) s", True),
+        "volatile": (f"{sel} WHERE meta->>'k' = '7' AND random() < 2 ORDER BY embedding <=> %(q)s LIMIT 5", False),
+    }
+    notes = []
+    note = lambda d: notes.append(d.message_primary) if "come from a pass over the table" in d.message_primary else None
+    kept = lambda rows: [r for r in rows if r[-1] is not None and r[-1] == r[-1]]  # (the index leaves out NULL and NaN distances)
+    wrong, drained, refs = {}, {}, {}
+    with p.connect() as ref, p.connect() as c:
+        ref.execute("SET enable_indexscan = off")
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET client_min_messages = debug1")
+        c.add_notice_handler(note)
+        for name, (sql, _) in forms.items():
+            refs[name] = [kept(ref.execute(sql, {"q": q}).fetchall()) for q in qs]
+            notes.clear()
+            got = [c.execute(sql, {"q": q}).fetchall() for q in qs]
+            wrong[name] = sum(g != w for g, w in zip(got, refs[name]))
+            drained[name] = len(notes)
+        # a generic plan, the filter's value a parameter
+        c.execute("SET plan_cache_mode = force_generic_plan")
+        c.execute("PREPARE g(halfvec, text) AS SELECT id, embedding <=> $1 AS d FROM items WHERE meta->>'k' = $2 ORDER BY embedding <=> $1 LIMIT 5")
+        notes.clear()
+        got = [c.execute(f"EXECUTE g('{q.to_text()}', '7')").fetchall() for q in qs]
+        wrong["generic"], drained["generic"] = sum(g != w for g, w in zip(got, refs["rare"])), len(notes)
+        c.execute("RESET plan_cache_mode")
+        # a cursor with no LIMIT, read to its end
+        notes.clear()
+        bad = 0
+        for q in qs:
+            with c.transaction():
+                c.execute(f"DECLARE cur CURSOR FOR {sel} WHERE meta->>'k' = '7' ORDER BY embedding <=> %(q)s", {"q": q})
+                rows = c.execute("FETCH ALL FROM cur").fetchall()
+            want = kept(ref.execute(f"{sel} WHERE meta->>'k' = '7' ORDER BY embedding <=> %(q)s", {"q": q}).fetchall())
+            bad += rows != want or len(rows) != 20
+        wrong["cursor"], drained["cursor"] = bad, len(notes)
+        # a partial index: its scan's quals lack the predicate's, so it never drains
+        p.sql("CREATE INDEX items_part ON items USING proven (embedding halfvec_cosine_ops) WHERE cat < 5")
+        sql = f"{sel} WHERE cat < 5 AND meta->>'k' = '5000' ORDER BY embedding <=> %(q)s LIMIT 5"
+        notes.clear()
+        part = [c.execute(sql, {"q": q}).fetchall() for q in qs[:3]]
+        plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + sql, {"q": qs[0]}))
+        wrong["partial"] = sum(g != kept(ref.execute(sql, {"q": q}).fetchall()) for g, q in zip(part, qs))
+        drained["partial"] = len(notes) if "items_part" in plan else -1
+    once_each = all(len({r[0] for r in rows}) == len(rows) == 20 for rows in refs["rare, LIMIT 30"])
+    check("X15: 10 searches in each form (absent and rare values, a 2% filter, LATERAL, generic, a cursor, volatile, partial) give a sequential scan's rows",
+          all(v == 0 for v in wrong.values()) and once_each, f"{wrong}; 20 rows each, once: {once_each}; HOT-updated rows {hot}")
+    expect = {name: 10 if drains else 0 for name, (_, drains) in forms.items()}
+    expect.update({"LATERAL": 20, "generic": 10, "cursor": 10, "partial": 0})  # (LATERAL: 7 and 5000 for each query, maybe 8)
+    check("X15: the scan reads the rest from a pass over the table where its quals keep almost nothing, and not with a volatile function or a partial index",
+          all((drained[k] >= 1 if v else drained[k] == 0) for k, v in expect.items()) and drained["absent"] == 10 and drained["LATERAL"] >= 20,
+          f"{drained}")
+    p.destroy()
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":
