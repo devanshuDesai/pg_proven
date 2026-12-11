@@ -8,7 +8,7 @@ setting trades some of them for speed. Earlier builds returned wrong rows in cas
 tested: an array filter with `@>`, a crash between a fold's two writes, and a damaged cache file
 (open-search-bench JOURNAL P53, P71 and P80, and REPORT "It is not crash safe"). (NULL
 vectors and, under cosine, zero vectors are not indexed, so a LIMIT larger than the indexed rows
-returns fewer; rows at equal distance may come back in another order.) Measurements, and what it
+that pass the query's filters returns fewer; rows at equal distance may come back in another order.) Measurements, and what it
 does worse than other indexes, are in the benchmark repository's [`research/vec/REPORT.md`](https://github.com/devanshuDesai/open-search-bench/blob/main/research/vec/REPORT.md) (private for now).
 
 ```sql
@@ -1213,6 +1213,27 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   the hook's changes to the finished plan (the null for an unread distance, and the window's sort
   taken out), and the backend's saved plans are made again at their next use. The policy rewrite (Row-level security, above) changes the query before
   it is planned, so that first query runs without it: right rows, more slowly.
+- **A filter that keeps almost nothing.** The executor checks a filter on a column the index was
+  not given (a JSONB value, as LangChain's `jsonb_path_match`) on each row the scan hands out.
+  Postgres prices such a filter at a fixed share of the rows (a third, or 0.5%), so it plans the
+  index scan whatever the value. When no row or a few rows pass, the scan handed out every row of
+  the index in distance order, each with a random read of the table: on Cohere 1M, 9.3 to 9.7 s,
+  against 0.4 to 0.5 s for a parallel sequential scan. Now, once a scan has handed out a 32nd of
+  the table's rows (at least 1,000) and the plan still wants more, it reads the table once. It
+  checks the scan's quals on each row, computes the exact distance of the rows that pass, leaves
+  out those it handed out before, and hands out the rest in order. Under a LIMIT, it first
+  estimates the rows still to read at the rate seen, and reads on through the index while that is
+  under a tenth of the table. It does not read the table when a qual calls a volatile function
+  or holds a subquery, the index has a predicate or holds sets, the table is not a heap table, or
+  the scan runs in a parallel worker. On Cohere 1M the same queries took 1.8 to 2.2 s
+  (open-search-bench JOURNAL P94): one process reads the table, where Postgres's parallel plan
+  used three. The read runs in a subtransaction. If a qual raises a data error on a row the index
+  scan would not have reached (a cast of a bad value), the read rolls back and the scan goes on
+  through the index, so no query fails that did not fail before. Limits: the rows that pass are
+  sorted in memory (16 bytes each, outside `work_mem`); the estimate takes a row of the read to
+  cost a tenth of a row handed out, which is low for a qual that costs more than the read of the
+  row; in a guessed search, rows nearer than the last row handed out stay out; and EXPLAIN's
+  "Rows Removed by Filter" does not count the rows the read checks.
 
 - **Sets and `==>`.** A `vector[]` column is indexed member by member, each under its row's
   ctid. `column ==> vquery(text, ...)` asks which rows have which named vectors, a row having a
@@ -1237,7 +1258,14 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
 ## Not yet
 
 - A filter on a column the index was not given is applied by the executor after the scan, which
-  then has to search again for more rows: still exact, several times slower.
+  then has to search again for more rows: still exact, several times slower. When the filter
+  keeps 1% to 3% of the rows and its column has an index of its own (B-tree, or GIN for JSONB
+  `@>`), that index and a sort can be faster than an exact scan, and Postgres still picks the
+  proven scan: on Cohere 1M, `meta @> '{"cat": 3}'` keeping 1%, LIMIT 10, took 73 ms with the
+  proven scan against 16 ms with the GIN index (P94), with `random_page_cost` at 4 or 1.1. From
+  4% up, and for a search of some lists (9.8 ms at 1% with 128 lists), the proven scan is faster.
+  Give the column to the index as a filter column where its type allows, or set
+  `enable_indexscan = off` for such a query.
 - `SELECT ctid ... ORDER BY ... LIMIT` returns invalid ctids for rows that passed through the
   executor's reorder queue: a Postgres quirk that affects every index using this protocol.
 - `sparsevec` of more than 16,000 dimensions: the kernel codes dense coordinates in a PCA basis,

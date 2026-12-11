@@ -2016,9 +2016,29 @@ unsafe extern "C-unwind" fn executor_start(query: *mut pg_sys::QueryDesc, eflags
             None => pg_sys::standard_ExecutorStart(query, eflags),
         }
         if eflags & pg_sys::EXEC_FLAG_EXPLAIN_ONLY as std::ffi::c_int == 0 && !(*query).planstate.is_null() {
+            let estate = (*query).estate;
+            PLAN_TAG.set(estate as usize);
             plan_scans((*query).planstate, None);
+            PLAN_TAG.set(0);
+            // A scan that never began (a branch of an Append after its LIMIT was met, a LATERAL over
+            // no rows) leaves its entry, which names plan state that ends with the query: the
+            // entries go when the query's memory does, so that a later scan whose keys come to lie
+            // at the same address cannot take them.
+            if !estate.is_null() && PLANNED.with_borrow(|planned| planned.iter().any(|p| p.7 == estate as usize)) {
+                let cx = (*estate).es_query_cxt;
+                let cb = pg_sys::MemoryContextAllocZero(cx, std::mem::size_of::<pg_sys::MemoryContextCallback>()).cast::<pg_sys::MemoryContextCallback>();
+                (*cb).func = Some(forget_planned);
+                (*cb).arg = estate.cast();
+                pg_sys::MemoryContextRegisterResetCallback(cx, cb);
+            }
         }
     }
+}
+
+/// Drops the entries of the query whose memory goes (`executor_start`).
+#[pg_guard]
+unsafe extern "C-unwind" fn forget_planned(arg: *mut std::ffi::c_void) {
+    PLANNED.with_borrow_mut(|planned| planned.retain(|p| p.7 != arg as usize));
 }
 
 /// What the plan above an ordered scan wants of it: its nearest LIMIT (whose rows `limit_of` reads
@@ -2070,7 +2090,7 @@ unsafe fn plan_scans(node: *mut pg_sys::PlanState, above: Option<Above>) {
                     if planned.len() >= 1024 {
                         planned.drain(..512); // (scans that never began: a LIMIT met before them)
                     }
-                    planned.push((keys, limit, passes, unknown, bound, scan as usize, above.map_or(0, |a| a.limit as usize)));
+                    planned.push((keys, limit, passes, unknown, bound, scan as usize, above.map_or(0, |a| a.limit as usize), PLAN_TAG.get()));
                 });
             }
         }
@@ -2082,8 +2102,11 @@ unsafe fn plan_scans(node: *mut pg_sys::PlanState, above: Option<Above>) {
 thread_local! {
     /// What the plan above each ordered scan of ours wants of it (`plan_scans`), by the address of
     /// the scan's ORDER BY keys in the executor, until the scan's first rescan takes it.
-    /// The last two: the scan's plan state node and the state of its nearest LIMIT (0: none).
-    static PLANNED: std::cell::RefCell<Vec<(usize, f64, f64, bool, Option<(f64, bool)>, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Then the scan's plan state node and the state of its nearest LIMIT (0: none), and the
+    /// query's executor state (`executor_start`).
+    static PLANNED: std::cell::RefCell<Vec<(usize, f64, f64, bool, Option<(f64, bool)>, usize, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The executor state of the query whose scans `plan_scans` is walking.
+    static PLAN_TAG: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone, Copy)]
@@ -3881,6 +3904,10 @@ struct ScanState {
     /// The rows that pass, from that pass: exact distance and row, nearest first; and the next.
     drained: Option<Vec<(f64, u64)>>,
     drain_pos: usize,
+    /// `drain_threshold`, once found (the plan and the snapshot stay the scan's).
+    drain_every: Option<usize>,
+    /// Rows through the scan's LIMIT when this scan (or rescan) began.
+    through_before: f64,
 }
 
 impl ScanState {
@@ -3909,12 +3936,16 @@ impl ScanState {
     /// if the rows that came through the LIMIT so far show the rest of it near: the rows still to
     /// hand out at their rate, at about 10 times a row of the pass each, would cost less than the
     /// pass; then not before those are handed out. Without a LIMIT in sight, or with no row
-    /// through it yet, now. Once it says yes, the scan does not ask again.
+    /// through it yet, now. Once it says yes, the scan does not ask again. The rate counts only the
+    /// rows through the LIMIT since this scan began (not an earlier branch's of a UNION ALL). It
+    /// takes a row of the pass to cost a tenth of a row handed out: where the quals cost more than
+    /// a read of a row (a subquery, a long JSON path), the pass costs more than that.
     unsafe fn drain_now(&mut self) -> bool {
         // SAFETY: the LIMIT's state of this scan's plan, set at its start (`plan_scans`).
-        let through = if self.limit_state.is_null() { 0.0 } else { unsafe { (*self.limit_state).position.max(0) as f64 } };
+        let position = if self.limit_state.is_null() { 0.0 } else { unsafe { (*self.limit_state).position.max(0) as f64 } };
+        let through = position - self.through_before;
         if self.limit >= 1.0 && through >= 1.0 {
-            let left = (self.limit - through).max(0.0) * self.given as f64 / through;
+            let left = (self.limit - position).max(0.0) * self.given as f64 / through;
             // SAFETY: the scan's open table.
             let table = unsafe { (*(*self.heap).rd_rel).reltuples } as f64;
             if left * 10.0 < if table > 0.0 { table } else { 1e6 } {
@@ -3934,8 +3965,60 @@ impl ScanState {
     /// index leaves out (a NULL vector; under cosine, a zero one, whose distance is NaN) stay out,
     /// as do, after a search that dropped rows without proof, rows nearer than the last value handed
     /// out, which can no longer be handed out in order. False, leaving the scan as it was, if a row
-    /// that passes has no root to be found.
+    /// that passes has no root to be found, or if a qual raised a data error (a cast of a value that
+    /// is not a number) on a row: the index's path may end before it reaches that row, and then
+    /// returned rows where the pass would fail the query. The pass runs in a subtransaction, which
+    /// such an error rolls back; any other error ends the query, as it would have.
     unsafe fn drain(&mut self, scan: pg_sys::IndexScanDesc) -> bool {
+        // SAFETY: the usual subtransaction pattern (as PL/pgSQL's exception blocks): the memory
+        // context and resource owner restored after it, whichever way it ends. Not in parallel mode
+        // (`drain_threshold`).
+        let rows = unsafe {
+            let (cx, owner) = (pg_sys::CurrentMemoryContext, pg_sys::CurrentResourceOwner);
+            pg_sys::BeginInternalSubTransaction(std::ptr::null());
+            pg_sys::MemoryContextSwitchTo(cx);
+            let r = pg_sys::PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
+                let r = self.pass(scan);
+                pg_sys::ReleaseCurrentSubTransaction();
+                Ok(r)
+            }))
+            .catch_others(|e| {
+                pg_sys::MemoryContextSwitchTo(cx);
+                pg_sys::RollbackAndReleaseCurrentSubTransaction();
+                pg_sys::MemoryContextSwitchTo(cx);
+                pg_sys::CurrentResourceOwner = owner;
+                match &e {
+                    pg_sys::panic::CaughtError::PostgresError(r) | pg_sys::panic::CaughtError::ErrorReport(r)
+                        if (r.sql_error_code() as i32) & 0xfff == (PgSqlErrorCode::ERRCODE_DATA_EXCEPTION as i32) & 0xfff =>
+                    {
+                        Err(r.message().to_owned())
+                    }
+                    _ => e.rethrow(),
+                }
+            })
+            .execute();
+            pg_sys::MemoryContextSwitchTo(cx);
+            pg_sys::CurrentResourceOwner = owner;
+            r
+        };
+        match rows {
+            Ok(Some(rows)) => {
+                (self.drained, self.drain_pos) = (Some(rows), 0);
+                true
+            }
+            Ok(None) => false,
+            Err(message) => {
+                if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) {
+                    debug1!("proven: the pass over the table met an error ({message}): the scan reads on through the index");
+                }
+                false
+            }
+        }
+    }
+
+    /// `drain`'s pass, in its subtransaction: the rows that pass, nearest first, or None if one had
+    /// no root.
+    unsafe fn pass(&mut self, scan: pg_sys::IndexScanDesc) -> Option<Vec<(f64, u64)>> {
         // SAFETY: the scan and its plan state node (checked by `drain_threshold`); the table AM's
         // functions and the expressions' are called through pointers, under pgrx's guard.
         unsafe {
@@ -3973,29 +4056,34 @@ impl ScanState {
             let table_scan = pg_sys::ffi::pg_guard_ffi_boundary(|| (*am).scan_begin.expect("table AM has scan_begin")(heap, snapshot, 0, std::ptr::null_mut(), std::ptr::null_mut(), flags));
             let next = (*am).scan_getnextslot.expect("table AM has scan_getnextslot");
             let (mut rows, mut read, mut rootless) = (Vec::new(), 0usize, false);
+            let mut roots = Roots { block: pg_sys::InvalidBlockNumber, root: [0; 2048] };
+            let at = column as usize - 1;
             while pg_sys::ffi::pg_guard_ffi_boundary(|| next(table_scan, pg_sys::ScanDirection::ForwardScanDirection, slot)) {
                 read += 1;
                 if read % 1024 == 0 {
                     pgrx::check_for_interrupts();
                 }
-                if quals.iter().all(|&q| passes(q)) {
-                    if ((*slot).tts_nvalid as std::ffi::c_int) < column {
-                        pg_sys::slot_getsomeattrs_int(slot, column);
-                    }
-                    let at = column as usize - 1;
-                    if !*(*slot).tts_isnull.add(at) {
-                        let value = pg_sys::FunctionCall2Coll(&raw mut (*key).sk_func, (*key).sk_collation, *(*slot).tts_values.add(at), (*key).sk_argument);
-                        let distance = f64::from_bits(value.value() as u64);
-                        if !distance.is_nan() && !(self.guessed && distance < self.last) {
-                            match root_of(slot) {
-                                Some(root) => {
-                                    let id = pack(root);
-                                    if !self.returned.contains(&id) {
-                                        rows.push((distance, id));
-                                    }
+                // (a row with no vector, which the index leaves out, is not checked: a qual that
+                // fails on it would fail where the index never reads it)
+                if ((*slot).tts_nvalid as std::ffi::c_int) < column {
+                    pg_sys::slot_getsomeattrs_int(slot, column);
+                }
+                if !*(*slot).tts_isnull.add(at) && quals.iter().all(|&q| passes(q)) {
+                    // (in the row's memory: the operator may copy a vector out of TOAST, and leave
+                    // the copy to its caller)
+                    let old = pg_sys::MemoryContextSwitchTo(memory.value());
+                    let value = pg_sys::FunctionCall2Coll(&raw mut (*key).sk_func, (*key).sk_collation, *(*slot).tts_values.add(at), (*key).sk_argument);
+                    pg_sys::MemoryContextSwitchTo(old);
+                    let distance = f64::from_bits(value.value() as u64);
+                    if !distance.is_nan() && !(self.guessed && distance < self.last) {
+                        match root_of(slot, &mut roots) {
+                            Some(root) => {
+                                let id = pack(root);
+                                if !self.returned.contains(&id) {
+                                    rows.push((distance, id));
                                 }
-                                None => rootless = true,
                             }
+                            None => rootless = true,
                         }
                     }
                 }
@@ -4009,14 +4097,13 @@ impl ScanState {
             drop(_restore);
             drop(memory);
             if rootless {
-                return false;
+                return None;
             }
             rows.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
             if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) {
                 debug1!("proven: {} rows handed out left the plan short: the rest come from a pass over the table, {} of its {read} rows kept", self.given, rows.len());
             }
-            (self.drained, self.drain_pos) = (Some(rows), 0);
-            true
+            Some(rows)
         }
     }
 
@@ -4417,6 +4504,8 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             drain_at: 0,
             drained: None,
             drain_pos: 0,
+            drain_every: None,
+            through_before: 0.0,
         };
         (*scan).opaque = PgMemoryContexts::CurrentMemoryContext.leak_and_drop_on_delete(state).cast();
         if norderbys > 0 {
@@ -4493,11 +4582,13 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         // kept for the scan's later rescans.
         if !orderbys.is_null() {
             let keys = orderbys as usize;
-            if let Some((_, limit, passes, unknown, bound, node, limit_state)) = PLANNED.with_borrow_mut(|planned| planned.iter().position(|p| p.0 == keys).map(|at| planned.swap_remove(at))) {
+            if let Some((_, limit, passes, unknown, bound, node, limit_state, _)) = PLANNED.with_borrow_mut(|planned| planned.iter().position(|p| p.0 == keys).map(|at| planned.swap_remove(at))) {
                 (st.limit, st.planned, st.unknown, st.bound) = (limit, passes, unknown, bound);
                 (st.node, st.limit_state) = (node as *mut pg_sys::IndexScanState, limit_state as *mut pg_sys::LimitState);
             }
         }
+        // (the rows through the LIMIT before this scan began: an earlier branch of a UNION ALL)
+        st.through_before = if st.limit_state.is_null() { 0.0 } else { (*st.limit_state).position.max(0) as f64 };
         st.passes = st.planned;
         // Counted as other access methods count a scan (pgstat_count_index_scan): idx_scan in
         // pg_stat_user_indexes, and EXPLAIN ANALYZE's index searches.
@@ -4705,7 +4796,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         if !ordered {
             st.matching = Some(st.rows_that_may_match(dim));
         } else {
-            st.drain_at = drain_threshold(scan, st.node);
+            st.drain_at = *st.drain_every.get_or_insert_with(|| drain_threshold(scan, st.node));
         }
     }
 }
@@ -4731,9 +4822,15 @@ unsafe fn drain_threshold(scan: pg_sys::IndexScanDesc, node: *mut pg_sys::IndexS
             return 0;
         }
         // (a volatile function in the quals, such as random(), would run once more for the rows the
-        // pass keeps, and a second call may not keep them)
+        // pass keeps, and a second call may not keep them; a subquery in the quals may hold one in
+        // its own plan, which that check does not read, and runs for every row of the table)
         let plan = (*node).ss.ps.plan.cast::<pg_sys::IndexScan>();
-        if pg_sys::contain_volatile_functions((*plan).scan.plan.qual.cast()) || pg_sys::contain_volatile_functions((*plan).indexqualorig.cast()) {
+        let (qual, orig) = ((*plan).scan.plan.qual.cast::<pg_sys::Node>(), (*plan).indexqualorig.cast::<pg_sys::Node>());
+        if pg_sys::contain_volatile_functions(qual) || pg_sys::contain_volatile_functions(orig) || has_subplan(qual, std::ptr::null_mut()) || has_subplan(orig, std::ptr::null_mut()) {
+            return 0;
+        }
+        // (the pass runs in a subtransaction, which parallel mode does not allow)
+        if pg_sys::IsInParallelMode() {
             return 0;
         }
         let rows = (*(*heap).rd_rel).reltuples as f64;
@@ -4741,10 +4838,32 @@ unsafe fn drain_threshold(scan: pg_sys::IndexScanDesc, node: *mut pg_sys::IndexS
     }
 }
 
+/// An expression walker: whether `node` holds a subquery run as a subplan.
+#[pg_guard]
+unsafe extern "C-unwind" fn has_subplan(node: *mut pg_sys::Node, context: *mut std::ffi::c_void) -> bool {
+    // SAFETY: a node of a plan's expression tree, or null.
+    unsafe {
+        if node.is_null() {
+            return false;
+        }
+        if matches!((*node).type_, pg_sys::NodeTag::T_SubPlan | pg_sys::NodeTag::T_AlternativeSubPlan) {
+            return true;
+        }
+        pg_sys::expression_tree_walker_impl(node, Some(has_subplan), context)
+    }
+}
+
+/// The roots of the HOT chains of the page a pass reads (`root_of`).
+struct Roots {
+    block: pg_sys::BlockNumber,
+    root: [pg_sys::OffsetNumber; 2048],
+}
+
 /// The ctid of the root of the HOT chain of the heap row in `slot` (a heap table's), which is the
 /// index's id for the row: its own ctid, unless the row is a heap-only tuple. None if the page holds
-/// no root for it.
-unsafe fn root_of(slot: *mut pg_sys::TupleTableSlot) -> Option<pg_sys::ItemPointerData> {
+/// no root for it. The roots are read once a page: the slot's pin on the page keeps them (pruning
+/// needs a page no one else has pinned), and rows added to the page since are not the snapshot's.
+unsafe fn root_of(slot: *mut pg_sys::TupleTableSlot, roots: &mut Roots) -> Option<pg_sys::ItemPointerData> {
     // SAFETY: a slot of a heap table's sequential scan, holding a row and a pin on its page.
     unsafe {
         let tid = (*slot).tts_tid;
@@ -4753,12 +4872,16 @@ unsafe fn root_of(slot: *mut pg_sys::TupleTableSlot) -> Option<pg_sys::ItemPoint
         if tuple.is_null() || (*(*tuple).t_data).t_infomask2 & pg_sys::HEAP_ONLY_TUPLE as u16 == 0 {
             return Some(tid);
         }
-        let buffer = (*buffered).buffer;
-        let mut roots = [0 as pg_sys::OffsetNumber; 2048];
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as i32);
-        pg_sys::heap_get_root_tuples(pg_sys::BufferGetPage(buffer), roots.as_mut_ptr());
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_UNLOCK as i32);
-        let root = *roots.get(tid.ip_posid as usize - 1)?;
+        let block = (u32::from(tid.ip_blkid.bi_hi) << 16) | u32::from(tid.ip_blkid.bi_lo);
+        if roots.block != block {
+            let buffer = (*buffered).buffer;
+            roots.root.fill(0);
+            pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as i32);
+            pg_sys::heap_get_root_tuples(pg_sys::BufferGetPage(buffer), roots.root.as_mut_ptr());
+            pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_UNLOCK as i32);
+            roots.block = block;
+        }
+        let root = *roots.root.get(tid.ip_posid as usize - 1)?;
         (root != 0).then(|| pg_sys::ItemPointerData { ip_blkid: tid.ip_blkid, ip_posid: root })
     }
 }
@@ -4811,7 +4934,9 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
             }
         }
         // The rows the scan's quals keep, from one pass over the table (`drain`), by exact distance:
-        // each one's own distance is handed out as its value, so the executor returns it at once.
+        // each one's own distance is handed out as its value, so the executor returns it at once. The
+        // pass checked the index's quals on the row and computed its distance under the scan's
+        // snapshot and parameters, so the executor need not again (nor read a vector from TOAST).
         if let Some(rows) = st.drained.as_ref() {
             let Some(&(distance, id)) = rows.get(st.drain_pos) else {
                 st.active = false;
@@ -4823,7 +4948,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
             (*scan).xs_heaptid = unpack(id);
             *(*scan).xs_orderbyvals = distance.into_datum().unwrap();
             *(*scan).xs_orderbynulls = false;
-            ((*scan).xs_recheck, (*scan).xs_recheckorderby) = (!st.asked.is_empty() || !st.quals.is_empty(), true);
+            ((*scan).xs_recheck, (*scan).xs_recheckorderby) = (false, false);
             return true;
         }
         loop {

@@ -5680,6 +5680,175 @@ def t_x15_drain():
     p.destroy()
 
 
+def t_x16_drain_edges():
+    """X16: the drain (X15) in the forms its review named. Rows equal a sequential scan's (each once) after HOT
+    updates and the VACUUM that prunes them to redirects, rows inserted after the build, and rows deleted before the
+    search: with OFFSET, WITH TIES, a UNION ALL under the LIMIT (one whose LIMIT is met before the scan begins), a
+    distance bound, L2 and inner product, vectors kept in TOAST, and a cursor fetched in parts. A 5% filter under LIMIT
+    100 reads on through the index; a SubPlan in the quals and a parallel worker never drain. A qual that fails on a row
+    the index path never reaches (a bad cast on a row with no vector, or on the farthest row) fails no query: the pass
+    skips the first and rolls back on the second, and the scan reads on through the index. A guessed search stays in
+    order. A partial index never drains."""
+    p = Node("drain2", 28981).init(conf="autovacuum = off").start()
+    extensions(p)
+    load(p, n=20_000, d=32)
+    p.sql("ALTER TABLE items ADD COLUMN meta jsonb")
+    p.sql("UPDATE items SET meta = jsonb_build_object('k', id % 1000, 'y', '1')")
+    p.sql("ALTER TABLE items SET (fillfactor = 70)")
+    p.sql("VACUUM FULL items")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    p.sql("CREATE INDEX items_l2 ON items USING proven (embedding halfvec_l2_ops)")
+    p.sql("CREATE INDEX items_ip ON items USING proven (embedding halfvec_ip_ops)")
+    p.sql("VACUUM ANALYZE items")
+    with p.connect() as w:
+        for _ in range(2):  # HOT chains of three on the k = 7 rows with an odd thousand
+            w.execute("UPDATE items SET cat = cat + 100 WHERE id % 2000 = 7")
+        w.execute("SELECT pg_stat_force_next_flush()")
+        hot = w.execute("SELECT n_tup_hot_upd FROM pg_stat_user_tables WHERE relname = 'items'").fetchone()[0]
+    p.sql("VACUUM items")  # (prunes the chains: each root becomes a redirect)
+    # rows inserted after the build (a sum of two rows' vectors, so no ties), and rows deleted before the searches
+    with p.connect() as w:  # (the mean of two rows: no longer than the rows an inner-product index admits)
+        one = w.execute("SELECT embedding FROM items WHERE id = 1").fetchone()[0]
+        mean = lambda v: HalfVector((np.asarray(v.to_numpy(), dtype=np.float32) + one.to_numpy()) / 2)
+        rows = w.execute("SELECT id, embedding, cat FROM items WHERE id BETWEEN 100 AND 129").fetchall()
+        w.cursor().executemany("INSERT INTO items VALUES (%s, %s, %s, '{\"k\": 7, \"y\": \"1\"}')", [(i + 50000, mean(e), c) for i, e, c in rows])
+    p.sql("DELETE FROM items WHERE meta->>'k' = '7' AND id % 3 = 0")
+    p.sql("INSERT INTO items VALUES (30001, NULL, 0, '{\"k\": 7, \"y\": \"x\"}')")  # no vector, and a value no cast takes
+    p.sql("CREATE TABLE side (k text PRIMARY KEY, ok bool)")
+    p.sql("INSERT INTO side VALUES ('7', true)")
+    p.sql("ANALYZE items")
+    qs = [HalfVector(q) for q in queries(10, 32)]
+    sel = "SELECT id, embedding <=> %(q)s AS d FROM items"
+    rare = f"{sel} WHERE meta->>'k' = '7' ORDER BY embedding <=> %(q)s"
+    pinned = "(SELECT id, -1::float8 AS d FROM items WHERE id <= 3 ORDER BY id)"
+    # name: (query, its sequential scan's form if not the same, drains: True, False or None for either)
+    forms = {
+        "UNION ALL, met first": (f"SELECT * FROM ({pinned} UNION ALL ({rare})) u LIMIT 2", None, False),
+        "rare": (f"{rare} LIMIT 5", None, True),
+        "OFFSET": (f"{rare} OFFSET 3 LIMIT 5", None, True),
+        "WITH TIES": (f"{rare} FETCH FIRST 5 ROWS WITH TIES", None, True),
+        "UNION ALL": (f"SELECT * FROM ({pinned} UNION ALL ({rare})) u LIMIT 8", None, True),
+        "5%, LIMIT 100": (f"{sel} WHERE (meta->>'k')::int < 50 ORDER BY embedding <=> %(q)s LIMIT 100",
+                          f"{sel} WHERE meta->>'k' ~ '^\\d+$' AND (meta->>'k')::int < 50 ORDER BY embedding <=> %(q)s LIMIT 100", False),
+        "bound": (f"{sel} WHERE meta->>'k' = '7' AND embedding <=> %(q)s < 0.8 ORDER BY embedding <=> %(q)s LIMIT 5", None, None),
+        "L2": ("SELECT id, embedding <-> %(q)s AS d FROM items WHERE meta->>'k' = '7' ORDER BY embedding <-> %(q)s LIMIT 5", None, True),
+        "inner product": ("SELECT id, embedding <#> %(q)s AS d FROM items WHERE meta->>'k' = '7' ORDER BY embedding <#> %(q)s LIMIT 5", None, True),
+        "bad cast, no vector": (f"{sel} WHERE meta->>'k' = '7' AND (meta->>'y')::int > 0 ORDER BY embedding <=> %(q)s LIMIT 5",
+                                f"{sel} WHERE meta->>'k' = '7' AND meta->>'y' = '1' ORDER BY embedding <=> %(q)s LIMIT 5", True),
+        "SubPlan": (f"{sel} WHERE (SELECT s.ok FROM side s WHERE s.k = items.meta->>'k') ORDER BY embedding <=> %(q)s LIMIT 5", None, False),
+        "SubPlan, volatile": (f"{sel} WHERE (SELECT s.ok FROM side s WHERE s.k = items.meta->>'k' AND random() < 2) "
+                              "ORDER BY embedding <=> %(q)s LIMIT 5", None, False),
+        "EXISTS under OR": (f"{sel} WHERE meta->>'k' = '5000' OR EXISTS (SELECT 1 FROM side s WHERE s.k = items.meta->>'k') "
+                            "ORDER BY embedding <=> %(q)s LIMIT 5", None, False),
+    }
+    notes, errors = [], []
+    def note(d):
+        if "come from a pass over the table" in d.message_primary:
+            notes.append(d.message_primary)
+        if "met an error" in d.message_primary:
+            errors.append(d.message_primary)
+    kept = lambda rows: [r for r in rows if r[-1] is not None and r[-1] == r[-1]]
+    wrong, drained, failed = {}, {}, {}
+    with p.connect() as ref, p.connect() as c:
+        ref.execute("SET enable_indexscan = off")
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET client_min_messages = debug1")
+        c.add_notice_handler(note)
+        for name, (sql, refsql, _) in forms.items():
+            want = [kept(ref.execute(refsql or sql, {"q": q}).fetchall()) for q in qs]
+            notes.clear()
+            try:
+                got = [c.execute(sql, {"q": q}).fetchall() for q in qs]
+                wrong[name] = sum(g != w for g, w in zip(got, want))
+            except psycopg.Error as e:
+                wrong[name], failed[name] = len(qs), str(e).splitlines()[0][:120]
+            drained[name] = len(notes)
+        subplan = "SubPlan" in "\n".join(r[0] for r in c.execute("EXPLAIN " + forms["SubPlan"][0], {"q": qs[0]}))
+        # a bad cast on the row farthest from the query, which the index path never reaches; the scan reads on
+        early = len(errors)  # (the row with no vector: the pass skips it)
+        notes.clear(), errors.clear()
+        bad = 0
+        for i, q in enumerate(qs):
+            far = HalfVector(-q.to_numpy())
+            c.execute("INSERT INTO items VALUES (40000, %s, 0, '{\"k\": 7, \"y\": \"x\"}')", (far,))
+            want = kept(ref.execute(f"{sel} WHERE meta->>'k' = '7' AND meta->>'y' = '1' ORDER BY embedding <=> %(q)s LIMIT 5", {"q": q}).fetchall())
+            try:
+                got = c.execute(f"{sel} WHERE meta->>'k' = '7' AND (meta->>'y')::int > 0 ORDER BY embedding <=> %(q)s LIMIT 5", {"q": q}).fetchall()
+                bad += got != want
+            except psycopg.Error as e:
+                bad, failed["bad cast, farthest"] = bad + 1, str(e).splitlines()[0][:120]
+            c.execute("DELETE FROM items WHERE id = 40000")
+        wrong["bad cast, farthest"], drained["bad cast, farthest"], rolled = bad, len(notes), len(errors)
+        # a cursor fetched in parts
+        notes.clear()
+        bad = 0
+        for q in qs:
+            with c.transaction():
+                c.execute(f"DECLARE cur CURSOR FOR {rare}", {"q": q})
+                rows = c.execute("FETCH 2 FROM cur").fetchall() + c.execute("FETCH ALL FROM cur").fetchall()
+            bad += rows != kept(ref.execute(rare, {"q": q}).fetchall())
+        wrong["cursor in parts"], drained["cursor in parts"] = bad, len(notes)
+        # a parallel worker runs the whole plan: no subtransaction there, so no pass
+        c.execute("SET debug_parallel_query = on")
+        plan = "\n".join(r[0] for r in c.execute(f"EXPLAIN {rare} LIMIT 5", {"q": qs[0]}))
+        notes.clear()
+        got = [c.execute(f"{rare} LIMIT 5", {"q": q}).fetchall() for q in qs]
+        wrong["parallel"] = sum(g != kept(ref.execute(f"{rare} LIMIT 5", {"q": q}).fetchall()) for g, q in zip(got, qs))
+        drained["parallel"] = len(notes) if "Gather" in plan else -1
+        c.execute("RESET debug_parallel_query")
+        # a guessed search: in order, and each row one that passes
+        c.execute("SET proven.probes = 4")
+        notes.clear()
+        disorder = 0
+        for q in qs:
+            rows = c.execute(f"{rare} LIMIT 5", {"q": q}).fetchall()
+            every = dict(kept(ref.execute(rare, {"q": q}).fetchall()))
+            disorder += any(a[1] > b[1] for a, b in zip(rows, rows[1:])) or any(every.get(i) != d for i, d in rows)
+        wrong["guessed"], drained["guessed"] = disorder, len(notes)
+        c.execute("RESET proven.probes")
+        # a partial index, the only one for the ORDER BY: its scan's quals lack the predicate's, so it never drains
+        c.execute("DROP INDEX items_ix")
+        c.execute("CREATE INDEX items_part ON items USING proven (embedding halfvec_cosine_ops) WHERE cat < 5")
+        part = f"{sel} WHERE cat < 5 AND meta->>'k' = '4' ORDER BY embedding <=> %(q)s LIMIT 5"
+        plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + part, {"q": qs[0]}))
+        notes.clear()
+        got = [c.execute(part, {"q": q}).fetchall() for q in qs]
+        wrong["partial"] = sum(g != kept(ref.execute(part, {"q": q}).fetchall()) for g, q in zip(got, qs))
+        drained["partial"] = len(notes) if "items_part" in plan else -1
+    # vectors kept in TOAST (768 floats, 3 kB a row)
+    load(p, table="wide", n=4_000, typ="vector", d=768)
+    p.sql("ALTER TABLE wide ADD COLUMN meta jsonb")
+    p.sql("UPDATE wide SET meta = jsonb_build_object('k', id % 1000)")
+    p.sql("VACUUM FULL wide")
+    p.sql("CREATE INDEX wide_ix ON wide USING proven (embedding vector_cosine_ops)")
+    p.sql("ANALYZE wide")
+    toast = p.one("SELECT pg_relation_size(reltoastrelid) FROM pg_class WHERE relname = 'wide'")
+    wq = [Vector(q) for q in queries(5, 768)]
+    wide = "SELECT id, embedding <=> %(q)s AS d FROM wide WHERE (meta->>'k')::int < 5 ORDER BY embedding <=> %(q)s LIMIT 10"
+    with p.connect() as ref, p.connect() as c:
+        register_vector(ref), register_vector(c)
+        ref.execute("SET enable_indexscan = off")
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET client_min_messages = debug1")
+        c.add_notice_handler(note)
+        notes.clear()
+        got = [c.execute(wide, {"q": q}).fetchall() for q in wq]
+        wrong["TOAST"] = sum(g != kept(ref.execute(wide, {"q": q}).fetchall()) for g, q in zip(got, wq))
+        drained["TOAST"] = len(notes)
+    check("X16: 10 searches in each form (OFFSET, WITH TIES, UNION ALL, a bound, L2, inner product, SubPlans, bad casts, "
+          "a cursor in parts, a parallel worker, a partial index, TOAST) give a sequential scan's rows, with no error",
+          all(v == 0 for v in wrong.values()) and not failed and hot > 0 and toast > 0,
+          f"{wrong}; errors {failed}; HOT-updated rows {hot}; TOAST bytes {toast}")
+    drains = {name: d for name, (_, _, d) in forms.items()}
+    drains.update({"bad cast, farthest": None, "cursor in parts": True, "parallel": False, "guessed": None, "partial": False, "TOAST": True})
+    check("X16: the pass runs where its quals keep almost nothing, and not for a 5% filter under LIMIT 100, a SubPlan, a "
+          "parallel worker or a partial index; a bad cast on the farthest row rolls back each pass that the same search without it runs",
+          all(drained[k] >= 1 if v else drained[k] == 0 for k, v in drains.items() if v is not None) and rolled == drained["bad cast, no vector"] >= 1 and early == 0
+          and drained["bad cast, farthest"] == 0 and subplan,
+          f"{drained}; rolled back {rolled} (and {early} before); SubPlan in the plan: {subplan}")
+    p.destroy()
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":
