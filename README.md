@@ -1153,9 +1153,10 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   Where the plan is a LIMIT straight over a proven index scan, and no column the query shows reads
   the hidden distance, pg_proven's planner hook puts a null there (EXPLAIN VERBOSE shows
   `NULL::double precision`). Each returned row's vector is then read once. On Cohere 1M with the
-  vectors in TOAST (768 d, 4 cores, 8 clients, on and off in turn), server CPU a query fell 1% to
-  10% (5% in the median cell), about 0.02 ms under filters that keep 1 row in 1,000 or 10,000;
-  recall did not change (open-search-bench JOURNAL P91). A query that shows the distance, `LIMIT
+  vectors in TOAST (768 d, 4 cores, 8 clients, on and off in turn, two passes), the mean server
+  CPU a query of ten settings fell about 5% in each pass. 16 of 20 cells fell and 3 rose, by 0.010
+  ms at most. Under filters that keep 1 row in 1,000 or 10,000 the saving was about 0.02 ms; under
+  1 in 100 it was 0.5% to 4%, inside the spread between passes. Recall did not change (open-search-bench JOURNAL P91). A query that shows the distance, `LIMIT
   ... WITH TIES`, `FOR UPDATE`, and plans with a sort, a merge or a Gather above the scan are left
   as they were. `proven.skip_unread_distance = off` turns this off.
 - **Store the vectors inline.** For each row a scan returns, the executor computes the distance
@@ -1165,7 +1166,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   `vector` of up to about 2,000 floats (a `halfvec` of up to about 4,000) in its row. On Cohere 1M
   (768 d, 4 cores, 8 clients), before the change above, when each returned row's vector was read
   twice, server CPU a query fell 26% to 29% under a filter that keeps 1 row in 10,000, 18% to 23%
-  under 1 in 1,000, 14% to 17% under 1 in 100, and 5% to 18% with no filter (open-search-bench
+  under 1 in 1,000, 13% to 17% under 1 in 100 at settings that read lists (10% for exact search),
+  and 5% to 18% with no filter (open-search-bench
   JOURNAL P90). With one read, the gain is smaller: compared across runs, not in turn, in-row CPU
   was about 8% to 16% below TOAST's (P91). The setting is a trade: a scan that reads no vector now reads
   every vector (a count over the table took 526 ms against 22 to 30), and an update of another
