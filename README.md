@@ -1134,11 +1134,18 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   As a share of READ COMMITTED, SERIALIZABLE kept 81% of proven's commits with skew (753 of 925),
   29% of HNSW's (44 of 152) and 37% of the b-tree's (44 of 118); with 32 clients, 91% of proven's
   (510 of 561) and 6% of HNSW's (7 of 118). With 32 clients on 4 CPUs each engine ran slower than with 8, at READ COMMITTED too.
-- **Store the vectors inline.** The executor checks about a dozen candidates a query against the
-  heap, and Postgres TOASTs a vector of more than about 500 floats by default, which makes each
-  check a TOAST index lookup and several chunk fetches. `ALTER TABLE t ALTER COLUMN embedding SET
-  STORAGE PLAIN` before loading keeps a vector of up to about 2,000 floats in its row: on 100k
-  Cohere embeddings an approximate query went from 0.192 to 0.160 ms.
+- **Store the vectors inline.** For each row a scan returns, the executor computes the distance
+  again from the table's row. Postgres keeps a `vector` of more than about 500 floats out of line,
+  in TOAST, by default, so each of those rows costs a TOAST index lookup and chunk reads (about 5
+  buffers). `ALTER TABLE t ALTER COLUMN embedding SET STORAGE PLAIN` before loading keeps a
+  `vector` of up to about 2,000 floats (a `halfvec` of up to about 4,000) in its row. On Cohere 1M
+  (768 d, 4 cores, 8 clients), server CPU a query fell 26% to 29% under a filter that keeps 1 row
+  in 10,000, 18% to 23% under 1 in 1,000, 14% to 17% under 1 in 100, and 5% to 18% with no filter
+  (open-search-bench JOURNAL P90). The setting is a trade: a scan that reads no vector now reads
+  every vector (a count over the table took 526 ms against 22 to 30), and an update of another
+  column writes the vector again (4.4 times the WAL). A table whose other columns are scanned or
+  updated often can keep the vectors, and the columns that searches filter on, in a table of their
+  own.
 - **LIMIT.** No LIMIT reaches an index scan, so when the query starts, each scan reads the LIMIT
   above it in the plan (with its OFFSET; a constant or a statement parameter, else 10) and the
   share of rows the plan expects to pass the quals the index does not hold and the joins and quals
