@@ -5879,6 +5879,84 @@ def t_x16_drain_edges():
     p.destroy()
 
 
+def t_x17_share_test():
+    """X17: the share test (35a9235), in the two faults its review found. (a) A search that read every list (it widened
+    itself to all of them when its lists held fewer rows than it needed) and holds every row: the test must not skip
+    its rows, which would end the scan with rows missing. A partial index (so the scan never reads the table), 4,000
+    rows, `proven.recall = 0.95`, a JSONB filter the planner takes to keep 0.5% that keeps 8 rows, all of them between
+    the 3,200th and the 3,990th nearest to the query, LIMIT 10: each search gives all 8 rows, as a sequential scan does.
+    (b) Rows the snapshot does not see are not rows the plan dropped: with the 3 rows nearest each query updated (their
+    old versions dead, not vacuumed), a plain LIMIT 10 at 0.95 does not search again for them."""
+    p = Node("share", 28982).init(conf="autovacuum = off").start()
+    extensions(p)
+    load(p, n=4_000, d=32)
+    p.sql("ALTER TABLE items ADD COLUMN meta jsonb")
+    p.sql("UPDATE items SET meta = jsonb_build_object('t', (id % 500)::text)")
+    p.sql("VACUUM FULL items")
+    qs = [HalfVector(q) for q in queries(10, 32)]
+    with p.connect() as w:
+        for i, q in enumerate(qs):
+            ranked = [r[0] for r in w.execute("SELECT id FROM items ORDER BY embedding <=> %s, id", (q,)).fetchall()]
+            far = ranked[3200:3990:100][:8]
+            w.execute("UPDATE items SET meta = jsonb_build_object('t', %s) WHERE id = ANY(%s)", (f"q{i}", far))
+    p.sql("VACUUM FULL items")
+    p.sql("CREATE INDEX items_part ON items USING proven (embedding halfvec_cosine_ops) WHERE id >= 0")
+    p.sql("ANALYZE items")
+    sql = "SELECT id FROM items WHERE meta->>'t' = %s AND id >= 0 ORDER BY embedding <=> %s LIMIT 10"
+    said = []
+    def note(d):
+        said.append(d.message_primary)
+    short, wrong, fired, shapes, lists = 0, 0, 0, set(), set()
+    with p.connect() as ref, p.connect() as c:
+        ref.execute("SET enable_indexscan = off")
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET proven.recall = 0.95")
+        c.execute("SET client_min_messages = debug1")
+        c.add_notice_handler(note)
+        for i, q in enumerate(qs):
+            shapes.add(" ".join(r[0].split()[0:3] for r in c.execute("EXPLAIN (COSTS OFF) " + sql, (f"q{i}", q)).fetchall()[1:2]))
+            said.clear()
+            got = [r[0] for r in c.execute(sql, (f"q{i}", q)).fetchall()]
+            want = [r[0] for r in ref.execute(sql, (f"q{i}", q)).fetchall()]
+            short += len(got) < len(want)
+            wrong += sorted(got) != sorted(want)
+            fired += any("searches again, wider" in m for m in said)
+            lists.update(int(m.group(1)) for x in said for m in [re.search(r"first search prepares \d+ rows of (\d+) lists", x)] if m)
+            if any("pass over the table" in m for m in said):
+                shapes.add("drained")
+    check("X17: a search that read every list and holds every row is not cut short: 10 searches give the 8 rows that pass, all far out",
+          short == 0 and wrong == 0 and shapes == {"Index Scan using items_part"}, f"short {short}, other rows {wrong}, searched again {fired}; first searches of {sorted(lists)} lists; plans {shapes}")
+    # (b) dead copies of the rows nearest each query
+    p.sql("DROP INDEX items_part")
+    load(p, n=20_000, d=32)
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    p.sql("CREATE INDEX items_cat ON items (cat)")  # (so that an update of cat is never HOT: the old version stays behind)
+    p.sql("VACUUM ANALYZE items")
+    with p.connect() as w:
+        for q in qs:
+            near = [r[0] for r in w.execute("SELECT id FROM items ORDER BY embedding <=> %s, id LIMIT 3", (q,)).fetchall()]
+            w.execute("UPDATE items SET cat = cat + 1 WHERE id = ANY(%s)", (near,))
+        w.execute("SELECT pg_stat_force_next_flush()")
+        hot = w.execute("SELECT n_tup_hot_upd FROM pg_stat_user_tables WHERE relname = 'items'").fetchone()[0]
+    plain = "SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10"
+    fired, wrong = 0, 0
+    with p.connect() as ref, p.connect() as c:
+        ref.execute("SET enable_indexscan = off")
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET proven.recall = 0.95")
+        c.execute("SET client_min_messages = debug1")
+        c.add_notice_handler(note)
+        for q in qs:
+            said.clear()
+            got = [r[0] for r in c.execute(plain, (q,)).fetchall()]
+            want = [r[0] for r in ref.execute(plain, (q,)).fetchall()]
+            wrong += len(set(want[:3]) - set(got))
+            fired += any("searches again, wider" in m for m in said)
+    check("X17: dead copies of the 3 rows nearest each query (not vacuumed) make no plain LIMIT 10 search again, and the 3 rows come back",
+          fired == 0 and wrong == 0 and hot == 0, f"searched again in {fired} of 10; nearest rows missing {wrong}; HOT updates {hot}")
+    p.destroy()
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":

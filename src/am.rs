@@ -3868,6 +3868,7 @@ struct ScanState {
     done: bool,
     returned: HashSet<u64>,
     given: usize, // the rows this rescan has handed out (`returned` also holds rows found too late to hand out)
+    given_ids: Vec<u64>, // of those, the rows handed out from searches (not from a pass over the table), in order
     last: f64, // the last ORDER BY value handed out; they never go down
     before: f64, // `last` before the row handed out last (if that row was dead, the executor never saw its value)
     handed: usize, // rows handed out from the last search (with an ORDER BY)
@@ -3952,13 +3953,28 @@ impl ScanState {
     /// wider (`amgettuple`), before handing out another row.
     ///
     /// The test: the chance that as few rows as came through would pass, if each row the executor
-    /// has seen passed with chance `passes`, is below 1 in 1,000. The executor holds rows in its
-    /// reorder queue until a row's bound passes their distance: the rows it holds there count as
-    /// unseen. Checked 16 times over each `covers` rows, so that most filters the plan
-    /// estimated well never search again.
+    /// has seen passed with chance `passes` (times `share`, for rows that pass an array qual's
+    /// signature only by chance and fail the executor's check), is below 1 in 1,000. The executor
+    /// holds rows in its reorder queue until a row's bound passes their distance: the rows it holds
+    /// there count as unseen. It drops rows its snapshot does not see (deleted or updated and not yet
+    /// vacuumed, or a transaction's it cannot see) before its quals: once the test says short, those
+    /// among the rows handed out are counted on the table and left out too, and the test is made
+    /// again. Checked after each 16th more rows handed out (at least each 16th of `covers`), so that
+    /// most filters the plan estimated well never search again, and counting the queue costs little.
+    ///
+    /// Never once the search read every list, every row its lists hold, or the table: it dropped no
+    /// row without proof, so none is lost, and skipping its rows would end a scan that has no
+    /// further search (a review of 35a9235 found that a search that widened itself to every list
+    /// kept the `covers` of the lists it began with, and then ended the scan with rows missing). A
+    /// row skipped here comes back from the wider search, unless that search, in turn, drops it
+    /// without proof.
     fn short_of_share(&mut self) -> bool {
         self.check_at = usize::MAX;
         if self.limit_state.is_null() || self.covers == usize::MAX || !(self.passes > 0.0) || !(self.limit >= 1.0) {
+            return false;
+        }
+        let every = self.probes == 0 || self.mapped.as_ref().map_or(true, |m| self.probes >= m.seg.lists());
+        if self.done || every || self.table.is_some() {
             return false;
         }
         // SAFETY: the LIMIT's state of this scan's plan, set at its start (`plan_scans`).
@@ -3977,10 +3993,19 @@ impl ScanState {
             // SAFETY: the scan's plan state node (`plan_scans`), whose queue the executor keeps.
             unsafe { reorder_queued(self.node) }
         };
-        let seen = self.given.saturating_sub(held);
+        let mut seen = self.given.saturating_sub(held);
         // (a share taken as at most 0.9999: where the plan expects every row to pass, one that does not
-        // among fewer than 10 rows seen shows it wrong, as a row dead to the scan also does)
-        let chance = binomial_below(seen, self.passes.min(0.9999), through as usize);
+        // among fewer than 10 rows seen shows it wrong)
+        let p = (self.passes * self.share).min(0.9999);
+        let mut chance = binomial_below(seen, p, through as usize);
+        if chance < 1e-3 {
+            // SAFETY: the scan's open table and registered snapshot.
+            let hidden = unsafe { not_visible(self.heap, self.snapshot, &self.given_ids) };
+            if hidden > 0 {
+                seen = seen.saturating_sub(hidden);
+                chance = binomial_below(seen, p, through as usize);
+            }
+        }
         if chance < 1e-3 {
             // SAFETY: only reads the server's message settings.
             if unsafe { pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) } {
@@ -3988,7 +4013,7 @@ impl ScanState {
             }
             return true;
         }
-        self.check_at = self.given + (self.covers / 16).max(1);
+        self.check_at = self.given + (self.covers / 16).max(self.given / 16).max(1);
         false
     }
 
@@ -4553,6 +4578,7 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             done: true,
             returned: HashSet::new(),
             given: 0,
+            given_ids: Vec::new(),
             last: f64::NEG_INFINITY,
             before: f64::NEG_INFINITY,
             handed: 0,
@@ -4689,6 +4715,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         st.hits.clear();
         st.returned.clear();
         st.given = 0;
+        st.given_ids.clear();
         st.past = false;
         (st.drain_at, st.drained, st.drain_pos) = (0, None, 0);
         st.query.clear();
@@ -5127,6 +5154,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 st.handed_at = lower;
                 st.handed += 1;
                 st.given += 1;
+                st.given_ids.push(h.id);
                 (*scan).xs_heaptid = unpack(h.id);
                 *(*scan).xs_orderbyvals = st.last.into_datum().unwrap();
                 *(*scan).xs_orderbynulls = false;
@@ -5265,6 +5293,32 @@ fn binomial_below(n: usize, p: f64, t: usize) -> f64 {
     }
     let top = terms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     (top + terms.iter().map(|x| (x - top).exp()).sum::<f64>().ln()).exp().min(1.0)
+}
+
+/// How many of the rows `ids` (handed out by an ordered scan) the snapshot does not see, so that
+/// the executor dropped them before its quals (`short_of_share`). 0 without an MVCC snapshot.
+unsafe fn not_visible(heap: pg_sys::Relation, snapshot: pg_sys::Snapshot, ids: &[u64]) -> usize {
+    // SAFETY: the caller's open table and registered snapshot.
+    unsafe {
+        if heap.is_null() || snapshot.is_null() || (*snapshot).snapshot_type != pg_sys::SnapshotType::SNAPSHOT_MVCC {
+            return 0;
+        }
+        let mut vm = pg_sys::InvalidBuffer as pg_sys::Buffer;
+        let mut not = 0;
+        for &id in ids {
+            let mut tid = unpack(id);
+            let mut all_dead = false;
+            if u32::from(pg_sys::visibilitymap_get_status(heap, (id >> 16) as pg_sys::BlockNumber, &mut vm)) & pg_sys::VISIBILITYMAP_ALL_VISIBLE == 0
+                && !pg_sys::table_index_fetch_tuple_check(heap, &mut tid, snapshot, &mut all_dead)
+            {
+                not += 1;
+            }
+        }
+        if vm != pg_sys::InvalidBuffer as pg_sys::Buffer {
+            pg_sys::ReleaseBuffer(vm);
+        }
+        not
+    }
 }
 
 /// How many of the `need` rows of `hits` with the smallest upper bounds are not visible to the
