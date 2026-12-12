@@ -5898,7 +5898,7 @@ def t_x17_share_test():
         for i, q in enumerate(qs):
             ranked = [r[0] for r in w.execute("SELECT id FROM items ORDER BY embedding <=> %s, id", (q,)).fetchall()]
             far = ranked[3200:3990:100][:8]
-            w.execute("UPDATE items SET meta = jsonb_build_object('t', %s) WHERE id = ANY(%s)", (f"q{i}", far))
+            w.execute("UPDATE items SET meta = jsonb_build_object('t', %s::text) WHERE id = ANY(%s)", (f"q{i}", far))
     p.sql("VACUUM FULL items")
     p.sql("CREATE INDEX items_part ON items USING proven (embedding halfvec_cosine_ops) WHERE id >= 0")
     p.sql("ANALYZE items")
