@@ -884,11 +884,17 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   is priced as if its quals kept one row. It then costs more than the plans made for the values,
   and the plan cache (`plan_cache_mode` auto, the default) keeps making those: on Cohere 1M,
   statements prepared as drivers prepare them found what plans for the values found (0.942 to
-  0.998), in 1.9 to 11 ms. A plan forced generic (`plan_cache_mode = force_generic_plan`) is
-  exact: its scan reads every list in each search, from the planner's guess up by four times as
-  many rows, so that each row it leaves out is left out with proof. `price < $1` took 45 to 52 ms
-  at one row in 10, and 111 to 122 ms at one in 100. With a topic too, the planner chose a bitmap
-  scan of the index for the topic, then a sort: 14 to 17 ms. When the executor asks for more rows than the plan foresaw, the scan takes the share
+  0.998), in 1.9 to 11 ms. A plan forced generic (`plan_cache_mode = force_generic_plan`, or a
+  generic plan its caller asks for: `EXPLAIN (GENERIC_PLAN)`, SPI's CURSOR_OPT_GENERIC_PLAN) has no
+  plans for values to fall back on. It is priced at a tenth of the share the planner guessed; its
+  first search is sized by the guess, and the share test (below) searches wider when the rows pass
+  less often. On Cohere 1M, four framework queries with JSONB filters bound as parameters took 17
+  to 64 ms at `proven.recall` 0.9 to 0.99, and found at least the target less 0.02 (P94). Priced as
+  reading every row before pg_proven 7c2a81b, they got a parallel sequential scan: 364 to 447 ms.
+  Where the share test cannot run (no LIMIT reaches the scan, as under an Incremental Sort or in a
+  cursor; `proven.probes` set), each search reads every list: exact. Postgres keeps a saved plan
+  when `plan_cache_mode` changes, so a statement keeps the plan and price it was made with until it
+  is prepared again, and a generic plan that auto mode keeps is searched as a forced one is. When the executor asks for more rows than the plan foresaw, the scan takes the share
   the rows handed out show (at most the LIMIT over them) and reads more lists for it. Each search
   ends with a value that tells the executor how far every later row is at least; it is at most the
   k-th upper bound of the rows the search found, so that a later search can still hand out the
