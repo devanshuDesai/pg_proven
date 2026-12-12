@@ -2071,13 +2071,13 @@ unsafe fn plan_scans(node: *mut pg_sys::PlanState, above: Option<Above>) {
                     None => (0.0, own),
                 };
                 // A generic plan's quals on columns the index does not hold have parameters where
-                // the values would be: the share they keep is the planner's guess. Each search of
-                // the scan then reads every list, so that each row it drops is dropped with proof,
-                // and a later search for more rows (four times as many) hands out every row nearer
-                // than those it lacked: exact, however few rows the quals keep. Sized by the guess,
-                // a search of the lists proven.recall chose lost rows no later search could hand
-                // out in order (on Cohere 1M, `price < $1` keeping 1%: 0.62 of the true 10 at
-                // proven.recall 0.95).
+                // the values would be: the share they keep is the planner's guess. Sized by that
+                // guess, a search of the lists proven.recall chose once lost rows no later search
+                // could hand out in order (on Cohere 1M, `price < $1` keeping 1%: 0.62 of the true
+                // 10 at proven.recall 0.95), and each search of such a scan read every list. The
+                // share test (`short_of_share`) now finds a search whose rows pass less often than
+                // its share says, by the rows that come through, and the next search reads more
+                // lists: the guess only sizes the first search.
                 // A qual that bounds the ORDER BY distance (`distance_bound`) drops no row the scan
                 // could not drop itself, by the bound, so its parameters leave the share known.
                 let (bound, others) = distance_bound(scan);
@@ -2525,11 +2525,17 @@ unsafe extern "C-unwind" fn amcostestimate(
         // `price < $1` keeping 1% of the rows found 0.62 of the true 10, against 0.98 with the
         // value in the plan. So such a plan is priced as if the quals kept one row: its LIMIT then
         // reads all the rows the scan can hand out, the plan costs more than the plans made for the
-        // values, and the plan cache keeps making those. A plan forced generic (plan_cache_mode)
-        // carries the planner's guess, and its scan searches every list (`plan_scans`).
+        // values, and the plan cache keeps making those. A plan forced generic (plan_cache_mode =
+        // force_generic_plan) has no plans made for the values to fall back on: priced as reading
+        // every row, it lost to a parallel sequential scan of the table where its scan was 6 to 10
+        // times faster (JSONB filters on Cohere 1M, as LangChain and LlamaIndex bind them: 400 to
+        // 440 ms against 39 to 73 ms). So it is priced from the planner's guess, as a plan for
+        // values is; its scan sizes its first search by that guess, and the share test
+        // (`short_of_share`) searches wider when the rows pass less often than guessed.
         let seen = (*path).path.rows * in_subquery_correction(root, rel);
         let passes = if seen.is_finite() && seen < own - 1.0 { (seen / own).clamp(1e-6, 1.0) } else { 1.0 };
-        let out = if executor_params(info, (*path).indexclauses) { 1.0 } else { (*path).path.rows };
+        let forced = pg_sys::plan_cache_mode == pg_sys::PlanCacheMode::PLAN_CACHE_MODE_FORCE_GENERIC_PLAN as std::ffi::c_int;
+        let out = if !forced && executor_params(info, (*path).indexclauses) { 1.0 } else { (*path).path.rows };
         (*path).path.rows = with_passes(out, passes);
         // Before the first row comes back, every kept row's first level is scored: a small fraction
         // of an operator call each (and a comparison per row for the filter). Reading on costs more
@@ -3853,7 +3859,7 @@ struct ScanState {
     share: f64, // of those, the share estimated to truly pass the quals (`true_share`)
     passes: f64, // the share of the rows handed out that the plan above keeps: as planned, or lower as the rows handed out show
     planned: f64, // that share as planned (`plan_scans`), which each rescan starts from
-    unknown: bool, // is that share the planner's guess, for quals with parameters (a generic plan's)? Then every search reads every list.
+    unknown: bool, // is that share the planner's guess, for quals with parameters (a generic plan's)? (Said in the first search's DEBUG1 line.)
     bound: Option<(f64, bool)>, // the plan keeps only rows with a distance below this (or at it, if true): `distance_bound`
     past: bool, // was the row handed out last past that bound (with some lists searched)? Then the scan ends, unless it was dead.
     limit: f64,  // the rows the plan's nearest LIMIT above takes (0: none known), as planned
@@ -5233,16 +5239,13 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                         Some(w) => format!("; {} of {} rows kept, {} lists", if st.kept_rows == usize::MAX { w.rows } else { st.kept_rows }, w.rows, w.lists),
                         None => String::new(),
                     };
-                    debug1!("proven: the first search prepares {k} rows of {} lists (LIMIT {}, a share {:.4} kept above{}{kept})", if st.unknown { 0 } else { st.probes }, st.limit, st.passes, if st.unknown { ", as the planner guessed it for parameters" } else { "" });
+                    debug1!("proven: the first search prepares {k} rows of {} lists (LIMIT {}, a share {:.4} kept above{}{kept})", st.probes, st.limit, st.passes, if st.unknown { ", as the planner guessed it for parameters" } else { "" });
                 }
                 k
             };
             // (as above, for a search that handed out too few rows to tell before it ran out)
             if st.probes > 0 && st.dead * 2 > st.handed {
                 st.probes = wider(st.probes, st.mapped.as_ref().map_or(0, |m| m.seg.lists()));
-            }
-            if st.unknown {
-                st.probes = 0; // (`plan_scans`)
             }
             st.covers = if st.probes == 0 { usize::MAX } else { covers };
             st.check_at = st.covers;

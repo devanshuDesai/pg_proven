@@ -2362,8 +2362,9 @@ SELECT pg_temp.cal_refused($$SELECT * FROM proven_verify('proven_ver_bits_ix', N
 DROP TABLE proven_ver_z, proven_ver_bits;
 -- A generic plan (a prepared statement's after five runs) has a parameter where a qual the index
 -- does not hold has a value. It is priced as if the qual kept one row, so the plan cache keeps
--- making custom plans, which have the value; a plan forced generic reads every list in each search,
--- from the planner's guess at the share the qual keeps up by four times, and so finds the exact rows.
+-- making custom plans, which have the value. A plan forced generic is priced from the planner's
+-- guess at the share the qual keeps (a third for `id < $2`; 4% pass); its first search is sized by
+-- that guess, and the share test searches wider, so it finds proven.recall's share less 0.02.
 SET proven.recall = 0.9;
 PREPARE proven_gen(vector, int) AS SELECT id FROM proven_cal WHERE id < $2 ORDER BY embedding <=> $1 LIMIT 10;
 CREATE FUNCTION pg_temp.gen_run(q vector) RETURNS int[] LANGUAGE plpgsql AS $$
@@ -2388,8 +2389,8 @@ SET enable_seqscan = off;
 PREPARE proven_gen(vector, int) AS SELECT id FROM proven_cal WHERE id < $2 ORDER BY embedding <=> $1 LIMIT 10;
 SELECT pg_temp.check(plan LIKE '%proven_cal_cos%' AND plan LIKE '%$2%', 'with sequential scans off, a plan forced generic through the index: ' || plan) AS generic FROM pg_temp.gen_plan(9) plan;
 SELECT pg_temp.check(sum(cardinality(ARRAY(SELECT unnest(pg_temp.gen_run(q)) INTERSECT
-         SELECT id FROM (SELECT id FROM proven_cal WHERE id < 400 ORDER BY (embedding <=> q) + 0 LIMIT 10) t))) = 200,
-  'a plan forced generic finds the exact 10 rows of 20 queries') AS generic FROM (SELECT pg_temp.vec(i) AS q FROM generate_series(1001, 1020) i) qs;
+         SELECT id FROM (SELECT id FROM proven_cal WHERE id < 400 ORDER BY (embedding <=> q) + 0 LIMIT 10) t))) >= 176,
+  'a plan forced generic finds at least 0.88 of the 10 rows of 20 queries at proven.recall 0.9') AS generic FROM (SELECT pg_temp.vec(i) AS q FROM generate_series(1001, 1020) i) qs;
 RESET plan_cache_mode;
 RESET enable_seqscan;
 RESET proven.recall;
