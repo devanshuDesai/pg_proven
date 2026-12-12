@@ -1295,6 +1295,15 @@ psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
   not measured).
   Give the column to the index as a filter column where its type allows, or set
   `enable_indexscan = off` for such a query.
+- With no statistics on a JSONB expression, Postgres takes `meta->>'lang' = 'ja'` to keep 0.5% of
+  the rows (its default for an equality), and an approximate scan searches for that share. A
+  filter that keeps 25% then reads about 50 times as many lists as it needs: on Cohere 1M at
+  `proven.recall` 0.95, 24 to 28 ms, against 3.1 to 5.4 ms for HNSW with iterative scans (P94).
+  Statistics on the expression correct the estimate (Postgres 14 and later):
+  `CREATE STATISTICS docs_lang ON (meta->>'lang') FROM docs; ANALYZE docs;` gave 3.0 to 4.0 ms.
+  Make one for each JSONB expression the application filters by, as the application writes it:
+  `(meta->>'year')::integer` is another expression than `meta->>'year'`. A call such as
+  `jsonb_path_match(meta, ...)` is not covered.
 - `SELECT ctid ... ORDER BY ... LIMIT` returns invalid ctids for rows that passed through the
   executor's reorder queue: a Postgres quirk that affects every index using this protocol.
 - `sparsevec` of more than 16,000 dimensions: the kernel codes dense coordinates in a PCA basis,
