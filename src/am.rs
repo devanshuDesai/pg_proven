@@ -3908,6 +3908,12 @@ struct ScanState {
     drain_every: Option<usize>,
     /// Rows through the scan's LIMIT when this scan (or rescan) began.
     through_before: f64,
+    /// The rows handed out (`given`) that the last search's lists find at the target, as
+    /// proven.recall sized them for the share `passes` (usize::MAX: every row, all lists read, or
+    /// lists not sized by proven.recall); and when to look next whether the plan keeps that share
+    /// (`short_of_share`).
+    covers: usize,
+    check_at: usize,
 }
 
 impl ScanState {
@@ -3930,6 +3936,60 @@ impl ScanState {
             hits.push(exact.hit(store::word(record, 0), &v));
         }
         hits
+    }
+
+    /// Whether the rows through the LIMIT so far show that the plan keeps a share of the rows handed
+    /// out well below `passes`, the share this search's lists were sized for, once the scan has
+    /// handed out as many rows as those lists find at the target (`covers`). A search hands out its
+    /// rows past that, at a lower recall, and a later search cannot hand out a row nearer than one
+    /// handed out before: the rows that pass in lists it did not read, below the last value handed
+    /// out, are lost for good. On Cohere 1M, a JSONB filter keeping 0.2% that the planner takes to
+    /// keep 1% (`meta->>'tenant' IN ('1', '2')`, LIMIT 10) had the first search hand out 3,250 rows
+    /// from 2,044 of 15,622 lists, sized for 1,000; the last of them lay near rank 4,900, and the
+    /// queries lost 3 or 4 of their 10 rows at ranks 3,300 to 4,900 (proven.recall 0.95: 0.77); a
+    /// filter keeping 75% that the planner takes to keep all lost the 11th to 13th nearest rows to
+    /// the rows a search of 10 hands out past its 10 (0.99: 0.94). Then the scan searches again,
+    /// wider (`amgettuple`), before handing out another row.
+    ///
+    /// The test: the chance that as few rows as came through would pass, if each row the executor
+    /// has seen passed with chance `passes`, is below 1 in 1,000. The executor holds rows in its
+    /// reorder queue until a row's bound passes their distance: the rows it holds there count as
+    /// unseen. Checked 16 times over each `covers` rows, so that most filters the plan
+    /// estimated well never search again.
+    fn short_of_share(&mut self) -> bool {
+        self.check_at = usize::MAX;
+        if self.limit_state.is_null() || self.covers == usize::MAX || !(self.passes > 0.0) || !(self.limit >= 1.0) {
+            return false;
+        }
+        // SAFETY: the LIMIT's state of this scan's plan, set at its start (`plan_scans`).
+        let position = unsafe { (*self.limit_state).position.max(0) as f64 };
+        let through = (position - self.through_before).max(0.0);
+        if through >= self.limit {
+            return false; // (the executor wants more for another reason: ties, an OFFSET it set later)
+        }
+        // (the rows in the executor's reorder queue, counted; without the plan state node, every row
+        // whose upper bound is not below the last lower bound handed out, as the queue may hold it)
+        let held = if self.node.is_null() {
+            let handed = &self.hits[..self.at.min(self.hits.len())];
+            let last = handed.iter().map(|h| h.lower).fold(f64::NEG_INFINITY, f64::max);
+            handed.iter().filter(|h| !(h.upper < last)).count()
+        } else {
+            // SAFETY: the scan's plan state node (`plan_scans`), whose queue the executor keeps.
+            unsafe { reorder_queued(self.node) }
+        };
+        let seen = self.given.saturating_sub(held);
+        // (a share taken as at most 0.9999: where the plan expects every row to pass, one that does not
+        // among fewer than 10 rows seen shows it wrong, as a row dead to the scan also does)
+        let chance = binomial_below(seen, self.passes.min(0.9999), through as usize);
+        if chance < 1e-3 {
+            // SAFETY: only reads the server's message settings.
+            if unsafe { pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) } {
+                debug1!("proven: {through} of {seen} rows seen came through the LIMIT, where a share {:.4} would bring {:.1} (chance {chance:.1e}): {} rows handed out passed the {} its lists find; the scan searches again, wider", self.passes, seen as f64 * self.passes, self.given, self.covers);
+            }
+            return true;
+        }
+        self.check_at = self.given + (self.covers / 16).max(1);
+        false
     }
 
     /// Whether to read the rest of the scan's rows from one pass over the table now (`drain`). Not
@@ -4520,6 +4580,8 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             drain_pos: 0,
             drain_every: None,
             through_before: 0.0,
+            covers: usize::MAX,
+            check_at: usize::MAX,
         };
         (*scan).opaque = PgMemoryContexts::CurrentMemoryContext.leak_and_drop_on_delete(state).cast();
         if norderbys > 0 {
@@ -4604,6 +4666,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         // (the rows through the LIMIT before this scan began: an earlier branch of a UNION ALL)
         st.through_before = if st.limit_state.is_null() { 0.0 } else { (*st.limit_state).position.max(0) as f64 };
         st.passes = st.planned;
+        (st.covers, st.check_at) = (usize::MAX, usize::MAX);
         // Counted as other access methods count a scan (pgstat_count_index_scan): idx_scan in
         // pg_stat_user_indexes, and EXPLAIN ANALYZE's index searches.
         if (*index).pgstat_info.is_null() && (*index).pgstat_enabled {
@@ -5013,6 +5076,12 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 continue;
             }
             if let Some(&h) = st.hits.get(st.at) {
+                // Past the rows this search's lists find at the target, while the plan keeps far
+                // fewer of them than it expected: the rest come from a wider search (`short_of_share`).
+                if st.given >= st.check_at && st.short_of_share() {
+                    st.at = st.hits.len();
+                    continue;
+                }
                 st.at += 1;
                 if !st.returned.insert(h.id) {
                     continue; // handed out by an earlier, smaller search
@@ -5075,6 +5144,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
             // The first search prepares for proven.k rows, or for the LIMIT the plan has above this
             // scan (else 10) with as many more as the plan between will drop (`plan_scans`); each
             // time the executor wants more, four times as many.
+            let mut covers = usize::MAX;
             let k = if st.k > 0 {
                 // The executor wants more rows than the plan foresaw. Mostly that is because fewer
                 // than the LIMIT of the rows handed out passed the quals and joins above: the share
@@ -5087,24 +5157,44 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 // kept, LIMIT 10 then came back with 7 rows. The executor may also want more to
                 // order the rows it holds, or past an OFFSET it could not know; then the wider
                 // search only costs more. Rows dead to every transaction are widened for apart.
+                let next = st.k.saturating_mul(4);
+                // (a later search's lists find the rows it hands out, `next`: see below)
+                covers = if st.widening.is_some_and(|w| w.measured) { next } else { usize::MAX };
                 if let Some(widening) = st.widening {
                     let handed = st.given;
                     let seen = if st.limit >= 1.0 && handed > 0 { (st.limit / handed as f64).min(1.0) } else { 1.0 };
-                    if seen < st.passes && st.probes > 0 && st.dead * 2 <= st.handed {
+                    if seen < st.passes {
                         st.passes = seen;
-                        let wider = widening.probes(seen);
+                    }
+                    // The next search hands out rows as far as its `next`-th nearest, so it reads the
+                    // lists that find that many rows at the target: those for the share that would
+                    // meet the LIMIT only at its last row. Sized by the share seen so far (LIMIT /
+                    // rows handed), its lists found about the rows handed before, a fifth of the rows
+                    // it hands out, and missed for good many rows that pass among the rest: JSONB
+                    // filters keeping 0.1% to 0.3% on Cohere 1M, which the planner guesses keep more,
+                    // found 0.70 to 0.90 of the true rows at proven.recall 0.9 to 0.99, and a filter
+                    // keeping 75% (one more search for its last rows) 0.94 at 0.99
+                    // (open-search-bench JOURNAL P94).
+                    let reach = if st.limit >= 1.0 { (st.limit / next.max(1) as f64).min(st.passes) } else { st.passes };
+                    if reach < 1.0 && st.probes > 0 && st.dead * 2 <= st.handed {
+                        let wider = widening.probes(reach);
                         if wider == 0 || wider > st.probes {
                             st.probes = wider;
-                        }
-                        if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) {
-                            debug1!("proven: {handed} rows handed out kept fewer than the LIMIT {}: a share {seen:.4} kept above, {} lists", st.limit, st.probes);
+                            if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) {
+                                debug1!("proven: {handed} rows handed out kept fewer than the LIMIT {}: a share {seen:.4} kept above; the next search hands out up to {next} rows, from {} lists", st.limit, st.probes);
+                            }
                         }
                     }
                 }
-                st.k.saturating_mul(4)
+                next
             } else {
                 if let Some(widening) = st.widening {
                     st.probes = widening.probes(st.passes);
+                    // (lists for the share `passes` find the rows to the LIMIT's among those that
+                    // pass, as far as LIMIT / passes rows out: past that, `short_of_share`)
+                    if widening.measured && st.limit >= 1.0 && st.passes > 0.0 {
+                        covers = (st.limit / st.passes).ceil().min(usize::MAX as f64 / 2.0) as usize;
+                    }
                 }
                 let k = match crate::K.get() {
                     k if k > 0 => k as usize,
@@ -5126,10 +5216,55 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
             if st.unknown {
                 st.probes = 0; // (`plan_scans`)
             }
+            st.covers = if st.probes == 0 { usize::MAX } else { covers };
+            st.check_at = st.covers;
             st.search(k, st.probes);
             pgrx::check_for_interrupts();
         }
     }
+}
+
+/// The rows an index scan's executor holds in its reorder queue (`IndexNextWithReorder`): rows
+/// handed out whose distance it has computed, waiting for a row whose bound passes it. (A pairing
+/// heap, which keeps no count: each node is counted through its first child and next sibling.)
+unsafe fn reorder_queued(node: *mut pg_sys::IndexScanState) -> usize {
+    // SAFETY: the caller's plan state node; the queue's nodes are the executor's, unchanged while
+    // the index hands out a row.
+    unsafe {
+        let queue = (*node).iss_ReorderQueue;
+        if queue.is_null() {
+            return 0;
+        }
+        let (mut n, mut stack) = (0, vec![(*queue).ph_root]);
+        while let Some(at) = stack.pop() {
+            if !at.is_null() {
+                n += 1;
+                stack.extend([(*at).first_child, (*at).next_sibling]);
+            }
+        }
+        n
+    }
+}
+
+/// The chance that at most `t` of `n` trials succeed, each with chance `p` (the binomial
+/// distribution's lower tail), summed in logarithms so that it holds for many trials.
+fn binomial_below(n: usize, p: f64, t: usize) -> f64 {
+    if t >= n || p <= 0.0 {
+        return 1.0;
+    }
+    if p >= 1.0 {
+        return 0.0;
+    }
+    let (lp, lq) = (p.ln(), (-p).ln_1p());
+    let mut term = n as f64 * lq; // (the log of the chance that none succeeds)
+    let mut terms = Vec::with_capacity(t + 1);
+    terms.push(term);
+    for i in 0..t {
+        term += ((n - i) as f64 / (i + 1) as f64).ln() + lp - lq;
+        terms.push(term);
+    }
+    let top = terms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    (top + terms.iter().map(|x| (x - top).exp()).sum::<f64>().ln()).exp().min(1.0)
 }
 
 /// How many of the `need` rows of `hits` with the smallest upper bounds are not visible to the
