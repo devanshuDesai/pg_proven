@@ -1241,7 +1241,16 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   (a plan with parallel workers anywhere in it). It waits while a qual reads an uncorrelated
   subquery that has not run yet. On Cohere 1M the same queries took 1.8 to 2.2 s
   (open-search-bench JOURNAL P94). The pass alone took about 1.5 s, against 1.27 s for a
-  sequential scan in one process and 0.48 s for Postgres's parallel plan with two workers. The read runs in a subtransaction. If a qual raises a data error on a row the index
+  sequential scan in one process and 0.48 s for Postgres's parallel plan with two workers. With
+  one row that passes (`id + 0 = x`, LIMIT 1; open-search-bench `lab/vec/cliff.py`), the time
+  depends on how near that row lies: 64 ms when it is the 1,000th nearest of the 1M rows, 172 ms
+  for the 5,000th, 362 ms for the 15,000th, and 1.2 s from the 25,000th on, where the read runs.
+  Postgres's parallel plan took about 300 ms for each. Before the read, the time goes mostly to
+  the scan's exact searches, each for four times the rows of the one before (62, about 100 and
+  about 200 ms), not to the rows of the table. So under such a filter an exact scan is slower
+  than the parallel plan once the first row that passes lies past about the nearest 1% of the
+  table, and up to four times slower once the read runs: an index scan cannot use parallel
+  workers. The read runs in a subtransaction. If a qual raises a data error on a row the index
   scan would not have reached (a cast of a bad value), the read rolls back and the scan goes on
   through the index, so no query fails that did not fail before. Limits: the rows that pass are
   sorted in memory (16 bytes each, outside `work_mem`); the estimate takes a row of the read to
