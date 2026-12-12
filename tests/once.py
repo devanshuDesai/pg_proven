@@ -5914,7 +5914,8 @@ def t_x17_share_test():
         c.execute("SET client_min_messages = debug1")
         c.add_notice_handler(note)
         for i, q in enumerate(qs):
-            shapes.add(" ".join(r[0].split()[0:3] for r in c.execute("EXPLAIN (COSTS OFF) " + sql, (f"q{i}", q)).fetchall()[1:2]))
+            plan = "\n".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) " + sql, (f"q{i}", q)).fetchall())
+            shapes.add(next(iter(re.findall(r"Index Scan using \w+|Seq Scan|Bitmap Heap Scan", plan)), plan))
             said.clear()
             got = [r[0] for r in c.execute(sql, (f"q{i}", q)).fetchall()]
             want = [r[0] for r in ref.execute(sql, (f"q{i}", q)).fetchall()]
