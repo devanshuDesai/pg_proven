@@ -899,10 +899,13 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   scan now counts the rows that came through the LIMIT against the rows the executor has seen (the
   rows it still holds to sort are not seen). If so few would come through at the share with a
   chance below one in 1,000, the scan stops handing out that search's rows and searches again with
-  more lists. It does not count in an exact scan, or when `proven.probes` names the list count. On
+  more lists. It does not count in an exact scan, once a search has read every list, or when
+  `proven.probes` names the list count; and rows the snapshot does not see (deleted or updated and
+  not yet vacuumed), which the executor drops before its quals, do not count as rows the filter
+  dropped. On
   the framework queries of JOURNAL P94 at `proven.recall` 0.9 to 0.99, tenant filters on a JSONB
   key (0.1 to 0.3% of rows) found 0.70 to 0.90 of the true 10 before, and 0.90 to 1.000 after, in
-  1.02 to 2.1 times the time (48 to 127 ms). The table is
+  0.95 to 1.7 times the time (42 to 102 ms). The table is
   always measured at `proven.tail` 0.5 and `proven.hedge` 0.4 (their defaults), whatever the
   session that builds the index, or grows one built empty, has set; and a scan whose list count
   `proven.recall` chose searches at 0.5 and 0.4 too, ignoring the session's `proven.tail` and
