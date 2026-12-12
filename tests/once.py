@@ -5933,28 +5933,37 @@ def t_x17_share_test():
     p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
     p.sql("CREATE INDEX items_cat ON items (cat)")  # (so that an update of cat is never HOT: the old version stays behind)
     p.sql("VACUUM ANALYZE items")
+    plain = "SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10"
+
+    def search():
+        # the same 10 searches; an approximate search at 0.95 can miss a near row with no dead copies, so the
+        # control is these searches before the updates
+        fired, wrong = 0, 0
+        with p.connect() as ref, p.connect() as c:
+            ref.execute("SET enable_indexscan = off")
+            c.execute("SET enable_seqscan = off")
+            c.execute("SET proven.recall = 0.95")
+            c.execute("SET client_min_messages = debug1")
+            c.add_notice_handler(note)
+            for q in qs:
+                said.clear()
+                got = [r[0] for r in c.execute(plain, (q,)).fetchall()]
+                want = [r[0] for r in ref.execute(plain, (q,)).fetchall()]
+                wrong += len(set(want[:3]) - set(got))
+                fired += any("searches again, wider" in m for m in said)
+        return fired, wrong
+
+    fired0, wrong0 = search()
     with p.connect() as w:
         for q in qs:
             near = [r[0] for r in w.execute("SELECT id FROM items ORDER BY embedding <=> %s, id LIMIT 3", (q,)).fetchall()]
             w.execute("UPDATE items SET cat = cat + 1 WHERE id = ANY(%s)", (near,))
         w.execute("SELECT pg_stat_force_next_flush()")
         hot = w.execute("SELECT n_tup_hot_upd FROM pg_stat_user_tables WHERE relname = 'items'").fetchone()[0]
-    plain = "SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10"
-    fired, wrong = 0, 0
-    with p.connect() as ref, p.connect() as c:
-        ref.execute("SET enable_indexscan = off")
-        c.execute("SET enable_seqscan = off")
-        c.execute("SET proven.recall = 0.95")
-        c.execute("SET client_min_messages = debug1")
-        c.add_notice_handler(note)
-        for q in qs:
-            said.clear()
-            got = [r[0] for r in c.execute(plain, (q,)).fetchall()]
-            want = [r[0] for r in ref.execute(plain, (q,)).fetchall()]
-            wrong += len(set(want[:3]) - set(got))
-            fired += any("searches again, wider" in m for m in said)
-    check("X17: dead copies of the 3 rows nearest each query (not vacuumed) make no plain LIMIT 10 search again, and the 3 rows come back",
-          fired == 0 and wrong == 0 and hot == 0, f"searched again in {fired} of 10; nearest rows missing {wrong}; HOT updates {hot}")
+    fired, wrong = search()
+    check("X17: dead copies of the 3 rows nearest each query (not vacuumed) make no plain LIMIT 10 search again, and miss no more of the 3 rows than before the updates",
+          fired == 0 and wrong <= wrong0 and hot == 0,
+          f"searched again in {fired} of 10 (before the updates {fired0}); nearest rows missing {wrong} of 30 (before the updates {wrong0}); HOT updates {hot}")
     p.destroy()
 
 
