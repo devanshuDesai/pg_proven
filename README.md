@@ -1228,6 +1228,15 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   distance. `proven.skip_rank_sort = off` turns this off. A cursor declared with neither SCROLL nor
   NO SCROLL over such a query can no longer fetch backward; Postgres allows that only where the
   plan can.
+- **A similarity sorted descending.** `ORDER BY 1 - (embedding <=> q) DESC` (a Django annotation
+  sorted descending) reads the whole table, as with any Postgres vector index: Postgres uses an
+  index for an ORDER BY only when the key is the distance operator itself, ascending. pg_proven
+  does not rewrite the key, because the two orders differ. Under `DESC`, rows with a NULL vector
+  come first (`NULLS FIRST` is the default for `DESC`), and under cosine so do rows with a zero
+  vector (their distance is NaN, which Postgres sorts above every number); the index holds
+  neither. Write `ORDER BY embedding <=> q` and compute the similarity in the select list. On
+  Cohere 1M (open-search-bench JOURNAL P94) the descending form took 404 to 494 ms with proven,
+  438 to 457 ms with HNSW and 1.5 s with VectorChord, about what the plan with no index scans took.
 - **The first query of a connection.** Without `shared_preload_libraries` or
   `session_preload_libraries`, a backend loads pg_proven while Postgres plans its first query that
   uses a proven index, after the planner hook would have run. For that query, the executor makes
