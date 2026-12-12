@@ -5967,6 +5967,69 @@ def t_x17_share_test():
     p.destroy()
 
 
+def t_x18_forced_generic():
+    """X18: plans forced generic (`plan_cache_mode = force_generic_plan`) whose filter holds a parameter, so that the
+    planner guesses the share it keeps (a third for `price < $2`). 20,000 rows, `price` 0 to 99, proven.recall 0.95,
+    LIMIT 10, 20 queries. (a) The plan takes the index; its first search reads some of the lists, not all; a value
+    that keeps 1% makes the scan search again, wider; values that keep 1% and 30% find at least 0.93 of the true rows.
+    (b) Where the share test cannot run, each search reads every list and the rows are exact: ordered by distance and
+    then id (an Incremental Sort above the scan, so no LIMIT reaches it), and with proven.probes set. (c) In auto mode,
+    a statement run 8 times still gets plans for its values."""
+    p = Node("generic", 28983).init().start()
+    extensions(p)
+    load(p, n=20_000, d=32)
+    p.sql("ALTER TABLE items ADD COLUMN price int")
+    p.sql("UPDATE items SET price = (id * 7919) % 100")
+    p.sql("VACUUM FULL items")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    p.sql("ANALYZE items")
+    qs = ["[" + ",".join(f"{x:.6g}" for x in q) + "]" for q in queries(20, 32)]
+    said = []
+    first = re.compile(r"first search prepares \d+ rows of (\d+) lists")
+    plain = "SELECT id FROM items WHERE price < {v} ORDER BY embedding <=> {q} LIMIT 10"
+    tied = "SELECT id FROM items WHERE price < {v} ORDER BY embedding <=> {q}, id LIMIT 10"
+    out = {}
+    with p.connect() as ref, p.connect() as c:
+        ref.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+        c.add_notice_handler(lambda d: said.append(d.message_primary))
+        c.execute("SET proven.recall = 0.95; SET client_min_messages = debug1; SET plan_cache_mode = force_generic_plan")
+        c.execute("PREPARE g(halfvec, int) AS " + plain.format(v="$2", q="$1"))
+        c.execute("PREPARE t(halfvec, int) AS " + tied.format(v="$2", q="$1"))
+        for name, form, v, probes in (("1%", "g", 1, None), ("30%", "g", 30, None), ("tied", "t", 1, None), ("probes", "g", 1, 4)):
+            if probes:
+                c.execute(f"SET proven.probes = {probes}")
+            plan = " ".join(r[0] for r in c.execute(f"EXPLAIN (COSTS OFF) EXECUTE {form}('{qs[0]}', {v})").fetchall())
+            found = total = again = exact = 0
+            lists = []
+            for q in qs:
+                said.clear()
+                got = [r[0] for r in c.execute(f"EXECUTE {form}('{q}', {v})").fetchall()]
+                want = [r[0] for r in ref.execute((tied if form == "t" else plain).format(v=v, q=f"'{q}'")).fetchall()]
+                found += len(set(got) & set(want))
+                total += len(want)
+                exact += got == want
+                again += any("searches again, wider" in m for m in said)
+                lists += [int(m.group(1)) for x in said for m in [first.search(x)] if m]
+            if probes:
+                c.execute("RESET proven.probes")
+            out[name] = dict(plan=plan, recall=found / max(total, 1), exact=exact, again=again, lists=sorted(set(lists)))
+        c.execute("SET plan_cache_mode = auto; SET client_min_messages = notice")
+        c.execute("PREPARE a(halfvec, int) AS " + plain.format(v="$2", q="$1"))
+        for q in qs[:8]:
+            c.execute(f"EXECUTE a('{q}', 1)").fetchall()
+        auto = " ".join(r[0] for r in c.execute(f"EXPLAIN (COSTS OFF) EXECUTE a('{qs[8]}', 1)").fetchall())
+    p.destroy()
+    detail = "; ".join(f"{k}: recall {o['recall']:.3f}, exact {o['exact']} of 20, wider in {o['again']}, first lists {o['lists'][:4]}" for k, o in out.items())
+    index = all("Index Scan using items_ix" in out[k]["plan"] for k in out)
+    check("X18: forced generic, a parameter in the filter: the plan takes the index, the first search reads some lists, 1% searches again wider, 1% and 30% find 0.93",
+          index and all(out[k]["lists"] and min(out[k]["lists"]) > 0 for k in ("1%", "30%")) and out["1%"]["again"] > 0
+          and out["1%"]["recall"] >= 0.93 and out["30%"]["recall"] >= 0.93, detail + ("" if index else f"; plans {[out[k]['plan'][:120] for k in out]}"))
+    check("X18: forced generic with no LIMIT in reach (Incremental Sort) or proven.probes set: every list, exact rows",
+          "Incremental Sort" in out["tied"]["plan"] and out["tied"]["lists"] == [0] and out["tied"]["exact"] == 20
+          and out["probes"]["lists"] == [0] and out["probes"]["exact"] == 20, detail)
+    check("X18: in auto mode, 8 runs of the statement still get plans for its values", "(price < 1)" in auto and "$2" not in auto, auto[:300])
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":

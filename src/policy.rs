@@ -36,6 +36,27 @@ pub(crate) static SKIP_RANK_SORT: GucSetting<bool> = GucSetting::<bool>::new(tru
 
 static mut PREV_PLANNER: pg_sys::planner_hook_type = None;
 
+thread_local! {
+    /// Is the planner making a generic plan its caller asked for (CURSOR_OPT_GENERIC_PLAN:
+    /// `EXPLAIN (GENERIC_PLAN)`, SPI)? Such a plan has no plans for values to fall back on, as
+    /// one under `plan_cache_mode = force_generic_plan` has none (`am::amcostestimate`).
+    static GENERIC_PLANNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the plan being made is a generic plan its caller asked for (`GENERIC_PLANNING`).
+pub(crate) fn planning_generic() -> bool {
+    GENERIC_PLANNING.get()
+}
+
+/// Puts `GENERIC_PLANNING` back as it was, also when the planner raises an ERROR.
+struct RestoreGeneric(bool);
+
+impl Drop for RestoreGeneric {
+    fn drop(&mut self) {
+        GENERIC_PLANNING.set(self.0);
+    }
+}
+
 /// Did this backend load the library in the transaction now running? (`install`)
 static LOADED_IN_XACT: AtomicBool = AtomicBool::new(false);
 
@@ -109,6 +130,7 @@ unsafe extern "C-unwind" fn planner(parse: *mut pg_sys::Query, query_string: *co
         if !parse.is_null() && (*parse).hasRowSecurity && REWRITE_POLICIES.get() {
             rewrite_query(parse, 0);
         }
+        let _restore = RestoreGeneric(GENERIC_PLANNING.replace(options & pg_sys::CURSOR_OPT_GENERIC_PLAN as c_int != 0));
         let stmt = match PREV_PLANNER {
             // (another extension's hook: an ERROR in it must cross our frames as pgrx requires)
             Some(prev) => pg_sys::ffi::pg_guard_ffi_boundary(|| prev(parse, query_string, options, params)),

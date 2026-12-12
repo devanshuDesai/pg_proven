@@ -2077,7 +2077,8 @@ unsafe fn plan_scans(node: *mut pg_sys::PlanState, above: Option<Above>) {
                 // 10 at proven.recall 0.95), and each search of such a scan read every list. The
                 // share test (`short_of_share`) now finds a search whose rows pass less often than
                 // its share says, by the rows that come through, and the next search reads more
-                // lists: the guess only sizes the first search.
+                // lists: the guess only sizes the first search, where the test can run (see the
+                // scan's first search).
                 // A qual that bounds the ORDER BY distance (`distance_bound`) drops no row the scan
                 // could not drop itself, by the bound, so its parameters leave the share known.
                 let (bound, others) = distance_bound(scan);
@@ -2529,13 +2530,23 @@ unsafe extern "C-unwind" fn amcostestimate(
         // force_generic_plan) has no plans made for the values to fall back on: priced as reading
         // every row, it lost to a parallel sequential scan of the table where its scan was 6 to 10
         // times faster (JSONB filters on Cohere 1M, as LangChain and LlamaIndex bind them: 400 to
-        // 440 ms against 39 to 73 ms). So it is priced from the planner's guess, as a plan for
-        // values is; its scan sizes its first search by that guess, and the share test
-        // (`short_of_share`) searches wider when the rows pass less often than guessed.
+        // 440 ms against 39 to 73 ms). So it is priced from the planner's guess, at a tenth of the
+        // share guessed: a value can keep far fewer rows than the guess, and the scan then reads
+        // more rows than its price says, where a plan through another index that serves the qual
+        // (a B-tree on the column) reads few. Its scan sizes its first search by the guess itself,
+        // and the share test (`short_of_share`) searches wider when the rows pass less often. A
+        // generic plan the caller asks for (`EXPLAIN (GENERIC_PLAN)`, SPI's
+        // CURSOR_OPT_GENERIC_PLAN) has no plans for values either (`policy::planning_generic`).
+        // (Postgres keeps a saved plan when plan_cache_mode changes: a generic plan made in auto
+        // mode keeps its price under force_generic_plan until the statement is prepared again.)
         let seen = (*path).path.rows * in_subquery_correction(root, rel);
         let passes = if seen.is_finite() && seen < own - 1.0 { (seen / own).clamp(1e-6, 1.0) } else { 1.0 };
-        let forced = pg_sys::plan_cache_mode == pg_sys::PlanCacheMode::PLAN_CACHE_MODE_FORCE_GENERIC_PLAN as std::ffi::c_int;
-        let out = if !forced && executor_params(info, (*path).indexclauses) { 1.0 } else { (*path).path.rows };
+        let forced = pg_sys::plan_cache_mode == pg_sys::PlanCacheMode::PLAN_CACHE_MODE_FORCE_GENERIC_PLAN as std::ffi::c_int || crate::policy::planning_generic();
+        let out = match executor_params(info, (*path).indexclauses) {
+            true if forced => ((*path).path.rows / 10.0).max(1.0),
+            true => 1.0,
+            false => (*path).path.rows,
+        };
         (*path).path.rows = with_passes(out, passes);
         // Before the first row comes back, every kept row's first level is scored: a small fraction
         // of an operator call each (and a comparison per row for the filter). Reading on costs more
@@ -5229,6 +5240,15 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                     if widening.measured && st.limit >= 1.0 && st.passes > 0.0 {
                         covers = (st.limit / st.passes).ceil().min(usize::MAX as f64 / 2.0) as usize;
                     }
+                }
+                // A share the planner guessed, for a generic plan's parameters, is searched from only
+                // where the share test can widen the search: with a LIMIT the scan sees, and lists
+                // that proven.recall chose. Elsewhere (no LIMIT in reach: under an Incremental Sort,
+                // in a cursor, `LIMIT (SELECT ...)`; proven.probes set) each search reads every
+                // list, so that each row it drops is dropped with proof, and every later search
+                // does too (a review of b468b9d).
+                if st.unknown && (st.limit_state.is_null() || covers == usize::MAX || !(st.limit >= 1.0)) {
+                    st.probes = 0;
                 }
                 let k = match crate::K.get() {
                     k if k > 0 => k as usize,
