@@ -892,7 +892,17 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   the rows handed out show (at most the LIMIT over them) and reads more lists for it. Each search
   ends with a value that tells the executor how far every later row is at least; it is at most the
   k-th upper bound of the rows the search found, so that a later search can still hand out the
-  rows just past them. The table is
+  rows just past them. A search's lists find the rows nearest the target only as far out as the
+  LIMIT over the share, and a later search drops the rows nearer than the last row handed out. So
+  when a filter keeps fewer rows than the plan foresaw, a row that passes and lies in a list the
+  first search did not read was lost. Once the rows handed out pass the reach of the lists, the
+  scan now counts the rows that came through the LIMIT against the rows the executor has seen (the
+  rows it still holds to sort are not seen). If so few would come through at the share with a
+  chance below one in 1,000, the scan stops handing out that search's rows and searches again with
+  more lists. It does not count in an exact scan, or when `proven.probes` names the list count. On
+  the framework queries of JOURNAL P94 at `proven.recall` 0.9 to 0.99, tenant filters on a JSONB
+  key (0.1 to 0.3% of rows) found 0.70 to 0.90 of the true 10 before, and 0.90 to 1.000 after, in
+  1.02 to 2.1 times the time (48 to 127 ms). The table is
   always measured at `proven.tail` 0.5 and `proven.hedge` 0.4 (their defaults), whatever the
   session that builds the index, or grows one built empty, has set; and a scan whose list count
   `proven.recall` chose searches at 0.5 and 0.4 too, ignoring the session's `proven.tail` and
