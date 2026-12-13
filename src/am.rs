@@ -3414,7 +3414,8 @@ impl Widening {
 }
 
 /// The segment rows a search may return under `quals` (at least one): a bit a row, cleared by each
-/// qual. (The cache holds no row vacuum has removed.) Made once a map for the last few sets of
+/// qual; with the share of them that truly pass (`true_share`) and how many they are (counted once:
+/// a million rows are 15,625 words to count, a few microseconds a scan). (The cache holds no row vacuum has removed.) Made once a map for the last few sets of
 /// quals: a column is 8 bytes a row, and reading all of it costs more than a filtered search of
 /// a few lists does (1M rows on a 2.3 GHz Xeon: 0.7 ms a qual, 0.35 with AVX2, against 0.5 ms
 /// for the search of 1,024 lists at one row in ten).
@@ -3424,17 +3425,17 @@ impl Widening {
 /// kept: bytes that changed under the map (damage on the device, in memory, a stray write) would
 /// drop rows that match from an exact search, or keep rows that do not. The damage, if they differ:
 /// the scan then reads the table (`ScanState::from_the_table`).
-fn kept(quals: &[Qual], mapped: &store::Mapped) -> Result<(std::rc::Rc<[u64]>, f64), store::ColumnDamage> {
+fn kept(quals: &[Qual], mapped: &store::Mapped) -> Result<(std::rc::Rc<[u64]>, f64, usize), store::ColumnDamage> {
     /// Sets of quals kept a map, and bytes of bits (the newest is kept whatever its size).
     const SETS: usize = 8;
     const BYTES: usize = 64 << 20;
     let key: store::QualsKey = quals.iter().map(|q| (q.column, q.strategy, q.values.clone())).collect();
     let mut cache = mapped.kept.borrow_mut();
-    if let Some(at) = cache.iter().position(|(k, _, _)| *k == key) {
+    if let Some(at) = cache.iter().position(|(k, _, _, _)| *k == key) {
         let hit = cache.remove(at);
-        let (bits, share) = (hit.1.clone(), hit.2);
+        let (bits, share, count) = (hit.1.clone(), hit.2, hit.3);
         cache.insert(0, hit);
-        return Ok((bits, share));
+        return Ok((bits, share, count));
     }
     let words = mapped.seg.rows().div_ceil(64);
     let sums = mapped.columns.iter().any(|c| c.sums.is_some());
@@ -3449,16 +3450,17 @@ fn kept(quals: &[Qual], mapped: &store::Mapped) -> Result<(std::rc::Rc<[u64]>, f
     #[cfg(not(target_arch = "x86_64"))]
     let bits = if sums { kept_bits::<true>(quals, &mapped.columns, words) } else { kept_bits::<false>(quals, &mapped.columns, words) }?;
     let bits: std::rc::Rc<[u64]> = bits.into();
-    let share = true_share(quals, mapped, bits.iter().map(|w| w.count_ones() as usize).sum())?;
-    cache.insert(0, (key, bits.clone(), share));
+    let count = bits.iter().map(|w| w.count_ones() as usize).sum();
+    let share = true_share(quals, mapped, count)?;
+    cache.insert(0, (key, bits.clone(), share, count));
     let mut total = 0;
-    let keep = cache.iter().take(SETS).take_while(|(_, b, _)| {
+    let keep = cache.iter().take(SETS).take_while(|(_, b, _, _)| {
         total += 8 * b.len();
         total <= BYTES
     });
     let keep = keep.count().max(1);
     cache.truncate(keep);
-    Ok((bits, share))
+    Ok((bits, share, count))
 }
 
 /// Of the segment rows `quals` keep (`kept` of them), the share that truly pass them, as
@@ -4702,7 +4704,7 @@ impl ScanState {
                 let ask = some && advising(m);
                 m.first_level_by_row(ask);
                 self.scratch.advise = ask.then_some(advise as fn(&[u8]));
-                let faults = major_faults();
+                let faults = if some { major_faults() } else { 0 }; // (`waited`: a search of some lists)
                 let hits = m.seg.search_also(&self.query, need, probes, self.tol, self.include.as_deref(), tail, &also, &mut self.scratch);
                 self.scratch.advise = None; // (the scan's other searches, of every list, never ask)
                 // Bytes the search read do not match their checksum (bad media, a lost write, a
@@ -5121,7 +5123,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             let built = meta.recall.iter().find(|&&(p, r)| p > 0 && r >= target).map_or(0, |&(p, _)| p as usize);
             let mut widening = Widening { probes: st.probes, built, kept: None, rows, lists, target, recall: meta.recall, filtered: meta.filtered, measured: st.measured };
             if !st.quals.is_empty() {
-                let (bits, share) = match kept(&st.quals, mapped) {
+                let (bits, share, count) = match kept(&st.quals, mapped) {
                     Ok(k) => k,
                     Err(what) => {
                         // A filter column's bytes changed under the map: the rows its quals keep
@@ -5133,7 +5135,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
                         return;
                     }
                 };
-                st.kept_rows = bits.iter().map(|w| w.count_ones() as usize).sum::<usize>();
+                st.kept_rows = count;
                 widening.kept = Some((st.kept_rows, share));
                 st.share = share;
                 st.include = Some(bits);

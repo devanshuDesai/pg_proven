@@ -582,8 +582,9 @@ pub(crate) struct Mapped {
     /// The rows that the filter quals of recent scans kept, a bit a row, newest first (`am::kept`):
     /// the columns never change under a map, so a scan with the same quals as one before reads
     /// its bits instead of the columns again. (Made from columns whose sums checked: the bits are
-    /// in this backend's memory, not on the device, and are not checked again.)
-    pub(crate) kept: RefCell<Vec<(QualsKey, Rc<[u64]>, f64)>>,
+    /// in this backend's memory, not on the device, and are not checked again.) With each: the
+    /// share of them that truly pass (`am::true_share`), and how many bits are set.
+    pub(crate) kept: RefCell<Vec<(QualsKey, Rc<[u64]>, f64, usize)>>,
     /// For each array filter column a scan's quals have read, its `Signatures` (made once a map).
     pub(crate) signatures: RefCell<Vec<(usize, Rc<Signatures>)>>,
     /// What the cache is, as its file's trailer says (format 5; `None` for format 4).
