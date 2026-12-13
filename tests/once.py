@@ -21,6 +21,8 @@ OLD = Path(os.environ.get("ONCE_OLD", "/root/vecbench/once-pg020/bin"))
 ROOT = Path(os.environ.get("ONCE_ROOT", "/root/vecbench"))
 DATA = Path(os.environ.get("ONCE_DATA", "/home/user/open-search-bench/data/vec"))
 AS = ["runuser", "-u", "vecbench", "--"] if os.geteuid() == 0 else []
+# (proven.inject_fault works only in a server started with this in its environment; runuser keeps it)
+os.environ["PG_PROVEN_FAULTS"] = "1"
 results = []
 
 
@@ -6028,6 +6030,324 @@ def t_x18_forced_generic():
           "Incremental Sort" in out["tied"]["plan"] and out["tied"]["lists"] == [0] and out["tied"]["exact"] == 20
           and out["probes"]["lists"] == [0] and out["probes"]["exact"] == 20, detail)
     check("X18: in auto mode, 8 runs of the statement still get plans for its values", "(price < 1)" in auto and "$2" not in auto, auto[:300])
+
+
+def t_x19_drain_errors_and_signatures():
+    """X19: the drain (X15), in two forms red-team round 12 named. (a) A qual that raises an error that is not a data
+    error, on a row the index's path never reaches: a STABLE PL/pgSQL function that raises (P0001, and 42501) on a row
+    with no key, the row farthest from each query. The pass meets it and rolls back, and the scan reads on through the
+    index: no query fails, and each gives a sequential scan's rows. (b) An array filter column's signatures that pass
+    almost every row: rows of 50 groups of 50,000 (about 51 of 64 bits set), a user of 200 groups that no row holds, or
+    that 3 rows hold. `acl && ARRAY[...]` passes nearly every signature, and the executor's check drops the rows: the
+    scan reads the table once (the pass) rather than handing out the whole index, and gives a sequential scan's rows."""
+    p = Node("drain3", 28984).init(conf="autovacuum = off").start()
+    extensions(p)
+    load(p, n=20_000, d=32)
+    p.sql("ALTER TABLE items ADD COLUMN meta jsonb, ADD COLUMN acl int4[]")
+    p.sql("UPDATE items SET meta = jsonb_build_object('k', (id % 1000)::text), "
+          "acl = ARRAY(SELECT (hashint4(id * 100 + g) & 2147483647) % 50000 FROM generate_series(1, 50) g)")
+    p.sql("VACUUM FULL items")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    p.sql("VACUUM ANALYZE items")
+    p.sql("CREATE FUNCTION k_is(m jsonb, v text) RETURNS bool STABLE LANGUAGE plpgsql AS "
+          "$$BEGIN IF NOT m ? 'k' THEN RAISE EXCEPTION 'no k'; END IF; RETURN m->>'k' = v; END$$")
+    p.sql("CREATE FUNCTION k_may(m jsonb, v text) RETURNS bool STABLE LANGUAGE plpgsql AS "
+          "$$BEGIN IF NOT m ? 'k' THEN RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'not allowed'; END IF; RETURN m->>'k' = v; END$$")
+    qs = [HalfVector(q) for q in queries(10, 32)]
+    sel = "SELECT id, embedding <=> %(q)s AS d FROM items"
+    notes, errors = [], []
+    def note(d):
+        if "come from a pass over the table" in d.message_primary:
+            notes.append(d.message_primary)
+        if "met an error" in d.message_primary:
+            errors.append(d.message_primary)
+    out = {}
+    with p.connect() as ref, p.connect() as c:
+        ref.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+        c.execute("SET enable_seqscan = off; SET client_min_messages = debug1")
+        c.add_notice_handler(note)
+        for fn in ("k_is", "k_may"):
+            wrong, failed = 0, []
+            notes.clear(), errors.clear()
+            for q in qs:
+                c.execute("INSERT INTO items (id, embedding, cat, meta, acl) VALUES (40000, %s, 0, '{}', '{}')", (HalfVector(-q.to_numpy()),))
+                want = ref.execute(f"{sel} WHERE meta ? 'k' AND meta->>'k' = '7' ORDER BY embedding <=> %(q)s LIMIT 5", {"q": q}).fetchall()
+                try:
+                    got = c.execute(f"{sel} WHERE {fn}(meta, '7') ORDER BY embedding <=> %(q)s LIMIT 5", {"q": q}).fetchall()
+                    wrong += got != want
+                except psycopg.Error as e:
+                    wrong += 1
+                    failed.append(str(e).splitlines()[0][:100])
+                c.execute("DELETE FROM items WHERE id = 40000")
+            out[fn] = dict(wrong=wrong, failed=failed[:2], rolled=len(errors), drained=len(notes))
+    check("X19: a function that raises (P0001, 42501) on a row the index's path never reaches fails no query: the pass rolls back, the rows are a sequential scan's",
+          all(o["wrong"] == 0 and not o["failed"] and o["rolled"] >= 1 for o in out.values()), str(out))
+    # (b) signatures that pass almost every row
+    p.sql("DROP INDEX items_ix")
+    p.sql("CREATE INDEX items_acl ON items USING proven (embedding halfvec_cosine_ops, acl)")
+    p.sql("UPDATE items SET acl = acl || 70000 WHERE id IN (1234, 5678, 9012)")
+    p.sql("VACUUM ANALYZE items")
+    groups = "ARRAY[" + ",".join(str(60000 + g) for g in range(199)) + "]"
+    sig = {}
+    with p.connect() as ref, p.connect() as c:
+        ref.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+        c.execute("SET enable_seqscan = off; SET enable_bitmapscan = off; SET client_min_messages = debug1")
+        c.add_notice_handler(note)
+        for name, arr in (("no row", groups.replace("]", ",60199]")), ("3 rows", groups.replace("]", ",70000]"))):
+            sql = f"{sel} WHERE acl && {arr} ORDER BY embedding <=> %(q)s LIMIT 10"
+            plan = " ".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) " + sql, {"q": qs[0]}).fetchall())
+            notes.clear()
+            wrong = 0
+            for q in qs:
+                wrong += c.execute(sql, {"q": q}).fetchall() != ref.execute(sql, {"q": q}).fetchall()
+            sig[name] = dict(wrong=wrong, drained=len(notes), index="items_acl" in plan)
+    check("X19: an array filter whose signatures pass almost every row (200 groups against rows of 50): the pass reads the table, and the rows are a sequential scan's",
+          all(s["wrong"] == 0 and s["drained"] >= 1 and s["index"] for s in sig.values()), str(sig))
+    p.destroy()
+
+
+def t_x20_generic_served_elsewhere():
+    """X20: a plan forced generic whose parameter filter another index serves. 20,000 rows; `grp` holds 19 values of
+    about 5% each and one value (99) of 10 rows, under a B-tree. `WHERE grp = $2 ORDER BY embedding <=> $1 LIMIT 10`,
+    forced generic: the plan reads the B-tree, which finds the 10 rows of the rare value at once (priced from the
+    guess, the proven scan would hand out rows until it found them), and its rows are a sequential scan's. A filter
+    no other index serves (`meta->>'k' = $2`, with a GIN on `meta`, which does not serve `->>`) still takes the
+    proven scan (with sequential scans off: on 20,000 rows one costs less than either index)."""
+    p = Node("generic2", 28985).init().start()
+    extensions(p)
+    load(p, n=20_000, d=32)
+    p.sql("ALTER TABLE items ADD COLUMN grp int, ADD COLUMN meta jsonb")
+    p.sql("UPDATE items SET grp = CASE WHEN id % 2000 = 7 THEN 99 ELSE id % 19 END, meta = jsonb_build_object('k', (id % 100)::text)")
+    p.sql("VACUUM FULL items")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    p.sql("CREATE INDEX items_grp ON items (grp)")
+    p.sql("CREATE INDEX items_meta ON items USING gin (meta jsonb_path_ops)")
+    p.sql("ANALYZE items")
+    qs = ["[" + ",".join(f"{x:.6g}" for x in q) + "]" for q in queries(10, 32)]
+    with p.connect() as ref, p.connect() as c:
+        ref.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+        c.execute("SET plan_cache_mode = force_generic_plan; SET proven.recall = 0.95")
+        c.execute("PREPARE g(halfvec, int) AS SELECT id FROM items WHERE grp = $2 ORDER BY embedding <=> $1 LIMIT 10")
+        c.execute("PREPARE m(halfvec, text) AS SELECT id FROM items WHERE meta->>'k' = $2 ORDER BY embedding <=> $1 LIMIT 10")
+        rare = " ".join(r[0] for r in c.execute(f"EXPLAIN (COSTS OFF) EXECUTE g('{qs[0]}', 99)").fetchall())
+        # (20,000 rows: a sequential scan and a sort cost less than either index here; without it, the choice is
+        # between the proven scan and the GIN, which cannot serve `->>`)
+        c.execute("SET enable_seqscan = off")
+        jsonb = " ".join(r[0] for r in c.execute(f"EXPLAIN (COSTS OFF) EXECUTE m('{qs[0]}', '7')").fetchall())
+        c.execute("RESET enable_seqscan")
+        wrong = 0
+        spent = 0.0
+        for q in qs:
+            t0 = time.perf_counter()
+            got = sorted(r[0] for r in c.execute(f"EXECUTE g('{q}', 99)").fetchall())
+            spent += time.perf_counter() - t0
+            want = sorted(r[0] for r in ref.execute(f"SELECT id FROM items WHERE grp = 99 ORDER BY embedding <=> '{q}' LIMIT 10").fetchall())
+            wrong += got != want
+        ms = spent * 100
+    p.destroy()
+    check("X20: forced generic, `grp = $2` under a B-tree: the plan reads the B-tree and the rare value's rows are right; `meta->>'k' = $2` (a GIN on meta does not serve it) takes the proven scan",
+          "items_grp" in rare and "items_ix" not in rare and wrong == 0 and "items_ix" in jsonb,
+          f"plan for grp: {rare[:160]}; for meta->>'k': {jsonb[:120]}; wrong {wrong} of 10; {ms:.1f} ms a query")
+
+
+def t_x21_partitions_share():
+    """X21: the share test (X17) on a partitioned table, where a MergeAppend lies between each partition's scan and
+    the LIMIT. 100,000 rows in 8 hash partitions and the same rows in one table, a proven index on each, proven.recall
+    0.95, LIMIT 10, 20 queries. Two filters on a JSONB key: (a) "planted": for each query, a value (that the planner
+    takes to keep 0.5%) held by 3 rows among the 50 nearest and by 9 rows between the 5,000th and the 40,000th nearest;
+    (b) "tenants": `IN` of two tenants of 0.1% each (the planner takes 1%), spread over the space and over every
+    partition, so that the rows through the LIMIT come from all 8 partitions at once. Each partition's scan must count
+    its own rows, not the other partitions': the partitioned table must find as many of the true rows as the plain one
+    does, less 0.02, and at least 0.93."""
+    p = Node("parts", 28986).init(conf="autovacuum = off").start()
+    extensions(p)
+    load(p, table="flat", n=100_000, d=32)
+    p.sql("ALTER TABLE flat ADD COLUMN meta jsonb")
+    p.sql("UPDATE flat SET meta = jsonb_build_object('t', (id % 1000)::text)")
+    qs = [HalfVector(q) for q in queries(20, 32)]
+    with p.connect() as w:
+        for i, q in enumerate(qs):
+            ranked = [r[0] for r in w.execute("SELECT id FROM flat ORDER BY embedding <=> %s, id", (q,)).fetchall()]
+            mine = ranked[10:50:14][:3] + ranked[5000:40000:3900][:9]
+            w.execute("UPDATE flat SET meta = jsonb_build_object('t', %s::text) WHERE id = ANY(%s)", (f"q{i}", mine))
+    p.sql("CREATE TABLE parts (id int, embedding halfvec(32), cat int, meta jsonb) PARTITION BY HASH (id)")
+    for k in range(8):
+        p.sql(f"CREATE TABLE parts_{k} PARTITION OF parts FOR VALUES WITH (MODULUS 8, REMAINDER {k})")
+    p.sql("INSERT INTO parts SELECT id, embedding, cat, meta FROM flat")
+    p.sql("VACUUM FULL flat")
+    p.sql("CREATE INDEX flat_ix ON flat USING proven (embedding halfvec_cosine_ops)")
+    p.sql("CREATE INDEX parts_ix ON parts USING proven (embedding halfvec_cosine_ops)")
+    p.sql("VACUUM ANALYZE flat")
+    p.sql("VACUUM ANALYZE parts")
+    said = []
+    out = {}
+    cases = {
+        "planted": ("meta->>'t' = %s", lambda i: (f"q{i}",)),
+        "tenants": ("meta->>'t' IN (%s, %s)", lambda i: (str(7 * i + 3), str(7 * i + 500))),
+    }
+    with p.connect() as ref, p.connect() as c:
+        ref.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+        c.execute("SET enable_seqscan = off; SET proven.recall = 0.95; SET client_min_messages = debug1")
+        c.add_notice_handler(lambda d: said.append(d.message_primary))
+        for case, (where, args) in cases.items():
+            for table in ("flat", "parts"):
+                sql = f"SELECT id FROM {table} WHERE {where} ORDER BY embedding <=> %s LIMIT 10"
+                plan = " ".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) " + sql, args(0) + (qs[0],)).fetchall())
+                found = total = again = 0
+                for i, q in enumerate(qs):
+                    said.clear()
+                    got = {r[0] for r in c.execute(sql, args(i) + (q,)).fetchall()}
+                    want = [r[0] for r in ref.execute(sql, args(i) + (q,)).fetchall()]
+                    found += len(got & set(want))
+                    total += len(want)
+                    again += sum("searches again, wider" in m for m in said)
+                out[f"{case} {table}"] = dict(recall=round(found / max(total, 1), 3), again=again, merge="Merge Append" in plan, index=plan.count("Index Scan"))
+    p.destroy()
+    ok = all(out[f"{case} parts"]["merge"] and out[f"{case} parts"]["index"] == 8 and out[f"{case} flat"]["recall"] >= 0.93
+             and out[f"{case} parts"]["recall"] >= min(0.93, out[f"{case} flat"]["recall"] - 0.02) for case in cases)
+    check("X21: on a partitioned table (a MergeAppend under the LIMIT) the share test finds as many of the true rows as on one table, and at least 0.93", ok, str(out))
+
+
+def t_x22_read_error_under_map():
+    """X22: a read error under a cache file's map (a file cut short while a backend has it mapped: each read past the
+    end raises SIGBUS, as a bad sector does). Before the guard, SIGBUS killed the backend, and the postmaster ended
+    every session and ran crash recovery. Now the backend's next search reads zeros there, takes the file for damaged
+    (removed, and made again), and answers from the table: 10 exact searches give a sequential scan's rows, the server
+    did not restart, and another session open before is still there."""
+    p = Node("sigbus", 28987).init().start()
+    extensions(p)
+    load(p, n=20_000, d=32)
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    p.sql("ANALYZE items")
+    qs = [HalfVector(q) for q in queries(10, 32)]
+    sql = "SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10"
+    other = p.connect()
+    started = other.execute("SELECT pg_postmaster_start_time()").fetchone()[0]
+    log0 = len(p.log())
+    wrong, failed = 0, []
+    with p.connect() as ref, p.connect() as c:
+        ref.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+        c.execute("SET enable_seqscan = off")
+        c.execute(sql, (qs[0],)).fetchall()  # (maps the cache)
+        path = p.cache_files("items_ix")[-1]
+        size = path.stat().st_size
+        os.truncate(path, 4096)
+        for q in qs:
+            try:
+                wrong += [r[0] for r in c.execute(sql, (q,)).fetchall()] != [r[0] for r in ref.execute(sql, (q,)).fetchall()]
+            except psycopg.Error as e:
+                wrong += 1
+                failed.append(str(e).splitlines()[0][:100])
+                break
+    try:
+        alive = other.execute("SELECT pg_postmaster_start_time()").fetchone()[0] == started
+    except psycopg.Error:
+        alive = False
+    log = p.log()[log0:]
+    crashed = "terminated by signal" in log or "terminating any other active server processes" in log
+    # (the zeros fail a unit's read checks first where the search reads a whole unit; the map's own mark where not)
+    said = [line.split("WARNING:", 1)[-1].strip()[:160] for line in log.splitlines() if "proven:" in line and ("damaged" in line or "SIGBUS" in line)]
+    p.destroy()
+    check("X22: a cache file cut short under a backend's map: no crash, the search answers from the table, the file is taken for damaged",
+          wrong == 0 and not failed and alive and not crashed and bool(said),
+          f"wrong {wrong} of 10; errors {failed}; other session alive {alive}; crash in the log {crashed}; file was {size} bytes; the log: {said[:2]}")
+
+
+def t_x23_later_search_order():
+    """X23: a fuzzer's finds in approximate scans whose executor wants more rows than the first search found.
+    (a) proven.probes 3 at proven.tail 1, cosine, after 3 rows of 3,000 are deleted: a later, wider search found rows
+    nearer than the last row handed out and handed them out under its value, and the executor raised "index returned
+    tuples in wrong order". 40 queries, LIMIT 1 OFFSET 200: none may raise. (b) The zero query under inner product
+    (every row at distance 0) with proven.k 1 and LIMIT 300, at proven.probes 5 and at proven.recall 0.5: a later
+    search left out every row whose bound was below the last value handed out, and the scan returned 85 to 215 rows of
+    300. Each must return 300. (c) A cursor read to its end at proven.probes 1 over 2,000 rows: reported (rows a later
+    search finds nearer than a row already handed out are left out), and at least 95% must come back."""
+    p = Node("later", 28988).init().start()
+    extensions(p)
+    p.sql("CREATE TABLE k3 (id int PRIMARY KEY, embedding vector(5))")
+    p.sql("INSERT INTO k3 SELECT i, ARRAY[sin(i), cos(i * 1.3), sin(i * 0.7), cos(i * 2.1), sin(i * 3.3)]::vector(5) FROM generate_series(1, 3000) i")
+    p.sql("CREATE INDEX k3_idx ON k3 USING proven (embedding vector_cosine_ops)")
+    p.sql("CREATE TABLE k4 (id int PRIMARY KEY, embedding vector(16))")
+    p.sql("INSERT INTO k4 SELECT i, (SELECT array_agg(sin(i * j * 0.37 + j)) FROM generate_series(1, 16) j)::vector(16) FROM generate_series(1, 5000) i")
+    p.sql("CREATE INDEX k4_idx ON k4 USING proven (embedding vector_ip_ops) WITH (lists = 250)")
+    p.sql("CREATE TABLE k1 (id int, embedding vector(4))")
+    p.sql("INSERT INTO k1 SELECT i, ARRAY[sin(i), cos(i * 1.3), sin(i * 0.7), cos(i * 2.1)]::vector(4) FROM generate_series(1, 2000) i")
+    p.sql("CREATE INDEX k1_idx ON k1 USING proven (embedding vector_l2_ops)")
+    p.sql("ANALYZE k3; ANALYZE k4; ANALYZE k1")
+    p.sql("DELETE FROM k3 WHERE id % 1000 = 7")
+    raised, plans = 0, []
+    rng = np.random.default_rng(23)
+    with p.connect() as c:
+        c.execute("SET enable_seqscan = off; SET proven.probes = 3; SET proven.hedge = 0; SET proven.tail = 1")
+        for i in range(40):
+            q = "[" + ",".join(f"{x:.6g}" for x in rng.uniform(-1, 1, 5)) + "]"
+            sql = f"SELECT id FROM k3 ORDER BY embedding <=> '{q}' LIMIT 1 OFFSET 200"
+            if i == 0:
+                plans.append(" ".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) " + sql).fetchall()))
+            try:
+                c.execute(sql).fetchall()
+            except Exception as e:  # noqa: BLE001
+                raised += 1
+                c.rollback()
+                c.execute("SET enable_seqscan = off; SET proven.probes = 3; SET proven.hedge = 0; SET proven.tail = 1")
+        c.execute("RESET ALL; SET enable_seqscan = off")
+        zero = "[" + ",".join(["0"] * 16) + "]"
+        sql = f"SELECT count(*) FROM (SELECT id FROM k4 ORDER BY embedding <#> '{zero}' LIMIT 300) s"
+        plans.append(" ".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) " + sql).fetchall()))
+        c.execute("SET proven.probes = 5; SET proven.k = 1")
+        probes5 = c.execute(sql).fetchone()[0]
+        c.execute("RESET proven.probes; SET proven.recall = 0.5")
+        recall5 = c.execute(sql).fetchone()[0]
+        c.execute("RESET ALL")
+    with p.connect() as c:
+        c.execute("BEGIN; SET LOCAL proven.probes = 1; SET LOCAL enable_seqscan = off")
+        plans.append(" ".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) SELECT id FROM k1 ORDER BY embedding <-> '[0.1,0.2,0.3,0.4]'").fetchall()))
+        c.execute("DECLARE cur CURSOR FOR SELECT id FROM k1 ORDER BY embedding <-> '[0.1,0.2,0.3,0.4]'")
+        ids = [r[0] for r in c.execute("FETCH ALL FROM cur").fetchall()]
+        c.execute("COMMIT")
+    p.destroy()
+    proven_plans = all("_idx" in x for x in plans)
+    check("X23: later, wider searches: no wrong-order error at proven.tail 1, a LIMIT 300 of tied rows comes back whole, a cursor read to its end keeps 95%",
+          proven_plans and raised == 0 and probes5 == 300 and recall5 == 300 and len(ids) >= 1900 and len(set(ids)) == len(ids),
+          f"raised {raised} of 40; LIMIT 300 of tied rows: {probes5} at probes 5, {recall5} at recall 0.5; cursor {len(ids)} of 2000 rows ({len(set(ids))} distinct); proven plans {proven_plans}")
+
+
+def t_x24_later_search_sets():
+    """X24: a later search over an index of sets of halfvecs (`halfvec(8)[]`, by each set's nearest member). Rows new
+    to a later search whose bounds do not tell are checked against the distance the executor computes, read from the
+    table; a set's operator takes its element type from its call's expression, which the scan key's function lacks,
+    and read the halfvec query as a vector: "expected a vector datum". Sets are left out of that check. 3,000 rows
+    of 1 to 3 members, a filter the index does not hold (`lang = 3`, 1 row in 20), proven.probes 2 of 30 lists and
+    proven.recall 0.9, LIMIT 10, 20 queries each: no query may fail, and each returns 10 rows in ascending distance."""
+    p = Node("setslater", 28989).init().start()
+    extensions(p)
+    p.sql("CREATE TABLE sets (id int PRIMARY KEY, lang int, faces halfvec(8)[])")
+    p.sql("INSERT INTO sets SELECT i, i % 20, (SELECT array_agg((SELECT array_agg(sin(i * 0.37 * m + k * 1.3 + m))::halfvec(8) FROM generate_series(1, 8) k)) FROM generate_series(1, 1 + i % 3) m) FROM generate_series(1, 3000) i")
+    p.sql("CREATE INDEX sets_idx ON sets USING proven (faces halfvec_set_l2_ops) WITH (lists = 30)")
+    p.sql("ANALYZE sets")
+    rng = np.random.default_rng(24)
+    out = {}
+    with p.connect() as c:
+        for name, setting in [("probes 2", "SET proven.probes = 2"), ("recall 0.9", "SET proven.recall = 0.9")]:
+            c.execute(f"RESET ALL; SET enable_seqscan = off; {setting}")
+            failed, short, unordered, plan = [], 0, 0, ""
+            for i in range(20):
+                q = "[" + ",".join(f"{x:.5g}" for x in rng.uniform(-1, 1, 8)) + "]"
+                sql = f"SELECT id, faces <-> '{q}'::halfvec AS d FROM sets WHERE lang = 3 ORDER BY faces <-> '{q}'::halfvec LIMIT 10"
+                if i == 0:
+                    plan = " ".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) " + sql).fetchall())
+                try:
+                    rows = c.execute(sql).fetchall()
+                except Exception as e:  # noqa: BLE001
+                    failed.append(str(e).splitlines()[0][:100])
+                    c.execute(f"RESET ALL; SET enable_seqscan = off; {setting}")
+                    continue
+                short += len(rows) != 10
+                unordered += any(rows[j][1] > rows[j + 1][1] for j in range(len(rows) - 1))
+            out[name] = {"failed": len(failed), "first error": failed[:1], "short": short, "unordered": unordered, "index": "sets_idx" in plan}
+    p.destroy()
+    check("X24: later searches over an index of halfvec sets under a filter the index does not hold: no query fails, 10 rows each, in order",
+          all(v["failed"] == 0 and v["short"] == 0 and v["unordered"] == 0 and v["index"] for v in out.values()), str(out))
 
 
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}

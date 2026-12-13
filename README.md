@@ -8,9 +8,16 @@ It is much faster than a sequential scan on most queries, not all: under a filte
 index was not given, one that keeps almost no rows, or 1% to 3% of them under an index of its own,
 can be slower (see "A filter that keeps almost nothing" and "Not yet"). Earlier builds returned wrong rows in cases now fixed and
 tested: an array filter with `@>`, a crash between a fold's two writes, and a damaged cache file
-(open-search-bench JOURNAL P53, P71 and P80, and REPORT "It is not crash safe"). (NULL
+(open-search-bench JOURNAL P53, P71 and P80, and REPORT "It is not crash safe"). Earlier builds also
+ended every session (a backend killed, then crash recovery) when a read under a cache file's map
+failed, as for a file cut short or a bad sector; that search now answers from the table (`tests/once.py`
+X22). (NULL
 vectors and, under cosine, zero vectors are not indexed, so a LIMIT larger than the indexed rows
-that pass the query's filters returns fewer; rows at equal distance may come back in another order.) Measurements, and what it
+that pass the query's filters returns fewer; rows at equal distance may come back in another order.
+Under cosine, a vector longer than 1e15 or shorter than 1e-15 (but not zero) is refused: an insert
+of one raises an error, and so does an ordered scan with one as its query, where a sequential scan
+answers. pgvector computes cosine distance from float4 sums of squares, which lose their accuracy
+near those lengths, and the index's bounds would not hold against them.) Measurements, and what it
 does worse than other indexes, are in the benchmark repository's [`research/vec/REPORT.md`](https://github.com/devanshuDesai/open-search-bench/blob/main/research/vec/REPORT.md) (private for now).
 
 ```sql
@@ -350,6 +357,19 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   searches gave wrong rows with no error; with them, none did, for either format. The searches
   that read the damaged bytes warned and answered from the table, and the server made the cache
   again.
+
+  A backend reads its cache files through `mmap`, so a read that fails under the map (a bad
+  sector, a file cut short, a lost network device) reaches it as SIGBUS, where Postgres's own
+  reads of the table, through `read`, fail one query. Killed by the signal, a backend makes the
+  postmaster end every session and run crash recovery. So pg_proven notes each map of a cache
+  file: a SIGBUS whose address lies in one puts a page of zeros there and lets the read go on, and
+  the zeros fail the read checks, or the map's own mark fails the search. The search then warns,
+  removes the file and answers from the table, as for damaged bytes. A SIGBUS anywhere else goes to
+  the action set before (Postgres's, or the default). In `tests/once.py` X22, a cache file was cut
+  to 4 kB under a backend's map: before, the next search killed the backend and the server ran
+  crash recovery; now 10 exact searches gave a sequential scan's rows, and another session open
+  before stayed connected. A process notes at most 4,096 maps at once; a read error under a map
+  past those ends the server's sessions as before.
 
   The checksums are sums of 32-bit lanes with distinct prime weights, checked over groups of
   units. They catch every 1- and 2-bit error in a group, 1 to 4 flipped bits in one 32-bit word,
@@ -886,20 +906,45 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   statements prepared as drivers prepare them found what plans for the values found (0.942 to
   0.998), in 1.9 to 11 ms. A plan forced generic (`plan_cache_mode = force_generic_plan`, or a
   generic plan its caller asks for: `EXPLAIN (GENERIC_PLAN)`, SPI's CURSOR_OPT_GENERIC_PLAN) has no
-  plans for values to fall back on. It is priced at a tenth of the share the planner guessed; its
+  plans for values to fall back on. It is priced at a tenth of the share the planner guessed,
+  unless a B-tree or hash index on the column serves that qual as an equality (`category = $1`,
+  `category = ANY($1)`) and the column's statistics hold values far rarer than the planner's guess
+  (the rarest share known under a tenth of the guess), and no value holds more than a tenth of the
+  rows: then it keeps the price of one row, and the plan through that index wins. That index finds
+  a rare value's rows at once, where the proven scan would hand out rows until it found them
+  (`tests/once.py` X20: a value of 10 rows in 20,000). Range quals, other index kinds (GIN for
+  `meta @> $1`, BRIN), columns whose values are about even and columns with a value of more than a
+  tenth of the rows keep the tenth: a plan through them reads and sorts all of a value's rows, and
+  can cost more than the proven scan for any value. A rare value of such a column makes the proven
+  scan search wider, which costs time, not rows. Its
   first search is sized by the guess, and the share test (below) searches wider when the rows pass
   less often. On Cohere 1M, four framework queries with JSONB filters bound as parameters took 17
   to 64 ms at `proven.recall` 0.9 to 0.99, and found at least the target less 0.02 (P94). Priced as
   reading every row before pg_proven 7c2a81b, they got a parallel sequential scan: 364 to 447 ms.
   Where the share test cannot run (no LIMIT reaches the scan, as under an Incremental Sort or in a
-  cursor; `proven.probes` set), each search reads every list: exact. Postgres keeps a saved plan
+  cursor; `proven.probes` set), a forced generic plan's scan reads every list in each search: exact.
+  (Other approximate scans with no LIMIT in reach stay approximate: read to their end, they return
+  every row except those a later search finds nearer than a row already handed out.) Postgres keeps a saved plan
   when `plan_cache_mode` changes, so a statement keeps the plan and price it was made with until it
   is prepared again, and a generic plan that auto mode keeps is searched as a forced one is. When the executor asks for more rows than the plan foresaw, the scan takes the share
-  the rows handed out show (at most the LIMIT over them) and reads more lists for it. Each search
+  the rows handed out show (at most the LIMIT over them) and reads more lists for it. Where that
+  share gives no more lists (no filter, no LIMIT in reach, `proven.probes` set), it reads four times
+  the lists for four times the rows: a search of the same lists for more rows hands out their
+  farther rows first: a cursor read to its end at `proven.probes` 1 returned 1,755 of 2,000 rows,
+  and now returns 1,930 (`tests/once.py` X23; the rest lie nearer than rows an earlier search handed
+  out). Each search
   ends with a value that tells the executor how far every later row is at least; it is at most the
   k-th upper bound of the rows the search found, so that a later search can still hand out the
   rows just past them. A search's lists find the rows nearest the target only as far out as the
-  LIMIT over the share, and a later search drops the rows nearer than the last row handed out. So
+  LIMIT over the share, and a later search drops the rows nearer than the last row handed out. A
+  row whose bounds do not tell is checked against the distance the executor computes, read from the
+  table (not for an index on an expression or over sets of vectors, whose rows are dropped; under
+  SERIALIZABLE the read takes a predicate lock on the row). Before, a later search dropped
+  every row whose lower bound was below the last value, and a scan came back with fewer rows than
+  its LIMIT where many more passed: 85 of 300 where every row tied at one distance (a fuzzer's find,
+  `tests/fuzz.py`; X23). Under `proven.probes` at `proven.tail` 1, a later search handed out rows
+  nearer than the last value under that value, and the executor raised "index returned tuples in
+  wrong order". So
   when a filter keeps fewer rows than the plan foresaw, a row that passes and lies in a list the
   first search did not read was lost. Once the rows handed out pass the reach of the lists, the
   scan now counts the rows that came through the LIMIT against the rows the executor has seen (the
@@ -1251,7 +1296,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   against 0.4 to 0.5 s for a parallel sequential scan. Now, once a scan has handed out a 32nd of
   the table's rows (at least 1,000) and the plan still wants more, it reads the table once. It
   checks the scan's quals on each row, computes the exact distance of the rows that pass, leaves
-  out those it handed out before, and hands out the rest in order. Under a LIMIT, it first
+  out those it handed out before, and hands out the rest in order. An array filter the index
+  holds (`@>`, `&&`) passes rows by their signatures and leaves the elements to the executor: where
+  the asked elements' bits are set in almost every row's signature (many elements a row, or many
+  asked), almost every row passes the index, and such a scan reads the table the same way
+  (`tests/once.py` X19: rows of 50 groups out of 50,000, queries of 200 groups). Under a LIMIT, it first
   estimates the rows still to read at the rate seen, and reads on through the index while that is
   under a tenth of the table. It does not read the table when a qual calls a volatile function
   or holds a correlated subquery, the index has a predicate, holds sets or indexes an expression
@@ -1268,9 +1317,14 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   about 200 ms), not to the rows of the table. So under such a filter an exact scan is slower
   than the parallel plan once the first row that passes lies past about the nearest 1% of the
   table, and up to four times slower once the read runs: an index scan cannot use parallel
-  workers. The read runs in a subtransaction. If a qual raises a data error on a row the index
-  scan would not have reached (a cast of a bad value), the read rolls back and the scan goes on
-  through the index, so no query fails that did not fail before. Limits: the rows that pass are
+  workers. The read runs in a subtransaction. If a qual raises an error on a row the index scan
+  would not have reached (a cast of a bad value, an exception a function raises), the read rolls
+  back and the scan goes on through the index. A cancel or statement timeout, a shutdown, a lock
+  timeout and a failed ASSERT end the query. As with PL/pgSQL's `EXCEPTION WHEN OTHERS`, every other
+  error rolls back the read, including too little memory, an I/O error or a damaged page on a row the
+  index scan would not have read, and an error code Postgres does not know (`tests/once.py` X19). On
+  a standby, a recovery conflict during the read ends the session, not the query (Postgres raises
+  it as FATAL inside a subtransaction). Limits: the rows that pass are
   sorted in memory (16 bytes each, outside `work_mem`); the estimate takes a row of the read to
   cost a tenth of a row handed out, which is low for a qual that costs more than the read of the
   row; in a guessed search, rows nearer than the last row handed out stay out; and EXPLAIN's
@@ -1295,6 +1349,21 @@ filters), and `==>` queries over sets against the heap's own answer:
 ```bash
 psql -X -v ON_ERROR_STOP=1 -f sql/check.sql
 ```
+
+Two of its steps, and several of `tests/once.py`'s, make a fold fail on purpose through
+`proven.inject_fault`. That setting works only in a server started with `PG_PROVEN_FAULTS=1` in its
+environment (`tests/once.py` sets it for the servers it starts); in any other server it does
+nothing, and the first fault point it names writes a WARNING saying so.
+
+`tests/fuzz.py` is a differential fuzzer: it makes tables from a seed (metrics, dimensions, NULL,
+zero and repeated vectors, filter columns of each type, deletes, partial indexes), runs each query
+on the proven index and again planned with no index scans, in the same snapshot, and compares the
+answers. Exact mode must give the same rows; approximate mode must give visible rows that pass the
+WHERE clause, once each, in ascending distance, as many as the reference. Its first run (seed 3,
+195 cases) found four faults: the wrong-order error and the short answers that X23 tests, a cursor
+read to its end that came back short, and the cosine length limit, now in the opening paragraph.
+`python -I tests/fuzz.py run --seed S --minutes M` (one cluster on port 28998; `FUZZ_OUT` names the
+output folder).
 
 ## Not yet
 

@@ -2533,7 +2533,12 @@ unsafe extern "C-unwind" fn amcostestimate(
         // 440 ms against 39 to 73 ms). So it is priced from the planner's guess, at a tenth of the
         // share guessed: a value can keep far fewer rows than the guess, and the scan then reads
         // more rows than its price says, where a plan through another index that serves the qual
-        // (a B-tree on the column) reads few. Its scan sizes its first search by the guess itself,
+        // (a B-tree on the column) reads few: a value that 10 rows of 20,000 hold took the proven
+        // scan and its wider searches. So where a B-tree or hash index serves such a qual as an
+        // equality and the column's statistics hold values far rarer than the guess
+        // (`served_elsewhere`), the plan keeps the price of one row, and that index's plan wins, as
+        // it did before. Where the values are about even, a value keeps about the share guessed,
+        // and the proven scan keeps its price. Its scan sizes its first search by the guess itself,
         // and the share test (`short_of_share`) searches wider when the rows pass less often. A
         // generic plan the caller asks for (`EXPLAIN (GENERIC_PLAN)`, SPI's
         // CURSOR_OPT_GENERIC_PLAN) has no plans for values either (`policy::planning_generic`).
@@ -2543,7 +2548,7 @@ unsafe extern "C-unwind" fn amcostestimate(
         let passes = if seen.is_finite() && seen < own - 1.0 { (seen / own).clamp(1e-6, 1.0) } else { 1.0 };
         let forced = pg_sys::plan_cache_mode == pg_sys::PlanCacheMode::PLAN_CACHE_MODE_FORCE_GENERIC_PLAN as std::ffi::c_int || crate::policy::planning_generic();
         let out = match executor_params(info, (*path).indexclauses) {
-            true if forced => ((*path).path.rows / 10.0).max(1.0),
+            true if forced && !served_elsewhere(root, info, (*path).indexclauses) => ((*path).path.rows / 10.0).max(1.0),
             true => 1.0,
             false => (*path).path.rows,
         };
@@ -2568,6 +2573,151 @@ unsafe fn executor_params(info: *mut pg_sys::IndexOptInfo, indexclauses: *mut pg
             .iter_ptr()
             .filter(|r| !answered.contains(r))
             .any(|r| has_extern_param((*r).clause.cast(), std::ptr::null_mut()))
+    }
+}
+
+/// Whether a qual the executor checks on the rows this path hands out, with a parameter the plan
+/// does not have, is an equality another index serves for the values a forced generic plan would
+/// price badly. That is: `col = $1` (or `$1 = col`, through the operator's commutator) or
+/// `col = ANY($1)`, with no column of this table on the parameter's side; a B-tree or hash index
+/// (not partial, or with its predicate proven) whose first column is `col` (a column, or the same
+/// expression) holds the operator as its equality, with the qual's collation; and the column's
+/// statistics hold values far rarer than the planner's guess for an unknown value
+/// (`rare_values`). Range quals (`col < $1`), BRIN, bloom, GIN and the other kinds are left out:
+/// a plan through them can cost more than the proven scan for any value. So are columns whose
+/// values are about even (a few tenants of a quarter of the rows each): a B-tree plan there reads
+/// and sorts a whole tenant's rows, and the guess is near every value's share.
+unsafe fn served_elsewhere(root: *mut pg_sys::PlannerInfo, info: *mut pg_sys::IndexOptInfo, indexclauses: *mut pg_sys::List) -> bool {
+    // SAFETY: the planner's lists of the path being priced, and its table's indexes.
+    unsafe {
+        let rel = (*info).rel;
+        let answered: Vec<*mut pg_sys::RestrictInfo> = pgrx::PgList::<pg_sys::IndexClause>::from_pg(indexclauses).iter_ptr().map(|c| (*c).rinfo).collect();
+        let strip = |mut n: *mut pg_sys::Node| {
+            while !n.is_null() && (*n).type_ == pg_sys::NodeTag::T_RelabelType {
+                n = (*n.cast::<pg_sys::RelabelType>()).arg.cast();
+            }
+            n
+        };
+        for r in pgrx::PgList::<pg_sys::RestrictInfo>::from_pg((*info).indrestrictinfo).iter_ptr() {
+            if answered.contains(&r) || !has_extern_param((*r).clause.cast(), std::ptr::null_mut()) {
+                continue;
+            }
+            let clause = (*r).clause.cast::<pg_sys::Node>();
+            let (opno, args, collation, array) = match (*clause).type_ {
+                pg_sys::NodeTag::T_OpExpr => {
+                    let e = clause.cast::<pg_sys::OpExpr>();
+                    ((*e).opno, (*e).args, (*e).inputcollid, false)
+                }
+                pg_sys::NodeTag::T_ScalarArrayOpExpr if (*clause.cast::<pg_sys::ScalarArrayOpExpr>()).useOr => {
+                    let e = clause.cast::<pg_sys::ScalarArrayOpExpr>();
+                    ((*e).opno, (*e).args, (*e).inputcollid, true)
+                }
+                _ => continue,
+            };
+            let args = pgrx::PgList::<pg_sys::Node>::from_pg(args);
+            let (Some(left), Some(right), 2) = (args.get_ptr(0), args.get_ptr(1), args.len()) else {
+                continue;
+            };
+            // (`ANY` has its column on the left only.)
+            let mut sides = vec![(left, right, opno)];
+            if !array {
+                sides.push((right, left, pg_sys::get_commutator(opno)));
+            }
+            for (column, value, op) in sides {
+                if op == pg_sys::InvalidOid || pg_sys::contain_var_clause(value) {
+                    continue;
+                }
+                let column = strip(column);
+                if column.is_null() {
+                    continue;
+                }
+                for other in pgrx::PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).iter_ptr() {
+                    if other == info || (*other).nkeycolumns < 1 {
+                        continue;
+                    }
+                    let equal = match (*other).relam {
+                        pg_sys::BTREE_AM_OID => pg_sys::BTEqualStrategyNumber,
+                        pg_sys::HASH_AM_OID => pg_sys::HTEqualStrategyNumber,
+                        _ => continue,
+                    };
+                    if !(*other).indpred.is_null() && !(*other).predOK {
+                        continue;
+                    }
+                    if pg_sys::get_op_opfamily_strategy(op, *(*other).opfamily) != equal as std::ffi::c_int {
+                        continue;
+                    }
+                    let collates = *(*other).indexcollations;
+                    if collates != pg_sys::InvalidOid && collates != collation {
+                        continue;
+                    }
+                    let key = *(*other).indexkeys;
+                    let hit = if key != 0 {
+                        (*column).type_ == pg_sys::NodeTag::T_Var
+                            && (*column.cast::<pg_sys::Var>()).varlevelsup == 0
+                            && (*column.cast::<pg_sys::Var>()).varno as i64 == (*rel).relid as i64
+                            && (*column.cast::<pg_sys::Var>()).varattno as i32 == key as i32
+                    } else {
+                        let expr = pgrx::PgList::<pg_sys::Node>::from_pg((*other).indexprs).get_ptr(0).unwrap_or(std::ptr::null_mut());
+                        !expr.is_null() && pg_sys::equal(column.cast(), strip(expr).cast())
+                    };
+                    if hit && rare_values(root, rel, column) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Whether the statistics of a column (or an indexed expression) hold values far rarer than the
+/// planner's guess for an unknown value: the rarest share known (the least common of the most
+/// common values, or the share of each value outside them, on average) under a tenth of the guess,
+/// which is the rows not null over the distinct values, and at most the most common value's share
+/// (as `var_eq_non_const` takes it). With no statistics, or a default count of distinct values, no.
+/// Nor where a value holds more than a tenth of the rows: the plan through the other index reads
+/// and sorts all of that value's rows (four tenants of a quarter of the table each, beside forty
+/// small ones, would each read a quarter of the table), where the proven scan's cost for a rare
+/// value is time spent searching wider.
+unsafe fn rare_values(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, column: *mut pg_sys::Node) -> bool {
+    // SAFETY: the planner's own statistics lookup; the tuple is released below as
+    // ReleaseVariableStats does.
+    unsafe {
+        let mut data = pg_sys::VariableStatData::default();
+        pg_sys::examine_variable(root, column, (*rel).relid as std::ffi::c_int, &mut data);
+        if data.statsTuple.is_null() {
+            return false;
+        }
+        let form = pg_sys::GETSTRUCT!(data.statsTuple).get().cast::<pg_sys::FormData_pg_statistic>();
+        let nulls = (*form).stanullfrac as f64;
+        let mut default = false;
+        let distinct = pg_sys::get_variable_numdistinct(&mut data, &mut default);
+        let mut rare = false;
+        let mut slot = pg_sys::AttStatsSlot::default();
+        if !default
+            && distinct > 1.0
+            && pg_sys::get_attstatsslot(&mut slot, data.statsTuple, pg_sys::STATISTIC_KIND_MCV as std::ffi::c_int, pg_sys::InvalidOid, pg_sys::ATTSTATSSLOT_NUMBERS as std::ffi::c_int)
+        {
+            let shares: Vec<f64> = if slot.numbers.is_null() || slot.nnumbers <= 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(slot.numbers, slot.nnumbers as usize).iter().map(|&f| f as f64).collect()
+            };
+            pg_sys::free_attstatsslot(&mut slot);
+            let mut guess = (1.0 - nulls) / distinct;
+            let top = shares.first().copied().unwrap_or(guess);
+            guess = guess.min(top);
+            let mut rarest = shares.iter().copied().fold(f64::INFINITY, f64::min);
+            let others = distinct - shares.len() as f64;
+            if others >= 1.0 {
+                rarest = rarest.min((1.0 - shares.iter().sum::<f64>() - nulls).max(0.0) / others);
+            }
+            rare = rarest < guess / 10.0 && top <= 0.1;
+        }
+        if let Some(free) = data.freefunc {
+            free(data.statsTuple);
+        }
+        rare
     }
 }
 
@@ -4075,10 +4225,14 @@ impl ScanState {
     /// index leaves out (a NULL vector; under cosine, a zero one, whose distance is NaN) stay out,
     /// as do, after a search that dropped rows without proof, rows nearer than the last value handed
     /// out, which can no longer be handed out in order. False, leaving the scan as it was, if a row
-    /// that passes has no root to be found, or if a qual raised a data error (a cast of a value that
-    /// is not a number) on a row: the index's path may end before it reaches that row, and then
-    /// returned rows where the pass would fail the query. The pass runs in a subtransaction, which
-    /// such an error rolls back; any other error ends the query, as it would have.
+    /// that passes has no root to be found, or if a qual raised an error on a row (a cast of a value
+    /// that is not a number, an exception a function raises): the index's path may end before it
+    /// reaches that row, and then returned rows where the pass would fail the query. The pass runs
+    /// in a subtransaction, which such an error rolls back, as PL/pgSQL's exception blocks do. A
+    /// cancel or a statement timeout, a shutdown, a lock timeout and a failed ASSERT end the query,
+    /// as they would have (`ends_query`). On a standby, a recovery conflict that the pass meets ends
+    /// the session (Postgres raises it as FATAL inside a subtransaction) where it would have
+    /// cancelled the query.
     unsafe fn drain(&mut self, scan: pg_sys::IndexScanDesc) -> bool {
         // SAFETY: the usual subtransaction pattern (as PL/pgSQL's exception blocks): the memory
         // context and resource owner restored after it, whichever way it ends. Not in parallel mode
@@ -4099,7 +4253,7 @@ impl ScanState {
                 pg_sys::CurrentResourceOwner = owner;
                 match &e {
                     pg_sys::panic::CaughtError::PostgresError(r) | pg_sys::panic::CaughtError::ErrorReport(r)
-                        if (r.sql_error_code() as i32) & 0xfff == (PgSqlErrorCode::ERRCODE_DATA_EXCEPTION as i32) & 0xfff =>
+                        if !ends_query(r.sql_error_code() as i32) =>
                     {
                         Err(r.message().to_owned())
                     }
@@ -4123,6 +4277,53 @@ impl ScanState {
                 }
                 false
             }
+        }
+    }
+
+    /// The distance the executor will compute for the row at `id`: the ORDER BY operator on the
+    /// row's indexed column, read from the table under the scan's snapshot, as the executor reads
+    /// it. None where no version of the row is visible to the snapshot (the executor drops it too),
+    /// its column is NULL, the index's column is an expression (not computed here), the index
+    /// holds sets of vectors, or the snapshot is not MVCC. (A set's operator takes the element
+    /// type from its call's expression, which the scan key's function has not got: it read a
+    /// `halfvec` query as a `vector` and raised an error.)
+    unsafe fn exact_distance(&mut self, scan: pg_sys::IndexScanDesc, id: u64) -> Option<f64> {
+        // SAFETY: the scan's open table, index and snapshot; the table AM's functions and the
+        // operator's are called through pointers, under pgrx's guard; the fetch, the slot and the
+        // memory are released before the return (or with the transaction on an error).
+        unsafe {
+            let (heap, snapshot, key) = ((*scan).heapRelation, (*scan).xs_snapshot, (*scan).orderByData);
+            if heap.is_null() || snapshot.is_null() || key.is_null() || (*scan).numberOfOrderBys < 1 || (*snapshot).snapshot_type != pg_sys::SnapshotType::SNAPSHOT_MVCC {
+                return None;
+            }
+            let column = (*(*(*scan).indexRelation).rd_index).indkey.values.as_slice(1)[0] as std::ffi::c_int;
+            if column <= 0 || is_set((*scan).indexRelation) {
+                return None;
+            }
+            let am = (*heap).rd_tableam;
+            let (Some(begin), Some(fetch), Some(end)) = ((*am).index_fetch_begin, (*am).index_fetch_tuple, (*am).index_fetch_end) else {
+                return None;
+            };
+            let memory = PgMemoryContexts::new("proven exact distance of a row");
+            let old = pg_sys::MemoryContextSwitchTo(memory.value());
+            let slot = pg_sys::table_slot_create(heap, std::ptr::null_mut());
+            let state = pg_sys::ffi::pg_guard_ffi_boundary(|| begin(heap));
+            let mut tid = unpack(id);
+            let (mut again, mut all_dead) = (false, false);
+            let found = pg_sys::ffi::pg_guard_ffi_boundary(|| fetch(state, &mut tid, snapshot, slot, &mut again, &mut all_dead));
+            let mut distance = None;
+            if found {
+                pg_sys::slot_getsomeattrs_int(slot, column);
+                let at = column as usize - 1;
+                if !*(*slot).tts_isnull.add(at) {
+                    let value = pg_sys::FunctionCall2Coll(&raw mut (*key).sk_func, (*key).sk_collation, *(*slot).tts_values.add(at), (*key).sk_argument);
+                    distance = Some(f64::from_bits(value.value() as u64));
+                }
+            }
+            pg_sys::ExecDropSingleTupleTableSlot(slot);
+            pg_sys::ffi::pg_guard_ffi_boundary(|| end(state));
+            pg_sys::MemoryContextSwitchTo(old);
+            distance
         }
     }
 
@@ -4278,7 +4479,7 @@ impl ScanState {
             // is not there, or hide one that is.
             let damage = self.mapped.as_ref().and_then(|m| {
                 let _through = m.read_through();
-                m.seg.check_ids().inspect(|what| m.found_damaged(what))
+                m.seg.check_ids().map(|what| what.to_string()).or_else(|| m.read_failed()).inspect(|what| m.found_damaged(what))
             });
             if damage.is_some() {
                 return self.rows_from_the_table(d);
@@ -4289,6 +4490,11 @@ impl ScanState {
                 let _through = m.read_through();
                 m.seg.ids().iter().enumerate().filter(|&(r, _)| kept(r)).map(|(_, &id)| id).collect()
             });
+            // (this second read of the ids can fail under the map where the check's did not)
+            if let Some(m) = self.mapped.as_ref().filter(|m| m.read_failed().is_some()) {
+                m.found_damaged(&m.read_failed().unwrap_or_default());
+                return self.rows_from_the_table(d);
+            }
             if let Some(live) = &self.live {
                 rows.extend(live.delta.chunks_exact(self.size).filter(|r| self.keeps(r)).map(|r| store::word(r, 0)));
             }
@@ -4374,7 +4580,7 @@ impl ScanState {
             if let Some(m) = &self.mapped {
                 let also = also(&self.live, &self.added);
                 let hits = m.seg.within_also(term, asked.r2, tol, self.include.as_deref(), &also, &mut self.scratch);
-                if let Some(what) = self.scratch.damage() {
+                if let Some(what) = self.scratch.damage().map(|w| w.to_string()).or_else(|| m.read_failed()) {
                     m.found_damaged(&what);
                     return None;
                 }
@@ -4449,10 +4655,14 @@ impl ScanState {
                 } else {
                     proven::Tail { share: crate::TAIL.get(), hedge: crate::HEDGE.get(), half_basis: crate::half_basis(m.seg.dims()) }
                 };
-                self.guessed |= tail.share < 1.0;
                 // (rows added since the last fold, encoded: read beside the segment's own, list by list)
                 let also = also(&self.live, &self.added);
                 let some = probes > 0 && probes < m.seg.lists();
+                // A search of some lists drops the rows of the others without proof, whatever the
+                // tail: at proven.tail 1, a later, wider search found rows nearer than the last row
+                // handed out, which went out under its value, and the executor raised "index
+                // returned tuples in wrong order" (a fuzzer's find).
+                self.guessed |= tail.share < 1.0 || some;
                 let ask = some && advising(m);
                 m.first_level_by_row(ask);
                 self.scratch.advise = ask.then_some(advise as fn(&[u8]));
@@ -4460,9 +4670,10 @@ impl ScanState {
                 let hits = m.seg.search_also(&self.query, need, probes, self.tol, self.include.as_deref(), tail, &also, &mut self.scratch);
                 self.scratch.advise = None; // (the scan's other searches, of every list, never ask)
                 // Bytes the search read do not match their checksum (bad media, a lost write, a
-                // fault below the file system, after the file was checked whole): it returned no
-                // rows. The file goes, the cache is made again, and this scan reads the table.
-                if let Some(what) = self.scratch.damage() {
+                // fault below the file system, after the file was checked whole), or a read under
+                // the map failed (`sigbus`): it returned no rows, or rows read from zeros. The file
+                // goes, the cache is made again, and this scan reads the table.
+                if let Some(what) = self.scratch.damage().map(|w| w.to_string()).or_else(|| m.read_failed()) {
                     m.found_damaged(&what);
                     damaged = true;
                     break Vec::new();
@@ -4917,23 +5128,30 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         if !ordered {
             st.matching = Some(st.rows_that_may_match(dim));
         } else {
-            st.drain_at = *st.drain_every.get_or_insert_with(|| drain_threshold(scan, st.node));
+            let lossy = st.quals.iter().any(|q| q.strategy == 7 || q.strategy == 8);
+            st.drain_at = *st.drain_every.get_or_insert_with(|| drain_threshold(scan, st.node, lossy));
         }
     }
 }
 
 /// After how many rows handed out an ordered scan may read the rest of its rows from one pass over
 /// the table (`ScanState::drain`), or 0 if it may not. It may when its plan state node has quals of
-/// its own (a filter on columns the index does not hold, such as a JSONB key), the table is a heap
+/// its own (a filter on columns the index does not hold, such as a JSONB key) or `lossy` index quals
+/// (`@>` and `&&` on an array's signatures, which pass every row whose signature holds the asked
+/// bits: a user of 200 groups against rows of 50 passes almost every row, and the executor's check
+/// then drops almost all of them), the table is a heap
 /// read under an MVCC snapshot, the index is not partial (the planner leaves out of the node's quals
 /// those the index's predicate implies) and orders by a column of the table that holds one vector a
 /// row. Then after a 32nd of the table's rows (at least 1,000).
-unsafe fn drain_threshold(scan: pg_sys::IndexScanDesc, node: *mut pg_sys::IndexScanState) -> usize {
+unsafe fn drain_threshold(scan: pg_sys::IndexScanDesc, node: *mut pg_sys::IndexScanState, lossy: bool) -> usize {
     // SAFETY: the scan being rescanned, and its plan state node (null when `plan_scans` did not see
     // it: EvalPlanQual's copy of the plan, or no ExecutorStart of ours).
     unsafe {
         let (heap, index, snapshot) = ((*scan).heapRelation, (*scan).indexRelation, (*scan).xs_snapshot);
-        if node.is_null() || (*node).ss.ps.qual.is_null() || (*node).ss.ps.ps_ExprContext.is_null() || heap.is_null() || snapshot.is_null() {
+        if node.is_null() || ((*node).ss.ps.qual.is_null() && !(lossy && !(*node).indexqualorig.is_null())) {
+            return 0;
+        }
+        if (*node).ss.ps.ps_ExprContext.is_null() || heap.is_null() || snapshot.is_null() {
             return 0;
         }
         if (*snapshot).snapshot_type != pg_sys::SnapshotType::SNAPSHOT_MVCC || (*heap).rd_tableam != pg_sys::GetHeapamTableAmRoutine() {
@@ -4957,6 +5175,20 @@ unsafe fn drain_threshold(scan: pg_sys::IndexScanDesc, node: *mut pg_sys::IndexS
         let rows = (*(*heap).rd_rel).reltuples as f64;
         ((if rows > 0.0 { rows } else { 1e6 }) / 32.0).max(1000.0) as usize
     }
+}
+
+/// Whether an error raised inside the pass over the table ends the query, rather than rolling the
+/// pass back (`ScanState::drain`). As PL/pgSQL's `EXCEPTION WHEN OTHERS` does, the pass rolls back
+/// every error but a cancel (a statement timeout is one) and a failed ASSERT; it also lets through
+/// the rest of class 57 (a shutdown, an administrator's command) and a lock timeout, whose raising
+/// clears a cancel or a statement timeout that came at the same time. Every other error, of any
+/// class, may come from a row or a page the index's path would not have read (a function's own
+/// exception, an extension's `elog(ERROR)`, a damaged page of the table, a value too large to read
+/// into memory), and is rolled back. (pgrx reports a SQLSTATE it does not know, as a function's own
+/// code, as XX000.)
+fn ends_query(code: i32) -> bool {
+    (PgSqlErrorCode::ERRCODE_OPERATOR_INTERVENTION as i32) & 0xfff == code & 0xfff
+        || [PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE, PgSqlErrorCode::ERRCODE_ASSERT_FAILURE].iter().any(|&c| c as i32 == code)
 }
 
 /// Whether a qual of the node reads a parameter that an InitPlan has not set yet (`drain_now`).
@@ -5132,7 +5364,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 }
                 // In the operator's units, and never below a value already handed out (rows new to
                 // a larger search are all farther than the ones the smaller search returned).
-                let lower = match st.order {
+                let mut lower = match st.order {
                     Order::L2 => h.lower.sqrt().next_down().max(0.0),
                     Order::Hamming => h.lower.max(0.0),
                     Order::Cosine => h.lower / 2.0,
@@ -5141,10 +5373,29 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 };
                 // A row new to a later search whose bound is below a value already handed out was
                 // either proven farther than that value (then raising its bound to it is right), or,
-                // if rows were dropped without proof, may be nearer: it cannot be handed out in
-                // order any more, so it is left out, as the rows in unread lists are.
+                // if rows were dropped without proof, may be nearer. If its upper bound is below the
+                // value, it is nearer: it cannot be handed out in order any more, so it is left out,
+                // as the rows in unread lists are. Otherwise its bounds do not tell, and the
+                // distance the executor will compute does (`exact_distance`): a row at least as far
+                // goes out under the value. Before, every such row was left out, and a scan came
+                // back with fewer rows than its LIMIT though the table held many more: 85 of 300
+                // where every row tied at one distance, and 297 of 300 under a filter, at
+                // proven.recall 0.9 (a fuzzer's finds).
                 if st.guessed && st.searches > 1 && lower < st.last {
-                    continue;
+                    let upper = match st.order {
+                        Order::L2 => h.upper.sqrt().next_up(),
+                        Order::Hamming => h.upper,
+                        Order::Cosine => (h.upper / 2.0).next_up(),
+                        Order::Ip if st.mapped.is_some() => ((h.upper - st.ip_c) / 2.0 + st.ip_err).next_up(),
+                        Order::Ip => h.upper,
+                    };
+                    if upper < st.last {
+                        continue;
+                    }
+                    match st.exact_distance(scan, h.id) {
+                        Some(distance) if distance >= st.last => lower = st.last,
+                        _ => continue,
+                    }
                 }
                 // The plan keeps only rows nearer than a bound (`WHERE embedding <=> $1 < $2`): if
                 // this row is past it, so is every row after it, and none of them passes. With every
@@ -5205,6 +5456,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 let next = st.k.saturating_mul(4);
                 // (a later search's lists find the rows it hands out, `next`: see below)
                 covers = if st.widening.is_some_and(|w| w.measured) { next } else { usize::MAX };
+                let before = st.probes;
                 if let Some(widening) = st.widening {
                     let handed = st.given;
                     let seen = if st.limit >= 1.0 && handed > 0 { (st.limit / handed as f64).min(1.0) } else { 1.0 };
@@ -5230,6 +5482,15 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                             }
                         }
                     }
+                }
+                // Lists the share did not widen (no filter, no LIMIT in reach, proven.probes set)
+                // are widened for the rows: four times the rows from four times the lists. A search
+                // of the same lists for more rows handed out their farther rows first, and a later
+                // search of more lists then found many rows nearer than those: a cursor read to its
+                // end at proven.probes 1 returned 1,755 of 2,000 rows (once.py X23).
+                // (not where most rows handed out were dead: the widening for them follows)
+                if st.probes > 0 && st.probes == before && st.dead * 2 <= st.handed {
+                    st.probes = wider(st.probes, st.mapped.as_ref().map_or(0, |m| m.seg.lists()));
                 }
                 next
             } else {

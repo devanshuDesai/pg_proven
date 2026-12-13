@@ -19,6 +19,7 @@ mod preload;
 mod rebuild;
 mod reindex;
 mod serial;
+mod sigbus;
 mod store;
 mod verified;
 mod vquery;
@@ -162,9 +163,20 @@ pub(crate) static PREFETCH: GucSetting<Prefetch> = GucSetting::<Prefetch>::new(P
 /// For tests: the point at which a proven operation fails on purpose (see `fault`).
 static FAULT: GucSetting<Option<std::ffi::CString>> = GucSetting::<Option<std::ffi::CString>>::new(None);
 
-/// Is `proven.inject_fault` set to `point`?
+/// Is `proven.inject_fault` set to `point`? Only in a server started with `PG_PROVEN_FAULTS=1` in
+/// its environment (the tests' servers): in any other, the setting does nothing, and the first point
+/// it names says so in a WARNING.
 pub(crate) fn fault(point: &str) -> bool {
-    FAULT.get().is_some_and(|f| f.as_bytes() == point.as_bytes())
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !FAULT.get().is_some_and(|f| f.as_bytes() == point.as_bytes()) {
+        return false;
+    }
+    let allowed = *ALLOWED.get_or_init(|| std::env::var_os("PG_PROVEN_FAULTS").is_some_and(|v| v == "1"));
+    if !allowed && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        pgrx::warning!("proven.inject_fault is ignored: the server was not started with PG_PROVEN_FAULTS=1 in its environment");
+    }
+    allowed
 }
 
 static mut RELOPT_KIND: pg_sys::relopt_kind::Type = 0;
@@ -176,6 +188,7 @@ pub(crate) fn relopt_kind() -> pg_sys::relopt_kind::Type {
 
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
+    sigbus::install();
     GucRegistry::define_int_guc(
         c"proven.probes",
         c"Lists a proven index scan searches, nearest first; 0 searches all of them.",
@@ -375,7 +388,7 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_string_guc(
         c"proven.inject_fault",
         c"For tests: makes a proven operation fail at the named point.",
-        c"fold_before_metapage: a fold that removes rows raises an ERROR after writing vacuum's verdict to the index's pages and before moving the metapage on, which leaves the pages as a crash there would. fold_before_flush: a fold PANICs after publishing its file and logging the metapage, before the WAL is flushed and the older files removed. fold_forward_before_cleanup: a fold-forward leaves the older files in place. cache_write_eio: writing a new cache file out fails as a disk's EIO would. build_without_column_sums: a build writes its filter columns without their sums, as builds before them did. build_damaged_column_sums: a build writes its first filter column's sum one bit off, in its cache and its pages.",
+        c"fold_before_metapage: a fold that removes rows raises an ERROR after writing vacuum's verdict to the index's pages and before moving the metapage on, which leaves the pages as a crash there would. fold_before_flush: a fold PANICs after publishing its file and logging the metapage, before the WAL is flushed and the older files removed. fold_forward_before_cleanup: a fold-forward leaves the older files in place. cache_write_eio: writing a new cache file out fails as a disk's EIO would. build_without_column_sums: a build writes its filter columns without their sums, as builds before them did. build_damaged_column_sums: a build writes its first filter column's sum one bit off, in its cache and its pages. It works only in a server started with PG_PROVEN_FAULTS=1 in its environment.",
         &FAULT,
         GucContext::Suset,
         GucFlags::NO_SHOW_ALL,

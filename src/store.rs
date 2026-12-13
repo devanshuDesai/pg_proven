@@ -598,7 +598,7 @@ pub(crate) struct Mapped {
     pub(crate) advising: Cell<u32>,
     /// Whether the rows' first level is marked as read at random (`first_level_by_row`).
     first_by_row: Cell<bool>,
-    _map: Mmap,
+    _map: crate::sigbus::Guarded,
 }
 
 /// What a format 5 cache file holds, as its trailer says: the cache of (generation, fold, nonce),
@@ -1294,7 +1294,13 @@ fn written(file: &File, path: &Path) {
 fn seal(to: &Path, len: usize, id: Option<&CacheId>) -> io::Result<()> {
     let file = OpenOptions::new().read(true).write(true).open(to)?;
     // SAFETY: our own file, written by nothing else now.
-    let sum = checksum(&unsafe { Mmap::map(&file)? }[..len]);
+    let map = crate::sigbus::Guarded::new(unsafe { Mmap::map(&file)? });
+    let sum = checksum(&map[..len]);
+    // (a read that failed under the map gave zeros: no checksum is sealed over them)
+    if let Some(what) = map.failed() {
+        return Err(io::Error::other(what));
+    }
+    drop(map);
     let t = trailer(sum, id);
     file.set_len((len + t.len()) as u64)?;
     std::os::unix::fs::FileExt::write_all_at(&file, &t, len as u64)?;
@@ -1371,6 +1377,13 @@ pub(crate) fn quiet<R>(f: impl FnOnce() -> R) -> R {
     let back = unsafe {
         let (mut all, mut before): (libc::sigset_t, libc::sigset_t) = (std::mem::zeroed(), std::mem::zeroed());
         libc::sigfillset(&mut all);
+        // (not the signals a fault raises: blocked, a fault's kills the process whatever its handler,
+        // and pg_proven's SIGBUS handler must reach a read of a cache file on any thread: `sigbus`.
+        // SIGFPE stays blocked: Rust raises no floating-point trap, and Postgres's handler for it
+        // raises an ERROR, which on a thread of ours would jump into the backend's stack.)
+        for fault in [libc::SIGBUS, libc::SIGSEGV, libc::SIGILL] {
+            libc::sigdelset(&mut all, fault);
+        }
         let ok = libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut before) == 0;
         Back(before, ok)
     };
@@ -1645,7 +1658,7 @@ enum Check {
 fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool) -> Option<Rc<Mapped>> {
     let t0 = std::time::Instant::now();
     // SAFETY: a read-only map of a file that is only ever replaced by rename, never rewritten.
-    let map = unsafe { Mmap::map(file) }.unwrap_or_else(|e| error!("proven: could not map {}: {e}", path.display()));
+    let map = crate::sigbus::Guarded::new(unsafe { Mmap::map(file) }.unwrap_or_else(|e| error!("proven: could not map {}: {e}", path.display())));
     let end = map.len().checked_sub(16)?;
     let word = |at: usize| u64::from_le_bytes(map[at..at + 8].try_into().unwrap());
     let id = match word(end + 8) {
@@ -1670,7 +1683,7 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
             debug1!("proven: mapped {} ({} MB) in {mapped:.2} ms, without reading it: this server found it sound before", path.display(), len >> 20);
         } else {
             let t1 = std::time::Instant::now();
-            if sealed_sum(checksum(&map[..len]), id.as_ref()) != sum {
+            if sealed_sum(checksum(&map[..len]), id.as_ref()) != sum || map.failed().is_some() {
                 return None;
             }
             debug1!("proven: mapped {} ({} MB) in {mapped:.2} ms, read it whole and found it sound in {:.1} ms", path.display(), len >> 20, ms(t1));
@@ -1684,7 +1697,22 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
     // SAFETY: the views below borrow the map's bytes, which stay where they are for as long as the
     // map lives, and `Mapped` drops them before it.
     let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), len) };
-    let seg = Segment::from_bytes(bytes).unwrap_or_else(|e| error!("proven: {e} ({})", path.display()));
+    // A read that failed under the map (`sigbus`) leaves zeros, which the segment's header or the
+    // columns' layout then fail: the file is damaged, not the index, so it is taken for damaged and
+    // made again (`None`), as one that fails its checksum, and not an ERROR on every query.
+    let failed = |map: &crate::sigbus::Guarded| {
+        let what = map.failed()?;
+        match &stat {
+            Some(stat) => once::damaged(path, stat),
+            None => log!("proven: the cache file {} is damaged ({what})", path.display()),
+        }
+        Some(())
+    };
+    let seg = match Segment::from_bytes(bytes) {
+        Ok(seg) => seg,
+        Err(_) if failed(&map).is_some() => return None,
+        Err(e) => error!("proven: {e} ({})", path.display()),
+    };
     read_at_random(&seg);
     // The columns end the cache, after the segment: found from the end, by their size and (a cache
     // whose segment keeps read checks, as its first 8 bytes say, of a build that wrote the sums)
@@ -1693,6 +1721,9 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
     let words = n.div_ceil(64);
     let (at_sums, sums_len) = (columns * 8 * (n + words), column_sums_len(sums, columns));
     if bytes.len() < at_sums + sums_len || (bytes.len() - at_sums - sums_len) % 8 != 0 {
+        if failed(&map).is_some() {
+            return None;
+        }
         error!("proven: the index's filter columns do not fit its rows (REINDEX it)");
     }
     let seg_bytes = bytes.len() - at_sums - sums_len;
@@ -1708,6 +1739,9 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
             }
         })
         .collect();
+    if failed(&map).is_some() {
+        return None;
+    }
     let (sum, file) = (word(end), (path.to_path_buf(), stat));
     Some(Rc::new(Mapped { seg, columns, bytes, private, kept: RefCell::new(Vec::new()), signatures: RefCell::new(Vec::new()), id, sum, file, through: Cell::new(0), advising: Cell::new(0), first_by_row: Cell::new(false), _map: map }))
 }
@@ -1734,7 +1768,7 @@ pub(crate) fn check_file(index: pg_sys::Relation, meta: &Meta) -> Option<(String
         return damaged(name);
     }
     // SAFETY: a read-only map of a file that is only ever replaced by rename, never rewritten.
-    let map = unsafe { Mmap::map(&file) }.unwrap_or_else(|e| error!("proven: could not map {}: {e}", path.display()));
+    let map = crate::sigbus::Guarded::new(unsafe { Mmap::map(&file) }.unwrap_or_else(|e| error!("proven: could not map {}: {e}", path.display())));
     let _ = map.advise(memmap2::Advice::Sequential);
     let end = map.len() - 16;
     let word = |at: usize| u64::from_le_bytes(map[at..at + 8].try_into().unwrap());
@@ -1751,7 +1785,7 @@ pub(crate) fn check_file(index: pg_sys::Relation, meta: &Meta) -> Option<(String
     }
     let body = map.len() - if id.is_some() { TRAILER5_LEN } else { TRAILER_LEN };
     let sum = sealed_sum(checksum_ticked(&map[..body], || pgrx::check_for_interrupts()), id.as_ref());
-    if sum != word(end) {
+    if sum != word(end) || map.failed().is_some() {
         return damaged(name);
     }
     Some((name, len as i64, true))
@@ -1810,6 +1844,11 @@ impl Mapped {
     /// (`Scratch::damage`, a segment made with read checks), or a pass over a filter column did
     /// (`ColumnDamage`): the file is damaged, as one that fails `sound` is (removed, counted, made
     /// again), and what was read is not used.
+    /// Whether a read under this map failed (`sigbus`), and what to call it then.
+    pub(crate) fn read_failed(&self) -> Option<String> {
+        self._map.failed()
+    }
+
     pub(crate) fn found_damaged(&self, what: &dyn std::fmt::Display) {
         warning!("proven: a search of the index's cache read damaged bytes ({what}): the query reads the table instead, and the cache is made again");
         self.damaged();
@@ -1827,7 +1866,7 @@ impl Mapped {
     }
 
     pub(crate) fn sound(&self) -> bool {
-        if sealed_sum(checksum_ticked(self.bytes, || pgrx::check_for_interrupts()), self.id.as_ref()) == self.sum {
+        if sealed_sum(checksum_ticked(self.bytes, || pgrx::check_for_interrupts()), self.id.as_ref()) == self.sum && self._map.failed().is_none() {
             return true;
         }
         match &self.file {
@@ -2187,8 +2226,10 @@ fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], 
         }
     })?;
     // And again once they are copied: values that changed under the map while the fold read them
-    // are not sealed into the new cache under sums of its own (the caller drops the file).
-    if let Some(what) = from.columns.iter().find_map(|col| col.check_whole().err()) {
+    // are not sealed into the new cache under sums of its own (the caller drops the file). Nor are
+    // zeros a failed read under the map left where the copy read (`read_failed`): the new file's
+    // checksum would be taken over them, and other backends map a file that checksum passes.
+    if let Some(what) = from.columns.iter().find_map(|col| col.check_whole().err()).map(|what| what.to_string()).or_else(|| from.read_failed()) {
         from.damaged();
         return Err(source_damaged_error(format!("in the cache it folds, {what} (it is made again)")));
     }
