@@ -605,6 +605,9 @@ pub(crate) struct Mapped {
     pub(crate) signatures: RefCell<Vec<(usize, Rc<Signatures>)>>,
     /// What the cache is, as its file's trailer says (format 5; `None` for format 4).
     pub(crate) id: Option<CacheId>,
+    /// Set where this map gives a later fold's cache than its file's: the file's rows less those
+    /// vacuum removed since (`Mask`). Set once, before the map is shared.
+    pub(crate) mask: std::cell::OnceCell<Mask>,
     /// The checksum the file's trailer gives its cache (`sealed_sum`), and the file as it was
     /// opened: a fold checks the one before it copies the cache (`Mapped::sound`).
     sum: u64,
@@ -616,6 +619,19 @@ pub(crate) struct Mapped {
     /// Whether the rows' first level is marked as read at random (`first_level_by_row`).
     first_by_row: Cell<bool>,
     _map: crate::sigbus::Guarded,
+}
+
+/// The cache of a fold that wrote no file of its own: a VACUUM that removed rows and added none
+/// (`fold`), or a node that folds its file forward over such folds (`once::forward`). It is the
+/// rows of an earlier fold's file whose bit is set in `alive` (a bit a row, in the file's row
+/// order), `rows` of them, as the cache of (`fold`, `nonce`). Searches pass `alive` to the kernel
+/// as the rows they may return, so no removed row (whose ctid the table may give to a new row) is
+/// returned; and the folds that write a file leave the removed rows out.
+pub(crate) struct Mask {
+    pub(crate) alive: Rc<[u64]>,
+    pub(crate) rows: usize,
+    pub(crate) fold: u64,
+    pub(crate) nonce: u64,
 }
 
 /// What a format 5 cache file holds, as its trailer says: the cache of (generation, fold, nonce),
@@ -1112,14 +1128,89 @@ fn cache_path(root: &Path, index: pg_sys::Relation, generation: u64, fold: u64, 
     root.join(db.to_string()).join(format!("{oid}-{spc}-{number}-{generation:016x}-{fold}{nonce}.seg"))
 }
 
-/// The name of the cache file `meta` names (in any root).
+/// The name of the file that holds the cache `meta` names (in any root): its cache file, or, where
+/// a VACUUM wrote that cache as a mask over an older cache file (`Mask`) and this node has no
+/// cache file of that name, the mask's.
 pub(crate) fn cache_name(index: pg_sys::Relation, meta: &Meta) -> String {
-    meta_path(Path::new(""), index, meta).file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned())
+    let name = |p: PathBuf| p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+    if !roots().iter().any(|root| meta_path(root, index, meta).is_file()) {
+        if let Some(mask) = roots().iter().map(|root| mask_path(root, index, meta.generation, meta.fold, meta.fold_nonce)).find(|p| p.is_file()) {
+            return name(mask);
+        }
+    }
+    name(meta_path(Path::new(""), index, meta))
 }
 
 /// The cache `meta` names, in `root`.
 fn meta_path(root: &Path, index: pg_sys::Relation, meta: &Meta) -> PathBuf {
     cache_path(root, index, meta.generation, meta.fold, meta.fold_nonce)
+}
+
+/// The mask file of the cache (generation, fold, nonce) (`Mask`): the name its cache file would
+/// have, with `.mask` for `.seg`.
+fn mask_path(root: &Path, index: pg_sys::Relation, generation: u64, fold: u64, nonce: u64) -> PathBuf {
+    cache_path(root, index, generation, fold, nonce).with_extension("mask")
+}
+
+/// A mask file ends with this, after its trailer's other words.
+const MASK_MAGIC: u64 = 0x4b53_414d_4e56_5250;
+/// generation, fold, nonce, the file's fold, nonce and rows, the rows kept, the file's checksum
+/// (`Mapped::sum`), checksum, magic.
+const MASK_TRAILER: usize = 10 * 8;
+
+/// What a mask file holds: the cache of (generation, fold, nonce) as the rows `alive` keeps of the
+/// cache file of (generation, `base.0`, `base.1`), of `base.2` rows; `rows` of them. `base_sum` is
+/// the checksum that file ends with: a mask is used only over the file it was made over, not over
+/// another of the same name (a file of the same fold and nonce made again from the pages has a
+/// checksum of its own, and its rows may be in another order).
+pub(crate) struct MaskFile {
+    pub(crate) alive: Vec<u64>,
+    pub(crate) generation: u64,
+    pub(crate) fold: u64,
+    pub(crate) nonce: u64,
+    pub(crate) base: (u64, u64, u64),
+    pub(crate) rows: u64,
+    pub(crate) base_sum: u64,
+}
+
+/// Writes (synced, then named) the mask file of the cache (generation, fold, nonce) over the cache
+/// file `base` names: the bits `alive`, then the trailer. A few hundred KB where a cache is GBs.
+fn write_mask(path: &Path, generation: u64, fold: u64, nonce: u64, base: &CacheId, base_rows: usize, base_sum: u64, alive: &[u64], rows: usize) -> io::Result<()> {
+    let mut tmp = TempFile::new(path, "");
+    let mut out: Vec<u8> = Vec::with_capacity(8 * alive.len() + MASK_TRAILER);
+    alive.iter().for_each(|w| out.extend_from_slice(&w.to_le_bytes()));
+    for w in [generation, fold, nonce, base.fold, base.nonce, base_rows as u64, rows as u64, base_sum] {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    let sum = checksum(&out);
+    out.extend_from_slice(&sum.to_le_bytes());
+    out.extend_from_slice(&MASK_MAGIC.to_le_bytes());
+    let mut file = OpenOptions::new().write(true).create(true).truncate(true).open(&*tmp)?;
+    file.write_all(&out)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&*tmp, path)?;
+    tmp.published = true;
+    sync_dir(path);
+    Ok(())
+}
+
+/// The mask file at `path`, if it reads whole and sound: its trailer, its checksum, its bits as
+/// many as the file's rows (none set past them) and as many set as it says.
+pub(crate) fn read_mask(path: &Path) -> Option<MaskFile> {
+    let bytes = fs::read(path).ok()?;
+    let end = bytes.len().checked_sub(MASK_TRAILER)?;
+    let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    if end % 8 != 0 || word(end + 72) != MASK_MAGIC || checksum(&bytes[..end + 64]) != word(end + 64) {
+        return None;
+    }
+    let (base_rows, rows) = (word(end + 40), word(end + 48));
+    let alive: Vec<u64> = bytes[..end].chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect();
+    let tail_clear = alive.last().is_none_or(|&w| base_rows % 64 == 0 || w >> (base_rows % 64) == 0);
+    if (base_rows as usize).div_ceil(64) != alive.len() || !tail_clear || alive.iter().map(|w| w.count_ones() as u64).sum::<u64>() != rows {
+        return None;
+    }
+    Some(MaskFile { alive, generation: word(end), fold: word(end + 8), nonce: word(end + 16), base: (word(end + 24), word(end + 32), base_rows), rows, base_sum: word(end + 56) })
 }
 
 /// The database a cache file's path is in (its directory's name).
@@ -1585,7 +1676,7 @@ fn sweep(db: u32, own: Option<u32>) {
     }
     for entry in db_dirs(db).iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten()) {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let remove = match (name.rsplit_once("tmp."), name.strip_suffix(".seg").map(ident_of)) {
+        let remove = match (name.rsplit_once("tmp."), name.strip_suffix(".seg").or_else(|| name.strip_suffix(".mask")).map(ident_of)) {
             (Some((_, pid)), _) => pid.parse().map_or(true, |pid| stale_temp(&entry, pid)),
             (None, Some(Some(id))) => own != Some(id.0) && !alive(id),
             (None, Some(None)) => true,
@@ -1613,6 +1704,34 @@ pub(crate) fn sweep_this_database() {
     let db = unsafe { pg_sys::MyDatabaseId }.to_u32();
     if db != 0 {
         sweep(db, None);
+    }
+}
+
+/// Removes the masks of the index's build (`Mask`) named before the mask at `path`, and its copies
+/// in other roots: the fold `path` gives holds the rows theirs did, less those removed since. (A
+/// backend that read the metapage before that fold finds the metapage moved on when it takes the
+/// fold lock to look for its mask: `once::forward`.) Best effort; not in a parallel worker.
+fn remove_older_masks(path: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    if parallel_worker() {
+        return;
+    }
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    let build = name.rsplit_once('-').map_or(String::new(), |(b, _)| b.to_owned() + "-");
+    let Some(db) = db_of(path) else { return };
+    let named = |m: &Metadata| m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128;
+    let Ok(mine) = fs::metadata(path).map(|m| named(&m)) else { return };
+    for dir in db_dirs(db) {
+        let same = dir == path.parent().unwrap();
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let other = entry.file_name().to_string_lossy().into_owned();
+            if !other.starts_with(&build) || !other.ends_with(".mask") || (other == name && same) {
+                continue;
+            }
+            if other == name || entry.metadata().ok().map(|m| named(&m)).is_some_and(|at| at < mine) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 }
 
@@ -1646,6 +1765,13 @@ fn remove_others(path: &Path) {
         let same = dir == path.parent().unwrap();
         for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
             let other = entry.file_name().to_string_lossy().into_owned();
+            // (the masks of folds before this file's: it holds what they gave, and is newer)
+            if other.starts_with(&build) && other.ends_with(".mask") {
+                if entry.metadata().ok().map(|m| named(&m)).is_some_and(|at| at < mine) {
+                    let _ = fs::remove_file(entry.path());
+                }
+                continue;
+            }
             if !other.starts_with(&build) || !other.ends_with(".seg") || (other == name && same) {
                 continue;
             }
@@ -1762,7 +1888,7 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
         return None;
     }
     let (sum, file) = (word(end), (path.to_path_buf(), stat));
-    Some(Rc::new(Mapped { seg, columns, bytes, private, kept: RefCell::new(Vec::new()), signatures: RefCell::new(Vec::new()), id, sum, file, through: Cell::new(0), advising: Cell::new(0), first_by_row: Cell::new(false), _map: map }))
+    Some(Rc::new(Mapped { seg, columns, bytes, private, kept: RefCell::new(Vec::new()), signatures: RefCell::new(Vec::new()), id, mask: std::cell::OnceCell::new(), sum, file, through: Cell::new(0), advising: Cell::new(0), first_by_row: Cell::new(false), _map: map }))
 }
 
 /// The cache file `meta` names on this node, read whole from the file system now, and whether it is
@@ -1774,7 +1900,47 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
 /// as damaged (`verified::damaged`), so that every backend drops its map at its next search and,
 /// mapping the file again, reads it whole, removes it and has the cache made again.
 pub(crate) fn check_file(index: pg_sys::Relation, meta: &Meta) -> Option<(String, i64, bool)> {
-    let path = roots().iter().map(|root| meta_path(root, index, meta)).find(|p| p.is_file())?;
+    if let Some(path) = roots().iter().map(|root| meta_path(root, index, meta)).find(|p| p.is_file()) {
+        return check_path(&path, &meta.cache_id(0));
+    }
+    // A cache that a VACUUM wrote as a mask (`Mask`): the mask, read whole and checked, then the
+    // cache file it is over, checked as above. Its name and bytes are the two files'.
+    let roots = roots();
+    let path = roots.iter().map(|root| mask_path(root, index, meta.generation, meta.fold, meta.fold_nonce)).find(|p| p.is_file())?;
+    let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+    let len = fs::metadata(&path).map_or(0, |m| m.len()) as i64;
+    let mask = match read_mask(&path) {
+        Some(m) if (m.generation, m.fold, m.nonce) == (meta.generation, meta.fold, meta.fold_nonce) && m.base.0 < m.fold => m,
+        _ => return Some((name, len, false)),
+    };
+    // (the cache file it is over: in any root, as a search finds it)
+    let want = CacheId { generation: meta.generation, fold: mask.base.0, nonce: mask.base.1, rows: mask.base.2, folded: meta.folded };
+    let Some(base) = roots.iter().map(|root| cache_path(root, index, meta.generation, mask.base.0, mask.base.1)).find(|p| p.is_file()) else {
+        // (no such file on this node: a search makes the cache again from the pages, as for a
+        // missing cache file; nothing here is damaged)
+        return None;
+    };
+    let (base_name, base_len, sound) = check_path(&base, &want).unwrap_or_else(|| (base.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()), 0, false));
+    // (and the mask is the one made over this file: its checksum, as the mask says)
+    let sound = sound && base_sum(&base).is_some_and(|sum| sum == mask.base_sum);
+    Some((format!("{base_name} less {name}"), base_len + len, sound))
+}
+
+/// The checksum a cache file ends with (`Mapped::sum`), read from its trailer.
+fn base_sum(path: &Path) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len < 16 {
+        return None;
+    }
+    let mut word = [0u8; 8];
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(len - 16)).ok()?;
+    std::io::Read::read_exact(&mut file, &mut word).ok()?;
+    Some(u64::from_le_bytes(word))
+}
+
+/// `check_file` of the cache file at `path`, which must be the cache `want` names.
+fn check_path(path: &Path, want: &CacheId) -> Option<(String, i64, bool)> {
     let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
     let file = File::open(&path).ok()?;
     let stat = file.metadata().ok()?;
@@ -1799,7 +1965,7 @@ pub(crate) fn check_file(index: pg_sys::Relation, meta: &Meta) -> Option<(String
         }
         _ => return damaged(name),
     };
-    if id.is_some_and(|id| !id.names(&meta.cache_id(0))) {
+    if id.is_some_and(|id| !id.names(want)) {
         return damaged(name);
     }
     let body = map.len() - if id.is_some() { TRAILER5_LEN } else { TRAILER_LEN };
@@ -1852,6 +2018,21 @@ fn advise_sections(sections: &[&[u8]], advice: libc::c_int) {
 }
 
 impl Mapped {
+    /// The rows a search may return, a bit a row in the file's order (`None`: every row).
+    pub(crate) fn alive(&self) -> Option<&Rc<[u64]>> {
+        self.mask.get().map(|m| &m.alive)
+    }
+
+    /// How many rows the cache holds: the file's, less those its mask leaves out.
+    pub(crate) fn rows(&self) -> usize {
+        self.mask.get().map_or(self.seg.rows(), |m| m.rows)
+    }
+
+    /// The (fold, nonce) of the cache this map gives: its mask's, or else its file's.
+    pub(crate) fn serves(&self) -> Option<(u64, u64)> {
+        self.mask.get().map(|m| (m.fold, m.nonce)).or(self.id.map(|id| (id.fold, id.nonce)))
+    }
+
     /// Whether the cache's bytes, read whole now, still have the checksum its file ends with. A
     /// backend maps a file once, and maps one this server found sound without reading it
     /// (`verified`): bytes that changed under the file system since are in its map. A fold copies
@@ -2324,18 +2505,75 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
         let mapped = mapped_for_fold(index, &mut { meta });
         let (mut next, mut left) = (meta, alive);
         let mut written: Option<PathBuf> = None;
+        let mut mask_written: Option<PathBuf> = None;
         if let Some(from) = &mapped {
-            left = from.seg.rows() + meta.unfolded();
+            left = from.rows() + meta.unfolded();
             let _through = from.read_through(); // (the ids below, then the whole cache if it is written anew)
-            // The cache's rows less those vacuum removed, then the unfolded records less those.
-            let keep: Option<Vec<u64>> = verdict.then(|| from.seg.ids().chunks(64).map(|c| c.iter().enumerate().fold(0u64, |w, (i, &id)| w | ((!dead(id)) as u64) << i)).collect());
+            // The cache's rows less those vacuum removed, then the unfolded records less those. (A
+            // cache with a mask, `Mask`, holds only the rows its mask keeps.)
+            let alive = from.alive();
+            let keep: Option<Vec<u64>> = if verdict {
+                Some(from.seg.ids().chunks(64).enumerate().map(|(w, c)| c.iter().enumerate().fold(0u64, |x, (i, &id)| x | ((!dead(id)) as u64) << i) & alive.map_or(!0, |a| a[w])).collect())
+            } else {
+                alive.map(|a| a.to_vec())
+            };
+            let kept = keep.as_ref().map_or(from.rows(), |k| k.iter().map(|w| w.count_ones() as usize).sum::<usize>());
             // Rows of the cache that are dead by the verdict but were not newly so: an earlier fold
             // wrote them to the pages and did not get to move the metapage on (a crash between the
             // two). The cache still holds them, and their ctids may be given to new rows once this
             // vacuum is done: the cache is written anew all the same. So is one this backend made
             // for itself alone (see `rebuild`), which other backends would otherwise go on making.
-            let stale = keep.as_ref().is_some_and(|k| k.iter().map(|w| w.count_ones() as usize).sum::<usize>() != from.seg.rows());
-            if removed > 0 || !unfolded.is_empty() || stale || from.private {
+            let stale = verdict && kept != from.rows();
+            // A vacuum that removed rows need not write the cache anew (all of it: 7 GB at 10M
+            // rows) to fold them out. Its verdict goes to the pages as ever, and the metapage moves
+            // on to a fold with no cache file of its own: that fold's cache is this file's rows less
+            // those removed (`Mask`), its mask written beside the file. So it needs no room for a
+            // cache, and writes a few hundred KB. The records it leaves unfolded are folded later
+            // (by the worker, at the fold line), less those it marked gone. The cache is written
+            // anew where it can be all the same when the rows removed are a quarter of the file or
+            // more (searches would still read them), when records past the fold line wait, or after
+            // HISTORY / 2 such folds in a row; and with no room for it, only after HISTORY - 2 (the
+            // metapage's history must still name the file). Never for an index of format 4, nor for
+            // a cache this backend made for itself alone.
+            let chain = from.mask.get().zip(from.id).map_or(0, |(m, id)| m.fold - id.fold);
+            let maskable = verdict && meta.v5() && from.id.is_some() && !from.private && (removed > 0 || stale) && chain + 2 < HISTORY as u64;
+            let worth = maskable && chain < (HISTORY / 2) as u64 && 4 * kept >= 3 * from.seg.rows() && unfolded.len() / size < crate::am::fold_line(from.seg.rows());
+            if maskable && (worth || !fold_room(&meta).0) {
+                let keep = keep.expect("a verdict");
+                let base = from.id.expect("format 5");
+                // The mask was made from the file's ids, read through the map: they are checked
+                // whole now, after the read (a damaged id would hide a row the table still holds, or
+                // keep one that is gone, and no search reads a row its mask hides), as a fold that
+                // copies the file checks all of it (`write_fold`). A file that fails is removed and
+                // counted (`Mapped::damaged`): its cache is made again, and the next vacuum folds
+                // without it.
+                if let Some(what) = if from.seg.checked() { from.seg.check_ids().map(|d| d.to_string()).or_else(|| from.read_failed()) } else { (!from.sound()).then(|| "its checksum".to_owned()) } {
+                    if from.seg.checked() {
+                        from.damaged();
+                    }
+                    error!("proven: the cache vacuum folds is damaged ({what}): it is made again; run VACUUM again");
+                }
+                let nonce = new_generation().max(1);
+                // (best effort: a node without the mask reads the verdict from the pages instead, `once::forward`)
+                let mut failed = None;
+                for root in roots() {
+                    let path = mask_path(&root, index, meta.generation, meta.fold + 1, nonce);
+                    match write_mask(&path, meta.generation, meta.fold + 1, nonce, &base, from.seg.rows(), from.sum, &keep, kept) {
+                        Ok(()) => {
+                            failed = None;
+                            mask_written = Some(path);
+                            break;
+                        }
+                        Err(e) => failed = Some(format!("{}: {e}", root.display())),
+                    }
+                }
+                if let Some(why) = failed {
+                    log!("proven: could not write the mask of index \"{}\" ({why}): each backend reads it from the pages instead", name_of(index));
+                }
+                (next.fold, next.fold_nonce) = (meta.fold + 1, nonce);
+                // (`next.folded` is the metapage's: the unfolded records stay so, those removed marked gone)
+                left = kept + unfolded.chunks_exact(size).filter(|r| word(r, 0) != GONE && !dead(word(r, 0))).count();
+            } else if removed > 0 || !unfolded.is_empty() || stale || from.private {
                 // (no root with room: an error before any byte is written, so a partial file does
                 // not take the room the table's own writes need meanwhile)
                 let (room, need, free) = fold_room(&meta);
@@ -2430,6 +2668,15 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
             if let Some(db) = db_of(&path) {
                 sweep(db, None);
             }
+        }
+        if let Some(path) = mask_written.filter(|_| next.fold != meta.fold) {
+            // (the masks of the folds before: this one holds what they gave. Once the fold's record
+            // is on disk, as above; a node that meets an older fold in its metapage after a crash
+            // makes that fold's mask again from the pages, `once::forward`)
+            if lsn != 0 && !pg_sys::RecoveryInProgress() {
+                pg_sys::XLogFlush(lsn);
+            }
+            remove_older_masks(&path);
         }
         (removed as f64, left as f64)
     }
@@ -2726,7 +2973,7 @@ fn superseded(stem: &str, id: Ident, current: &[(Ident, u64)]) -> bool {
     current.iter().any(|&(c, generation)| c == id && generation_of(stem) != Some(generation))
 }
 
-/// In this database's directory `dir`, removes the cache files of indexes `oids` that no longer
+/// In this database's directory `dir`, removes the cache files (and masks) of indexes `oids` that no longer
 /// belong to them, and those that `current` supersedes. A file of an index that is still there,
 /// was not built by this transaction and has another file now stays: its pages were copied to that
 /// file as they are (`ALTER INDEX ... SET TABLESPACE`), so the cache is still theirs, and the
@@ -2735,7 +2982,7 @@ fn superseded(stem: &str, id: Ident, current: &[(Ident, u64)]) -> bool {
 fn remove_dead(dir: &Path, oids: &std::collections::HashSet<u32>, current: &[(Ident, u64)], built: &std::collections::HashSet<u32>) {
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(stem) = name.strip_suffix(".seg") else { continue };
+        let Some(stem) = name.strip_suffix(".seg").or_else(|| name.strip_suffix(".mask")) else { continue };
         let Some(id) = ident_of(stem) else { continue };
         if superseded(stem, id, current) || (oids.contains(&id.0) && !alive(id) && (built.contains(&id.0) || !exists(id.0))) {
             let _ = fs::remove_file(entry.path());
@@ -2844,7 +3091,7 @@ fn after_commit() {
     forget(|key, id| drops.contains(&id.0) || generations.iter().any(|&(c, generation)| c == *id && key.0 != generation));
     for entry in db_dirs(db).iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten()) {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(stem) = name.strip_suffix(".seg") else { continue };
+        let Some(stem) = name.strip_suffix(".seg").or_else(|| name.strip_suffix(".mask")) else { continue };
         let Some(id) = ident_of(stem) else { continue };
         if drops.contains(&id.0) || superseded(stem, id, &generations) {
             let _ = fs::remove_file(entry.path());

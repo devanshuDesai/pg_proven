@@ -2401,8 +2401,15 @@ unsafe extern "C-unwind" fn amvacuumcleanup(info: *mut pg_sys::IndexVacuumInfo, 
         // With nothing unfolded there is still work if no `ambulkdelete` ran: rows folded into the
         // cache before they died are in it, though nothing waits to be folded.
         let skipped = stats.is_null() && !(*info).heaprel.is_null();
-        let nothing_new = store::read_meta(index).unfolded() == 0;
+        let meta = store::read_meta(index);
+        let nothing_new = meta.unfolded() == 0;
         if nothing_new && !skipped {
+            return stats;
+        }
+        // After `ambulkdelete`, rows left unfolded below half the fold line are left to the worker
+        // (which folds at the line): a fold writes the whole cache, and `ambulkdelete` folds out
+        // what vacuum removed without one (`store::Mask`), leaving the records it found unfolded.
+        if !skipped && meta.bytes > 0 && meta.unfolded() < fold_line(meta.cached_rows as usize) / 2 {
             return stats;
         }
         // (read before the fold lock: vacuum holds the table, so no dead line pointer is freed meanwhile)
@@ -3419,7 +3426,8 @@ struct Widening {
     probes: usize, // the lists proven.probes or proven.recall chose
     built: usize,  // the count the build's own table gives the target (see `widened`)
     kept: Option<(usize, f64)>, // under the index's own quals: the rows they keep, and the share of those estimated to truly pass
-    rows: usize,
+    rows: usize,  // the segment's (`Mapped::seg`), those its mask hides among them
+    alive: usize, // the rows a search may return (`Mapped::rows`: less those a mask hides)
     lists: usize,
     target: f32,
     recall: [(u32, f32); 16],
@@ -3447,7 +3455,9 @@ impl Widening {
             // search: its lists are widened alike, so that the nearest rows they keep are found.
             // (The kernel scores every row of the lists read, as it does without quals.)
             None if self.measured && passes < 1.0 => {
-                let truly = ((rows as f64 * passes).round() as usize).max(1);
+                // (of the rows a search may return: a mask's hidden rows are in the lists, but
+                // none passes)
+                let truly = ((self.alive as f64 * passes).round() as usize).max(1);
                 widened(probes, built, truly, rows, lists, target, &self.recall, &self.filtered)
             }
             None => probes,
@@ -3491,7 +3501,11 @@ fn kept(quals: &[Qual], mapped: &store::Mapped) -> Result<(std::rc::Rc<[u64]>, f
     }?;
     #[cfg(not(target_arch = "x86_64"))]
     let bits = if sums { kept_bits::<true>(quals, &mapped.columns, words) } else { kept_bits::<false>(quals, &mapped.columns, words) }?;
-    let bits: std::rc::Rc<[u64]> = bits.into();
+    // (nor any row vacuum removed that the file holds still: `store::Mask`)
+    let bits: std::rc::Rc<[u64]> = match mapped.alive() {
+        Some(alive) => bits.iter().zip(alive.iter()).map(|(b, a)| b & a).collect(),
+        None => bits.into(),
+    };
     let count = bits.iter().map(|w| w.count_ones() as usize).sum();
     let share = true_share(quals, mapped, count)?;
     cache.insert(0, (key, bits.clone(), share, count));
@@ -4721,7 +4735,7 @@ impl ScanState {
         // Of those, the rows that must be visible to the scan: all but the share taken for dead rows.
         let live = if self.share < 1.0 { ((k as f64 / self.share).ceil() as usize).clamp(k, k.saturating_mul(100)) } else { k };
         // (every row the search could keep: the cache's and the delta's)
-        let rows = self.mapped.as_ref().map_or(0, |m| m.seg.rows()) + self.live.as_ref().map_or(0, |l| l.delta.len() / self.size);
+        let rows = self.mapped.as_ref().map_or(0, |m| m.rows()) + self.live.as_ref().map_or(0, |l| l.delta.len() / self.size);
         let mut damaged = false;
         let mut hits = match &self.mapped {
             Some(m) => loop {
@@ -4759,7 +4773,12 @@ impl ScanState {
                     break Vec::new();
                 }
                 if let Some(reads) = self.reads.as_mut() {
-                    reads.note(self.scratch.lists_used(), m.seg.lists(), some);
+                    // (the kernel names the lists a search read under a filter that keeps most
+                    // rows: here the mask of rows vacuum removed (`store::Mask`), with no quals, as
+                    // a search of the cache without those rows would. A search under quals locks
+                    // as before: by its values, or the whole index.)
+                    let read = if self.quals.is_empty() { self.scratch.lists_used() } else { None };
+                    reads.note(read, m.seg.lists(), some);
                 }
                 if some {
                     waited(m, major_faults() - faults);
@@ -5164,7 +5183,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             let (rows, lists) = (mapped.seg.rows(), mapped.seg.lists());
             let target = crate::RECALL.get() as f32;
             let built = meta.recall.iter().find(|&&(p, r)| p > 0 && r >= target).map_or(0, |&(p, _)| p as usize);
-            let mut widening = Widening { probes: st.probes, built, kept: None, rows, lists, target, recall: meta.recall, filtered: meta.filtered, measured: st.measured };
+            let mut widening = Widening { probes: st.probes, built, kept: None, rows, alive: mapped.rows(), lists, target, recall: meta.recall, filtered: meta.filtered, measured: st.measured };
             if !st.quals.is_empty() {
                 let (bits, share, count) = match kept(&st.quals, mapped) {
                     Ok(k) => k,
@@ -5182,6 +5201,11 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
                 widening.kept = Some((st.kept_rows, share));
                 st.share = share;
                 st.include = Some(bits);
+            } else if let Some(alive) = mapped.alive() {
+                // A cache whose fold wrote a mask (`store::Mask`): a search returns none of the rows
+                // vacuum removed. (Searches size themselves as they would on a cache written
+                // without those rows, which holds the same rows in the same lists.)
+                st.include = Some(alive.clone());
             }
             // The share of the rows handed out that the plan above keeps is set when the executor
             // starts (`plan_scans`), which may follow this first rescan: the first search applies

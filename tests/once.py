@@ -1081,6 +1081,128 @@ def t_f5_ctid_reuse():
         n.destroy()
 
 
+def t_m1_vacuum_mask():
+    """M1: a VACUUM that removes rows writes a mask of them over the cache file (a few KB), not a new cache file.
+    Searches return none of the removed rows, also once their ctids hold new rows, exact and approximate; the cache
+    checks sound; the mask is read again after a restart; a node that lost it makes it again from the pages; a second
+    VACUUM masks again; a serializable search still locks lists, not the whole index; a later fold writes a whole
+    cache file; a standby's searches are exact."""
+    def vecs(rows):
+        return [[float(x) for x in r[0].strip("[]").split(",")] for r in rows]
+
+    def ordered(node, qs, recall):
+        """How many of the searches at proven.recall `recall` return rows out of order, or a row twice."""
+        bad = 0
+        with node.connect(autocommit=False) as c:
+            for q in qs:
+                c.execute("BEGIN")
+                c.execute("SET LOCAL enable_seqscan = off")
+                c.execute(f"SET LOCAL proven.recall = {recall}")
+                r = c.execute("SELECT id, embedding <=> %s FROM items ORDER BY embedding <=> %s LIMIT 10", (HalfVector(q), HalfVector(q))).fetchall()
+                c.execute("COMMIT")
+                bad += [x[1] for x in r] != sorted(x[1] for x in r) or len({x[0] for x in r}) != len(r) or len(r) != 10
+        return bad
+
+    def locks(node, q):
+        with node.connect(autocommit=False) as c:
+            serial_begin(c, probes=4)
+            c.execute("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10", (HalfVector(q),)).fetchall()
+            got = serial_locks(c)
+            c.execute("COMMIT")
+        return got
+
+    n = Node("m", 28975).init().start()
+    extensions(n)
+    load(n, n=20_000)
+    n.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    base = info(n, "items_ix")
+    segs0 = sorted(f.name for f in n.cache_files("items_ix") if f.suffix == ".seg")
+    qs = vecs(n.sql("SELECT embedding::text FROM items WHERE mod(id, 5) = 0 ORDER BY id LIMIT 30"))
+    old = [r[0] for r in n.sql("SELECT ctid::text FROM items WHERE mod(id, 5) = 0")]
+    locks0 = locks(n, qs[0])
+    n.sql("DELETE FROM items WHERE mod(id, 5) = 0")
+    log0 = len(n.log())
+    n.sql("VACUUM (INDEX_CLEANUP ON) items")
+    i1 = info(n, "items_ix")
+    files = n.cache_files("items_ix")
+    masks = [f for f in files if f.suffix == ".mask"]
+    segs1 = sorted(f.name for f in files if f.suffix == ".seg")
+    sound = n.sql("SELECT cache_file, bytes, sound FROM proven_check_cache('items_ix'::regclass)")
+    # (new rows, into the ctids the removed rows held)
+    n.sql("INSERT INTO items SELECT 600000 + id, embedding, cat FROM items WHERE id < 6000")
+    reused = n.one("SELECT count(*) FROM items WHERE id >= 600000 AND ctid = ANY(%s::tid[])", old)
+    bad1, _ = exact(n, plan="index", nq=40)
+    bad2, _ = exact(n, plan="index", qs=qs)
+    out1 = ordered(n, qs, 0.9)
+    locks1 = locks(n, qs[0])
+    check("M1: VACUUM writes a mask, not a cache file; searches exact and in order after the ctids hold new rows",
+          i1["fold"] == base["fold"] + 1 and len(masks) == 1 and segs1 == segs0 and masks[0].stat().st_size < 8192
+          and sound and sound[0][2] and reused > 0 and bad1 == 0 and bad2 == 0 and out1 == 0,
+          f"fold {base['fold']} -> {i1['fold']}; masks {[f.name for f in masks]} ({[f.stat().st_size for f in masks]} B); "
+          f"cache files {segs0} -> {segs1}; check {sound}; {reused} ctids reused; {bad1}+{bad2} differ; {out1} out of order")
+    check("M1: a serializable search locks lists after the mask, as before it", locks0[0] == 0 and locks1[0] == 0 and len(locks1[1]) > 0,
+          f"before: {locks0[0]} relation locks, {len(locks0[1])} pages; after: {locks1[0]} relation locks, {len(locks1[1])} pages")
+    # A restart: the mask is read again.
+    n.stop()
+    n.start()
+    log1 = len(n.log())
+    bad3, _ = exact(n, plan="index", qs=qs)
+    log = n.log()[log1:]
+    check("M1: after a restart, the mask is read again (no rebuild)", bad3 == 0 and "again from the table" not in log and "forward" not in log,
+          f"{bad3} differ; log: {log.strip()[-300:]!r}")
+    # A node that lost the mask makes it again from the pages.
+    n.stop()
+    for f in n.cache_files_offline("items_ix"):
+        if f.suffix == ".mask":
+            f.unlink()
+    n.start()
+    log2 = len(n.log())
+    bad4, _ = exact(n, plan="index", qs=qs)
+    log = n.log()[log2:]
+    masks2 = [f for f in n.cache_files("items_ix") if f.suffix == ".mask"]
+    check("M1: a node without the mask makes it again from the pages", bad4 == 0 and "less" in log and "again from the table" not in log and len(masks2) == 1,
+          f"{bad4} differ; masks {[f.name for f in masks2]}; log: {log.strip()[-300:]!r}")
+    # A second VACUUM masks again (800 rows: the masks keep 15,200 of the file's 20,000 rows, over
+    # the three quarters a mask needs), and removes the first mask.
+    n.sql("DELETE FROM items WHERE mod(id, 5) = 1 AND id < 4000")
+    n.sql("VACUUM (INDEX_CLEANUP ON) items")
+    i2 = info(n, "items_ix")
+    files2 = n.cache_files("items_ix")
+    segs2 = sorted(f.name for f in files2 if f.suffix == ".seg")
+    masks3 = [f.name for f in files2 if f.suffix == ".mask"]
+    sound2 = n.sql("SELECT cache_file, bytes, sound FROM proven_check_cache('items_ix'::regclass)")
+    bad5, _ = exact(n, plan="index", nq=40)
+    out2 = ordered(n, qs, 0.9)
+    check("M1: a second VACUUM masks again, and the first mask goes; exact", i2["fold"] == i1["fold"] + 1 and segs2 == segs0 and len(masks3) == 1 and all(r[2] for r in sound2) and bad5 == 0 and out2 == 0,
+          f"fold {i1['fold']} -> {i2['fold']}; cache files {segs2}; masks {masks3}; check {sound2}; {bad5} differ; {out2} out of order")
+    # A fold writes a whole cache file again, of the rows left.
+    n.sql("SELECT proven_fold('items_ix'::regclass)")
+    i3 = info(n, "items_ix")
+    files3 = n.cache_files("items_ix")
+    bad6, _ = exact(n, plan="index", nq=40)
+    live = n.one("SELECT count(*) FROM items")
+    check("M1: a later fold writes a whole cache file of the rows left; exact",
+          i3["cache_file"] not in segs0 and (n.cache_dir() / i3["cache_file"]).exists() and i3["built_rows"] + 0 <= live and bad6 == 0,
+          f"fold {i2['fold']} -> {i3['fold']}: {i3['cache_file']} ({i3['built_rows']} rows of {live}); files {[f.name for f in files3]}; {bad6} differ")
+    n.destroy()
+    # A standby: the primary's VACUUM masks; the standby, which has its own cache files, makes its mask from the pages.
+    p, s = primary_and_standby()
+    sq = vecs(p.sql("SELECT embedding::text FROM items WHERE mod(id, 4) = 0 ORDER BY id LIMIT 20"))
+    p.sql("DELETE FROM items WHERE mod(id, 4) = 0")
+    p.sql("VACUUM (INDEX_CLEANUP ON) items")
+    p.sql("INSERT INTO items SELECT 600000 + id, embedding, cat FROM items WHERE id < 5000")
+    s.caught_up(p)
+    bad7, _ = exact(s, plan="index", qs=sq)
+    bad8, _ = exact(s, plan="index", nq=40)
+    pm = [f.name for f in p.cache_files("items_ix") if f.suffix == ".mask"]
+    sm = [f.name for f in s.cache_files("items_ix") if f.suffix == ".mask"]
+    check("M1: a standby's searches are exact after the primary's VACUUM masked", bad7 == 0 and bad8 == 0 and len(pm) == 1,
+          f"{bad7}+{bad8} differ; primary masks {pm}; standby masks {sm}")
+    s.destroy()
+    p.destroy()
+
+
 # ---------------------------------------------------------------------------------------------
 # Phase 5: planning and waiting
 

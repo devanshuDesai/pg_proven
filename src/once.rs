@@ -293,7 +293,7 @@ pub(crate) unsafe fn find(index: pg_sys::Relation, meta: &mut Meta, how: Find) -
     drop_maps_after_damage();
     let rel = rel(index);
     let key = (meta.generation, meta.fold);
-    if let Some(m) = MAPPED.with(|m| m.borrow().get(&rel).filter(|(k, ..)| *k == key).map(|(.., m)| m.clone())).filter(|m| m.id.is_some_and(|id| id.nonce == meta.fold_nonce)) {
+    if let Some(m) = MAPPED.with(|m| m.borrow().get(&rel).filter(|(k, ..)| *k == key).map(|(.., m)| m.clone())).filter(|m| m.serves().is_some_and(|(_, nonce)| nonce == meta.fold_nonce)) {
         return Some(m);
     }
     let remember = |m: Rc<Mapped>, meta: &Meta| {
@@ -309,6 +309,10 @@ pub(crate) unsafe fn find(index: pg_sys::Relation, meta: &mut Meta, how: Find) -
         m
     };
     if let Some(m) = roots().iter().find_map(|root| open_named(&meta_path(root, index, meta), meta)) {
+        return Some(remember(m, meta));
+    }
+    // (a fold that wrote no file, and the mask it wrote instead: as good as a file of its name)
+    if let Some(m) = masked(index, meta) {
         return Some(remember(m, meta));
     }
     if how == Find::Named {
@@ -335,6 +339,9 @@ unsafe fn forward(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>
     if let Some(m) = roots().iter().find_map(|root| open_named(&meta_path(root, index, meta), meta)) {
         return Some(m);
     }
+    if let Some(m) = masked(index, meta) {
+        return Some(m);
+    }
     let mut candidates: Vec<(PathBuf, u64, u64)> = files_of(index, meta.generation).into_iter().filter(|&(_, f, n)| meta.in_history(f, n).is_some()).collect();
     candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
     for (from_path, fold, nonce) in candidates {
@@ -345,6 +352,17 @@ unsafe fn forward(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>
             continue;
         };
         let Some(id) = from.id.filter(|id| id.generation == meta.generation && (id.fold, id.nonce) == (fold, nonce) && meta.in_history(fold, nonce) == Some(id.folded) && id.folded <= meta.folded) else { continue };
+        // Folds since the file that only removed rows (vacuum's, `store::fold`): the file with a
+        // mask of its rows alive in the pages, and nothing to write but the mask. Not for a file of
+        // the index's file before a SET TABLESPACE: a mask is found by the index's name now, and
+        // so is the file it is over (`masked`); that file is folded forward to the new name below.
+        if id.folded == meta.folded && id.fold < meta.fold && is_own(index, &from_path) {
+            // SAFETY: as above.
+            match unsafe { mask_forward(index, meta, from, &id) } {
+                Some(m) => return Some(m),
+                None => continue,
+            }
+        }
         let t0 = std::time::Instant::now();
         // SAFETY: as above.
         match unsafe { fold_forward(index, meta, &from, &id) } {
@@ -370,6 +388,80 @@ unsafe fn forward(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>
         }
     }
     None
+}
+
+/// The cache `meta` names where its fold wrote no file but a mask (`store::fold`, `mask_forward`):
+/// the cache file the mask names, mapped, with the mask set. `None` where this node lacks either,
+/// or they do not read as they should (a mask of another build or fold, a file not in the
+/// metapage's history, records folded since the file, rows that differ, a file of that name other
+/// than the one the mask was made over).
+fn masked(index: pg_sys::Relation, meta: &Meta) -> Option<Rc<Mapped>> {
+    if !meta.v5() {
+        return None;
+    }
+    for root in roots() {
+        let Some(mask) = read_mask(&mask_path(&root, index, meta.generation, meta.fold, meta.fold_nonce)) else { continue };
+        let (fold, nonce, rows) = mask.base;
+        if (mask.generation, mask.fold, mask.nonce) != (meta.generation, meta.fold, meta.fold_nonce) || fold >= meta.fold || meta.in_history(fold, nonce) != Some(meta.folded) {
+            continue;
+        }
+        for base_root in roots() {
+            let path = cache_path(&base_root, index, meta.generation, fold, nonce);
+            let Ok(file) = File::open(&path) else { continue };
+            let Ok(stat) = file.metadata() else { continue };
+            let Some(m) = map_cache(&path, meta, &file, Check::Sum(stat.clone()), false) else {
+                damaged(&path, &stat);
+                continue;
+            };
+            if m.id.is_some_and(|id| id.generation == meta.generation && (id.fold, id.nonce, id.folded) == (fold, nonce, meta.folded)) && m.seg.rows() as u64 == rows && m.sum == mask.base_sum {
+                let _ = m.mask.set(Mask { alive: mask.alive.into(), rows: mask.rows as usize, fold: meta.fold, nonce: meta.fold_nonce });
+                return Some(m);
+            }
+        }
+    }
+    None
+}
+
+/// Under the fold lock: `from`, the cache file of an earlier fold (`id`) with nothing folded since,
+/// as the cache `meta` names, the folds between having only removed rows. Its rows alive in the
+/// pages (a built row whose dead bit is clear, or a folded record not marked gone) are its mask,
+/// written beside it for the node's other backends (best effort: a standby, where no vacuum ran
+/// to write it) and set on the map. No two alive entries share a ctid (see `fold_forward`). `None`
+/// where the file's ids fail their check (the file is then removed and counted as damaged).
+unsafe fn mask_forward(index: pg_sys::Relation, meta: &Meta, from: Rc<Mapped>, id: &CacheId) -> Option<Rc<Mapped>> {
+    let t0 = std::time::Instant::now();
+    let through = from.read_through();
+    // SAFETY: the pages as the metapage counts them, read under their share locks.
+    let (ids, dead, records) = unsafe { (built_ids(index, meta), dead_bits(index, meta), delta(index, meta, meta.folded)) };
+    let size = meta.record_len();
+    let mut alive: Vec<u64> = ids.iter().enumerate().filter(|&(p, _)| dead[p / 8] >> (p % 8) & 1 == 0).map(|(_, &id)| id).collect();
+    alive.extend(records.chunks_exact(size).map(|r| word(r, 0)).filter(|&c| c != GONE));
+    alive.sort_unstable();
+    let keep: Vec<u64> = from.seg.ids().chunks(64).map(|c| c.iter().enumerate().fold(0u64, |w, (i, id)| w | (alive.binary_search(id).is_ok() as u64) << i)).collect();
+    let rows = keep.iter().map(|w| w.count_ones() as usize).sum();
+    // (the ids the mask was made from, checked whole after the read, as `store::fold` does)
+    if from.seg.checked() {
+        if let Some(what) = from.seg.check_ids().map(|d| d.to_string()).or_else(|| from.read_failed()) {
+            warning!("proven: the index's cache file of fold {} is damaged ({what}): it is made again", id.fold);
+            from.damaged();
+            return None;
+        }
+    } else if !from.sound() {
+        return None;
+    }
+    let wrote = roots().iter().any(|root| write_mask(&mask_path(root, index, meta.generation, meta.fold, meta.fold_nonce), meta.generation, meta.fold, meta.fold_nonce, id, from.seg.rows(), from.sum, &keep, rows).is_ok());
+    log!(
+        "proven: index {} at fold {}: its cache is that of fold {} less {} rows vacuum removed ({}), in {:.2} s, without writing a cache",
+        ident(index).0,
+        meta.fold,
+        id.fold,
+        from.seg.rows() - rows,
+        if wrote { "mask written" } else { "mask not written" },
+        t0.elapsed().as_secs_f64()
+    );
+    let _ = from.mask.set(Mask { alive: keep.into(), rows, fold: meta.fold, nonce: meta.fold_nonce });
+    drop(through);
+    Some(from)
 }
 
 /// Folds `from` (a cache of the build at an earlier fold, `id`) forward to the cache `meta` names:

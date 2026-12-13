@@ -536,8 +536,9 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   to (`proven.cache_dir`, `$PGDATA/pg_proven`) has room for the cache's bytes a row, times the rows
   it holds and the unfolded ones, and a sixteenth more, the fold writes nothing. An insert then
   does not fold and goes on, and the server's log says so, at most once a minute a backend. A
-  worker, `proven_fold`, and a vacuum that removed rows fail at once with SQLSTATE 53100
-  (`disk_full`), and the message names the room they need. A vacuum that removed no rows leaves
+  worker, `proven_fold`, and a vacuum that removed rows but cannot write a mask in place of a
+  cache (see **Deletes**) fail at once with SQLSTATE 53100 (`disk_full`), and the message names
+  the room they need. A vacuum that removed no rows leaves
   them unfolded and finishes. Searches read every unfolded row, so they slow down as those grow.
   `VACUUM (INDEX_CLEANUP OFF)` vacuums the table meanwhile (Postgres's failsafe does so by itself
   near wraparound). Before this, an insert that folded failed with `No space left on device` while
@@ -650,11 +651,23 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   fold, when the worker drops it before it starts again. `REINDEX` by hand is still for data that
   has drifted from what the basis was made on.
 - **Deletes.** Vacuum marks dead rows (a bit per built row, a tombstone per delta record) and folds,
-  so no cache holds a row whose ctid may since belong to another: it writes a new cache whenever
-  any row of the current one is dead, including rows a fold cut short by a crash had marked. That
-  is a whole cache per vacuum that removes rows (464 MB at Cohere 800k, 7.1 GB at 10M), however
-  few rows it removes. The pages keep the dead records until the index is built again (see the
-  rebuild above).
+  so no cache holds a row whose ctid may since belong to another. A vacuum that removed rows
+  writes no new cache file when the rows it keeps are at least three quarters of the cache file's
+  rows and the unfolded rows are under the fold line: it writes a mask, one bit for each row of
+  the cache file, set for the rows that stay (125 KB at 1M rows, 1.25 MB at 10M), and moves the
+  metapage to a new fold. The mask has the name that fold's cache file would have, with `.mask`
+  for `.seg`, and holds the checksum of the cache file it was made over: it is used over no other
+  file. The vacuum removes the masks of earlier folds once it has written its own. Searches then pass over the
+  rows the mask clears, and size themselves as they would on a cache without them. A node that has
+  the cache file but not the mask (a standby, or a node that lost the mask) makes the mask from the
+  index's pages. Each later vacuum that removes rows writes a new mask over the same cache file,
+  until the masks have cleared a quarter of its rows or 64 masks in a row; the vacuum after that
+  writes a whole cache. A vacuum also writes a mask, whatever it removed, when no directory has
+  room for a whole cache. Before, each vacuum that removed rows wrote a whole cache (464 MB at
+  Cohere 800k, 7.1 GB at 10M), however few rows it removed, and failed with SQLSTATE 53100 where
+  the disk had no room for one. Vacuum's cleanup no longer folds unfolded rows fewer than half the
+  fold line: the fold worker folds them when they reach it. The pages keep the dead records until
+  the index is built again (see the rebuild above).
 - **A vacuum that skips the indexes.** When the dead rows are on under 2% of the table's pages,
   VACUUM does not vacuum the indexes, of any kind: it calls no `ambulkdelete`, and leaves those
   rows' line pointers dead (LP_DEAD) in the table. pg_proven's cleanup still folds the rows added
