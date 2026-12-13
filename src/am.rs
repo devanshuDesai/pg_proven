@@ -356,9 +356,19 @@ pub(crate) unsafe fn floats(datum: pg_sys::Datum, kind: Kind, out: &mut Vec<f32>
         let len = pg_sys::varsize_any(v.cast()) - data.offset_from(v.cast::<u8>()) as usize;
         let int = |at: usize| data.add(at).cast::<i32>().read_unaligned();
         let damaged = |dim: i64| -> ! { error!("proven: expected a {} datum of {dim} dimensions", kind.name()) };
+        // (the header's own bytes first: a datum shorter than its header is damaged, not read past)
+        let header = if kind == Kind::Sparse { 12 } else { 4 };
+        if len < header {
+            damaged(-1);
+        }
         let dim = match kind {
             Kind::Vector | Kind::Half => {
-                let dim = data.cast::<i16>().read_unaligned() as usize;
+                // (pgvector's int16 dimension: at least 1, as its input functions require)
+                let dim = data.cast::<i16>().read_unaligned();
+                if dim < 1 {
+                    damaged(dim as i64);
+                }
+                let dim = dim as usize;
                 let width = if kind == Kind::Half { 2 } else { 4 };
                 if len != 4 + width * dim {
                     damaged(dim as i64);
@@ -372,7 +382,7 @@ pub(crate) unsafe fn floats(datum: pg_sys::Datum, kind: Kind, out: &mut Vec<f32>
             }
             Kind::Sparse => {
                 let (dim, nnz) = (int(0), int(4));
-                if dim < 0 || nnz < 0 || len != 12 + 8 * nnz as usize {
+                if dim < 1 || nnz < 0 || len != 12 + 8 * nnz as usize {
                     damaged(dim as i64);
                 }
                 let (dim, nnz) = (dim as usize, nnz as usize);
@@ -804,18 +814,20 @@ impl Spool {
     }
 
     /// Everything written, mapped. (The mapping outlives whatever Postgres does with the descriptor;
-    /// it is dropped before the file is closed.)
-    unsafe fn map(&mut self) -> Option<memmap2::Mmap> {
+    /// it is dropped before the file is closed.) A read error under the map (EIO from the temporary
+    /// file's disk) reads as zeros and marks it (`sigbus::Guarded`), where it would kill the
+    /// backend and restart the server: the build asks `failed` before it keeps what it made.
+    unsafe fn map(&mut self) -> Option<crate::sigbus::Guarded> {
         // SAFETY: our own file, flushed; mapped read-only.
         unsafe {
             self.flush();
-            (self.written > 0).then(|| memmap2::MmapOptions::new().len(self.written).map(pg_sys::FileGetRawDesc(self.file)).unwrap_or_else(|e| error!("proven: could not map the build's temporary file: {e}")))
+            (self.written > 0).then(|| crate::sigbus::Guarded::new(memmap2::MmapOptions::new().len(self.written).map(pg_sys::FileGetRawDesc(self.file)).unwrap_or_else(|e| error!("proven: could not map the build's temporary file: {e}"))))
         }
     }
 
     /// The rows in `map` (this spool's, of `d` values each).
-    fn rows<'a>(&self, map: &'a Option<memmap2::Mmap>) -> Source<'a> {
-        let bytes = map.as_deref().unwrap_or(&[]);
+    fn rows<'a>(&self, map: &'a Option<crate::sigbus::Guarded>) -> Source<'a> {
+        let bytes: &[u8] = map.as_ref().map_or(&[][..], |m| &m[..]);
         if self.half { Source::Halves(bytes) } else { Source::Floats(bytes) }
     }
 }
@@ -1269,6 +1281,12 @@ struct Made {
 /// rows a row at a time, at random.
 fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], metric: Metric, filter_columns: usize, filter: &dyn Fn(usize, usize) -> Option<i64>, is_set: bool, progress: bool, measuring: &(dyn Fn(bool) + Sync)) -> Result<Made, NotMade> {
     let n = ids.len();
+    // (the metapage counts a segment's rows in 32 bits, and the build numbers them so)
+    if n > u32::MAX as usize {
+        pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("proven: an index of {n} rows is too large: a segment holds at most {} rows", u32::MAX), pgrx::function_name!())
+            .set_hint("Partition the table, and index each partition.")
+            .report(PgLogLevel::ERROR);
+    }
     // The segment is built straight into its cache file, then the filter columns after it, in
     // the segment's row order: the build's memory is its working data, not the index it makes.
     let generation = store::new_generation();
@@ -1517,6 +1535,9 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
                 None
             }
         };
+        if map.as_ref().is_some_and(|m| m.failed().is_some()) {
+            error!("proven: a read of the build's temporary file failed (SIGBUS): the build stops, and keeps nothing it made from it");
+        }
         let mut generation = 0;
         let empty_v5 = hash_key.map(|k| (0, k));
         if made.is_none() && n > 0 {
@@ -2060,7 +2081,15 @@ unsafe extern "C-unwind" fn executor_start(query: *mut pg_sys::QueryDesc, eflags
         if eflags & pg_sys::EXEC_FLAG_EXPLAIN_ONLY as std::ffi::c_int == 0 && !(*query).planstate.is_null() {
             let estate = (*query).estate;
             PLAN_TAG.set(estate as usize);
-            plan_scans((*query).planstate, None);
+            // (an ERROR during the walk, out of memory or the stack depth limit, leaves no entry
+            // behind: none would be dropped with the query's memory, whose callback is set below)
+            pg_sys::PgTryBuilder::new(std::panic::AssertUnwindSafe(|| plan_scans((*query).planstate, None)))
+                .catch_others(|e| {
+                    PLAN_TAG.set(0);
+                    PLANNED.with_borrow_mut(|planned| planned.retain(|p| p.7 != estate as usize));
+                    e.rethrow()
+                })
+                .execute();
             PLAN_TAG.set(0);
             // A scan that never began (a branch of an Append after its LIMIT was met, a LATERAL over
             // no rows) leaves its entry, which names plan state that ends with the query: the

@@ -765,6 +765,11 @@ unsafe fn meta_of(page: *const u8) -> Meta {
         MAGIC5 => {}
         _ => error!("proven: not a proven index, or one from another version of the extension (REINDEX it)"),
     }
+    // (an index's columns past its vector are its filter columns: fewer than INDEX_MAX_KEYS. Every
+    // size computed from them, a record's or the cache's, then fits in a usize.)
+    if meta.filter_columns as usize >= pg_sys::INDEX_MAX_KEYS as usize {
+        error!("proven: the index's metapage is damaged (REINDEX it)");
+    }
     meta
 }
 
@@ -1864,13 +1869,18 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
     // the size of their sums after them.
     let (columns, n, sums) = (meta.filter_columns(), seg.rows(), column_sums(meta, bytes));
     let words = n.div_ceil(64);
-    let (at_sums, sums_len) = (columns * 8 * (n + words), column_sums_len(sums, columns));
-    if bytes.len() < at_sums + sums_len || (bytes.len() - at_sums - sums_len) % 8 != 0 {
+    // (a damaged metapage may say anything: an index has fewer columns than INDEX_MAX_KEYS, and
+    // every size is checked for overflow before it is compared with the file's)
+    let at_sums = (columns <= pg_sys::INDEX_MAX_KEYS as usize).then(|| n.checked_add(words)?.checked_mul(8)?.checked_mul(columns)).flatten();
+    let sums_len = column_sums_len(sums, columns.min(pg_sys::INDEX_MAX_KEYS as usize));
+    let fits = at_sums.and_then(|a| a.checked_add(sums_len)).is_some_and(|end| bytes.len() >= end && (bytes.len() - end) % 8 == 0);
+    if !fits {
         if failed(&map).is_some() {
             return None;
         }
         error!("proven: the index's filter columns do not fit its rows (REINDEX it)");
     }
+    let at_sums = at_sums.unwrap_or_else(|| unreachable!("checked above"));
     let seg_bytes = bytes.len() - at_sums - sums_len;
     // SAFETY: inside the map (checked above) and 8-aligned: the map is page-aligned and the segment padded to 8.
     let columns = (0..columns)
