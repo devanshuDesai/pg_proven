@@ -4106,6 +4106,29 @@ impl ScanState {
         hits
     }
 
+    /// The rows that came through the LIMIT since this scan began, and the rows handed out that the
+    /// executor has seen: those it does not still hold in its reorder queue. None without a LIMIT
+    /// the scan sees.
+    fn through_seen(&self) -> Option<(f64, usize)> {
+        if self.limit_state.is_null() || !(self.limit >= 1.0) {
+            return None;
+        }
+        // SAFETY: the LIMIT's state of this scan's plan, set at its start (`plan_scans`).
+        let position = unsafe { (*self.limit_state).position.max(0) as f64 };
+        let through = (position - self.through_before).max(0.0);
+        // (the rows in the executor's reorder queue, counted; without the plan state node, every row
+        // whose upper bound is not below the last lower bound handed out, as the queue may hold it)
+        let held = if self.node.is_null() {
+            let handed = &self.hits[..self.at.min(self.hits.len())];
+            let last = handed.iter().map(|h| h.lower).fold(f64::NEG_INFINITY, f64::max);
+            handed.iter().filter(|h| !(h.upper < last)).count()
+        } else {
+            // SAFETY: the scan's plan state node (`plan_scans`), whose queue the executor keeps.
+            unsafe { reorder_queued(self.node) }
+        };
+        Some((through, self.given.saturating_sub(held)))
+    }
+
     /// Whether the rows through the LIMIT so far show that the plan keeps a share of the rows handed
     /// out well below `passes`, the share this search's lists were sized for, once the scan has
     /// handed out as many rows as those lists find at the target (`covers`). A search hands out its
@@ -4144,23 +4167,11 @@ impl ScanState {
         if self.done || every || self.table.is_some() {
             return false;
         }
-        // SAFETY: the LIMIT's state of this scan's plan, set at its start (`plan_scans`).
-        let position = unsafe { (*self.limit_state).position.max(0) as f64 };
-        let through = (position - self.through_before).max(0.0);
+        let Some((through, seen)) = self.through_seen() else { return false };
         if through >= self.limit {
             return false; // (the executor wants more for another reason: ties, an OFFSET it set later)
         }
-        // (the rows in the executor's reorder queue, counted; without the plan state node, every row
-        // whose upper bound is not below the last lower bound handed out, as the queue may hold it)
-        let held = if self.node.is_null() {
-            let handed = &self.hits[..self.at.min(self.hits.len())];
-            let last = handed.iter().map(|h| h.lower).fold(f64::NEG_INFINITY, f64::max);
-            handed.iter().filter(|h| !(h.upper < last)).count()
-        } else {
-            // SAFETY: the scan's plan state node (`plan_scans`), whose queue the executor keeps.
-            unsafe { reorder_queued(self.node) }
-        };
-        let mut seen = self.given.saturating_sub(held);
+        let mut seen = seen;
         // (a share taken as at most 0.9999: where the plan expects every row to pass, one that does not
         // among fewer than 10 rows seen shows it wrong)
         let p = (self.passes * self.share).min(0.9999);
@@ -5478,7 +5489,28 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 // kept, LIMIT 10 then came back with 7 rows. The executor may also want more to
                 // order the rows it holds, or past an OFFSET it could not know; then the wider
                 // search only costs more. Rows dead to every transaction are widened for apart.
-                let next = st.k.saturating_mul(4);
+                // Where the rows seen kept less than half the share the last search was sized for
+                // (fewer than the LIMIT came through), the next search is sized for the share they
+                // kept: as far as the LIMIT twice over at that share, with half a row counted
+                // through where none came, from twice to 16 times the rows. At four times each
+                // search, LangChain's JSONB path filter for one tenant (0.1% of Cohere 1M rows,
+                // which the planner guesses keeps 30%) searched 5 times, for 44 rows to 11,264 from
+                // 221 to 4,624 lists, and each search read the lists the one before read: 84 ms at
+                // proven.recall 0.8, where one search of 4,000 rows with the filter on them takes
+                // about 18 ms (open-search-bench JOURNAL P97).
+                let four = st.k.saturating_mul(4);
+                let next = match st.through_seen() {
+                    Some((through, seen)) if through < st.limit && seen > 0 => {
+                        let share = (through + 0.5) / seen as f64;
+                        if share < st.passes * 0.5 {
+                            let want = (2.0 * st.limit / share).ceil().min(st.k.saturating_mul(16) as f64);
+                            (want as usize).max(st.k.saturating_mul(2))
+                        } else {
+                            four
+                        }
+                    }
+                    _ => four,
+                };
                 // (a later search's lists find the rows it hands out, `next`: see below)
                 covers = if st.widening.is_some_and(|w| w.measured) { next } else { usize::MAX };
                 let before = st.probes;
