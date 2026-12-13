@@ -937,9 +937,10 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   k-th upper bound of the rows the search found, so that a later search can still hand out the
   rows just past them. A search's lists find the rows nearest the target only as far out as the
   LIMIT over the share, and a later search drops the rows nearer than the last row handed out. A
-  row whose bounds do not tell is checked against the distance the executor computes, read from the
-  table (not for an index on an expression or over sets of vectors, whose rows are dropped; under
-  SERIALIZABLE the read takes a predicate lock on the row). Before, a later search dropped
+  row whose bounds do not tell is checked against the distance the executor computes: the plan's
+  own ORDER BY expression, evaluated on the row read from the table, so it holds for an index on an
+  expression and over sets of vectors too (under SERIALIZABLE the read takes a predicate lock on
+  the row). Before, a later search dropped
   every row whose lower bound was below the last value, and a scan came back with fewer rows than
   its LIMIT where many more passed: 85 of 300 where every row tied at one distance (a fuzzer's find,
   `tests/fuzz.py`; X23). Under `proven.probes` at `proven.tail` 1, a later search handed out rows
@@ -1032,7 +1033,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   live and dead rows (`pg_stat`), which other sessions change, and a fold or a VACUUM changes the
   index: the same approximate search in one snapshot can give another answer after one of these.
   An HNSW search is the same: it walks the graph through rows it cannot see, and VACUUM changes
-  the graph. An exact search does not depend on such rows. No test in `tests/once.py` runs a
+  the graph. An exact search does not depend on such rows. A serializable scan open while the
+  index is given a new segment (an index created empty gets its first from a fold; the automatic
+  rebuild gives one) cannot tell the rows it read from the rest, and fails with 40001 at its next
+  row; a retry succeeds (`tests/fuzz.py` met it: a cursor over an index created empty and then
+  loaded). No test in `tests/once.py` runs a
   rebuild (REINDEX, or pg_proven's automatic one) beside serializable writers. In open-search-bench
   `lab/vec/serial.py` (300,000 rows, 8 clients), a REINDEX CONCURRENTLY 20 s into 90 s of them
   took 41.4 s, and 741 transactions a second committed with 4.9% failed and no other error
@@ -1362,6 +1367,10 @@ answers. Exact mode must give the same rows; approximate mode must give visible 
 WHERE clause, once each, in ascending distance, as many as the reference. Its first run (seed 3,
 195 cases) found four faults: the wrong-order error and the short answers that X23 tests, a cursor
 read to its end that came back short, and the cosine length limit, now in the opening paragraph.
+It counts, and does not save, what this README allows: that length limit, and a serialization
+failure under SERIALIZABLE. Under a zero cosine query every distance is NaN; it counts the rows the
+index returns at NaN against the reference's NaN rows, since the index leaves out NULL and zero
+vectors and holds the rest.
 `python -I tests/fuzz.py run --seed S --minutes M` (one cluster on port 28998; `FUZZ_OUT` names the
 output folder).
 

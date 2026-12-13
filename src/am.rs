@@ -4280,24 +4280,33 @@ impl ScanState {
         }
     }
 
-    /// The distance the executor will compute for the row at `id`: the ORDER BY operator on the
-    /// row's indexed column, read from the table under the scan's snapshot, as the executor reads
-    /// it. None where no version of the row is visible to the snapshot (the executor drops it too),
-    /// its column is NULL, the index's column is an expression (not computed here), the index
-    /// holds sets of vectors, or the snapshot is not MVCC. (A set's operator takes the element
-    /// type from its call's expression, which the scan key's function has not got: it read a
-    /// `halfvec` query as a `vector` and raised an error.)
+    /// The distance the executor will compute for the row at `id`, read from the table under the
+    /// scan's snapshot as the executor reads it: the plan's own ORDER BY expression, evaluated as
+    /// the executor's recheck evaluates it (`EvalOrderByExpressions`), where the scan has its plan
+    /// state node (`plan_scans`); else the operator through the scan key, on the indexed column
+    /// (not for an index on an expression, nor over sets of vectors, whose operator takes the
+    /// element type from its call's expression, which the scan key's function has not got: it read
+    /// a `halfvec` query as a `vector` and raised an error). None where no version of the row is
+    /// visible to the snapshot (the executor drops it too), the distance is NULL, or the snapshot is
+    /// not MVCC.
     unsafe fn exact_distance(&mut self, scan: pg_sys::IndexScanDesc, id: u64) -> Option<f64> {
-        // SAFETY: the scan's open table, index and snapshot; the table AM's functions and the
-        // operator's are called through pointers, under pgrx's guard; the fetch, the slot and the
-        // memory are released before the return (or with the transaction on an error).
+        // SAFETY: the scan's open table, index and snapshot, and its plan state node; the table
+        // AM's functions, the expression's and the operator's are called through pointers, under
+        // pgrx's guard; the fetch, the slot, the memory and the expression context's fields are
+        // given back before the return (or, on an error, with the transaction and by `Restore`).
         unsafe {
             let (heap, snapshot, key) = ((*scan).heapRelation, (*scan).xs_snapshot, (*scan).orderByData);
-            if heap.is_null() || snapshot.is_null() || key.is_null() || (*scan).numberOfOrderBys < 1 || (*snapshot).snapshot_type != pg_sys::SnapshotType::SNAPSHOT_MVCC {
+            if heap.is_null() || snapshot.is_null() || (*snapshot).snapshot_type != pg_sys::SnapshotType::SNAPSHOT_MVCC {
                 return None;
             }
+            let node = self.node;
+            let expr = if node.is_null() || (*node).ss.ps.ps_ExprContext.is_null() {
+                std::ptr::null_mut()
+            } else {
+                pgrx::PgList::<pg_sys::ExprState>::from_pg((*node).indexorderbyorig).get_ptr(0).unwrap_or(std::ptr::null_mut())
+            };
             let column = (*(*(*scan).indexRelation).rd_index).indkey.values.as_slice(1)[0] as std::ffi::c_int;
-            if column <= 0 || is_set((*scan).indexRelation) {
+            if expr.is_null() && (key.is_null() || (*scan).numberOfOrderBys < 1 || column <= 0 || is_set((*scan).indexRelation)) {
                 return None;
             }
             let am = (*heap).rd_tableam;
@@ -4312,7 +4321,23 @@ impl ScanState {
             let (mut again, mut all_dead) = (false, false);
             let found = pg_sys::ffi::pg_guard_ffi_boundary(|| fetch(state, &mut tid, snapshot, slot, &mut again, &mut all_dead));
             let mut distance = None;
-            if found {
+            if found && !expr.is_null() {
+                struct Restore(*mut pg_sys::ExprContext, *mut pg_sys::TupleTableSlot, pg_sys::MemoryContext);
+                impl Drop for Restore {
+                    fn drop(&mut self) {
+                        // SAFETY: the expression context borrowed below, still the plan's.
+                        unsafe { ((*self.0).ecxt_scantuple, (*self.0).ecxt_per_tuple_memory) = (self.1, self.2) }
+                    }
+                }
+                let econtext = (*node).ss.ps.ps_ExprContext;
+                let _restore = Restore(econtext, (*econtext).ecxt_scantuple, (*econtext).ecxt_per_tuple_memory);
+                ((*econtext).ecxt_scantuple, (*econtext).ecxt_per_tuple_memory) = (slot, memory.value());
+                let mut isnull = false;
+                let value = pg_sys::ffi::pg_guard_ffi_boundary(|| (*expr).evalfunc.expect("an expression has its function")(expr, econtext, &mut isnull));
+                if !isnull {
+                    distance = Some(f64::from_bits(value.value() as u64));
+                }
+            } else if found {
                 pg_sys::slot_getsomeattrs_int(slot, column);
                 let at = column as usize - 1;
                 if !*(*slot).tts_isnull.add(at) {

@@ -18,7 +18,10 @@ Allowances (README): rows with a NULL vector and, under cosine, a zero vector (N
 indexed, so the index may return fewer rows than the oracle when the oracle's last rows are exactly
 those rows (NULL or NaN distance). Under an approximate mode with a bound on the distance
 (`d < t`), the scan ends at the bound, so it may return fewer rows than the oracle (rows within
-the bound in lists it did not read are missed: recall, not a failure).
+the bound in lists it did not read are missed: recall, not a failure). Under cosine, an index
+scan raises where the query vector's length is outside 1e-15 to 1e15 and a sequential scan answers
+(class A2: counted, not saved). Under SERIALIZABLE a serialization failure (40001) is allowed
+(class A3: counted, not saved): an application retries it.
 
 One throwaway cluster, /root/vecbench/once-fuzz on localhost:28998, run by the pg-F build through
 once.py's Node. A case is a sequence of SQL statements made from a seed; data comes from hash
@@ -487,7 +490,11 @@ def judge(idx, ora, recheck, spec, exact):
             errs.append(f"not in ascending order: {x} before {y}")
             break
     held = [r for r in ora if finite(r[1])]
-    exp = ora if len(idx) == len(ora) else held
+    # The index leaves out rows with a NULL vector and, under cosine, a zero vector (README). Under
+    # a zero query every distance is NaN, so rows it holds come out with NaN too: those count
+    # against the oracle's NULL/NaN rows, in its order (NaN before NULL; any NaN row equals another).
+    nan_out = sum(1 for r in idx if not finite(r[1]))
+    exp = ora if len(idx) == len(ora) else held + [r for r in ora if not finite(r[1])][:nan_out]
     recall = None
     if exact:
         if len(idx) != len(exp):
@@ -500,6 +507,8 @@ def judge(idx, ora, recheck, spec, exact):
             else:
                 if total:
                     for r, (x, y) in enumerate(zip(idx, exp)):
+                        if not finite(y[1]):
+                            break  # (NaN rows: which of them the index holds is not known here)
                         if x[0] != y[0]:
                             errs.append(f"rank {r}: id {x[0]}, oracle id {y[0]} (ORDER BY d, id)")
                             break
@@ -567,8 +576,10 @@ class Crash(Exception):
 def known_class(spec, mode, r):
     """Failure classes already found and reproduced by hand (counted, a few saved), or None."""
     errs = r.get("errors") or []
+    if spec and spec.get("iso") == "ser" and errs and all("40001" in e and "could not serialize" in e for e in errs):
+        return "A3 (allowed) a serialization failure under SERIALIZABLE, which the application retries (README: a scan that sees the index given a new delta)"
     if errs and all("cosine distance needs vectors of length between" in e for e in errs):
-        return "K2 cosine query norm outside [1e-15, 1e15]: the index scan raises, the sequential scan answers"
+        return "A2 (allowed, README) cosine query norm outside [1e-15, 1e15]: the index scan raises, the sequential scan answers"
     if (errs and all("index returned tuples in wrong order" in e for e in errs)
             and mode.get("name") == "probes" and mode.get("tail") == 1):
         return "K3 proven.probes with proven.tail = 1: index returned tuples in wrong order"
@@ -1212,6 +1223,11 @@ class Run:
                 st["recall_n"] += 1
             if r["status"] == "fail":
                 kc = known_class(spec, mode, r)
+                if kc and kc.startswith("A"):
+                    # an allowance the README states: counted, not a failure, not saved
+                    st["allowed"] = st.get("allowed", 0) + 1
+                    self.known[kc] += 1
+                    continue
                 st["fail"] += 1
                 if kc:
                     st["known_fail"] = st.get("known_fail", 0) + 1

@@ -6316,15 +6316,23 @@ def t_x24_later_search_sets():
     """X24: a later search over an index of sets of halfvecs (`halfvec(8)[]`, by each set's nearest member). Rows new
     to a later search whose bounds do not tell are checked against the distance the executor computes, read from the
     table; a set's operator takes its element type from its call's expression, which the scan key's function lacks,
-    and read the halfvec query as a vector: "expected a vector datum". Sets are left out of that check. 3,000 rows
-    of 1 to 3 members, a filter the index does not hold (`lang = 3`, 1 row in 20), proven.probes 2 of 30 lists and
-    proven.recall 0.9, LIMIT 10, 20 queries each: no query may fail, and each returns 10 rows in ascending distance."""
+    and read the halfvec query as a vector: "expected a vector datum". The check now evaluates the plan's own ORDER BY
+    expression on the row. 3,000 rows of 1 to 3 members, a filter the index does not hold (`lang = 3`, 1 row in 20),
+    proven.probes 2 of 30 lists and proven.recall 0.9, LIMIT 10, 20 queries each: no query may fail, and each returns
+    10 rows in ascending distance. And X23's tied rows on an index on an expression (`(embedding::halfvec(16))`, inner
+    product, the zero query, proven.k 1, LIMIT 300, at proven.probes 5 and at proven.recall 0.5): rows whose bounds
+    did not tell were dropped there before, as the scan key's operator does not compute the expression; each must
+    return 300."""
     p = Node("setslater", 28989).init().start()
     extensions(p)
     p.sql("CREATE TABLE sets (id int PRIMARY KEY, lang int, faces halfvec(8)[])")
     p.sql("INSERT INTO sets SELECT i, i % 20, (SELECT array_agg((SELECT array_agg(sin(i * 0.37 * m + k * 1.3 + m))::halfvec(8) FROM generate_series(1, 8) k)) FROM generate_series(1, 1 + i % 3) m) FROM generate_series(1, 3000) i")
     p.sql("CREATE INDEX sets_idx ON sets USING proven (faces halfvec_set_l2_ops) WITH (lists = 30)")
     p.sql("ANALYZE sets")
+    p.sql("CREATE TABLE ex (id int PRIMARY KEY, embedding vector(16))")
+    p.sql("INSERT INTO ex SELECT i, (SELECT array_agg(sin(i * j * 0.37 + j)) FROM generate_series(1, 16) j)::vector(16) FROM generate_series(1, 5000) i")
+    p.sql("CREATE INDEX ex_idx ON ex USING proven ((embedding::halfvec(16)) halfvec_ip_ops) WITH (lists = 250)")
+    p.sql("ANALYZE ex")
     rng = np.random.default_rng(24)
     out = {}
     with p.connect() as c:
@@ -6345,9 +6353,22 @@ def t_x24_later_search_sets():
                 short += len(rows) != 10
                 unordered += any(rows[j][1] > rows[j + 1][1] for j in range(len(rows) - 1))
             out[name] = {"failed": len(failed), "first error": failed[:1], "short": short, "unordered": unordered, "index": "sets_idx" in plan}
+        zero = "[" + ",".join(["0"] * 16) + "]"
+        sql = f"SELECT count(*) FROM (SELECT id FROM ex ORDER BY embedding::halfvec(16) <#> '{zero}'::halfvec LIMIT 300) s"
+        tied = {}
+        for name, setting in [("probes 5", "SET proven.probes = 5"), ("recall 0.5", "SET proven.recall = 0.5")]:
+            c.execute(f"RESET ALL; SET enable_seqscan = off; SET proven.k = 1; {setting}")
+            plan = " ".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) " + sql).fetchall())
+            try:
+                tied[name] = (c.execute(sql).fetchone()[0], "ex_idx" in plan)
+            except Exception as e:  # noqa: BLE001
+                tied[name] = (str(e).splitlines()[0][:100], "ex_idx" in plan)
+        c.execute("RESET ALL")
     p.destroy()
     check("X24: later searches over an index of halfvec sets under a filter the index does not hold: no query fails, 10 rows each, in order",
           all(v["failed"] == 0 and v["short"] == 0 and v["unordered"] == 0 and v["index"] for v in out.values()), str(out))
+    check("X24: a LIMIT 300 of tied rows on an index on an expression comes back whole at proven.probes 5 and proven.recall 0.5",
+          all(v == (300, True) for v in tied.values()), str(tied))
 
 
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
