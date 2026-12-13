@@ -1539,7 +1539,9 @@ deleted rows of two 50,000-row tables of Cohere 1M (format 5 `vector`, format 4 
 swap was a fast stop and a start (0.42 to 0.52 s). Under every build, each table's exact
 searches, with and without a filter, matched a sequential scan, no search was planned without
 the index, and the server did not crash. Of the writer's 148,138 writes, 17 failed, all with
-connection errors while the server stopped or started.
+connection errors while the server stopped or started. A second run gave the same checks; at
+each swap no write succeeded for 0.38 to 0.57 s, and 16 of 153,303 writes failed, all with
+connection errors.
 
 A library does not change the catalog. The SQL functions of an install are those of the version
 it was created or updated to. Functions added later within one version are missing after only
