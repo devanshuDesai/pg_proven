@@ -158,6 +158,22 @@ pub(crate) struct Meta {
     /// model's, a new topic) are filed under the few lists nearest them, which then grow long,
     /// and a query like them reads those lists. 0 until such a fold.
     pub(crate) fold_crowd: f32,
+    /// Measured at build with `recall`, at its list counts: the share of the true 100 nearest
+    /// found, by which `proven.recall` sizes a search under a LIMIT past 10 (`am::for_limit`). All
+    /// zeros where nothing was measured (fewer than 1,000 rows, sets, a metapage written before
+    /// this field: the top 10's table then serves every LIMIT, as it did before).
+    pub(crate) recall100: [f32; 16],
+    /// The build `generation` that measured `recall100`. An earlier build that writes the
+    /// metapage in place leaves the bytes past its own fields as they were, so after its rebuild
+    /// they may hold the table of other lists, which is then not read (`recall100_now`).
+    pub(crate) recall100_of: u64,
+}
+
+impl Meta {
+    /// `recall100` where this build measured it; else all zeros (not measured).
+    pub(crate) fn recall100_now(&self) -> [f32; 16] {
+        if self.recall100_of == self.generation { self.recall100 } else { [0.0; 16] }
+    }
 }
 
 /// The fewest rows a fold adds for `Meta::fold_crowd` to measure them.
@@ -760,7 +776,7 @@ unsafe fn put_meta(page: *mut u8, meta: &Meta) {
 /// ctids, the hashes and the filter columns (`v5_bytes`); `None` for format 4, whose are the
 /// segment and the filter columns. `cache_bytes` is the length of the build's cache.
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber::Type, bytes: &[u8], segment_bytes: u64, cache_bytes: u64, filter_columns: usize, rows: usize, dim: usize, shape: (usize, usize, usize), metric: Metric, recall: [(u32, f32); 16], filtered: [f32; 16], generation: u64, norm_bound: f64, v5: Option<(u64, u64)>, crowd: f32) -> Meta {
+pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber::Type, bytes: &[u8], segment_bytes: u64, cache_bytes: u64, filter_columns: usize, rows: usize, dim: usize, shape: (usize, usize, usize), metric: Metric, recall: [(u32, f32); 16], filtered: [f32; 16], recall100: [f32; 16], generation: u64, norm_bound: f64, v5: Option<(u64, u64)>, crowd: f32) -> Meta {
     let (data_pages, dead_pages) = (bytes.len().div_ceil(CAPACITY), rows.div_ceil(8).div_ceil(CAPACITY));
     // SAFETY: the index is being created by this backend, so the bulk writer owns its pages.
     unsafe {
@@ -797,6 +813,8 @@ pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber
             removed_since_build: 0,
             build_crowd: crowd,
             fold_crowd: 0.0,
+            recall100,
+            recall100_of: generation,
         };
         let state = pg_sys::smgr_bulk_start_rel(index, fork);
         let put = |block: usize, data: &[u8]| {
@@ -2435,6 +2453,7 @@ pub(crate) struct Made<'a> {
     pub shape: (usize, usize, usize),
     pub recall: [(u32, f32); 16],
     pub filtered: [f32; 16],
+    pub recall100: [f32; 16],
     pub generation: u64,
     pub norm_bound: f64,
     /// Format 5: the model's bytes at the start of `bytes` (padded to 8); and the cache's length.
@@ -2483,6 +2502,8 @@ pub(crate) unsafe fn adopt(index: pg_sys::Relation, meta: &Meta, made: &Made, mu
             sketch: sketch as u32,
             recall: made.recall,
             filtered: made.filtered,
+            recall100: made.recall100,
+            recall100_of: made.generation,
             seg_start,
             norm_bound: made.norm_bound,
             fold_nonce: 0,

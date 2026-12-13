@@ -106,7 +106,9 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   index and wait for the cache instead (see Rebuilds): the cache was ready 3.2 to 3.6 s after the
   REINDEX replayed, and 4 to 5 seconds had a p99 over 50 ms; with a 1 s `statement_timeout`,
   12 of about 5,300 queries timed out in each of two runs (none with 30 s). With `codes_in_pages`, the cache was ready 0.2 s
-  after the REINDEX replayed, and one second had a p99 of 0.48 s. For standbys that serve many
+  after the REINDEX replayed, and one second had a p99 of 0.48 s. The window grows with the rows:
+  at 500,000 rows the three settings gave 50, 9 and 2 seconds with a p99 over 50 ms (31, 5 and 1
+  at 300,000), so at 10M the default could give minutes. For standbys that serve many
   queries, set `proven.rebuild_wait`, or use `codes_in_pages`, or set `proven.reindex_growth = 0`
   (below) and REINDEX at a quiet hour. The option is taken at CREATE
   INDEX and REINDEX; both formats answer exactly.
@@ -774,7 +776,7 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   eigendecomposition is the one step it does not divide: some 0.1 s at 768 dimensions, growing
   with the cube of the dimension.
 - **Recall.** At build, up to 200 indexed rows are used as queries to measure what share of the
-  true 10 nearest 1, 2, 4, ... lists find; `proven.recall` searches the first count that reached
+  true 10 nearest (and of the true 100: see below) 1, 2, 4, ... lists find; `proven.recall` searches the first count that reached
   the target (`SELECT * FROM proven_recall('idx'::regclass)` shows the table). It is a
   measurement on the index's own rows, not a guarantee: queries unlike the rows, and rows added
   later, can do worse. Cohere's queries are such: at 10M rows (12,649 lists), 128 lists found
@@ -857,10 +859,19 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   and where the margin takes a count below the target. A target holds for the mix of queries in
   the sample, not for each part of it: after that build, the first half's queries found 0.948 at
   0.95. Those tables were measured before the Wilson bound, which lowers only counts with almost
-  no spread. The build's table is
-  of the top 10: with `LIMIT 100` the same list count finds a smaller share of the 100 nearest
-  (OpenAI's 500k rows of 1,536 dimensions: targets 0.9, 0.95 and 0.99 found 0.84, 0.90 and 0.978
-  of the top 100). For a larger LIMIT set a higher target or `proven.probes`. Under filter quals
+  no spread.
+  A list count finds a smaller share of the 100 nearest than of the 10 nearest, so the build
+  also measures the share of the true 100 each count finds (from 1,000 rows; an index built
+  before this table has none). Under a LIMIT above 10 that the plan knows, `proven.recall` reads
+  a table between the two, linear in the logarithm of the LIMIT: the top 100's at 100, and past
+  it the same slope, up to 1,000 rows. On Cohere 1M (15,627 lists), targets 0.9, 0.95 and 0.99
+  found 0.867, 0.924 and 0.985 of the top 100 with the top 10's table (2.5, 2.8 and 3.5 ms), and
+  0.924, 0.962 and 0.996 with this one (2.9, 3.4 and 4.4 ms); at LIMIT 50, 0.898, 0.942 and 0.989
+  before and 0.942, 0.973 and 0.997 after; at LIMIT 10 nothing changes (open-search-bench
+  JOURNAL P102). Before it, OpenAI's 500k rows of 1,536 dimensions found 0.84, 0.90 and 0.978 of
+  the top 100. A LIMIT the plan does not know (a cursor, `LIMIT (SELECT ...)`) and a table from
+  `proven_calibrate` (measured at its own k) use their top-10 or calibrated table: for those,
+  set a higher target, `proven.probes`, or calibrate at the LIMIT's k. Under filter quals
   the nearest rows they keep are farther out, among more lists, so the build measures the table
   a second time under a filter of its own that keeps one row in 100
   (`SELECT * FROM proven_filtered_recall('idx'::regclass)`), and a scan under quals that keep a
@@ -1511,11 +1522,24 @@ format version"). The server does not crash and gives no wrong rows. An index th
 made is in the new layout after the new build's first fold of it. So upgrade standbys before the
 primary. To go back to an earlier build, REINDEX each proven index under it: in
 `lab/vec/compat.py` (JOURNAL P86), from 163ecbd back to 97e4fb5, each index then answered exactly
-again, before and after inserts and a fold. Builds before read checks also refuse PROVEN07.
+again, before and after inserts and a fold. A plain REINDEX blocks writes to its table while it
+runs (85 s at 1M rows), and from the swap until the REINDEX each insert fails. To keep writes
+going, drop each proven index before the swap and, under the earlier build, make it again with
+`CREATE INDEX CONCURRENTLY`; searches read the table until it is valid. Builds before read checks
+also refuse PROVEN07.
 Development builds 798c198 to 461b776 (never released) wrote earlier read-check layouts, which
 this build refuses with an ERROR that says to REINDEX. Caches from 9ed966d have no sums for their
 filter columns: this build reads those columns without checks, and checks the rest; a REINDEX
 adds the sums.
+
+Between builds of one layout, a rollback needs no step. `lab/vec/rollback.py` (in
+open-search-bench, JOURNAL P102) ran one cluster under this build, d96aeae, this build, 46d43f0
+(36 commits earlier) and this build again, 30 s under each, while a writer inserted, updated and
+deleted rows of two 50,000-row tables of Cohere 1M (format 5 `vector`, format 4 `halfvec`). Each
+swap was a fast stop and a start (0.42 to 0.52 s). Under every build, each table's exact
+searches, with and without a filter, matched a sequential scan, no search was planned without
+the index, and the server did not crash. Of the writer's 148,138 writes, 17 failed, all with
+connection errors while the server stopped or started.
 
 A library does not change the catalog. The SQL functions of an install are those of the version
 it was created or updated to. Functions added later within one version are missing after only

@@ -922,13 +922,15 @@ unsafe extern "C-unwind" fn build_row(_index: pg_sys::Relation, tid: pg_sys::Ite
 }
 
 /// How much of the true top 10 a search of only the nearest lists finds, for a ladder of list
-/// counts: measured on up to 200 of the indexed rows used as queries (each row's own match set
+/// counts, and how much of the true top 100 (where the index has 1,000 rows or more): measured on
+/// up to 200 of the indexed rows used as queries (each row's own match set
 /// aside), against the exact answer, each search of some lists weighing what it has not read by
 /// `tail` (`MEASURED`). The exact answers come from one pass over the rows for all the queries
 /// (`proven::nearest_rows`), not from a search of every list for each: with the cache not all in
 /// memory, each such search read the whole cache again (Cohere 1M in 512 MiB: about 400 s). A
 /// query whose search of some lists found all of its true 10 counts all 10 for each larger count,
-/// unsearched: a search of more lists reads the same lists and more. This is what `proven.recall` consults. Then the same
+/// unsearched: a search of more lists reads the same lists and more. This is what `proven.recall` consults: the top 10's
+/// table, or for a LIMIT past 10, a table between the two (`for_limit`). Then the same
 /// under a filter that keeps one row in `FILTERED_KEEP`, picked at random, where that keeps 100 rows
 /// or more: the true 10 nearest kept rows are farther out, among more lists, and how many more
 /// lists reach a recall under it is how `proven.recall` widens its count under quals (`widened`).
@@ -937,7 +939,7 @@ unsafe extern "C-unwind" fn build_row(_index: pg_sys::Relation, tid: pg_sys::Ite
 /// its own; the counts are summed, so the table is what one thread would find), and stop early,
 /// their table then of no use, once `stop` is set. `measuring(true)` is called once the pass over
 /// the rows is done: from then on the rows are read a few at a time, at random.
-fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &(dyn Fn(u64) -> usize + Sync), tail: proven::Tail, stop: &std::sync::atomic::AtomicBool, measuring: &(dyn Fn(bool) + Sync)) -> ([(u32, f32); 16], [f32; 16], Option<proven::Damage>) {
+fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &(dyn Fn(u64) -> usize + Sync), tail: proven::Tail, stop: &std::sync::atomic::AtomicBool, measuring: &(dyn Fn(bool) + Sync)) -> ([(u32, f32); 16], [f32; 16], [f32; 16], Option<proven::Damage>) {
     use rayon::prelude::*;
     // The squared distance the index ranks by: between the vectors, or between their directions.
     let unit = |v: &[f32]| match seg.metric() {
@@ -949,17 +951,19 @@ fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &
         a.iter().zip(b).map(|(&x, &y)| (x as f64 * sa - y as f64 * sb).powi(2)).sum()
     };
     const K: usize = 10;
+    // (The true 100 too, from 1,000 rows: each search for them hands out 101 rows.)
+    let wide = ids.len() >= 10 * K100;
     let ladder: Vec<usize> = (0..16).map(|i| 1usize << i).take_while(|&p| p < seg.lists()).collect();
     // A thread's scratch, and its buffers for the query row and another row.
     type Own = (Scratch, Vec<f32>, Vec<f32>);
-    // The other rows nearest to row `q`, by exact distance among what a search of `probes` lists
-    // returns (of the rows `include` keeps, if given).
+    // The `k` other rows nearest to row `q`, by exact distance among what a search of `probes`
+    // lists returns (of the rows `include` keeps, if given).
     // (a search of the file just written that finds damaged bytes: the build fails, on its own thread)
     let damaged = std::sync::Mutex::new(None);
-    let nearest = |own: &mut Own, q: usize, probes: usize, include: Option<&[u64]>| -> Vec<u64> {
+    let nearest = |own: &mut Own, q: usize, probes: usize, include: Option<&[u64]>, k: usize| -> Vec<u64> {
         let (scratch, query, other) = own;
         rows.row(q, query);
-        let found = seg.search_with(query, K + 1, probes, Tolerance::default(), include, if probes == 0 { 1.0.into() } else { tail }, scratch);
+        let found = seg.search_with(query, k + 1, probes, Tolerance::default(), include, if probes == 0 { 1.0.into() } else { tail }, scratch);
         if let Some(what) = scratch.damage() {
             damaged.lock().unwrap().get_or_insert(what);
         }
@@ -972,7 +976,7 @@ fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &
             })
             .collect();
         scored.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        scored.truncate(K);
+        scored.truncate(k);
         scored.into_iter().map(|s| s.1).collect()
     };
     // The filter: a row is kept when a hash of its place in the segment (splitmix64's) is a
@@ -995,27 +999,28 @@ fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &
         (0..n).filter(|&r| keep[r / 64] >> (r % 64) & 1 == 1).map(|r| row_of(at[r])).for_each(|r| by_row[r / 64] |= 1 << (r % 64));
         by_row
     });
-    let (truths, truths_kept) = match proven::nearest_rows(rows, &queries, K, seg.metric(), keep_rows.as_deref(), Some(stop)) {
+    // (nearest first: the true 10 are the first 10 of the true 100)
+    let (truths, truths_kept) = match proven::nearest_rows(rows, &queries, if wide { K100 } else { K }, seg.metric(), keep_rows.as_deref(), Some(stop)) {
         Ok(t) => t,
-        Err(_) => return ([(0u32, 0f32); 16], [0f32; 16], None), // (stopped: the table is not used)
+        Err(_) => return ([(0u32, 0f32); 16], [0f32; 16], [0f32; 16], None), // (stopped: the table is not used)
     };
     measuring(true);
     // For each query: the true 10 it asked for, and of them how many each search found; then the
-    // same under the filter.
-    let none = || (0usize, vec![0usize; ladder.len()], 0usize, vec![0usize; ladder.len()]);
-    let ladder_found = |own: &mut Own, q: usize, truth: &[u64], include: Option<&[u64]>, found: &mut [usize]| {
+    // same under the filter; then the true 100.
+    let none = || (0usize, vec![0usize; ladder.len()], 0usize, vec![0usize; ladder.len()], 0usize, vec![0usize; ladder.len()]);
+    let ladder_found = |own: &mut Own, q: usize, truth: &[u64], include: Option<&[u64]>, found: &mut [usize], k: usize| {
         let mut all = false;
         for (i, &p) in ladder.iter().enumerate() {
             found[i] += if all {
                 truth.len()
             } else {
-                let f = nearest(own, q, p, include).iter().filter(|id| truth.contains(id)).count();
+                let f = nearest(own, q, p, include, k).iter().filter(|id| truth.contains(id)).count();
                 all = f == truth.len();
                 f
             };
         }
     };
-    let (asked, found, asked_kept, found_kept) = (0..queries.len())
+    let (asked, found, asked_kept, found_kept, asked_wide, found_wide) = (0..queries.len())
         .into_par_iter()
         .map_init(
             || (Scratch::default(), vec![0f32; rows.dim()], vec![0f32; rows.dim()]),
@@ -1025,13 +1030,18 @@ fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &
                     return c;
                 }
                 let q = queries[j];
-                let truth: Vec<u64> = truths[j].iter().map(|&r| ids[r]).collect();
+                let truth: Vec<u64> = truths[j].iter().take(K).map(|&r| ids[r]).collect();
                 c.0 += truth.len();
-                ladder_found(own, q, &truth, None, &mut c.1);
+                ladder_found(own, q, &truth, None, &mut c.1, K);
                 if filter.is_some() {
-                    let truth: Vec<u64> = truths_kept[j].iter().map(|&r| ids[r]).collect();
+                    let truth: Vec<u64> = truths_kept[j].iter().take(K).map(|&r| ids[r]).collect();
                     c.2 += truth.len();
-                    ladder_found(own, q, &truth, filter, &mut c.3);
+                    ladder_found(own, q, &truth, filter, &mut c.3, K);
+                }
+                if wide {
+                    let truth: Vec<u64> = truths[j].iter().map(|&r| ids[r]).collect();
+                    c.4 += truth.len();
+                    ladder_found(own, q, &truth, None, &mut c.5, K100);
                 }
                 c
             },
@@ -1041,17 +1051,48 @@ fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &
             a.1.iter_mut().zip(&b.1).for_each(|(x, y)| *x += y);
             a.2 += b.2;
             a.3.iter_mut().zip(&b.3).for_each(|(x, y)| *x += y);
+            a.4 += b.4;
+            a.5.iter_mut().zip(&b.5).for_each(|(x, y)| *x += y);
             a
         });
-    let (mut out, mut kept) = ([(0u32, 0f32); 16], [0f32; 16]);
+    let (mut out, mut kept, mut out_wide) = ([(0u32, 0f32); 16], [0f32; 16], [0f32; 16]);
     for (i, &p) in ladder.iter().enumerate() {
         out[i] = (p as u32, found[i] as f32 / asked.max(1) as f32);
         if filter.is_some() {
             // (never 0 where measured, so that a table of zeros means "not measured")
             kept[i] = (found_kept[i] as f32 / asked_kept.max(1) as f32).max(f32::MIN_POSITIVE);
         }
+        if wide {
+            out_wide[i] = (found_wide[i] as f32 / asked_wide.max(1) as f32).max(f32::MIN_POSITIVE);
+        }
     }
-    (out, kept, damaged.into_inner().unwrap())
+    (out, kept, out_wide, damaged.into_inner().unwrap())
+}
+
+/// The k of the build's second recall table (`store::Meta::recall100`).
+const K100: usize = 100;
+
+/// The build's table of lists and recall for a search under a LIMIT of `limit` rows (0: not
+/// known): the share of the true 10 nearest found where the LIMIT is 10 or less or not known (or
+/// the index has no table of the true 100: built before it, or with fewer than 1,000 rows); of the
+/// true 100 at a LIMIT of 100; between them, and past 100, linear in the logarithm of the LIMIT,
+/// clamped to 0..=1 and to 1,000 rows' worth past 100. A search's recall falls as its LIMIT grows: on Cohere 1M the
+/// lists that found 0.945 of the true 10 found 0.926 of the true 20, 0.898 of 50 and 0.867 of 100,
+/// and proven.recall 0.9, 0.95 and 0.99 found 0.867, 0.924 and 0.985 at LIMIT 100 from the top 10's
+/// table (open-search-bench JOURNAL P102). The logarithm puts 20 and 50 at 0.922 and 0.891 there, a
+/// little below what was found.
+fn for_limit(recall: &[(u32, f32); 16], recall100: &[f32; 16], limit: f64) -> [(u32, f32); 16] {
+    if !(limit > 10.0) || recall100[0] <= 0.0 {
+        return *recall;
+    }
+    let t = ((limit / 10.0).ln() / 10f64.ln()).min(2.0) as f32; // 0 at 10, 1 at 100, 2 at 1,000
+    let mut out = *recall;
+    for (o, &wide) in out.iter_mut().zip(recall100) {
+        if o.0 > 0 {
+            o.1 = (o.1 + (wide - o.1) * t).clamp(0.0, 1.0);
+        }
+    }
+    out
 }
 
 /// A cache file on its way to its name, removed when this is dropped: once it has its name (there
@@ -1207,6 +1248,7 @@ struct Made {
     shape: (usize, usize, usize),
     recall: [(u32, f32); 16],
     filtered: [f32; 16],
+    recall100: [f32; 16],
     /// The row (index into `ids`) at each place of the segment.
     order: Vec<u32>,
     /// `store::Meta::build_crowd`.
@@ -1367,17 +1409,17 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     // search reads a row at a time are read at random, as a search's are: with the file not all in
     // memory, each such fault otherwise read a read-ahead window (Cohere 1M in 512 MiB: 203 GB read
     // in 342 s). Then back to read-ahead, for the passes through the file that follow.
-    let (recall, filtered) = if is_set {
-        ([(0u32, 0f32); 16], [0f32; 16])
+    let (recall, filtered, recall100) = if is_set {
+        ([(0u32, 0f32); 16], [0f32; 16], [0f32; 16])
     } else {
         store::read_at_random(&seg);
-        let (recall, filtered, damaged) = wait_for(&stop, || pool.install(|| measure_recall(&seg, rows, ids, &row_of, crate::measured(seg.dims()), &stop, measuring)));
+        let (recall, filtered, recall100, damaged) = wait_for(&stop, || pool.install(|| measure_recall(&seg, rows, ids, &row_of, crate::measured(seg.dims()), &stop, measuring)));
         measuring(false);
         store::advise_all(seg_part, libc::MADV_NORMAL);
         if let Some(what) = damaged {
             error!("proven: the cache file being built does not match its checksums ({what}): build the index again");
         }
-        (recall, filtered)
+        (recall, filtered, recall100)
     };
     drop(pool);
     if stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1414,7 +1456,7 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
         }
     }
     drop(seg);
-    Ok(Made { map, tmp, path, generation, segment_bytes, shape, recall, filtered, order, crowd })
+    Ok(Made { map, tmp, path, generation, segment_bytes, shape, recall, filtered, recall100, order, crowd })
 }
 
 #[pg_guard]
@@ -1479,7 +1521,7 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
         let empty_v5 = hash_key.map(|k| (0, k));
         if made.is_none() && n > 0 {
             check_raw_dims(state.d, filter_columns, v5);
-            let meta = store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &[], 0, 0, filter_columns, 0, state.d, (0, 0, 0), order.metric(), [(0, 0.0); 16], [0.0; 16], store::new_generation(), 0.0, empty_v5, 0.0);
+            let meta = store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &[], 0, 0, filter_columns, 0, state.d, (0, 0, 0), order.metric(), [(0, 0.0); 16], [0.0; 16], [0.0; 16], store::new_generation(), 0.0, empty_v5, 0.0);
             generation = meta.generation;
             let (mut record, mut v) = (Vec::with_capacity(meta.record_len()), vec![0f32; state.d]);
             let plain = Kept { m2: None, ..rows };
@@ -1515,17 +1557,17 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
                     let seg = Segment::from_bytes(&m.map[..m.segment_bytes]).unwrap_or_else(|e| error!("proven: {e}"));
                     let hashes: Vec<u64> = m.order.iter().map(|&i| state.hashes[i as usize]).collect();
                     let (bytes, model_bytes) = store::once::v5_bytes(&seg, &hashes, &m.map[m.segment_bytes..]);
-                    let meta = store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &bytes, m.segment_bytes as u64, cache_bytes, filter_columns, n, state.d, m.shape, order.metric(), m.recall, m.filtered, m.generation, norm, Some((model_bytes, key)), m.crowd);
+                    let meta = store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &bytes, m.segment_bytes as u64, cache_bytes, filter_columns, n, state.d, m.shape, order.metric(), m.recall, m.filtered, m.recall100, m.generation, norm, Some((model_bytes, key)), m.crowd);
                     Some(meta.cache_id(seg.rows()))
                 }
                 None => {
-                    store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &m.map[..], m.segment_bytes as u64, cache_bytes, filter_columns, n, state.d, m.shape, order.metric(), m.recall, m.filtered, m.generation, norm, None, m.crowd);
+                    store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &m.map[..], m.segment_bytes as u64, cache_bytes, filter_columns, n, state.d, m.shape, order.metric(), m.recall, m.filtered, m.recall100, m.generation, norm, None, m.crowd);
                     None
                 }
             };
             store::finish_cache(m.map, &m.tmp, &m.path, id).unwrap_or_else(|e| warning!("proven: could not write cache file {}: {e}", m.path.display()));
         } else if n == 0 {
-            generation = store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &[], 0, 0, filter_columns, 0, state.d, (0, 0, 0), order.metric(), [(0, 0.0); 16], [0.0; 16], store::new_generation(), 0.0, empty_v5, 0.0).generation;
+            generation = store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &[], 0, 0, filter_columns, 0, state.d, (0, 0, 0), order.metric(), [(0, 0.0); 16], [0.0; 16], [0.0; 16], store::new_generation(), 0.0, empty_v5, 0.0).generation;
         }
         store::built(index, path.as_deref(), generation);
         let mut result = PgBox::<pg_sys::IndexBuildResult>::alloc0();
@@ -1540,7 +1582,7 @@ unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
     // SAFETY: the init fork of an index being created.
     unsafe {
         let v5 = (!options(index).codes_in_pages).then(|| (0, store::new_generation()));
-        store::write_new(index, pg_sys::ForkNumber::INIT_FORKNUM, &[], 0, 0, (*(*index).rd_index).indnkeyatts as usize - 1, 0, 0, (0, 0, 0), order_of(index).metric(), [(0, 0.0); 16], [0.0; 16], store::new_generation(), 0.0, v5, 0.0)
+        store::write_new(index, pg_sys::ForkNumber::INIT_FORKNUM, &[], 0, 0, (*(*index).rd_index).indnkeyatts as usize - 1, 0, 0, (0, 0, 0), order_of(index).metric(), [(0, 0.0); 16], [0.0; 16], [0.0; 16], store::new_generation(), 0.0, v5, 0.0)
     };
 }
 
@@ -3252,7 +3294,7 @@ unsafe fn grow_once(index: pg_sys::Relation, meta: &store::Meta) -> Result<bool,
             Some((b, m)) => (&b[..], *m),
             None => (&made.map[..], 0),
         };
-        let what = store::Made { bytes, segment_bytes: made.segment_bytes as u64, rows: n, shape: made.shape, recall: made.recall, filtered: made.filtered, generation: made.generation, norm_bound: norm, model_bytes, cache_bytes: made.map.len() as u64, crowd: made.crowd };
+        let what = store::Made { bytes, segment_bytes: made.segment_bytes as u64, rows: n, shape: made.shape, recall: made.recall, filtered: made.filtered, recall100: made.recall100, generation: made.generation, norm_bound: norm, model_bytes, cache_bytes: made.map.len() as u64, crowd: made.crowd };
         let adopted = store::adopt(index, meta, &what, encode);
         drop(seg);
         let id = meta.v5().then(|| store::CacheId { generation: made.generation, fold: 0, nonce: 0, rows: n as u64, folded: 0 });
@@ -5015,13 +5057,14 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         (st.metric, st.order, st.filter_columns, st.levels) = (meta.metric(), order_of(index), meta.filter_columns(), meta.levels as usize);
         // proven.probes if set; else the fewest lists that reached proven.recall on the queries
         // proven_calibrate was given, if it was run since the build, or else when the index was
-        // built (searched as they were measured: see `search`); else (the default, and whenever no
-        // measured count reached the target) every list.
+        // built, for the LIMIT the plan has above this scan (`for_limit`; searched as they were
+        // measured: see `search`); else (the default, and whenever no measured count reached the
+        // target) every list.
         let target = crate::RECALL.get() as f32;
         let reached = |table: &[(u32, f32); 16]| table.iter().find(|&&(p, r)| p > 0 && r >= target).map_or(0, |&(p, _)| p as usize);
-        let table = if meta.calibrated[0].0 > 0 { &meta.calibrated } else { &meta.recall };
+        let table = if meta.calibrated[0].0 > 0 { meta.calibrated } else { for_limit(&meta.recall, &meta.recall100_now(), st.limit) };
         (st.probes, st.measured) = match crate::PROBES.get() {
-            0 if target < 1.0 => (reached(table), true),
+            0 if target < 1.0 => (reached(&table), true),
             p => (p.max(0) as usize, false),
         };
         // What pgvector's float4 arithmetic can add to or take from the squared distance: its sums
