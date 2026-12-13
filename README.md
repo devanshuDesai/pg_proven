@@ -918,7 +918,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   can cost more than the proven scan for any value. A rare value of such a column makes the proven
   scan search wider, which costs time, not rows. Its
   first search is sized by the guess, and the share test (below) searches wider when the rows pass
-  less often. On Cohere 1M, four framework queries with JSONB filters bound as parameters took 17
+  less often. A value more common than the guess makes the first search wider than it needs:
+  Postgres guesses LangChain's `collection_id = $2` keeps a quarter of the rows (one of four
+  collections) where one collection holds 90%, and a forced generic plan of its category filter
+  took 1.7 to 2.5 times the time of plans for the values, with a higher share found (P97). The
+  plan cache in auto mode keeps plans for the values for that statement: with its LIMIT a
+  parameter, the generic plan costs 200 times more. On Cohere 1M, four framework queries with JSONB filters bound as parameters took 17
   to 64 ms at `proven.recall` 0.9 to 0.99, and found at least the target less 0.02 (P94). Priced as
   reading every row before pg_proven 7c2a81b, they got a parallel sequential scan: 364 to 447 ms.
   Where the share test cannot run (no LIMIT reaches the scan, as under an Incremental Sort or in a
@@ -932,7 +937,15 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   the lists for four times the rows: a search of the same lists for more rows hands out their
   farther rows first: a cursor read to its end at `proven.probes` 1 returned 1,755 of 2,000 rows,
   and now returns 1,930 (`tests/once.py` X23; the rest lie nearer than rows an earlier search handed
-  out). Each search
+  out). Where fewer rows than the LIMIT came through the filter and they kept less than half the
+  share the last search was sized for, the next search is sized for the share they kept: as far as
+  1.5 times the LIMIT at that share, two to 16 times the rows of the last search (at most four
+  times, or 1,024 rows, after a first search through which no row came). Each search reads again
+  the lists the one before read, so fewer, larger searches cost less: LangChain's JSONB path filter
+  for one tenant (0.1% of the rows, which Postgres guesses keeps 30%) searched four or five times
+  at four times each, the last sized for up to three times the rows it needed, and took 87 ms at
+  `proven.recall` 0.8; sized for the share kept, it takes 66 ms (open-search-bench JOURNAL P97).
+  Each search
   ends with a value that tells the executor how far every later row is at least; it is at most the
   k-th upper bound of the rows the search found, so that a later search can still hand out the
   rows just past them. A search's lists find the rows nearest the target only as far out as the
@@ -1254,7 +1267,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   `*`, `/`, `least` and `greatest` of them, as `least($3, 30) * 2`; else 10) and the share of rows
   the plan expects to pass the quals the index does not hold and the joins, windows and quals
   between the scan and that LIMIT. It prepares for that many rows over that share (`proven.k`
-  overrides the count), and searches again for four times as many rows if asked for more.
+  overrides the count), and searches again if asked for more: for four times as many rows, or for
+  the share the rows seen kept where that is less than half the share the last search was sized for.
 - **A bound on the distance.** Supabase's `match_documents` keeps the rows within a threshold:
   `WHERE embedding <=> q < 1 - match_threshold ORDER BY embedding <=> q LIMIT n`. When fewer than
   n rows pass, a scan that knows only the LIMIT goes on to the end of the table. When the scan

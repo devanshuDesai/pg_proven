@@ -240,7 +240,7 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_int_guc(
         c"proven.k",
         c"Rows a proven index scan prepares for at first; 0 uses the query's LIMIT.",
-        c"With 0, a scan prepares for the LIMIT the planner saw (10 if it saw none, as with a LIMIT given as a parameter). A scan that is asked for more rows than it prepared searches again for four times as many.",
+        c"With 0, a scan prepares for the LIMIT the planner saw (10 if it saw none, as with a LIMIT given as a parameter). A scan that is asked for more rows than it prepared searches again: for four times as many, or, where fewer rows than the LIMIT came through and they kept less than half the share the last search was sized for, for the share they kept (two to 16 times as many).",
         &K,
         0,
         1_000_000,

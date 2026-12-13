@@ -5491,20 +5491,26 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 // search only costs more. Rows dead to every transaction are widened for apart.
                 // Where the rows seen kept less than half the share the last search was sized for
                 // (fewer than the LIMIT came through), the next search is sized for the share they
-                // kept: as far as the LIMIT twice over at that share, with half a row counted
-                // through where none came, from twice to 16 times the rows. At four times each
-                // search, LangChain's JSONB path filter for one tenant (0.1% of Cohere 1M rows,
-                // which the planner guesses keeps 30%) searched 5 times, for 44 rows to 11,264 from
-                // 221 to 4,624 lists, and each search read the lists the one before read: 84 ms at
-                // proven.recall 0.8, where one search of 4,000 rows with the filter on them takes
-                // about 18 ms (open-search-bench JOURNAL P97).
+                // kept: as far as 1.5 times the LIMIT at that share, with half a row counted
+                // through where none came, from twice to 16 times the rows. A search costs about
+                // 3 us a row it prepares and 3 us a list it reads (Cohere 1M: 44 rows of 221 lists,
+                // 1.4 ms; 11,264 rows of 4,624 lists, 50 ms), and the next reads them again. At
+                // four times each search, LangChain's JSONB path filter for one tenant (0.1% of the
+                // rows, which the planner guesses keeps 30%) searched 5 times, 44 rows to 11,264:
+                // 87 ms at proven.recall 0.8; sized for the share kept, 66 ms (open-search-bench
+    // JOURNAL P97). Where none came
+                // through when the first search's test said short, that test shows only that the
+                // share is below about a third of the plan's; then at most four times the rows,
+                // or 1,024: sized for the share, LlamaIndex's `meta->>'tenant' IN ('1', '2')`
+                // (0.2%, guessed at 1%) went from 2,478 rows to 27,480 in a quarter of its queries.
                 let four = st.k.saturating_mul(4);
                 let next = match st.through_seen() {
                     Some((through, seen)) if through < st.limit && seen > 0 => {
                         let share = (through + 0.5) / seen as f64;
                         if share < st.passes * 0.5 {
-                            let want = (2.0 * st.limit / share).ceil().min(st.k.saturating_mul(16) as f64);
-                            (want as usize).max(st.k.saturating_mul(2))
+                            let want = (1.5 * st.limit / share).ceil().min(st.k.saturating_mul(16) as f64);
+                            let want = (want as usize).max(st.k.saturating_mul(2));
+                            if through == 0.0 && st.searches <= 1 { want.min(four.max(1024)) } else { want }
                         } else {
                             four
                         }
