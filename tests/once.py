@@ -1189,6 +1189,9 @@ def t_m1_vacuum_mask():
     # A standby: the primary's VACUUM masks; the standby, which has its own cache files, makes its mask from the pages.
     p, s = primary_and_standby()
     sq = vecs(p.sql("SELECT embedding::text FROM items WHERE mod(id, 4) = 0 ORDER BY id LIMIT 20"))
+    exact(s, plan="index", nq=5)  # (the standby makes its own cache of fold 0 first, in its rebuild worker)
+    s.wait_log("published")
+    s0 = [f.name for f in s.cache_files("items_ix") if f.suffix == ".seg"]
     p.sql("DELETE FROM items WHERE mod(id, 4) = 0")
     p.sql("VACUUM (INDEX_CLEANUP ON) items")
     p.sql("INSERT INTO items SELECT 600000 + id, embedding, cat FROM items WHERE id < 5000")
@@ -1197,8 +1200,11 @@ def t_m1_vacuum_mask():
     bad8, _ = exact(s, plan="index", nq=40)
     pm = [f.name for f in p.cache_files("items_ix") if f.suffix == ".mask"]
     sm = [f.name for f in s.cache_files("items_ix") if f.suffix == ".mask"]
-    check("M1: a standby's searches are exact after the primary's VACUUM masked", bad7 == 0 and bad8 == 0 and len(pm) == 1,
-          f"{bad7}+{bad8} differ; primary masks {pm}; standby masks {sm}")
+    ss = [f.name for f in s.cache_files("items_ix") if f.suffix == ".seg"]
+    slog = [l for l in s.log().splitlines() if "proven:" in l and ("fold" in l or "cache" in l)]
+    check("M1: a standby's searches are exact after the primary's VACUUM masked; it makes its mask from the pages",
+          bad7 == 0 and bad8 == 0 and len(pm) == 1 and len(sm) == 1 and ss == s0 and any("less" in l for l in slog),
+          f"{bad7}+{bad8} differ; primary masks {pm}; standby masks {sm}, cache files {s0} -> {ss}; log {slog[-3:]}")
     s.destroy()
     p.destroy()
 
