@@ -3699,8 +3699,9 @@ def t_d1_no_room():
     fold has no room for the cache it writes (about 19 MB and more). 50,000 rows are inserted, past four times the
     fold line: no insert fails (before, those that folded themselves failed with "No space left on device"), the
     server's log says the rows stay unfolded, and exact answers match the sequential scan. With rows deleted, VACUUM
-    fails with SQLSTATE 53100 before it writes a byte of cache, and VACUUM (INDEX_CLEANUP OFF) finishes. With room
-    again, VACUUM folds everything in, exact answers match, and no temporary cache file is left."""
+    writes a mask of them over the cache file (a few KB) and succeeds, where it failed with SQLSTATE 53100 before
+    masks; exact answers match, and VACUUM (INDEX_CLEANUP OFF) finishes. With room again, VACUUM folds everything
+    in, exact answers match, and no temporary cache file is left."""
     import pwd
     vol, wal = ROOT / "once-dvol", ROOT / "once-dwal"
     for d in (vol, wal):
@@ -3771,6 +3772,9 @@ def t_d1_no_room():
         except psycopg.Error as e:
             code, msg = e.sqlstate, str(e).splitlines()[0][:160]
         tmp_files = [f.name for f in (p.dir / "pg_proven").rglob("pgsql_tmp*") if f.is_file()]
+        masks = [f.stat().st_size for f in (p.dir / "pg_proven").rglob("*.mask")]
+        meta_m = info(p, "items_ix")
+        bad_m, plans_m = exact(p, plan="index", nq=20)
         off_ok = True
         try:
             p.sql("VACUUM (INDEX_CLEANUP OFF) items")
@@ -3783,12 +3787,14 @@ def t_d1_no_room():
         rows = p.one("SELECT count(*) FROM items")
         left = [f.name for f in (p.dir / "pg_proven").rglob("pgsql_tmp*") if f.is_file()]
         ok = (failed == 0 and unfolded >= 45_000 and meta["fold"] == fold0 and noted and bad1 == 0 and plans1 == {"index"}
-              and code == "53100" and "no room for a new cache" in msg and not tmp_files and off_ok
+              and code is None and len(masks) == 1 and masks[0] < 65_536 and meta_m["fold"] == fold0 + 1 and bad_m == 0 and plans_m == {"index"}
+              and not tmp_files and off_ok
               and meta2["delta_bytes"] == meta2["folded"] and meta2["fold"] > fold0 and bad2 == 0 and plans2 == {"index"}
               and rows == 70_000 - 1_400 and not left and not crashed(p.log()))
-        check("D1: no room for a fold's cache: inserts go on, VACUUM fails early and clearly, and all folds in with room",
+        check("D1: no room for a fold's cache: inserts go on, VACUUM writes a mask and succeeds, exact, and all folds in with room",
               ok, f"{failed} of 50 inserts failed {sorted(why)[:2]}; {unfolded} rows unfolded, folds {fold0} -> {meta['fold']}, "
-                  f"noted {noted}; {bad1} differ ({plans1}); VACUUM {code} {msg!r}, temporary files {tmp_files}, "
+                  f"noted {noted}; {bad1} differ ({plans1}); VACUUM {code} {msg!r}, masks {masks} B, fold {meta_m['fold']}, "
+                  f"{bad_m} differ ({plans_m}); temporary files {tmp_files}, "
                   f"INDEX_CLEANUP OFF ok {off_ok}; with room: fold {meta2['fold']}, unfolded bytes "
                   f"{meta2['delta_bytes'] - meta2['folded']}, {bad2} differ ({plans2}), {rows} rows, left {left}")
     finally:

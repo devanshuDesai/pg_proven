@@ -5678,7 +5678,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 };
                 if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) {
                     let kept = match st.widening {
-                        Some(w) => format!("; {} of {} rows kept, {} lists", if st.kept_rows == usize::MAX { w.rows } else { st.kept_rows }, w.rows, w.lists),
+                        Some(w) => format!("; {} of {} rows kept, {} lists", if st.kept_rows == usize::MAX { w.alive } else { st.kept_rows }, w.alive, w.lists),
                         None => String::new(),
                     };
                     debug1!("proven: the first search prepares {k} rows of {} lists (LIMIT {}, a share {:.4} kept above{}{kept})", st.probes, st.limit, st.passes, if st.unknown { ", as the planner guessed it for parameters" } else { "" });
