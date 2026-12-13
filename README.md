@@ -665,7 +665,10 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   writes a whole cache. A vacuum also writes a mask, whatever it removed, when no directory has
   room for a whole cache. Before, each vacuum that removed rows wrote a whole cache (464 MB at
   Cohere 800k, 7.1 GB at 10M), however few rows it removed, and failed with SQLSTATE 53100 where
-  the disk had no room for one. Vacuum's cleanup no longer folds unfolded rows fewer than half the
+  the disk had no room for one. Under 30 minutes of steady writes at Cohere 800k (100 inserts and
+  100 deletes a second, a VACUUM every 10 minutes), the server now writes 8.6 GB in all, against
+  11.6 GB before and 7.9 GB with VectorChord, and each VACUUM takes 1.4 to 1.9 s, against 5.0 to
+  5.3 (open-search-bench JOURNAL P105). Vacuum's cleanup no longer folds unfolded rows fewer than half the
   fold line: the fold worker folds them when they reach it. The pages keep the dead records until
   the index is built again (see the rebuild above).
 - **A vacuum that skips the indexes.** When the dead rows are on under 2% of the table's pages,
