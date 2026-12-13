@@ -1096,8 +1096,11 @@ class Case:
                 ora = [(i, d) for i, d, _ in ora]
             ids = sorted({i for i, _ in idx})
             rc = {i: d for i, d in self.q(self.A, recheck_sql(self.P, sub, q, ids))} if ids else {}
-            bitmap = bool(out["bitmap"].get(j))
-            # (a proven bitmap scan under a sort: the answer is exact in every mode)
+            # (a proven bitmap scan under a sort: the answer is exact in every mode. Not for a statement
+            # prepared in auto mode: its EXPLAIN is the plan cache's fifth call and its run the sixth,
+            # where Postgres first weighs the generic plan, so the run can take another plan than the
+            # EXPLAIN showed: seed 6 judged two ordered approximate scans by the exact rule)
+            bitmap = bool(out["bitmap"].get(j)) and spec["form"] != "prep_auto"
             errs, recall = judge(idx, ora, rc, sub, is_exact(mode) or bitmap)
             errs += extra
             if spec["form"] == "cursor" and out["absolute"]:
