@@ -400,7 +400,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   the action set before (Postgres's, or the default). In `tests/once.py` X22, a cache file was cut
   to 4 kB under a backend's map: before, the next search killed the backend and the server ran
   crash recovery; now 10 exact searches gave a sequential scan's rows, and another session open
-  before stayed connected. A process notes at most 4,096 maps at once; a read error under a map
+  before stayed connected. A process notes at most 32,768 maps at once (a partition's index takes
+  its cache file, its mask and up to about ten files of unfolded rows); a read error under a map
   past those ends the server's sessions as before.
 
   The checksums are sums of 32-bit lanes with distinct prime weights, checked over groups of
@@ -531,10 +532,9 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   function that returns its elements as an array (`sql/check.sql` has one). `=` on an array, and
   `<@`, are left to the executor.
 - **Inserts.** A row added after the build is encoded with the segment's basis, filed under its
-  nearest list and appended to a delta in the index's pages (generic WAL). Each backend lays out
-  the rows not yet folded in batches, each at most half the size of the one before, so a backend
-  that queries between inserts lays out only the newest rows again; a scan reads them list by
-  list beside the segment's, under the same proof. A statement that adds many rows (a `COPY`, an
+  nearest list and appended to a delta in the index's pages (generic WAL). The node lays out the
+  rows not yet folded once, in files that every backend maps (see Memory for unfolded rows); a
+  scan reads them list by list beside the segment's, under the same proof. A statement that adds many rows (a `COPY`, an
   `INSERT ... SELECT`, an `INSERT` of many `VALUES`) has them encoded 32 at a time, which reads
   the basis and the centres once for the 32. The rows wait for that in the backend that inserts
   them, never past a moment when anything could look for them: they are in the index when the
@@ -591,6 +591,36 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   too, which says so in a NOTICE; the insert or vacuum that finds them so leaves the index as it
   is, without an error (the server log says why), and that backend tries again once the index has
   twice the rows.
+- **Memory for unfolded rows.** A search reads every unfolded row in its encoded layout. Each
+  backend used to lay out its own copy of them: about 2,000 bytes a row at 768 dimensions, so 20 MB
+  an index at the fold line of 10,000 rows, 1.26 GB at 10M rows' line (rows / 16), in every backend
+  that searched the index. With 64 connections over 100 partitions, the node ran out of memory
+  (open-search-bench JOURNAL P122). Now the node lays out each row once. The unfolded rows are cut
+  into blocks of 64 rows times a power of two, each aligned to its size, largest first. The first
+  backend that needs a block writes it to a file; every backend maps that file. A lock on the
+  block lets one backend lay it out while the others wait for it, as long as it takes (a wait
+  answers a cancel and `statement_timeout`). A backend keeps only the last 63 rows or fewer
+  itself. As rows come, two blocks of
+  one size give way to one of twice the size, so a search reads at most about log2(rows / 64) + 2
+  batches, and the node lays out each row about that many times. The files go in
+  `$PGDATA/pg_proven/pgsql_tmp` (or `proven.cache_dir`), which backups skip. Their names hold the
+  index's cache file, the node's timeline and the rows' places in the delta, so a promoted
+  standby, a restore to a point in time or a rewound primary does not map a file of rows its
+  timeline does not have; a node removes the files of a timeline it has left. On a primary, a
+  backend flushes the WAL of a block's rows before it writes the block's file. A file is checked
+  whole when a backend first maps it, and its header at every map. After that, the kernel checks each part a search reads, as
+  it checks the cache (the rows' ids among them). A scan that reads what the kernel does not
+  check, the rows' filter values and their order (a scan under a filter, an unordered scan),
+  first checks a second checksum over them: 5.8 GB/s, 0.3 ms at 1M rows' fold line. A plain
+  ordered search reads neither and pays nothing. A file found damaged, cut short or
+  missing is made again from the pages. The query that found it reads the table or the file made
+  again, with a WARNING; a file found damaged as a backend maps it gives a line in the server's
+  log. The next fold that writes a cache or a mask file removes the old files; after a fold that
+  writes neither (or a mask fold a standby replays), the first file written under the new fold's
+  name does. DROP INDEX removes the index's. The backend that
+  writes a block holds its layout in memory meanwhile, once: about 2 KB a row for the largest
+  block (about 1 GB at 10M rows' line). Before the first segment, an index keeps its rows as
+  vectors, and each backend still holds them.
 - **Rebuilds when an index outgrows its lists.** A fold keeps the build's lists: one for every 64
   rows the table had then. On Cohere 800k, an index built on 400k or 200k rows and then loaded to
   800k was as fast at equal recall as the same rows indexed afresh (0.972 in 0.71 ms against 0.72

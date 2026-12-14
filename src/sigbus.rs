@@ -15,9 +15,11 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// Maps noted at once in one process (a backend that reads many partitions' indexes holds a map of
-/// each). A map past this many is not guarded, and a read error under it kills the backend as before.
-const SLOTS: usize = 4096;
+/// Maps noted at once in one process. A backend that reads many partitions' indexes holds a map of
+/// each one's cache file, its mask, and each block of its unfolded rows (`store::blocks`: about
+/// ten at most at the fold line): 32,768 slots cover 3,000 such partitions (544 KB of zeros until
+/// used). A map past this many is not guarded, and a read error under it kills the backend as before.
+const SLOTS: usize = 32768;
 
 static STARTS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
 static LENS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];

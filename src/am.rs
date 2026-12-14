@@ -3735,9 +3735,19 @@ fn record_kept(quals: &[Qual], record: &[u8]) -> bool {
     store::word(record, 0) != store::GONE && quals.iter().all(|q| nulls >> q.column & 1 == 0 && q.passes(store::word(record, 2 + q.column) as i64))
 }
 
+/// The batch of unfolded rows (its place in `also`'s list, which is its place in
+/// `store::Live::batches`) in which the last search with `scratch` read bytes that do not match
+/// their checksum, if that is what it found: those rows' file goes, not the cache.
+fn added_damage(scratch: &proven::Scratch) -> Option<usize> {
+    match scratch.damage() {
+        Some(proven::Damage::Added { also, .. } | proven::Damage::AddedSection { also, .. }) => Some(also),
+        _ => None,
+    }
+}
+
 /// The batches of encoded delta rows, with the bits of those a search may return.
 fn also<'a>(live: &'a Option<std::rc::Rc<store::Live>>, added: &'a [Option<Vec<u64>>]) -> Vec<(&'a proven::Extra, Option<&'a [u64]>)> {
-    live.as_ref().map_or(Vec::new(), |l| l.batches.iter().zip(added).map(|((_, e), bits)| (&**e, bits.as_deref())).collect())
+    live.as_ref().map_or(Vec::new(), |l| l.batches.iter().zip(added).map(|((_, b), bits)| (&b.extra, bits.as_deref())).collect())
 }
 
 /// Exact distances to a scan's query, for the rows it measures itself (the delta's when they are
@@ -4660,8 +4670,15 @@ impl ScanState {
                 m.found_damaged(&m.read_failed().unwrap_or_default());
                 return self.rows_from_the_table(d);
             }
-            if let Some(live) = &self.live {
-                rows.extend(live.delta.chunks_exact(self.size).filter(|r| self.keeps(r)).map(|r| store::word(r, 0)));
+            // (a read under a block file's map that failed gave zeros, not the heads: `live`
+            // checked them as the scan began)
+            let failed = self.live.as_ref().and_then(|live| {
+                rows.extend(live.heads().filter(|r| self.keeps(r)).map(|r| store::word(r, 0)));
+                live.read_failed(self.index, None)
+            });
+            if let Some(what) = failed {
+                warning!("proven: {what}: this scan reads the table instead");
+                return self.rows_from_the_table(d);
             }
             rows.sort_unstable();
             rows.dedup();
@@ -4745,8 +4762,13 @@ impl ScanState {
             if let Some(m) = &self.mapped {
                 let also = also(&self.live, &self.added);
                 let hits = m.seg.within_also(term, asked.r2, tol, self.include.as_deref(), &also, &mut self.scratch);
-                if let Some(what) = self.scratch.damage().map(|w| w.to_string()).or_else(|| m.read_failed()) {
+                let added = added_damage(&self.scratch);
+                if let Some(what) = self.scratch.damage().filter(|_| added.is_none()).map(|w| w.to_string()).or_else(|| m.read_failed()) {
                     m.found_damaged(&what);
+                    return None;
+                }
+                if let Some(what) = self.live.as_ref().and_then(|l| l.read_failed(self.index, added)) {
+                    warning!("proven: a search read damaged bytes of the index's unfolded rows ({what}): the query reads the table instead");
                     return None;
                 }
                 for h in hits {
@@ -4808,7 +4830,7 @@ impl ScanState {
         // Of those, the rows that must be visible to the scan: all but the share taken for dead rows.
         let live = if self.share < 1.0 { ((k as f64 / self.share).ceil() as usize).clamp(k, k.saturating_mul(100)) } else { k };
         // (every row the search could keep: the cache's and the delta's)
-        let rows = self.mapped.as_ref().map_or(0, |m| m.rows()) + self.live.as_ref().map_or(0, |l| l.delta.len() / self.size);
+        let rows = self.mapped.as_ref().map_or(0, |m| m.rows()) + self.live.as_ref().map_or(0, |l| l.rows);
         let mut damaged = false;
         let mut hits = match &self.mapped {
             Some(m) => loop {
@@ -4840,8 +4862,15 @@ impl ScanState {
                 // fault below the file system, after the file was checked whole), or a read under
                 // the map failed (`sigbus`): it returned no rows, or rows read from zeros. The file
                 // goes, the cache is made again, and this scan reads the table.
-                if let Some(what) = self.scratch.damage().map(|w| w.to_string()).or_else(|| m.read_failed()) {
+                let added = added_damage(&self.scratch);
+                if let Some(what) = self.scratch.damage().filter(|_| added.is_none()).map(|w| w.to_string()).or_else(|| m.read_failed()) {
                     m.found_damaged(&what);
+                    damaged = true;
+                    break Vec::new();
+                }
+                // (the same of a file of unfolded rows: it goes, and is made again from the pages)
+                if let Some(what) = self.live.as_ref().and_then(|l| l.read_failed(self.index, added)) {
+                    warning!("proven: a search read damaged bytes of the index's unfolded rows ({what}): the query reads the table instead");
                     damaged = true;
                     break Vec::new();
                 }
@@ -5259,7 +5288,8 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         if let Some(reads) = st.reads.as_mut() {
             reads.reading(&meta);
         }
-        let live = store::live(index, &meta, mapped.as_deref());
+        // (the heads are read by quals on filter columns, and by an unordered scan for the ids)
+        let live = store::live(index, &meta, mapped.as_deref(), !ordered || !st.quals.is_empty());
         st.size = meta.record_len();
         (st.widening, st.kept_rows) = (None, usize::MAX);
         if let Some(mapped) = mapped.as_deref() {
@@ -5300,10 +5330,9 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         // removed, though rows past the cache are only ever removed in an index of vectors).
         st.added = live.batches.iter().map(|_| None).collect();
         if !st.quals.is_empty() || live.gone {
-            let ends: Vec<usize> = live.batches.iter().skip(1).map(|b| b.0).chain([live.delta.len() / st.size]).collect();
-            for (((first, extra), end), added) in live.batches.iter().zip(ends).zip(&mut st.added) {
-                let mut bits = vec![0u64; extra.rows().div_ceil(64)];
-                for (record, &at) in live.delta[first * st.size..end * st.size].chunks_exact(st.size).zip(extra.order()) {
+            for ((_, batch), added) in live.batches.iter().zip(&mut st.added) {
+                let mut bits = vec![0u64; batch.rows().div_ceil(64)];
+                for (record, &at) in batch.heads().chunks_exact(live.head).zip(batch.extra.order()) {
                     if record_kept(&st.quals, record) {
                         bits[at as usize / 64] |= 1 << (at % 64);
                     }

@@ -7049,6 +7049,314 @@ def t_x24_later_search_sets():
           all(v == (300, True) for v in tied.values()), str(tied))
 
 
+def t_x25_shared_runs():
+    """X25: the memory unfolded rows take. Each backend that searched an index held its own laid-out copy of every
+    row filed since the last fold: about 2,000 bytes a row at 768 d (P122), 20 MB an index at the fold line of
+    10,000 rows and 1.26 GB at 10M rows' (rows / 16); 64 connections over 100 partitions ran the node out of memory.
+    The rows are now laid out once, in blocks of 64 times a power of two, in files every backend maps
+    (pg_proven/pgsql_tmp, which backups skip); a backend keeps only the last 63 rows or fewer itself.
+    (a) 20,000 rows built, 9,000 more filed 1,000 at a time with searches from two backends between: the files are
+    then the blocks of 9,000 rows (8,192, 512 and 256), none left over from the smaller counts.
+    (b) 8 new backends each run 10 searches: each one's anonymous memory grows by at most 4 MB more than over the
+    same index with every row folded (some 18 MB more before).
+    (c) Exact answers by index plans, unfiltered and under cat = 3.
+    (d) One byte in 4,096 of the largest file's layout changed in place: a backend that mapped the file before
+    finds it (as its kernel reads the rows, or as it checks the rows' order with the heads), warns, answers from
+    the table or from a file made again, and removes the damaged file; a new backend makes it again; all exact.
+    (e) A file cut to half its length under a backend that maps it: that backend warns (SIGBUS caught) and answers
+    from the table; the next makes the file again; all exact.
+    (i) A file's heads (its rows' filter values, which the kernel's checks do not cover) changed in place under a
+    backend that maps it: a count under the filter (an unordered scan of the index), then a search under it, each
+    after its own damage: that backend warns, makes the file again and answers exactly. (Between the two, a search
+    maps the new file: a backend reads a file whole as it maps it, and makes a damaged one again with a line in the
+    server's log, not a warning.)
+    (f) proven_fold: the files go.
+    (g) A standby copied by pg_basebackup has none of the files, makes its own (timeline 1) and answers exactly;
+    promoted, it names new files by timeline 2 and removes those of timeline 1 (no backend of its timeline maps
+    them), answers exactly, and its next fold removes its files.
+    (h) DROP INDEX removes the files."""
+    p = Node("runs", 28991).init().start()
+    extensions(p)
+    base = cohere(32_000)
+    load(p, table="t", n=20_000)
+    p.sql("CREATE INDEX t_idx ON t USING proven (embedding halfvec_cosine_ops, cat)")
+    dboid = p.one("SELECT oid FROM pg_database WHERE datname = current_database()")
+
+    def runs(node, oid):
+        d = node.dir / "pg_proven" / "pgsql_tmp" / str(dboid)
+        out = []
+        for f in (d.glob(f"{oid}-*.run") if d.exists() else []):
+            m = re.search(r"\.t(\d+)\.r(\d+)_(\d+)\.run$", f.name)
+            out.append((int(m[2]), int(m[3]), int(m[1]), f))
+        return sorted(out, key=lambda r: r[0])
+
+    def conn(node, said=None):
+        c = node.connect()
+        c.execute("SET enable_seqscan = off")
+        if said is not None:
+            c.add_notice_handler(lambda d: said.append(d.message_primary))
+        return c
+
+    def search(c, n=1, where=""):
+        for q in queries(n):
+            c.execute(f"SELECT id FROM t {where} ORDER BY embedding <=> %s LIMIT 10", (HalfVector(q),)).fetchall()
+
+    def grown(node, n=8):
+        """How much each of n new backends' anonymous memory grows over 10 searches (MB)."""
+        out = []
+        for _ in range(n):
+            with conn(node) as c:
+                pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+                before = rss_anon(pid)
+                search(c, 10)
+                out.append(rss_anon(pid) - before)
+        return out
+
+    def filed(node, n, start):
+        load(node, table="t", n=n, start_id=start, create=False, vectors=base[start:])
+
+    oid = p.one("SELECT 't_idx'::regclass::oid")
+    fold0 = info(p, "t_idx")["fold"]
+    said_a, said_b = [], []
+    a, b = conn(p, said_a), conn(p, said_b)
+    search(a)
+    search(b)
+    for s in range(9):
+        filed(p, 1000, 20_000 + 1000 * s)
+        for c in ((a, b) if s % 2 == 0 else (b, a)):
+            search(c)
+    r = runs(p, oid)
+    spans = [(f, e) for f, e, _, _ in r]
+    check("X25 (a): after 9,000 rows filed 1,000 at a time, the run files are the blocks of 9,000 rows (8,192, 512, 256), none left over",
+          [e - f for f, e in spans] == [8192, 512, 256] and all(spans[i][1] == spans[i + 1][0] for i in range(len(spans) - 1))
+          and info(p, "t_idx")["fold"] == fold0 and all(t == 1 for _, _, t, _ in r),
+          f"spans {spans}; folds {fold0} -> {info(p, 't_idx')['fold']}; timelines {sorted(set(t for _, _, t, _ in r))}")
+    runs_grew = grown(p)
+    bad = [exact(p, table="t", plan="index")[0], exact(p, table="t", plan="index", where="WHERE cat = 3")[0]]
+    check("X25 (c): exact answers by index plans over 9,000 unfolded rows in run files, unfiltered and under cat = 3", sum(bad) == 0, f"differing: {bad}")
+
+    # (d) damage in place: one byte in 4,096 of the largest file's layout
+    big = r[0][3]
+    ino0 = big.stat().st_ino
+    with open(big, "r+b") as f:
+        head = f.read(64)
+        at, n = struct.unpack_from("<Q", head, 40)[0], struct.unpack_from("<Q", head, 48)[0]
+        for off in range(at + 100, at + n, 4096):
+            f.seek(off)
+            x = f.read(1)
+            f.seek(off)
+            f.write(bytes([x[0] ^ 0x5A]))
+    n_a = len(said_a)
+    bad_a = exact(p, table="t", plan="index", conn=a)[0]
+    warned_a = [m for m in said_a[n_a:] if "damaged" in m or "unfolded" in m]
+    bad_new = exact(p, table="t", plan="index")[0]
+    remade = big.exists() and big.stat().st_ino != ino0
+    bad_a2 = exact(p, table="t", plan="index", conn=a)[0]
+    check("X25 (d): a run file damaged in place: the backend that mapped it warns and answers from the table, a new backend makes it again; all exact",
+          bad_a == 0 and bad_new == 0 and bad_a2 == 0 and warned_a and remade,
+          f"differing: mapped before {bad_a}, new backend {bad_new}, mapped before, later {bad_a2}; warnings {warned_a[:1]}; file made again {remade}")
+
+    # (e) a file cut short under a backend that maps it
+    r = runs(p, oid)
+    mid = [x for x in r if x[1] - x[0] == 512][0][3]
+    search(b)  # (b mapped the damaged file too: this search finds it and lets go of its maps)
+    search(b)  # (and this one maps the files again, the 512 rows' among them)
+    os.truncate(mid, mid.stat().st_size // 2)
+    n_b = len(said_b)
+    bad_b = exact(p, table="t", plan="index", conn=b)[0]
+    warned_b = [m for m in said_b[n_b:] if "damaged" in m or "unfolded" in m]
+    bad_new = exact(p, table="t", plan="index")[0]
+    whole = mid.exists() and mid.stat().st_size > 0 and len(runs(p, oid)) == 3
+    check("X25 (e): a run file cut short under a backend that maps it: that backend warns and answers from the table, the next makes it again; all exact",
+          bad_b == 0 and bad_new == 0 and warned_b and whole, f"differing: mapped {bad_b}, new backend {bad_new}; warnings {warned_b[:1]}; file made again {whole}")
+
+    # (i) heads damaged in place under a backend that maps the file
+    def spoil_heads(path):
+        with open(path, "r+b") as f:
+            head = struct.unpack_from("<Q", f.read(32), 24)[0]
+            for row in range(0, 256, 16):
+                off = 80 + row * head + 16  # (the first filter column, cat)
+                f.seek(off)
+                x = f.read(1)
+                f.seek(off)
+                f.write(bytes([x[0] ^ 0x07]))
+    true_n = p.one("SELECT count(*) FROM t WHERE cat = 3")
+    said_c = []
+    c = conn(p, said_c)
+    search(c, where="WHERE cat = 3")
+    small = [x for x in runs(p, oid) if x[1] - x[0] == 256][0][3]
+    plan = "\n".join(row[0] for row in c.execute("EXPLAIN SELECT count(*) FROM t WHERE cat = 3").fetchall())
+    spoil_heads(small)
+    n_c = len(said_c)
+    count_c = c.execute("SELECT count(*) FROM t WHERE cat = 3").fetchone()[0]
+    warned_count = [m for m in said_c[n_c:] if "fails its checks" in m]
+    search(c, where="WHERE cat = 3")  # (maps the file made again: c read the damage note and let go of its maps)
+    small = [x for x in runs(p, oid) if x[1] - x[0] == 256][0][3]
+    spoil_heads(small)
+    n_c = len(said_c)
+    bad_c = exact(p, table="t", plan="index", where="WHERE cat = 3", conn=c)[0]
+    warned_search = [m for m in said_c[n_c:] if "fails its checks" in m]
+    c.close()
+    check("X25 (i): a run file's heads damaged in place under a backend that maps it: a count and a search under the filter warn, make it again and answer exactly",
+          "t_idx" in plan and count_c == true_n and warned_count and bad_c == 0 and warned_search,
+          f"count {count_c} of {true_n} (plan uses t_idx: {'t_idx' in plan}), warned {warned_count[:1]}; search differing {bad_c}, warned {warned_search[:1]}")
+    a.close()
+    b.close()
+
+    # (f) a fold removes them; then the same backends' memory over the folded index, for (b)
+    p.sql("SELECT proven_fold('t_idx'::regclass)")
+    with conn(p) as c:
+        search(c)
+    left = runs(p, oid)
+    folded_grew = grown(p)
+    check("X25 (f): proven_fold removes the index's run files", left == [], f"left: {[x[3].name for x in left]}")
+    check("X25 (b): 8 new backends' anonymous memory over 9,000 unfolded rows grows at most 4 MB more than over the index folded",
+          max(runs_grew) - max(folded_grew) <= 4.0,
+          f"grew (MB) with 9,000 unfolded: {', '.join(f'{x:.1f}' for x in runs_grew)}; folded: {', '.join(f'{x:.1f}' for x in folded_grew)} "
+          f"(before this change some 18 MB more each)")
+
+    # (g) a standby, then its promotion
+    filed(p, 1000, 29_000)
+    with conn(p) as c:
+        search(c)
+    sb = Node("runs-sb", 28992).standby_of(p, cache=True).start()
+    none_copied = runs(sb, oid) == []
+    filed(p, 1500, 30_000)
+    sb.caught_up(p)
+    bad_sb = exact(sb, table="t", plan="index")[0]
+    on_sb = runs(sb, oid)
+    sb.pg("pg_ctl", "-D", sb.dir, "-w", "promote")
+    filed(sb, 300, 31_500)
+    bad_promoted = exact(sb, table="t", plan="index")[0]
+    tl2 = sorted(set(t for _, _, t, _ in runs(sb, oid)))
+    sb.sql("SELECT proven_fold('t_idx'::regclass)")
+    with conn(sb) as c:
+        search(c)
+    after_fold = runs(sb, oid)
+    check("X25 (g): a standby has none of the primary's run files, makes its own on timeline 1, answers exactly; promoted, names them by timeline 2 and removes those of 1; a fold removes its files",
+          none_copied and on_sb and all(t == 1 for _, _, t, _ in on_sb) and bad_sb == 0 and bad_promoted == 0 and tl2 == [2] and after_fold == [],
+          f"copied none {none_copied}; standby runs {[(f, e, t) for f, e, t, _ in on_sb]}; differing standby {bad_sb}, promoted {bad_promoted}; "
+          f"timelines after promotion {tl2}; left after its fold {[x[3].name for x in after_fold]}")
+    sb.destroy()
+
+    # (h) DROP INDEX
+    with conn(p) as c:
+        search(c)
+    before = len(runs(p, oid))
+    p.sql("DROP INDEX t_idx")
+    after = runs(p, oid)
+    check("X25 (h): DROP INDEX removes the index's run files", before > 0 and after == [], f"{before} files before, {len(after)} after")
+    p.destroy()
+
+
+def t_x26_fold_retry_after_marks():
+    """X26: a fold that marks rows removed and fails before it writes the metapage (fault fold_before_metapage), on a
+    node with no cache file (vacuum then folds to the pages alone). The pages say the rows are gone, but the copies of
+    the unfolded rows that a backend holds, and the files of unfolded rows, are named by the fold, and say they live;
+    the retry finds nothing left to remove. The retry now moves the fold on, so that each copy is read again (before,
+    the fold stayed: (a) fails on 7eaaa40a). 1,024 rows filed past the build (one block), 500 of them deleted, the
+    cache file removed; VACUUM with the fault, then without; 60 rows inserted one at a time, in the deleted rows'
+    places. (a) The first VACUUM fails and the fold stays; the retry moves it. (b) Searched by the deleted rows' own
+    vectors, whose places new rows took, a backend that searched before the delete and a new backend answer exactly by
+    index plans. (b) passes on 7eaaa40a too: a stale copy gives no wrong row, since the executor checks each row's
+    distance and quals against the table and a scan returns a row once.)"""
+    p = Node("retry", 28992).init().start()
+    extensions(p)
+    base = cohere(22_000)
+    load(p, table="t", n=20_000)
+    p.sql("ALTER TABLE t SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX t_idx ON t USING proven (embedding halfvec_cosine_ops)")
+    load(p, table="t", n=1024, start_id=20_000, create=False, vectors=base[20_000:])
+    oid = p.one("SELECT 't_idx'::regclass::oid")
+    a = p.connect(autocommit=False)
+    bad0 = exact(p, table="t", plan="index", nq=5, conn=a)[0]
+    runs0 = len(list(p.dir.glob(f"pg_proven/**/{oid}-*.run")))
+    old = dict(p.sql("SELECT ctid::text, id FROM t WHERE id >= 20000 AND id < 20500"))
+    p.sql("DELETE FROM t WHERE id >= 20000 AND id < 20500")
+    segs = list(p.dir.glob(f"pg_proven/**/{oid}-*.seg"))
+    for f in segs:
+        f.unlink()
+    fold0 = info(p, "t_idx")["fold"]
+    with p.connect() as c:
+        c.execute("SET proven.inject_fault = 'fold_before_metapage'")
+        try:
+            c.execute("VACUUM t")
+            first = "accepted"
+        except psycopg.Error as e:
+            first = e.diag.message_primary or ""
+    fold1 = info(p, "t_idx")["fold"]
+    no_cache = not list(p.dir.glob(f"pg_proven/**/{oid}-*.seg"))
+    p.sql("VACUUM t")
+    fold2 = info(p, "t_idx")["fold"]
+    with p.connect() as c:
+        register_vector(c)
+        for i in range(60):
+            c.execute("INSERT INTO t VALUES (%s, %s, 0)", (30_000 + i, HalfVector(base[21_100 + i])))
+    now = p.sql("SELECT ctid::text FROM t WHERE id >= 30000")
+    reused = [old[r[0]] for r in now if r[0] in old]
+    qs = [base[i] for i in reused[:20]]
+    bad_a = exact(p, table="t", plan="index", conn=a, qs=qs)[0] if qs else -1
+    bad_new = exact(p, table="t", plan="index", qs=qs)[0] if qs else -1
+    a.close()
+    check("X26 (a): a fold that marked rows removed and failed before the metapage: the retry moves the fold on (no cache file on the node)",
+          "fold_before_metapage" in first and fold1 == fold0 and fold2 > fold0 and no_cache and len(segs) >= 1 and runs0 >= 1,
+          f"first VACUUM {first!r}; folds {fold0} -> {fold1} -> {fold2}; cache files removed {len(segs)}, none made since {no_cache}; run files before {runs0}")
+    check("X26 (b): searched by the vectors of deleted rows whose places new rows took, a backend that searched before and a new one answer exactly",
+          bad0 == 0 and len(reused) >= 1 and bad_a == 0 and bad_new == 0,
+          f"before {bad0}; places taken {len(reused)} of 500 (60 rows); differing {bad_a} (old backend), {bad_new} (new) of {len(qs)}")
+    p.destroy()
+
+
+def t_x27_standby_mask_fold_runs():
+    """X27: the files of unfolded rows across a mask fold on a standby. A VACUUM that removes built rows writes a mask
+    (M1), not a cache file; a standby replays the fold and makes the mask itself (`once::mask_forward`), which removes
+    no files of unfolded rows, and each set of them is a layout of every unfolded row (about 1.2 GB at 10M rows' fold
+    line). The first file a standby's backend writes under the new fold's name now removes the earlier folds' files.
+    20,000 rows built, 2,000 filed past them; searches on a standby make its files; 1,000 built rows deleted and
+    VACUUM on the primary; searches on the standby. (a) The fold moved and wrote a mask, no cache file. (b) The
+    standby's files of unfolded rows are all of the new fold. (c) Its answers are exact, before and after."""
+    p = Node("runs27", 28991).init().start()
+    extensions(p)
+    base = cohere(22_000)
+    load(p, table="t", n=20_000)
+    p.sql("ALTER TABLE t SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX t_idx ON t USING proven (embedding halfvec_cosine_ops)")
+    oid = p.one("SELECT 't_idx'::regclass::oid")
+    dboid = p.one("SELECT oid FROM pg_database WHERE datname = current_database()")
+    load(p, table="t", n=2000, start_id=20_000, create=False, vectors=base[20_000:])
+    sb = Node("runs27-sb", 28992).standby_of(p, cache=True).start()
+    sb.caught_up(p)
+
+    def runs(node):
+        d = node.dir / "pg_proven" / "pgsql_tmp" / str(dboid)
+        return sorted(f.name for f in d.glob(f"{oid}-*.run")) if d.exists() else []
+
+    def stems(names):
+        return sorted(set(n.split(".t")[0] for n in names))
+
+    bad0 = exact(sb, table="t", plan="index", nq=5)[0]
+    before = runs(sb)
+    i0 = info(p, "t_idx")
+    segs0 = sorted(f.name for f in p.dir.glob(f"pg_proven/**/{oid}-*.seg"))
+    p.sql("DELETE FROM t WHERE id < 1000")
+    p.sql("VACUUM t")
+    i1 = info(p, "t_idx")
+    masks = sorted(f.name for f in p.dir.glob(f"pg_proven/**/{oid}-*.mask"))
+    segs1 = sorted(f.name for f in p.dir.glob(f"pg_proven/**/{oid}-*.seg"))
+    sb.caught_up(p)
+    bad1 = exact(sb, table="t", plan="index", nq=20)[0]
+    after = runs(sb)
+    check("X27 (a): a VACUUM that removes 1,000 of 20,000 built rows, 2,000 unfolded, moves the fold with a mask, no cache file",
+          i1["fold"] > i0["fold"] and len(masks) >= 1 and segs1 == segs0,
+          f"fold {i0['fold']} -> {i1['fold']}; masks {masks}; cache files {segs0} -> {segs1}")
+    check("X27 (b): after the mask fold, the standby's files of unfolded rows are all of the new fold (the old fold's removed)",
+          len(stems(before)) == 1 and len(stems(after)) == 1 and stems(after) != stems(before) and len(after) >= 1,
+          f"before {stems(before)} ({len(before)} files); after {stems(after)} ({len(after)} files)")
+    check("X27 (c): the standby answers exactly by index plans before and after the mask fold", bad0 == 0 and bad1 == 0, f"differing {bad0}, {bad1}")
+    sb.destroy()
+    p.destroy()
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":

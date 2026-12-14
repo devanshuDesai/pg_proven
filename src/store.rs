@@ -669,16 +669,439 @@ pub(crate) type QualsKey = Vec<(usize, u16, Vec<i64>)>;
 /// The delta's records past the cache, as this backend last read them.
 #[derive(Clone, Default)]
 pub(crate) struct Live {
-    /// The records, one after another.
+    /// In an index with no segment (`Meta::levels` 0), the records, one after another, each
+    /// holding its row as a vector. Empty in an index with a segment: its records are in `batches`.
     pub(crate) delta: Vec<u8>,
-    /// The records (when encoded) as rows a search reads beside the segment's: batches of
-    /// consecutive records, (first record, rows), each at most half the size of the one before. A
-    /// backend that queries between inserts lays out only the newest rows again, and a row is laid
-    /// out again a logarithmic number of times.
-    pub(crate) batches: Vec<(usize, Rc<Extra>)>,
+    /// In an index with a segment, the records as rows a search reads beside the segment's
+    /// (`Batch`), by the first record (past the cache) each holds: blocks of `RUN_ROWS` times a
+    /// power of two, largest first (`blocks`), then the last records, fewer than `RUN_ROWS`. Each
+    /// block is a file that every backend of the node maps (`run_path`): the backends share one
+    /// copy, in the page cache, not one each in their own memory (about 2 KB a row at 768
+    /// dimensions: 1.2 GB a backend at Cohere 10M's fold line, before). The last records are this
+    /// backend's own.
+    pub(crate) batches: Vec<(usize, Rc<Batch>)>,
+    /// Records past the cache.
+    pub(crate) rows: usize,
+    /// Bytes of a record (`Meta::record_len`), and of the part of one a batch keeps (`Batch::heads`).
+    pub(crate) size: usize,
+    pub(crate) head: usize,
     /// Does a record say vacuum removed its row? (Only in an index that keeps vectors: one with a
     /// segment folds such rows away.)
     pub(crate) gone: bool,
+}
+
+impl Live {
+    /// Each record's first `head` bytes (its id, null bits and filter columns: all that a scan's
+    /// quals read, `am::record_kept`), in the order the records were added.
+    pub(crate) fn heads(&self) -> Box<dyn Iterator<Item = &[u8]> + '_> {
+        if self.batches.is_empty() {
+            Box::new(self.delta.chunks_exact(self.size.max(1)))
+        } else {
+            Box::new(self.batches.iter().flat_map(|(_, b)| b.heads().chunks_exact(self.head)))
+        }
+    }
+
+    /// If a read under the map of a batch's file failed (`sigbus`: a page of it now reads as
+    /// zeros), or the search found the batch `damaged` (its place in `batches`) read bytes that do
+    /// not match their checksum (`proven::Damage::Added`), what to call it. The files that failed
+    /// are removed, to be made again (unless a backend has made one again already: a file of that
+    /// name that is not the one mapped stays), and this backend lets go of the delta
+    /// (`forget_live`).
+    pub(crate) fn read_failed(&self, index: pg_sys::Relation, damaged: Option<usize>) -> Option<String> {
+        let mut what = None;
+        for (at, (_, b)) in self.batches.iter().enumerate() {
+            let Some((path, _, map)) = &b.map else {
+                if damaged == Some(at) {
+                    what.get_or_insert("this backend's own rows".to_owned());
+                }
+                continue;
+            };
+            let failed = map.failed().map(|w| w.to_string()).or_else(|| (damaged == Some(at)).then(|| "bytes that do not match their checksum".to_owned()));
+            if let Some(w) = failed {
+                b.give_up();
+                what.get_or_insert(format!("{w} ({})", path.display()));
+            }
+        }
+        if what.is_some() {
+            forget_live(index);
+        }
+        what
+    }
+}
+
+/// Rows added past the cache, laid out as the segment lays out its own (`Extra`), with the first
+/// `Live::head` bytes of each one's record, in the order they were added. A block's (`blocks`) is
+/// mapped from a file that any backend of the node may have written (`run_path`); the last
+/// records', or a block's whose file could not be written or read, is this backend's own.
+pub(crate) struct Batch {
+    // (fields drop in order: the views before the map they look into)
+    pub(crate) extra: Extra,
+    heads: std::borrow::Cow<'static, [u8]>,
+    gone: bool,
+    /// The file mapped: its path, what `fstat` said of it as it was opened, the map.
+    map: Option<(PathBuf, Metadata, crate::sigbus::Guarded)>,
+}
+
+impl Batch {
+    pub(crate) fn rows(&self) -> usize {
+        self.extra.rows()
+    }
+
+    /// Do the heads, the header words and the rows' order of a mapped batch still match their
+    /// checksum (`heads_sum`), with no read under the map failed? (Always, for this backend's own.)
+    fn heads_sound(&self) -> bool {
+        let Some((_, _, map)) = &self.map else { return true };
+        let sum = u64::from_le_bytes(map[64..72].try_into().unwrap());
+        heads_sum(&map[..64], &self.heads, self.extra.order()) == sum && map.failed().is_none()
+    }
+
+    /// Notes a mapped batch's file damaged, so that no backend maps it again without reading it
+    /// whole, and each drops the maps it holds (`store::drop_maps_after_damage`, as for a damaged
+    /// cache file), and removes it to be made again (unless a backend has made it again already:
+    /// a file of that name that is not the one mapped stays). Its path, for a message.
+    fn give_up(&self) -> Option<&Path> {
+        use std::os::unix::fs::MetadataExt;
+        let (path, stat, _) = self.map.as_ref()?;
+        verified::damaged(stat);
+        if fs::metadata(path).is_ok_and(|m| m.dev() == stat.dev() && m.ino() == stat.ino()) {
+            let _ = fs::remove_file(path);
+        }
+        Some(path)
+    }
+
+    /// The records' first `Live::head` bytes, one after another, in the order they were added.
+    pub(crate) fn heads(&self) -> &[u8] {
+        &self.heads
+    }
+}
+
+/// Records of the smallest block of the delta that the backends share as a file (`blocks`). A
+/// backend keeps fewer than this many of an index's records as its own (about 125 KB at 768
+/// dimensions: 12.5 MB for a query over 100 partitions); an index of 10,000 unfolded rows has at
+/// most 8 files.
+const RUN_ROWS: usize = 64;
+/// Starts a file of a block of delta records, laid out (`write_run`).
+const RUN_MAGIC: u64 = u64::from_le_bytes(*b"PGPRUN03");
+/// Ends one, after the checksum of all before it.
+const RUN_TRAILER: u64 = u64::from_le_bytes(*b"PGPRSUM1");
+/// Bytes of its header: the magic, its first and end records (counted from the start of the
+/// delta), the bytes of each record's head, whether a record says its row was removed, where the
+/// layout starts and its length, the build's generation, the checksum of those words, the heads
+/// and the rows' order (`heads_sum`), and the checksum of the nine words before it. That last is
+/// checked whenever a backend maps the file, also when this server noted it sound (`verified`):
+/// the words are read then, and kept (whether a record says its row was removed decides whether a
+/// scan drops such rows).
+const RUN_HEADER: usize = 80;
+
+/// The checksum of a block file's header words (the first 64 bytes), its records' heads and its
+/// rows' order (`Extra::order`): what a scan reads of the file outside the kernel, which checks
+/// each row it reads itself. Checked by each scan that reads the heads (`live`, `Batch::heads_sound`):
+/// the file's checksum is read whole only when a backend maps it first.
+fn heads_sum(header: &[u8], heads: &[u8], order: &[u32]) -> u64 {
+    // SAFETY: the bytes of a slice of u32 (no padding; any bytes are valid u8).
+    let order = unsafe { std::slice::from_raw_parts(order.as_ptr().cast::<u8>(), std::mem::size_of_val(order)) };
+    checksum(header) ^ checksum(heads).rotate_left(21) ^ checksum(order).rotate_left(42)
+}
+
+/// A lock on the block whose file is `path` (an `flock` on `<name>.lock` beside it), which a
+/// backend holds while it lays the block out and writes its file: the node's other backends that
+/// want the same block wait for it and then map the file (`batch`), rather than each laying out a
+/// copy of its own at the same moment (64 connections that meet a new block at once would hold 64
+/// copies). The system lets go of it when the file is closed, or its backend dies. A backend waits
+/// for it as long as the holder takes: with no limit, so that a slow layout (a large block, a
+/// loaded node) does not send every waiter to lay out a copy of its own. No wait can close a
+/// cycle: a backend takes one such lock at a time, and holds no lock of the server's while it
+/// waits or lays out (`live` runs before the metapage's lock is taken, or after it is let go).
+/// Waits answer a cancel and `statement_timeout`. None only if the lock file could not be opened
+/// or locked: the backend goes on without it.
+fn lock_run(path: &Path) -> Option<File> {
+    use std::os::fd::AsRawFd;
+    let lock = path.with_file_name(format!("{}.lock", path.file_name()?.to_string_lossy()));
+    fs::create_dir_all(lock.parent()?).ok()?;
+    let file = OpenOptions::new().create(true).truncate(false).write(true).open(&lock).ok()?;
+    let mut nap = 2;
+    loop {
+        // SAFETY: an flock on a file this backend holds open.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Some(file);
+        }
+        match io::Error::last_os_error().raw_os_error() {
+            Some(libc::EWOULDBLOCK) => {}
+            Some(libc::EINTR) => continue,
+            _ => return None,
+        }
+        pgrx::check_for_interrupts();
+        std::thread::sleep(std::time::Duration::from_millis(nap));
+        nap = (nap * 2).min(50);
+    }
+}
+
+/// How `Live::batches` splits `rows` records: blocks of `RUN_ROWS` times a power of two, each
+/// aligned to its size, largest first (the binary digits of `rows / RUN_ROWS`), then the rest.
+/// Every backend splits the same rows the same way, so they share the blocks' files. As rows are
+/// added, two blocks of one size give way to one of twice the size: a search reads at most about
+/// log2(rows / RUN_ROWS) + 2 batches, and the node lays out each row that many times, where each
+/// backend did before.
+fn blocks(rows: usize) -> Vec<(usize, usize)> {
+    let (full, mut at, mut out) = (rows / RUN_ROWS, 0, Vec::new());
+    for bit in (0..usize::BITS).rev() {
+        if full >> bit & 1 == 1 {
+            out.push((at * RUN_ROWS, (at + (1 << bit)) * RUN_ROWS));
+            at += 1 << bit;
+        }
+    }
+    if at * RUN_ROWS < rows {
+        out.push((at * RUN_ROWS, rows));
+    }
+    out
+}
+
+/// The timeline this node is on: the one its WAL is written on, or, while it replays, the one it
+/// replays. (A node keeps its timeline until it is promoted or restored to a point in time.)
+fn timeline() -> u32 {
+    // SAFETY: plain reads of the WAL's state.
+    unsafe {
+        if pg_sys::RecoveryInProgress() {
+            let mut tli = 0;
+            pg_sys::GetXLogReplayRecPtr(&mut tli);
+            tli
+        } else {
+            pg_sys::GetWALInsertionTimeLine()
+        }
+    }
+}
+
+/// The file of the block of records `first..end` past the cache `meta` names, laid out: the
+/// cache file's name less `.seg`, then `.t<timeline>.r<first>_<end>.run`, the records counted
+/// from the start of the delta. In `proven.cache_dir` if it is set, else in the directory that
+/// backups skip (`ROOT_NOT_BACKED_UP`): it is made again from the pages whenever it is missing.
+/// The timeline keeps a node that came back on another (a promoted standby, a restore to a point
+/// in time, an old primary rewound) from mapping a file of records its timeline does not have.
+fn run_path(index: pg_sys::Relation, meta: &Meta, first: usize, end: usize) -> PathBuf {
+    let root = if crate::CACHE_DIR.get().is_some_and(|d| !d.as_bytes().is_empty()) { roots().swap_remove(0) } else { PathBuf::from(ROOT_NOT_BACKED_UP) };
+    let path = meta_path(&root, index, meta);
+    let stem = path.file_name().map_or(String::new(), |n| n.to_string_lossy().trim_end_matches(".seg").to_owned());
+    let done = meta.folded as usize / meta.record_len();
+    path.with_file_name(format!("{stem}.t{}.r{}_{}.run", timeline(), done + first, done + end))
+}
+
+/// The batch of records `first..end` past the cache: mapped from its file if a backend made it,
+/// else read from the pages and laid out, and (for a block) written to its file for the others.
+unsafe fn batch(index: pg_sys::Relation, meta: &Meta, seg: &Segment, first: usize, end: usize) -> Batch {
+    let (size, head) = (meta.record_len(), 16 + 8 * meta.filter_columns());
+    let done = (meta.folded as usize / size) as u64;
+    let span = (done + first as u64, done + end as u64);
+    let path = ((end - first) % RUN_ROWS == 0).then(|| run_path(index, meta, first, end));
+    if let Some(b) = path.as_deref().and_then(|p| map_run(p, seg, head, span, meta.generation)) {
+        return b;
+    }
+    // (held until this returns: another backend that wants the block waits for its file)
+    let _lock = path.as_deref().and_then(lock_run);
+    if let Some(b) = _lock.as_ref().and(path.as_deref()).and_then(|p| map_run(p, seg, head, span, meta.generation)) {
+        return b;
+    }
+    let mut records = Vec::new();
+    // SAFETY: the metapage was read under its lock, so the pages hold at least what it says.
+    let lsn = unsafe { read_run(index, meta.delta_start, meta.folded as usize + first * size, meta.folded as usize + end * size, &mut records) };
+    let extra = extra_of(meta, seg, &records);
+    let heads: Vec<u8> = records.chunks_exact(size).flat_map(|r| &r[..head]).copied().collect();
+    let gone = records.chunks_exact(size).any(|r| word(r, 0) == GONE);
+    drop(records);
+    if let Some(path) = path {
+        if write_run(&path, lsn, &extra, &heads, gone, span, meta.generation) {
+            remove_earlier_runs(&path);
+            if let Some(b) = map_run(&path, seg, head, span, meta.generation) {
+                // (the smaller blocks it holds, if backends wrote them: whoever maps them keeps them)
+                if end - first > RUN_ROWS {
+                    remove_inside(&path, span);
+                }
+                return b;
+            }
+        }
+    }
+    Batch { extra, heads: std::borrow::Cow::Owned(heads), gone, map: None }
+}
+
+/// Removes the files of unfolded rows of the index's earlier folds, the first time this backend
+/// writes one under a fold's name (`path`): a fold that writes a cache file or a mask file removes
+/// them (`remove_others`, `remove_older_masks`), but not one that wrote neither, nor a standby
+/// that replays a mask fold, and each set of them is a layout of every unfolded row (about 1.2 GB
+/// at 10M rows' fold line). Best effort; not in a parallel worker.
+fn remove_earlier_runs(path: &Path) {
+    thread_local! {
+        static DONE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+    if parallel_worker() {
+        return;
+    }
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
+    // (the cache's name less `.seg`: up to the timeline, `.t`; the rest of the name is digits)
+    let Some(stem) = name.find(".t").map(|i| &name[..i]) else { return };
+    if DONE.with(|d| d.borrow().iter().any(|s| s == stem)) {
+        return;
+    }
+    let Some(db) = db_of(path) else { return };
+    let build = stem.rsplit_once('-').map_or(String::new(), |(b, _)| b.to_owned() + "-");
+    remove_other_runs(db, &build, stem);
+    DONE.with(|d| {
+        let mut d = d.borrow_mut();
+        if d.len() >= 256 {
+            d.clear();
+        }
+        d.push(stem.to_owned());
+    });
+}
+
+/// Removes the files of the blocks inside `span` but for the block of `path` itself: smaller
+/// blocks that it holds now, which no backend that reads the metapage later maps. They need not be
+/// its two halves: a backend that last searched at another count of rows made other blocks
+/// (blocks are aligned to their size, so each lies inside one later block, or outside it). Best
+/// effort, as `remove_other_runs` cleans up at the next fold. Their lock files stay (until that
+/// fold): a backend may hold one, and another that made it again would take a second lock on the
+/// same block.
+fn remove_inside(path: &Path, span: (u64, u64)) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return };
+    let name = name.to_string_lossy();
+    let Some((stem, _)) = name.strip_suffix(".run").and_then(|n| n.rsplit_once(".r")) else { return };
+    let prefix = format!("{stem}.r");
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let other = entry.file_name().to_string_lossy().into_owned();
+        let Some((a, b)) = other.strip_prefix(&prefix).and_then(|s| s.strip_suffix(".run")).and_then(|s| s.split_once('_')) else { continue };
+        let (Ok(a), Ok(b)) = (a.parse::<u64>(), b.parse::<u64>()) else { continue };
+        if span.0 <= a && b <= span.1 && (a, b) != span {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Writes a batch (`extra`, the records' `heads`, of records `span` counted from the start of the
+/// delta) to `path` for the node's other backends, through a temporary file renamed into place,
+/// as caches are. Not synced: a node that loses it in a crash, or finds it torn (its checksum), makes
+/// it again. On a primary it first flushes the WAL up to `lsn`, the newest change to the pages its
+/// records came from, so that no crash can lose them and give their place to other rows. Notes the
+/// file sound (`verified`), so that the backends that map it next do not read it whole again. Best
+/// effort: says whether it wrote the file; a failure goes to the server's log (once a minute at
+/// most in a backend), and the backend keeps the rows itself.
+fn write_run(path: &Path, lsn: u64, extra: &Extra, heads: &[u8], gone: bool, span: (u64, u64), generation: u64) -> bool {
+    // SAFETY: a flush of WAL this node wrote (`lsn` is a page's, so at most where the WAL ends).
+    unsafe {
+        if !pg_sys::RecoveryInProgress() {
+            pg_sys::XLogFlush(lsn);
+        }
+    }
+    // (removed as it is dropped, unless renamed: a cancel or an ERROR leaves nothing behind)
+    let mut tmp = TempFile::new(path, "run");
+    let made = (|| -> io::Result<(File, u64)> {
+        fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
+        let at = (RUN_HEADER + heads.len()).next_multiple_of(8);
+        let head = heads.len() / (span.1 - span.0).max(1) as usize;
+        let mut header = Vec::with_capacity(RUN_HEADER);
+        for w in [RUN_MAGIC, span.0, span.1, head as u64, gone as u64, at as u64, extra.byte_len() as u64, generation] {
+            header.extend_from_slice(&w.to_le_bytes());
+        }
+        header.extend_from_slice(&heads_sum(&header, heads, extra.order()).to_le_bytes());
+        header.extend_from_slice(&checksum(&header).to_le_bytes());
+        // (streamed: the layout is not copied again in this backend's memory)
+        let mut out = BufWriter::with_capacity(1 << 16, OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&*tmp)?);
+        out.write_all(&header)?;
+        out.write_all(heads)?;
+        out.write_all(&vec![0u8; at - RUN_HEADER - heads.len()])?;
+        extra.write_to(&mut out)?;
+        let file = out.into_inner().map_err(|e| e.into_error())?;
+        // (the checksum of all the file holds, read back through a map of it: from the page cache)
+        // SAFETY: a read-only map of the file this backend has just written and alone holds.
+        let sum = checksum_ticked(&unsafe { Mmap::map(&file) }?, || pgrx::check_for_interrupts());
+        (&file).write_all(&[sum.to_le_bytes(), RUN_TRAILER.to_le_bytes()].concat())?;
+        fs::rename(&*tmp, path)?;
+        tmp.published = true;
+        Ok((file, sum))
+    })();
+    match made {
+        Ok((file, sum)) => {
+            // (as `map_run` sees it: the rename set its change time)
+            if let Ok(stat) = file.metadata() {
+                verified::note(&Seen::of(&stat, sum, path.file_name().unwrap_or_default().as_encoded_bytes()));
+            }
+            true
+        }
+        Err(e) => {
+            thread_local! {
+                static LOGGED: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+            }
+            if LOGGED.get().is_none_or(|t| t.elapsed().as_secs() >= 60) {
+                LOGGED.set(Some(std::time::Instant::now()));
+                log!("proven: could not write {}: {e}; this backend keeps the index's unfolded rows itself", path.display());
+            }
+            false
+        }
+    }
+}
+
+/// The batch in the file at `path`, if the file is there and sound: its checksum (read whole
+/// unless this server noted the file sound, `verified`), its header (the records `span`, the
+/// heads' width, the generation), and its layout (`Extra::from_bytes`). One that is not sound is
+/// removed, to be made again.
+fn map_run(path: &Path, seg: &Segment, head: usize, span: (u64, u64), generation: u64) -> Option<Batch> {
+    let file = File::open(path).ok()?;
+    let before = file.metadata().ok()?;
+    // SAFETY: a read-only map of a file that is only ever replaced by rename, never rewritten.
+    let map = crate::sigbus::Guarded::new(unsafe { Mmap::map(&file) }.ok()?);
+    // (only the file this backend read: another may have put a sound one in its place since)
+    let remove = || {
+        use std::os::unix::fs::MetadataExt;
+        if fs::metadata(path).is_ok_and(|now| (now.dev(), now.ino()) == (before.dev(), before.ino())) {
+            let _ = fs::remove_file(path);
+        }
+    };
+    let bad = |why: &str| {
+        debug1!("proven: {} is not sound ({why}): it is made again", path.display());
+        remove();
+        None
+    };
+    let len = map.len();
+    if len < RUN_HEADER + 16 || len % 8 != 0 {
+        return bad("length");
+    }
+    let word = |at: usize| u64::from_le_bytes(map[at..at + 8].try_into().unwrap());
+    if word(0) != RUN_MAGIC || word(len - 8) != RUN_TRAILER {
+        return bad("magic");
+    }
+    let sum = word(len - 16);
+    let name = path.file_name().unwrap_or_default().as_encoded_bytes();
+    let seen = Seen::of(&before, sum, name);
+    let held = verified::holds(&seen);
+    // (the whole file the first time; a cancel stops it)
+    if checksum(&map[..RUN_HEADER - 8]) != word(RUN_HEADER - 8) || (!held && checksum_ticked(&map[..len - 16], || pgrx::check_for_interrupts()) != sum) || map.failed().is_some() {
+        // (in the server's log, as for a cache file: the bytes changed after they were written)
+        verified::damaged(&before);
+        log!("proven: the file {} of the index's unfolded rows fails its checksum: it is made again", path.display());
+        remove();
+        return None;
+    }
+    if !held && file.metadata().is_ok_and(|after| Seen::of(&after, sum, name) == seen) {
+        verified::note(&seen);
+    }
+    let rows = (span.1 - span.0) as usize;
+    let (at, n) = (word(40) as usize, word(48) as usize);
+    if word(8) != span.0 || word(16) != span.1 || word(24) != head as u64 || word(56) != generation || at % 8 != 0 || at < RUN_HEADER + rows * head || at.checked_add(n) != Some(len - 16) {
+        return bad("header");
+    }
+    // SAFETY: views into the map's bytes, which stay where they are while the map lives; `Batch`
+    // drops them before it.
+    let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), len) };
+    // SAFETY: as above: the layout borrows bytes that outlive it.
+    let extra = match unsafe { Extra::from_bytes(seg, &bytes[at..at + n], false) } {
+        Ok(e) if e.rows() == rows => e,
+        _ => return bad("layout"),
+    };
+    let heads = std::borrow::Cow::Borrowed(&bytes[RUN_HEADER..RUN_HEADER + rows * head]);
+    Some(Batch { extra, heads, gone: word(32) != 0, map: Some((path.to_path_buf(), before, map)) })
+}
+
+/// Lets go of this backend's delta of `index` (its next search reads it again).
+pub(crate) fn forget_live(index: pg_sys::Relation) {
+    let rel = rel(index);
+    LIVE.with(|m| m.try_borrow_mut().map(|mut m| m.remove(&rel)).ok());
 }
 
 /// Lays out a new page at `page`: the header, then `data` below `pd_lower`.
@@ -952,15 +1375,19 @@ pub(crate) unsafe fn append(index: pg_sys::Relation, record: &[u8], dim: usize, 
     }
 }
 
-/// Bytes `from..to` of the run of pages starting at `first`, appended to `out`.
-unsafe fn read_run(index: pg_sys::Relation, first: pg_sys::BlockNumber, from: usize, to: usize, out: &mut Vec<u8>) {
-    let mut at = from;
+/// Bytes `from..to` of the run of pages starting at `first`, appended to `out`. Returns the newest
+/// LSN of the pages read.
+unsafe fn read_run(index: pg_sys::Relation, first: pg_sys::BlockNumber, from: usize, to: usize, out: &mut Vec<u8>) -> u64 {
+    let (mut at, mut lsn) = (from, 0u64);
     out.reserve(to.saturating_sub(from));
     while at < to {
         // SAFETY: a page of the run, read under a share lock.
         let page = unsafe { Locked::read(index, first + (at / CAPACITY) as u32, pg_sys::BUFFER_LOCK_SHARE) };
         // SAFETY: the locked page's data.
         let data = unsafe { page_data(page.page()) };
+        // SAFETY: the locked page's header.
+        let l = unsafe { (*page.page().cast::<pg_sys::PageHeaderData>()).pd_lsn };
+        lsn = lsn.max((l.xlogid as u64) << 32 | l.xrecoff as u64);
         let end = (to - at / CAPACITY * CAPACITY).min(CAPACITY);
         if data.len() < end {
             error!("proven: an index page holds fewer bytes than the metapage says (REINDEX it)");
@@ -968,6 +1395,7 @@ unsafe fn read_run(index: pg_sys::Relation, first: pg_sys::BlockNumber, from: us
         out.extend_from_slice(&data[at % CAPACITY..end]);
         at = at / CAPACITY * CAPACITY + end;
     }
+    lsn
 }
 
 /// (database, file number): an index on this node.
@@ -1027,7 +1455,37 @@ fn ident(index: pg_sys::Relation) -> Ident {
 
 /// The delta past the cache as of `meta`, reading from the pages only what this backend has not
 /// read yet. `mapped` is the index's cache, if it has one (its segment encodes the records).
-pub(crate) unsafe fn live(index: pg_sys::Relation, meta: &Meta, mapped: Option<&Mapped>) -> Rc<Live> {
+/// A scan that will read the records' heads (`reads_heads`: under quals on filter columns, or an
+/// unordered scan, which reads their ids; or with records removed past the cache) checks those of
+/// the blocks it maps first (`Batch::heads_sound`): a block file that fails is noted damaged and
+/// removed, and the delta is read again (from a sound file, or from the pages). One that fails
+/// again is an error, not wrong rows. A scan that reads no heads checks none: what it reads of a
+/// block, the kernel checks itself, row by row (the ids with the rows' last level); the header's
+/// words were read once, as the file was mapped. (So the check costs nothing in the plain ordered
+/// search, where it took 0.3 ms at 1M rows' fold line, 3 ms at 10M's: about 5.8 GB/s.)
+pub(crate) unsafe fn live(index: pg_sys::Relation, meta: &Meta, mapped: Option<&Mapped>, reads_heads: bool) -> Rc<Live> {
+    for again in [false, true] {
+        // SAFETY: as the caller's.
+        let live = unsafe { live_once(index, meta, mapped) };
+        if !reads_heads && !live.gone {
+            return live;
+        }
+        let failed: Vec<&Path> = live.batches.iter().filter(|(_, b)| !b.heads_sound()).filter_map(|(_, b)| b.give_up()).collect();
+        if failed.is_empty() {
+            return live;
+        }
+        let what = failed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
+        drop(failed);
+        forget_live(index);
+        if again {
+            error!("proven: the files of the index's unfolded rows fail their checks again ({what})");
+        }
+        warning!("proven: a file of the index's unfolded rows fails its checks ({what}): it is made again");
+    }
+    unreachable!()
+}
+
+unsafe fn live_once(index: pg_sys::Relation, meta: &Meta, mapped: Option<&Mapped>) -> Rc<Live> {
     let (rel, key) = (rel(index), (meta.generation, meta.fold));
     // Taken out of the map (and put back below), so that `make_mut` adds the new records in place:
     // left in, the map's reference made it copy the whole delta for every query that found a new
@@ -1035,24 +1493,34 @@ pub(crate) unsafe fn live(index: pg_sys::Relation, meta: &Meta, mapped: Option<&
     // median, against 1.0 now and with no inserts). It copies still when a scan open in this
     // backend holds the delta as it was.
     let mut live = LIVE.with(|m| m.borrow_mut().remove(&rel)).filter(|(k, ..)| *k == key).map(|(.., l)| l).unwrap_or_default();
-    let want = (meta.delta_bytes - meta.folded) as usize;
-    if live.delta.len() != want {
-        let l = Rc::make_mut(&mut live);
-        let (size, have) = (meta.record_len(), l.delta.len());
-        // SAFETY: the metapage was read under its lock, so the pages hold at least what it says.
-        unsafe { read_run(index, meta.delta_start, meta.folded as usize + have, meta.delta_bytes as usize, &mut l.delta) };
-        l.gone |= l.delta[have..].chunks_exact(size).any(|r| word(r, 0) == GONE);
-        if let Some(seg) = mapped.map(|m| &m.seg).filter(|_| meta.levels > 0) {
-            l.batches.push((have / size, Rc::new(extra_of(meta, seg, &l.delta[have..]))));
-            while let [.., (_, a), (_, b)] = &l.batches[..] {
-                if b.rows() * 2 <= a.rows() {
-                    break;
-                }
-                let first = l.batches[l.batches.len() - 2].0;
-                l.batches.truncate(l.batches.len() - 2);
-                l.batches.push((first, Rc::new(extra_of(meta, seg, &l.delta[first * size..]))));
-            }
+    let (size, want) = (meta.record_len(), (meta.delta_bytes - meta.folded) as usize);
+    match mapped.map(|m| &m.seg).filter(|_| meta.levels > 0) {
+        None if live.delta.len() != want => {
+            let l = Rc::make_mut(&mut live);
+            let have = l.delta.len();
+            // SAFETY: the metapage was read under its lock, so the pages hold at least what it says.
+            unsafe { read_run(index, meta.delta_start, meta.folded as usize + have, meta.delta_bytes as usize, &mut l.delta) };
+            l.gone |= l.delta[have..].chunks_exact(size).any(|r| word(r, 0) == GONE);
+            (l.rows, l.size, l.head) = (l.delta.len() / size, size, size);
         }
+        // Of a block it read before, a backend keeps its batch; the rest it maps, or makes. (A
+        // backend that read the records while the node had no cache, `delta`, lays them out now.)
+        Some(seg) if live.rows != want / size || (want > 0 && live.batches.is_empty()) => {
+            let l = Rc::make_mut(&mut live);
+            l.delta = Vec::new();
+            let mut had = std::mem::take(&mut l.batches);
+            (l.rows, l.size, l.head) = (want / size, size, 16 + 8 * meta.filter_columns());
+            for (first, end) in blocks(l.rows) {
+                let batch = match had.iter().position(|(f, b)| *f == first && b.rows() == end - first) {
+                    Some(i) => had.swap_remove(i).1,
+                    // SAFETY: as `read_run` above.
+                    None => Rc::new(unsafe { batch(index, meta, seg, first, end) }),
+                };
+                l.batches.push((first, batch));
+            }
+            l.gone = l.batches.iter().any(|(_, b)| b.gone);
+        }
+        _ => {}
     }
     LIVE.with(|m| m.borrow_mut().insert(rel, (key, ident(index), live.clone())));
     live
@@ -1776,7 +2244,7 @@ fn sweep(db: u32, own: Option<u32>) {
     }
     for entry in db_dirs(db).iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten()) {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let remove = match (name.rsplit_once("tmp."), name.strip_suffix(".seg").or_else(|| name.strip_suffix(".mask")).map(ident_of)) {
+        let remove = match (name.rsplit_once("tmp."), name.strip_suffix(".seg").or_else(|| name.strip_suffix(".mask")).or_else(|| name.strip_suffix(".run")).or_else(|| name.strip_suffix(".run.lock")).map(ident_of)) {
             (Some((_, pid)), _) => pid.parse().map_or(true, |pid| stale_temp(&entry, pid)),
             (None, Some(Some(id))) => own != Some(id.0) && !alive(id),
             (None, Some(None)) => true,
@@ -1819,6 +2287,7 @@ fn remove_older_masks(path: &Path) {
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
     let build = name.rsplit_once('-').map_or(String::new(), |(b, _)| b.to_owned() + "-");
     let Some(db) = db_of(path) else { return };
+    remove_other_runs(db, &build, name.trim_end_matches(".mask"));
     let named = |m: &Metadata| m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128;
     let Ok(mine) = fs::metadata(path).map(|m| named(&m)) else { return };
     for dir in db_dirs(db) {
@@ -1831,6 +2300,25 @@ fn remove_older_masks(path: &Path) {
             if other == name || entry.metadata().ok().map(|m| named(&m)).is_some_and(|at| at < mine) {
                 let _ = fs::remove_file(entry.path());
             }
+        }
+    }
+}
+
+/// Removes the files of delta blocks (`run_path`) of the build whose files' names start with
+/// `build`, in database `db`, but for those of the cache named `stem` on this node's timeline:
+/// they hold records of earlier folds, or of a timeline the node has left. Not those of later
+/// folds: a backend that read the metapage before a fold comes here as it maps the cache it named,
+/// after the fold, and the new fold's files and locks are in use. (A backend that maps one keeps
+/// its bytes.)
+fn remove_other_runs(db: u32, build: &str, stem: &str) {
+    let ours = format!("{stem}.t{}.", timeline());
+    // (the fold, in a name: the number after the build's prefix: `cache_path`)
+    let fold_of = |name: &str| name.strip_prefix(build).and_then(|r| r.split(['.', '-']).next()).and_then(|f| f.parse::<u64>().ok());
+    let Some(mine) = fold_of(stem) else { return };
+    for entry in db_dirs(db).iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten()) {
+        let other = entry.file_name().to_string_lossy().into_owned();
+        if other.starts_with(build) && (other.ends_with(".run") || other.ends_with(".run.lock")) && !other.starts_with(&ours) && fold_of(&other).is_some_and(|f| f <= mine) {
+            let _ = fs::remove_file(entry.path());
         }
     }
 }
@@ -1853,6 +2341,7 @@ fn remove_others(path: &Path) {
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
     let build = name.rsplit_once('-').map_or(String::new(), |(b, _)| b.to_owned() + "-");
     let Some(db) = db_of(path) else { return };
+    remove_other_runs(db, &build, name.trim_end_matches(".seg"));
     // (when the file was given its name: the rename that does so comes after its last write, and
     // sets its change time)
     let named = |m: &Metadata| m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128;
@@ -2603,6 +3092,9 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
         // ... and on the records, a page at a time: (block, records' starts on it). The unfolded
         // records are kept, to be folded.
         let (mut mark_pages, mut unfolded, mut data, mut alive) = (Vec::<(u32, Vec<usize>)>::new(), Vec::new(), Vec::new(), 0usize);
+        // (records past the fold already marked removed: by a mask fold, which leaves them
+        // unfolded, or by a fold whose metapage was never written: see below)
+        let mut gone_past = 0usize;
         // (without a verdict, an index with a segment only needs what is past the fold)
         let from = if verdict || meta.bytes == 0 { 0 } else { meta.folded as usize / CAPACITY };
         for page in from..end.div_ceil(CAPACITY) {
@@ -2622,6 +3114,8 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
                         newly.push(s);
                     } else if id != GONE {
                         alive += 1;
+                    } else if lo + s >= meta.folded as usize {
+                        gone_past += 1;
                     }
                 }
                 removed += newly.len();
@@ -2742,7 +3236,19 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
                     error!("proven: {}", failed.unwrap_or_default());
                 }
             }
-        } else if removed > 0 {
+        } else if removed > 0 || (gone_past > 0 && meta.v5() && meta.bytes > 0) {
+            // (`gone_past`: a fold that marked records removed and failed, or crashed, before it
+            // wrote the metapage left them so on the pages, but not in the copies that backends
+            // and the files of unfolded rows hold, under the fold's name: its retry finds nothing
+            // left to remove. The fold moves on, so that each is read again; else the copies keep
+            // the rows as live until a later fold, and an approximate search spends candidates on
+            // them. They give no wrong rows: the executor checks each row's distance and quals
+            // against the table, and a scan returns a row once (once.py X26). With a cache, a
+            // fold with unfolded records writes a new one: above. Only where the move sets
+            // `folded` past them, so once: an index with no segment, or of format 4, keeps its
+            // `folded`, and would move its fold at every VACUUM. After a mask fold, whose marks
+            // the copies hold, this moves the fold when it need not, on a node with no cache:
+            // each backend reads the unfolded records again.)
             // An index of vectors: its backends read the delta again. A format 5 index with no cache
             // on this node: the verdict goes to the pages and the metapage moves on with no file for
             // that fold (a cache is folded forward to it later, or made from the table, which reads
@@ -3132,7 +3638,7 @@ fn superseded(stem: &str, id: Ident, current: &[(Ident, u64)]) -> bool {
 fn remove_dead(dir: &Path, oids: &std::collections::HashSet<u32>, current: &[(Ident, u64)], built: &std::collections::HashSet<u32>) {
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(stem) = name.strip_suffix(".seg").or_else(|| name.strip_suffix(".mask")) else { continue };
+        let Some(stem) = name.strip_suffix(".seg").or_else(|| name.strip_suffix(".mask")).or_else(|| name.strip_suffix(".run")).or_else(|| name.strip_suffix(".run.lock")) else { continue };
         let Some(id) = ident_of(stem) else { continue };
         if superseded(stem, id, current) || (oids.contains(&id.0) && !alive(id) && (built.contains(&id.0) || !exists(id.0))) {
             let _ = fs::remove_file(entry.path());
@@ -3241,7 +3747,7 @@ fn after_commit() {
     forget(|key, id| drops.contains(&id.0) || generations.iter().any(|&(c, generation)| c == *id && key.0 != generation));
     for entry in db_dirs(db).iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten()) {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(stem) = name.strip_suffix(".seg").or_else(|| name.strip_suffix(".mask")) else { continue };
+        let Some(stem) = name.strip_suffix(".seg").or_else(|| name.strip_suffix(".mask")).or_else(|| name.strip_suffix(".run")).or_else(|| name.strip_suffix(".run.lock")) else { continue };
         let Some(id) = ident_of(stem) else { continue };
         if drops.contains(&id.0) || superseded(stem, id, &generations) {
             let _ = fs::remove_file(entry.path());
