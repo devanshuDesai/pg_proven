@@ -53,10 +53,14 @@ const FAILED: u32 = 4; // the last attempt failed: not tried again before `retry
 // A rebuild's phases (`proven_rebuilds.phase`).
 // (4 and 5: a format 4 index's cache, made from its pages; 5 when it could not be published, as
 // during a standby's replay of a fold: `mapped_for_scan` then makes it in the backend, and does not
-// start a worker again for that fold.)
-const PHASES: [&str; 6] = ["starting", "reading the table", "folding and writing", "done", "reading the pages", "done, not published"];
+// start a worker again for that fold. 6: a format 5 index's cache, folded forward from an older one.)
+const PHASES: [&str; 7] = ["starting", "reading the table", "folding and writing", "done", "reading the pages", "done, not published", "folding forward"];
 const PAGES: u32 = 4;
 const UNPUBLISHED: u32 = 5;
+const FORWARD: u32 = 6;
+/// How long a scan waits for a free worker (`no_worker`) before it makes or folds forward the
+/// cache itself.
+const NO_WORKER_WAIT: i64 = 10_000_000;
 
 #[repr(C)]
 struct Slot {
@@ -236,6 +240,23 @@ pub(crate) unsafe fn cache_ready(index: pg_sys::Relation) -> bool {
     false
 }
 
+/// For a preload check: has a rebuild worker started (or is one under way) to fold `index`'s cache
+/// forward: a format 5 index whose cache of the current fold is not here while an older file of
+/// its build is? The check then goes on without mapping the cache, so that it holds its worker
+/// process for milliseconds, and a scan that comes meanwhile waits on the worker
+/// (`forward_for_scan`) rather than on the fold lock. False (the check maps the cache itself, as
+/// before) when the cache is here, when there is no file to fold forward from, and when no worker
+/// could start.
+pub(crate) unsafe fn forward_in_worker(index: pg_sys::Relation, meta: &mut Meta) -> bool {
+    let Some(t) = shared() else { return false };
+    // SAFETY: an open index of ours (for each call below).
+    if !meta.v5() || meta.bytes == 0 || unsafe { once::find(index, meta, once::Find::Named) }.is_some() || !once::has_cache_file(index, meta) {
+        return false;
+    }
+    let Some(i) = (unsafe { request(index, meta) }) else { return false };
+    matches!(t.slots[i].state.load(Relaxed), STARTING | RUNNING)
+}
+
 /// For the planner, on a node with no cache of `index` (`cache_ready` false): will a scan wait for
 /// it? Yes with `proven.rebuild_wait` not 0 and a rebuild of the index's build starting or under
 /// way (not one that failed, nor none for want of a slot). The planner then keeps the index: its
@@ -354,9 +375,14 @@ pub(crate) unsafe fn request(index: pg_sys::Relation, meta: &Meta) -> Option<usi
             .enable_spi_access()
             .set_start_time(pgrx::bgworkers::BgWorkerStartTime::ConsistentState)
             .set_restart_time(None)
-            .set_notify_pid(pid)
-            .load_dynamic();
-        if worker.is_err() {
+            .set_notify_pid(pid);
+        thread_local! {
+            // (for tests: the backend's first start of a worker is refused, as with every worker
+            // process taken)
+            static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        let refused = crate::fault("no_worker_once") && !REFUSED.replace(true);
+        if refused || worker.load_dynamic().is_err() {
             no_worker(t, i);
         }
     }
@@ -382,6 +408,21 @@ fn failed(t: &Shared, i: usize, why: &str) {
 /// all taken by other rebuilds, folds, parallel queries. That is not the rebuild's failure: it is
 /// tried again in a second, when a worker may have ended, and adds nothing to the failures or their
 /// backoff. A backend logs it at most once a minute, with the misses since its last line.
+/// Could slot `i`'s worker not start for want of a free worker process (`no_worker`: FAILED with
+/// no failure counted), and has the scan waited for one less than `NO_WORKER_WAIT` (since `since`,
+/// set here)? Then it waits on: `request` starts the worker once the miss's backoff (1 s) has
+/// passed. Parallel queries can hold every worker process for a while (`max_worker_processes` is
+/// 8 by default, as is `max_parallel_workers`).
+fn waiting_for_worker(t: &Shared, i: usize, since: &mut Option<i64>) -> bool {
+    let s = &t.slots[i];
+    let (state, failures) = locked(t, || (s.state.load(Relaxed), s.failures.load(Relaxed)));
+    if state != FAILED || failures != 0 {
+        return false;
+    }
+    let at = now();
+    at - *since.get_or_insert(at) < NO_WORKER_WAIT
+}
+
 fn no_worker(t: &Shared, i: usize) {
     let s = &t.slots[i];
     let at = now();
@@ -576,9 +617,13 @@ thread_local! {
 /// map (as during a standby's replay of a fold: `UNPUBLISHED`, after which no worker is started
 /// again for that fold), and when the worker waits on a lock for a second (`worker_blocked`).
 pub(crate) unsafe fn mapped_for_scan(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>> {
-    if meta.v5() || meta.bytes == 0 || IN_WORKER.get() {
+    if meta.bytes == 0 || IN_WORKER.get() {
         // SAFETY: an open index of ours.
         return unsafe { store::mapped(index, meta) };
+    }
+    if meta.v5() {
+        // SAFETY: as above.
+        return unsafe { forward_for_scan(index, meta) };
     }
     if let Some(m) = store::mapped_if_there(index, meta) {
         return Some(m);
@@ -592,7 +637,7 @@ pub(crate) unsafe fn mapped_for_scan(index: pg_sys::Relation, meta: &mut Meta) -
         return unsafe { store::mapped(index, meta) };
     }
     let (db, oid) = (my_db(), oid_of(index));
-    let (mut asked, mut since) = (false, None);
+    let (mut asked, mut since, mut worker_wait) = (false, None, None);
     loop {
         let slot = slot_of(t, db, oid, meta.generation);
         let (state, phase, fold) = slot.map_or((FREE, 0, 0), |i| {
@@ -600,11 +645,13 @@ pub(crate) unsafe fn mapped_for_scan(index: pg_sys::Relation, meta: &mut Meta) -
             locked(t, || (s.state.load(Relaxed), s.phase.load(Relaxed), s.fold.load(Relaxed)))
         });
         let unpublished = state == DONE && phase == UNPUBLISHED && fold == meta.fold();
-        if unpublished || (asked && matches!(state, DONE | FAILED | FREE)) {
+        let ended = matches!(state, DONE | FREE) || (state == FAILED && !slot.is_some_and(|i| waiting_for_worker(t, i, &mut worker_wait)));
+        if unpublished || (asked && ended) {
             // SAFETY: as above.
             return unsafe { store::mapped(index, meta) };
         }
-        // (cheap while a worker runs; reclaims a start that went stale, and starts one for none)
+        // (cheap while a worker runs; reclaims a start that went stale, and starts one for none,
+        // or once a miss for want of a worker has waited its backoff)
         // SAFETY: as above.
         let Some(i) = (unsafe { request(index, meta) }) else {
             // SAFETY: as above.
@@ -613,6 +660,7 @@ pub(crate) unsafe fn mapped_for_scan(index: pg_sys::Relation, meta: &mut Meta) -
         asked = true;
         match t.slots[i].state.load(Relaxed) {
             STARTING | RUNNING => {}
+            FAILED if waiting_for_worker(t, i, &mut worker_wait) => {}
             // SAFETY: as above.
             _ => return unsafe { store::mapped(index, meta) },
         }
@@ -634,6 +682,83 @@ pub(crate) unsafe fn mapped_for_scan(index: pg_sys::Relation, meta: &mut Meta) -
         }
         *meta = now_meta;
         if let Some(m) = store::mapped_if_there(index, meta) {
+            return Some(m);
+        }
+    }
+}
+
+/// `mapped_for_scan` for format 5: the cache the metapage names (or its mask), mapped. A node whose
+/// cache is of an earlier fold of the build (a standby that served no query since a fold was
+/// replayed, a node restored from a backup, a promoted standby) has a rebuild worker fold it
+/// forward, and the scan waits for it (honouring cancellation and statement_timeout). A fold-forward
+/// writes the whole cache (7 GB at 10M rows): a scan that did it itself lost the work to its own
+/// timeout, and under a statement_timeout shorter than the fold-forward every scan did, as with
+/// format 4's cache made from the pages.
+///
+/// The scan waits while the worker starts and folds forward (`FORWARD`). A worker that found
+/// nothing to fold forward from after all (the file failed its checksum, or the fold-forward
+/// failed, as on a full disk) reads the table: the scan then stops waiting for it and gives `None`,
+/// so that it waits as for any rebuild (`wait_for_cache`, at `proven.rebuild_wait`). A worker that
+/// ended without the file the metapage names now (a fold replayed while it folded forward) is
+/// started again, from its newer file, up to 8 times. With no worker process free, the scan waits
+/// for one up to `NO_WORKER_WAIT`. It folds forward itself, as before, when that wait runs out,
+/// when every slot is taken, when the worker failed, after the 8 restarts, and when the worker
+/// waits on a lock for a second (`worker_blocked`). With no file to fold forward from,
+/// `store::mapped`'s `None`: the cache is made from the table (`wait_for_cache`).
+unsafe fn forward_for_scan(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>> {
+    // SAFETY: an open index of ours (for each call below).
+    if let Some(m) = unsafe { once::find(index, meta, once::Find::Named) } {
+        return Some(m);
+    }
+    let Some(t) = shared() else {
+        return unsafe { store::mapped(index, meta) };
+    };
+    if !once::has_cache_file(index, meta) {
+        return unsafe { store::mapped(index, meta) };
+    }
+    let (db, oid) = (my_db(), oid_of(index));
+    let (mut asked, mut since, mut worker_wait, mut restarts) = (false, None, None, 0u32);
+    loop {
+        if asked && slot_of(t, db, oid, meta.generation).is_some_and(|i| t.slots[i].state.load(Relaxed) == DONE) {
+            // (done since the last look: its file, or a fold replayed meanwhile)
+            if let Some(m) = unsafe { once::find(index, meta, once::Find::Named) } {
+                return Some(m);
+            }
+            restarts += 1;
+            if restarts > 8 {
+                return unsafe { store::mapped(index, meta) };
+            }
+        }
+        // (starts the worker, or finds it under way; a slot that is done is started again, as is a
+        // miss for want of a worker once its backoff has passed)
+        let Some(i) = (unsafe { request(index, meta) }) else {
+            return unsafe { store::mapped(index, meta) };
+        };
+        asked = true;
+        let s = &t.slots[i];
+        let (state, phase) = locked(t, || (s.state.load(Relaxed), s.phase.load(Relaxed)));
+        match state {
+            STARTING | RUNNING if matches!(phase, 0 | FORWARD) => {}
+            // (it reads the table: nothing to fold forward from after all)
+            STARTING | RUNNING => return None,
+            FAILED if waiting_for_worker(t, i, &mut worker_wait) => {}
+            _ => return unsafe { store::mapped(index, meta) },
+        }
+        if worker_blocked(t, i, &mut since) {
+            return unsafe { store::mapped(index, meta) };
+        }
+        // SAFETY: the backend's own latch; a wait of 100 ms that ends early on a latch set.
+        unsafe {
+            pg_sys::WaitLatch(pg_sys::MyLatch, (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH) as i32, 100, pg_sys::PG_WAIT_EXTENSION);
+            pg_sys::ResetLatch(pg_sys::MyLatch);
+        }
+        pgrx::check_for_interrupts();
+        let now_meta = unsafe { store::read_meta(index) };
+        if now_meta.generation != meta.generation {
+            error!("proven: the index was built again while this scan waited for its cache");
+        }
+        *meta = now_meta;
+        if let Some(m) = unsafe { once::find(index, meta, once::Find::Named) } {
             return Some(m);
         }
     }
@@ -1164,9 +1289,15 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
             let mut meta = store::read_meta(index);
             let r = if !meta.v5() || meta.bytes == 0 || meta.generation != generation {
                 Err("the index was built again".to_owned())
-            } else if once::find(index, &mut meta, once::Find::Forward).is_some() {
+            } else if {
+                set_phase(t, i, FORWARD, 0);
+                once::find(index, &mut meta, once::Find::Forward).is_some()
+            } {
                 Ok(None)
             } else {
+                // (nothing to fold forward from after all: a scan that waits for a fold forward
+                // stops, and waits as for any rebuild, `wait_for_cache`)
+                set_phase(t, i, 1, 0);
                 // The cache's filter columns are the pages' own (`once::built_columns`): checked
                 // first, against the sums the build wrote with them, before the table is read.
                 // Columns that differ would make every cache made from them damaged, removed and

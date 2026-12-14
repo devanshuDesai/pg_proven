@@ -91,7 +91,14 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   has one (a standby, or a restored backup, after folds on the primary): it keeps the older
   cache's rows whose ctids the pages still count alive, adds the rows inserted since, and writes
   the result, reading the pages' ctids, dead-row bits and delta but not the table (on a standby of
-  100,000 rows, three folds later: 2.6 MB of index blocks for a 61 MB cache, 0.2 s). A node with
+  100,000 rows, three folds later: 2.6 MB of index blocks for a 61 MB cache, 0.2 s). A query that
+  needs this has a rebuild worker do it and waits for the worker, so a `statement_timeout` shorter
+  than the fold forward cancels the wait and not the work: the next query maps the result. With no
+  worker process free (`max_worker_processes`), the query waits for one up to 10 s, then folds
+  forward itself. A worker whose fold forward fails (a full disk) makes the cache from the table
+  instead, and the query answers as on a node with no cache (see Rebuilds). On a standby, replay can
+  cancel the worker as it cancels queries (after `max_standby_streaming_delay`); the worker then
+  starts the fold forward again. A node with
   no cache of the build at all (a standby after a REINDEX, a file that fails its checksum) makes
   one from the table (see Rebuilds).
 - **`WITH (codes_in_pages = true)`** keeps the codes in the pages too (format 4, as 0.2.0 wrote
@@ -201,7 +208,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   caches made before a query needs them. Replay runs no extension code, so it watches: once a
   second it reads the modification time of each database's directory under `base/` (which a
   replayed build or REINDEX changes), and checks a database whose directory changed then and a
-  few times over the next 30 s, and every database at startup and every five minutes. A check is a
+  few times over the next 30 s, and every database at startup and every five minutes (every 30 s
+  on a standby, so that its caches follow the folds it replays). A check is a
   worker connected to the database for milliseconds that starts the rebuild of each proven index
   with no cache on this node (template0 and template1 are not checked). On a standby of 100,000
   rows, the cache of an index REINDEXed on the primary was there 1.6 s after the REINDEX returned,
@@ -210,7 +218,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   first query does not read it whole (at Cohere 10M, otherwise the first query after a restart
   took 1.9 to 2.1 s with the 7.1 GB cache on c2d7438, and 1.75 to 1.98 s with a 6.3 GB
   `four_bit_levels` cache on the build before; with `proven.preload` on c2d7438, 0.36 s), and on a
-  standby it folds an older cache forward to the current fold.
+  standby it has a rebuild worker fold an older cache forward to the current fold, and does not
+  wait for it.
 - **`proven.verify_interval`** (a day by default; 0 never; read on reload): with `proven.preload`
   on, a database's check reads each cache file whole once an interval, as `proven_verify` does. A
   server otherwise reads a file whole only when it first maps it. A file that fails is counted as
@@ -440,7 +449,7 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   file of an index dropped or built again on the primary when a backend that has it mapped ends its
   next transaction, a rebuild or fold forward there ends, a new backend maps its first cache, or,
   with `proven.preload`, a check of the database runs: at start, after a build is replayed, and
-  every five minutes); and a database dropped
+  every five minutes, or every 30 s on a standby); and a database dropped
   by a backend that has not loaded pg_proven (one connected to another database:
   `shared_preload_libraries = 'pg_proven'` loads it in every backend). Tools that rewrite a table
   outside these commands, such as pg_repack and pg_squeeze, are not tested. They build the index on

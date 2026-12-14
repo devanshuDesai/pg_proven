@@ -7,7 +7,10 @@
 //! is made there (a build or REINDEX replayed, among others). A database whose directory changed is
 //! checked at once and a few times more over the next half minute (the catalog's update that
 //! names the new file is replayed after the file is made); every database is checked at startup
-//! and every five minutes besides. A check is a short-lived worker connected to the database: it
+//! and every five minutes besides, every 30 s on a standby. A standby's caches so follow the folds it
+//! replays, which make no file in the database's directory: one that serves no queries would
+//! otherwise hold the cache of its last check, and after a promotion its first scans would wait for
+//! a fold-forward (at 10M rows, the whole 7 GB cache written again). A check is a short-lived worker connected to the database: it
 //! lists the proven indexes and, for each with no cache on this node and none to fold forward
 //! from, starts its rebuild (`rebuild::cache_ready`), as a query would. It holds its connection
 //! for milliseconds, so it does not keep `DROP DATABASE` or `CREATE DATABASE` waiting for long.
@@ -35,6 +38,8 @@ const VERIFY: u64 = 1 << 32;
 const AGAIN: [u64; 6] = [0, 1, 3, 7, 15, 30];
 /// And every database this often (a cache lost or damaged since).
 const EVERY: Duration = Duration::from_secs(300);
+/// Or this often on a standby (a fold replayed since: its cache is folded forward).
+const EVERY_STANDBY: Duration = Duration::from_secs(30);
 
 /// Registers the launcher (in `_PG_init`, while the server loads `shared_preload_libraries`).
 pub(crate) fn register() {
@@ -92,12 +97,16 @@ pub extern "C-unwind" fn proven_preload_launcher(_arg: pg_sys::Datum) {
         let now = Instant::now();
         let all = now >= all_at;
         if all {
-            all_at = now + EVERY;
+            // SAFETY: reads shared memory this process is attached to.
+            all_at = now + if unsafe { pg_sys::RecoveryInProgress() } { EVERY_STANDBY } else { EVERY };
         }
         let dbs = databases();
         for &(db, mtime) in &dbs {
-            if seen.insert(db, mtime) != Some(mtime) || all {
+            if seen.insert(db, mtime) != Some(mtime) {
                 due.insert(db, AGAIN.iter().map(|&s| now + Duration::from_secs(s)).collect());
+            } else if all {
+                // (one check: the times after a change are for its catalog update to replay)
+                due.entry(db).or_default().insert(0, now);
             }
         }
         seen.retain(|db, _| dbs.iter().any(|d| d.0 == *db));
@@ -163,7 +172,7 @@ pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
         .ok()
         .flatten()
         .unwrap_or_default();
-        let (mut started, mut read, mut sound, mut damaged) = (0, 0, 0, 0);
+        let (mut started, mut read, mut sound, mut damaged, mut forwarded) = (0, 0, 0, 0, 0);
         for oid in oids {
             // Each index in a subtransaction of its own: an ERROR on one (its file gone meanwhile)
             // passes it over, not the indexes after it.
@@ -171,9 +180,9 @@ pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
             let done = unsafe { crate::rebuild::in_subtransaction("a preload check could not look at an index", || {
                 let rel = pg_sys::try_index_open(pg_sys::Oid::from(oid as u32), pg_sys::AccessShareLock as pg_sys::LOCKMODE);
                 if rel.is_null() {
-                    return (0, 0, 0, 0);
+                    return (0, 0, 0, 0, 0);
                 }
-                let (mut started, mut read, mut sound, mut damaged) = (0, 0, 0, 0);
+                let (mut started, mut read, mut sound, mut damaged, mut forwarded) = (0, 0, 0, 0, 0);
                 if pg_sys::RelationGetNumberOfBlocksInFork(rel, pg_sys::ForkNumber::MAIN_FORKNUM) == 0 {
                     // (not built yet: CREATE INDEX CONCURRENTLY between its first two transactions,
                     // or replaying them. Its metapage would be read past the file's end.)
@@ -198,28 +207,35 @@ pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
                     // first query then maps it without reading it: 1.7 s at Cohere 10M), and so that
                     // a standby folds an older cache forward to the current fold between queries. A
                     // file that fails its checksum is removed by the mapping, and its rebuild started.
+                    // A cache of an earlier fold (on a standby) is folded forward by a rebuild
+                    // worker, which writes the whole cache: this check goes on meanwhile, and maps
+                    // the new cache at its next run.
                     let mut meta = crate::store::read_meta(rel);
                     let fresh = meta.v5() && !crate::rebuild::noted(rel, &meta);
-                    let mapped = crate::rebuild::in_subtransaction("a preload check could not map an index's cache", || crate::store::mapped(rel, &mut meta).is_some());
-                    match mapped {
-                        Some(true) if fresh => read += 1,
-                        Some(false) if crate::rebuild::lost(rel) => started += 1,
-                        _ => {}
+                    if crate::rebuild::in_subtransaction("a preload check could not look at an index's cache", || crate::rebuild::forward_in_worker(rel, &mut meta)) == Some(true) {
+                        forwarded += 1;
+                    } else {
+                        let mapped = crate::rebuild::in_subtransaction("a preload check could not map an index's cache", || crate::store::mapped(rel, &mut meta).is_some());
+                        match mapped {
+                            Some(true) if fresh => read += 1,
+                            Some(false) if crate::rebuild::lost(rel) => started += 1,
+                            _ => {}
+                        }
                     }
                 }
                 pg_sys::index_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
-                (started, read, sound, damaged)
+                (started, read, sound, damaged, forwarded)
             }) };
-            if let Some((s, r, ok, bad)) = done {
-                (started, read, sound, damaged) = (started + s, read + r, sound + ok, damaged + bad);
+            if let Some((s, r, ok, bad, fw)) = done {
+                (started, read, sound, damaged, forwarded) = (started + s, read + r, sound + ok, damaged + bad, forwarded + fw);
             }
         }
         // The caches of files that are gone (a REINDEX, TRUNCATE or DROP replayed: a standby's
         // transactions run no `at_commit`), also after a restart.
         crate::store::sweep_this_database();
-        (started, read, sound, damaged)
+        (started, read, sound, damaged, forwarded)
     });
-    let (started, read, sound, damaged) = started;
+    let (started, read, sound, damaged, forwarded) = started;
     if verify {
         log!("proven: verify: read the cache files of {} index(es) of database {db} whole: {sound} sound, {damaged} damaged", sound + damaged);
     }
@@ -228,5 +244,8 @@ pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
     }
     if read > 0 {
         log!("proven: preload: the caches of {read} index(es) of database {db} are read and noted");
+    }
+    if forwarded > 0 {
+        log!("proven: preload: the caches of {forwarded} index(es) of database {db} are of an earlier fold: rebuild workers fold them forward");
     }
 }

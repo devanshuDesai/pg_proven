@@ -7571,6 +7571,184 @@ def t_x29_float_numeric_filters():
     p.destroy()
 
 
+
+def t_x30_standby_fold_forward_in_worker():
+    """X30: objection 1 of the round-18 review, "replicas start cold after a failover". A standby that served no
+    query since the primary folded holds the cache of an earlier fold; its first scan, as after a promotion, must
+    fold it forward, which writes the whole cache (7 GB at 10M rows).
+    (a) That scan has a rebuild worker fold it forward and waits for it, so that its statement_timeout ends its wait
+        and not the work. Here every process of the standby takes 3 s more for a fold-forward (proven.inject_fault
+        'fold_forward_slow' in its configuration) and each query has a 1 s timeout. Before this change each query
+        folded forward itself and lost the work at its timeout: none answered.
+    (c) With no worker process free at its first try (proven.inject_fault 'no_worker_once' in the scan's session,
+        as when parallel queries hold every one), the scan waits and a worker folds forward a second later; before,
+        the scan folded forward itself.
+    (d) A worker whose fold-forward fails (proven.inject_fault 'fold_forward_fail': the file kept, as on a full
+        disk) reads the table instead. The scan then stops waiting for the worker and answers from the table, at
+        proven.rebuild_wait, while the rebuild is held (proven_pause_after_read); before, it waited for the whole
+        rebuild, or until its timeout.
+    (e) A fold replayed while the worker folds forward: the worker ends with the cache of the fold before, and the
+        scan starts another, which folds forward from that file; before, the scan folded forward itself.
+    (b) With proven.preload on, a standby that serves no queries folds its cache forward within about 30 s of a
+        replayed fold: its launcher checks a standby's databases every 30 s (every 5 minutes before)."""
+    p = Node("pri", 28976).init().start()
+    extensions(p)
+    load(p, n=20_000)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    s = Node("sby", 28977).standby_of(p, cache=True).start()
+    s.caught_up(p)
+    bad0 = exact(s, plan="index", nq=3)[0]  # (the cache of fold 0, mapped)
+    more_rows(p, 1000, 20_000, 20_000)
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    s.caught_up(p)
+    fold = info(p, "items_ix")["fold"]
+    s.conf("proven.inject_fault = 'fold_forward_slow'")
+    s.sql("SELECT pg_reload_conf()")
+    time.sleep(0.5)
+    log0 = len(s.log())
+    qv = HalfVector(queries(1)[0])
+    t0, answered, timeouts, other = time.time(), None, 0, []
+    with s.connect() as c:
+        me = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET statement_timeout = '1s'")
+        while time.time() - t0 < 25 and answered is None:
+            try:
+                c.execute("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10", (qv,)).fetchall()
+                answered = time.time() - t0
+            except psycopg.errors.QueryCanceled:
+                timeouts += 1
+            except psycopg.Error as e:
+                other.append(str(e).splitlines()[0][:120])
+                time.sleep(0.2)
+    s.conf("proven.inject_fault = ''")
+    s.sql("SELECT pg_reload_conf()")
+    lines = [l for l in s.log()[log0:].splitlines() if f"forward from fold 0 to fold {fold}" in l]
+    by = [int(m[1]) for l in lines for m in [re.search(r"\[(\d+)\]", l)] if m]
+    bad, plans = exact(s, plan="index", nq=20)
+    check("X30 (a): a standby's scan has a worker fold its cache forward; under a 1 s timeout and a 3 s fold-forward it answers, exactly",
+          answered is not None and len(lines) == 1 and by and me not in by and bad0 == 0 and bad == 0 and plans == {"index"} and not other,
+          f"first answer after {answered if answered is None else round(answered, 1)} s and {timeouts} timeouts; fold-forwards logged {len(lines)}, "
+          f"by pid {by} (the querying backend {me}); {bad0} + {bad} of 3 + 20 differ; other errors {other[:2]}")
+    sql = "SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10"
+
+    def forwards(after, to):
+        """The pids that logged a fold-forward to fold `to` since log offset `after`."""
+        ls = [l for l in s.log()[after:].splitlines() if f"forward from fold" in l and f"to fold {to} " in l]
+        return [int(m[1]) for l in ls for m in [re.search(r"\[(\d+)\]", l)] if m]
+
+    # (c) no worker process free at the scan's first start of one
+    more_rows(p, 1000, 21_000, 21_000)
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    s.caught_up(p)
+    fold_c = info(p, "items_ix")["fold"]
+    log0 = len(s.log())
+    with s.connect() as c:
+        me = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET proven.inject_fault = 'no_worker_once'")
+        t0 = time.time()
+        got = c.execute(sql, (qv,)).fetchall()
+        took = time.time() - t0
+    by = forwards(log0, fold_c)
+    missed = "no background worker slot was free" in s.log()[log0:]
+    check("X30 (c): with no worker process free at its first try, a scan waits and a worker folds its cache forward",
+          missed and len(got) == 10 and len(by) == 1 and me not in by and took < 8,
+          f"miss logged {missed}; answered {len(got)} rows in {took:.1f} s; fold-forwards to fold {fold_c} by pid {by} (the querying backend {me})")
+    # (d) the worker's fold-forward fails: it reads the table, and the scan does not wait for that
+    more_rows(p, 1000, 22_000, 22_000)
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    s.caught_up(p)
+    fold_d = info(p, "items_ix")["fold"]
+    s.conf("proven.inject_fault = 'fold_forward_fail'")
+    s.sql("SELECT pg_reload_conf()")
+    time.sleep(0.5)
+    s.flag("proven_pause_after_read")
+    log0 = len(s.log())
+    got, err = None, None
+    with s.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET statement_timeout = '20s'")
+        t0 = time.time()
+        try:
+            got = c.execute(sql, (qv,)).fetchall()
+        except psycopg.Error as e:
+            err = str(e).splitlines()[0][:120]
+        took = time.time() - t0
+    held = "pauses at after_read" in s.log()[log0:] and "goes on from after_read" not in s.log()[log0:]
+    failed = "could not fold the cache forward: an injected fault" in s.log()[log0:]
+    s.flag("proven_pause_after_read", False)
+    s.conf("proven.inject_fault = ''")
+    s.sql("SELECT pg_reload_conf()")
+    made = s.wait_log("again from the table in", timeout=60, after=log0)
+    bad, plans = exact(s, plan="index", nq=20)
+    check("X30 (d): when a worker's fold-forward fails and it reads the table, a scan answers from the table while the rebuild is held, then exactly",
+          got is not None and len(got) == 10 and took < 10 and held and failed and made and bad == 0 and plans == {"index"},
+          f"answered {None if got is None else len(got)} rows in {took:.1f} s ({err}); fold-forward failed {failed}; rebuild held at the answer {held}; "
+          f"made from the table after {made}; {bad} of 20 differ (fold {fold_d})")
+    # (e) a fold replayed while the worker folds forward
+    more_rows(p, 1000, 23_000, 23_000)
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    s.caught_up(p)
+    fold_e1 = info(p, "items_ix")["fold"]
+    more_rows(p, 1000, 24_000, 24_000)  # (unfolded on the primary, for the fold below)
+    s.caught_up(p)
+    s.conf("proven.inject_fault = 'fold_forward_slow'")
+    s.sql("SELECT pg_reload_conf()")
+    time.sleep(0.5)
+    log0 = len(s.log())
+    out = {}
+
+    def scan():
+        try:
+            with s.connect() as c:
+                out["me"] = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+                c.execute("SET enable_seqscan = off")
+                c.execute("SET statement_timeout = '30s'")
+                t0 = time.time()
+                out["rows"] = len(c.execute(sql, (qv,)).fetchall())
+                out["took"] = time.time() - t0
+        except psycopg.Error as e:
+            out["err"] = str(e).splitlines()[0][:120]
+
+    th = threading.Thread(target=scan)
+    th.start()
+    time.sleep(1.0)
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    s.caught_up(p)
+    replayed = time.time()
+    fold_e2 = info(p, "items_ix")["fold"]
+    th.join(60)
+    s.conf("proven.inject_fault = ''")
+    s.sql("SELECT pg_reload_conf()")
+    by1, by2 = forwards(log0, fold_e1), forwards(log0, fold_e2)
+    me = out.get("me")
+    bad, plans = exact(s, plan="index", nq=20)
+    check("X30 (e): a fold replayed while a worker folds forward: the scan has another worker fold forward again, and answers exactly",
+          out.get("rows") == 10 and len(by1) == 1 and len(by2) == 1 and me not in by1 + by2 and bad == 0 and plans == {"index"},
+          f"answered {out.get('rows')} rows in {round(out.get('took', -1), 1)} s ({out.get('err')}); fold {fold_e2} replayed {replayed:.0f}; "
+          f"fold-forwards to fold {fold_e1} by {by1}, to fold {fold_e2} by {by2} (the querying backend {me}); {bad} of 20 differ")
+    s.destroy()
+    s = Node("sby", 28977).standby_of(p, cache=True, conf="shared_preload_libraries = 'pg_proven'\nproven.preload = on").start()
+    s.caught_up(p)
+    t_up = time.time()
+    time.sleep(max(0.0, 32 - (time.time() - t_up)))  # (past the launcher's checks after its start: 0, 1, 3, 7, 15, 30 s)
+    log0 = len(s.log())
+    more_rows(p, 1000, 25_000, 25_000)
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    s.caught_up(p)
+    fold2 = info(p, "items_ix")["fold"]
+    t1 = time.time()
+    seen = s.wait_log(f"to fold {fold2}", timeout=45, after=log0)
+    took = time.time() - t1
+    bad, plans = exact(s, plan="index", nq=20)
+    check("X30 (b): with proven.preload on, an idle standby folds its cache forward within 40 s of a replayed fold, then answers exactly",
+          seen and took < 40 and bad == 0 and plans == {"index"}, f"fold {fold2}: logged after {took:.1f} s ({seen}); {bad} of 20 differ")
+    s.destroy()
+    p.destroy()
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":

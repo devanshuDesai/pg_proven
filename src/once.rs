@@ -364,8 +364,22 @@ unsafe fn forward(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>
             }
         }
         let t0 = std::time::Instant::now();
-        // SAFETY: as above.
-        match unsafe { fold_forward(index, meta, &from, &id) } {
+        if crate::fault("fold_forward_slow") {
+            // (for tests: a fold-forward that takes 3 s more, as one of a large cache does, and
+            // answers a cancel meanwhile)
+            for _ in 0..300 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                pgrx::check_for_interrupts();
+            }
+        }
+        // (for tests: a fold-forward that fails, as on a full disk, keeping the file it is from)
+        let folded = if crate::fault("fold_forward_fail") {
+            Err(io::Error::other("an injected fault (fold_forward_fail)"))
+        } else {
+            // SAFETY: as above.
+            unsafe { fold_forward(index, meta, &from, &id) }
+        };
+        match folded {
             Ok((path, m)) => {
                 log!("proven: folded the cache of index {} forward from fold {} to fold {} ({} rows) in {:.1} s, without reading the table", ident(index).0, id.fold, meta.fold, m.seg.rows(), t0.elapsed().as_secs_f64());
                 if crate::fault("fold_forward_before_cleanup") {
