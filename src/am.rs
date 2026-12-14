@@ -755,24 +755,6 @@ fn norm_bound(longest: f64, headroom: f64) -> f64 {
     (longest * headroom * (1.0 + 1e-9)).max(f64::MIN_POSITIVE)
 }
 
-/// An index with no segment (built empty, truncated, or over rows the kernel refuses) keeps each
-/// row's vector as it is, in 4-byte floats (a halfvec's too), in a record of at most two pages
-/// (`store::append`): this many dimensions at most, with `filter_columns` filter columns.
-fn raw_dims(filter_columns: usize, v5: bool) -> usize {
-    (2 * store::CAPACITY - 16 - 8 * filter_columns - 8 * v5 as usize) / 4
-}
-
-/// An error if an index with no segment cannot keep a row of `dim` dimensions.
-fn check_raw_dims(dim: usize, filter_columns: usize, v5: bool) {
-    let most = raw_dims(filter_columns, v5);
-    if dim > most {
-        pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("proven: an index with no segment yet keeps each row as 4-byte floats, up to {most} dimensions, and this row has {dim}"), pgrx::function_name!())
-            .set_detail("An index has no segment when it was built on an empty table, or truncated, or its rows were all alike; it keeps rows as they are until it has 10,000.")
-            .set_hint("Create the index (or REINDEX it) once the table holds rows that differ: a segment encodes its rows, and they fit.")
-            .report(PgLogLevel::ERROR);
-    }
-}
-
 /// A build's rows on their way to a temporary file of Postgres's (in one of `temp_tablespaces`, as a
 /// sort's, else in the database's tablespace; counted against temp_file_limit; removed when the
 /// transaction ends however it ends), which is
@@ -1551,7 +1533,6 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
         let mut generation = 0;
         let empty_v5 = hash_key.map(|k| (0, k));
         if made.is_none() && n > 0 {
-            check_raw_dims(state.d, filter_columns, v5);
             let meta = store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &[], 0, 0, filter_columns, 0, state.d, (0, 0, 0), order.metric(), [(0, 0.0); 16], [0.0; 16], [0.0; 16], store::new_generation(), 0.0, empty_v5, 0.0);
             generation = meta.generation;
             let (mut record, mut v) = (Vec::with_capacity(meta.record_len()), vec![0f32; state.d]);
@@ -1952,7 +1933,6 @@ unsafe fn file(index: pg_sys::Relation, mut taken: Filing) {
                 }
                 None => {
                     for (record, r) in records.iter_mut().zip(rest) {
-                        check_raw_dims(r.vector.len(), filter_columns, meta.v5());
                         r.vector.iter().for_each(|x| record.extend_from_slice(&x.to_le_bytes()));
                     }
                 }
@@ -2044,17 +2024,24 @@ unsafe fn file(index: pg_sys::Relation, mut taken: Filing) {
                     pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
                     crate::reindex::after_fold(index);
                 }
-            } else if n >= line && !crate::fold::request(index) && room_to_fold(index, &now) && pg_sys::ConditionalLockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) {
+            } else if n >= line && !crate::fold::request(index, None) && room_to_fold(index, &now) && pg_sys::ConditionalLockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) {
                 store::fold(index, None);
                 pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
                 crate::reindex::after_fold(index);
             }
         } else if now.levels == 0 {
             // An index built empty: the insert that brings it to GROW_ROWS rows (or to each 1,024
-            // more, should that one find the fold lock taken or too many rows removed) gives it a
-            // segment made from them.
+            // more, should the segment not be made then) has a background worker make it a segment
+            // from them (`grow`), so no insert waits for the build: seconds at 1,536 dimensions,
+            // longer the wider the rows. If no worker can (see `fold::request`), the insert makes it
+            // itself, up to INSERT_GROW_DIM dimensions; a wider index waits for vacuum.
             let n = now.unfolded();
-            if n >= GROW_ROWS && (n - GROW_ROWS) % 1024 < appended && pg_sys::ConditionalLockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) {
+            if n >= GROW_ROWS
+                && (n - GROW_ROWS) % 1024 < appended
+                && !crate::fold::request(index, Some(n))
+                && now.dim as usize <= INSERT_GROW_DIM
+                && pg_sys::ConditionalLockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE)
+            {
                 grow(index);
                 pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
             }
@@ -3238,6 +3225,11 @@ fn room_to_fold(index: pg_sys::Relation, meta: &store::Meta) -> bool {
 /// Rows (not removed by vacuum) at which an index built empty, or truncated, is given a segment.
 const GROW_ROWS: usize = 10_000;
 
+/// The widest rows whose segment an insert makes itself (`grow`) when no background worker can:
+/// the build's time grows faster than the width (20 s for 10,000 rows of 4,096 dimensions), so a
+/// wider index waits for vacuum's cleanup, `proven_fold` or REINDEX instead.
+const INSERT_GROW_DIM: usize = 2048;
+
 /// The least norm_headroom of an inner-product index given its segment by `grow`: M is set from its
 /// first rows, which may well be shorter than the rows that come after them.
 const GROWN_HEADROOM: f64 = 2.0;
@@ -3253,31 +3245,42 @@ thread_local! {
 /// one (`make_segment`): the same basis, lists, recall measurement and filter columns, the rows
 /// encoded from the vectors they had. The segment goes to the index's pages after the delta
 /// (`store::adopt`); rows added meanwhile are encoded by it, and from then on the index grows by
-/// folds as a built one does. Returns whether it did. The caller holds the fold lock.
+/// folds as a built one does. Returns `None` if there was nothing to try (a segment already, or too
+/// few rows), else whether it made one. The caller holds the fold lock.
 ///
-/// It never fails the insert or vacuum that calls it: if the kernel refuses the rows (all alike, say)
-/// or the build fails, the index goes on as it was, and this backend tries again once the index has
-/// twice the rows. Under inner product M (`norm_bound`) is the longest row times the larger of
-/// norm_headroom and GROWN_HEADROOM; a row added meanwhile that is longer still has the segment
-/// made again, from every row (up to three tries).
-unsafe fn grow(index: pg_sys::Relation) -> bool {
+/// The insert that brings the index to GROW_ROWS rows hands this to the fold worker
+/// (`fold::request`), as it hands folds; vacuum's cleanup and `proven_fold` call it themselves.
+/// It never fails its caller of its own accord: if the kernel refuses the rows (all alike, say) or
+/// the build fails, the index goes on as it was, and this backend tries again once the index has
+/// twice the rows. So does a build cancelled by an ERROR (statement_timeout, a cancel), since the
+/// try is noted before it starts. Under inner product M (`norm_bound`) is the longest row times the
+/// larger of norm_headroom and GROWN_HEADROOM; a row added meanwhile that is longer still has the
+/// segment made again, from every row (up to three tries).
+pub(crate) unsafe fn grow(index: pg_sys::Relation) -> Option<bool> {
     // SAFETY: an open index of ours, its fold lock held.
     unsafe {
         let number = (*index).rd_locator.relNumber.to_u32();
         let tried = GROW_FAILED.with(|f| f.borrow().get(&number).copied().unwrap_or(0));
         let mut why = String::new();
+        let mut first = true;
         for _ in 0..3 {
             let meta = store::read_meta(index);
             if meta.levels > 0 || meta.bytes > 0 || meta.dim == 0 || meta.unfolded() < GROW_ROWS.max(2 * tried) {
-                return false;
+                return (!first).then_some(false);
             }
+            first = false;
+            // (noted first: a build an ERROR cuts short is not tried again until twice the rows)
+            GROW_FAILED.with(|f| f.borrow_mut().insert(number, meta.unfolded()));
             match grow_once(index, &meta) {
                 Ok(true) => {
                     GROW_FAILED.with(|f| f.borrow_mut().remove(&number));
-                    return true;
+                    return Some(true);
                 }
                 Ok(false) => why = "a row added meanwhile was refused by the new segment".into(),
-                Err(NotMade::TooFew) => return false,
+                Err(NotMade::TooFew) => {
+                    GROW_FAILED.with(|f| f.borrow_mut().insert(number, tried));
+                    return None;
+                }
                 Err(NotMade::Refused(w) | NotMade::Failed(w)) => {
                     why = w;
                     break;
@@ -3287,7 +3290,7 @@ unsafe fn grow(index: pg_sys::Relation) -> bool {
         let rows = store::read_meta(index).unfolded();
         log!("proven: index \"{}\" keeps its {rows} rows as vectors, since {why}; this backend tries again at {} rows", std::ffi::CStr::from_ptr(pg_sys::get_rel_name((*index).rd_id)).to_string_lossy(), 2 * rows);
         GROW_FAILED.with(|f| f.borrow_mut().insert(number, rows));
-        false
+        Some(false)
     }
 }
 
@@ -3342,14 +3345,21 @@ unsafe fn grow_once(index: pg_sys::Relation, meta: &store::Meta) -> Result<bool,
             None => (&made.map[..], 0),
         };
         let what = store::Made { bytes, segment_bytes: made.segment_bytes as u64, rows: n, shape: made.shape, recall: made.recall, filtered: made.filtered, recall100: made.recall100, generation: made.generation, norm_bound: norm, model_bytes, cache_bytes: made.map.len() as u64, crowd: made.crowd };
+        // The file is named first: a backend that reads the metapage once it names the segment
+        // finds the file, so the planner neither prices the index out nor starts a rebuild of what
+        // is there (an empty index grown by the fold worker, X12, did both). Not adopted (another
+        // generation now, or a row the segment refuses), the file goes. (Named without sweeping the
+        // directory for dropped indexes' files: an insert's catalog snapshot does not see an index
+        // another transaction is creating.)
+        let id = meta.v5().then(|| store::CacheId { generation: made.generation, fold: 0, nonce: 0, rows: n as u64, folded: 0 });
+        let named = store::name_cache_kept(&made.map, &made.tmp, &made.path, id).map_err(|e| warning!("proven: could not write cache file {}: {e}", made.path.display())).is_ok();
         let adopted = store::adopt(index, meta, &what, encode);
         drop(seg);
-        let id = meta.v5().then(|| store::CacheId { generation: made.generation, fold: 0, nonce: 0, rows: n as u64, folded: 0 });
+        if !adopted && named {
+            let _ = std::fs::remove_file(&made.path);
+        }
         if adopted {
             debug1!("proven: made a segment of {n} rows for an index built empty ({} rows added meanwhile)", store::read_meta(index).unfolded());
-            // (Named without sweeping the directory for dropped indexes' files: an insert's catalog
-            // snapshot does not see an index another transaction is creating.)
-            store::name_cache(made.map, &made.tmp, &made.path, id).unwrap_or_else(|e| warning!("proven: could not write cache file {}: {e}", made.path.display()));
         }
         Ok(adopted)
     }

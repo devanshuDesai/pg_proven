@@ -1,7 +1,9 @@
 //! Folds in the background. The insert that brings an index's unfolded rows to the fold line
 //! (`am::fold_line`) hands the fold to a dynamic background worker and goes on, so no insert waits
 //! for a fold, which writes the whole cache (seconds at millions of rows). Inserts go on adding
-//! records past the fold while it runs; they stay unfolded until the next one.
+//! records past the fold while it runs; they stay unfolded until the next one. The insert that
+//! brings an index built empty (or truncated) to 10,000 rows hands a worker its first segment's
+//! build (`am::grow`) the same way: a minute's rest follows a build the kernel refused.
 //!
 //! A table in shared memory (the DSM registry, so `shared_preload_libraries` is not needed) holds
 //! a slot per fold under way, one per index per node. The worker connects to the index's
@@ -28,7 +30,7 @@ use crate::rebuild::catalog_search_path;
 use crate::store;
 use pgrx::guc::GucSetting;
 use pgrx::prelude::*;
-use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 /// Whether the insert that reaches the fold line hands the fold to a background worker.
 pub(crate) static BACKGROUND_FOLD: GucSetting<bool> = GucSetting::<bool>::new(true);
@@ -36,13 +38,14 @@ pub(crate) static BACKGROUND_FOLD: GucSetting<bool> = GucSetting::<bool>::new(tr
 pub(crate) static MAX_FOLD_WORKERS: GucSetting<i32> = GucSetting::<i32>::new(2);
 
 const SLOTS: usize = 64;
-const NAME: &std::ffi::CStr = c"pg_proven folds 1";
+const NAME: &std::ffi::CStr = c"pg_proven folds 2";
 
 // A slot's states.
 const FREE: u32 = 0;
 const STARTING: u32 = 1; // claimed by a backend, the worker not yet running
 const RUNNING: u32 = 2;
 const FAILED: u32 = 3; // the last worker failed: inserts fold themselves until `since` + RETRY
+const RESTING: u32 = 4; // the last worker could not make the index a segment: none until `since` + RETRY
 
 /// A worker claimed but not running after this long (it could not start) is given up.
 const START_WAIT: i64 = 30_000_000;
@@ -56,6 +59,7 @@ struct Slot {
     index: AtomicU32,
     pid: AtomicI32,
     since: AtomicI64,
+    rows: AtomicU64, // (RESTING: the rows the worker could not make a segment of)
 }
 
 #[repr(C)]
@@ -126,8 +130,10 @@ pub(crate) unsafe extern "C-unwind" fn on_sigterm(arg: std::ffi::c_int) {
 }
 
 /// For the insert that found the index's unfolded rows at the fold line: has a background worker
-/// fold them (or finds one at it already). `false` if the caller should fold them itself.
-pub(crate) unsafe fn request(index: pg_sys::Relation) -> bool {
+/// fold them (or finds one at it already). `false` if the caller should fold them itself. `grow`:
+/// the index has no segment and this many rows; a worker makes it one (`am::grow`), unless the
+/// last could not, less than RETRY ago or at more than half these rows.
+pub(crate) unsafe fn request(index: pg_sys::Relation, grow: Option<usize>) -> bool {
     // SAFETY: plain reads of the backend's state.
     if !BACKGROUND_FOLD.get() || unsafe { pg_sys::IsBinaryUpgrade || pg_sys::RecoveryInProgress() } {
         return false;
@@ -149,6 +155,7 @@ pub(crate) unsafe fn request(index: pg_sys::Relation) -> bool {
             let since = s.since.load(Relaxed);
             match s.state.load(Relaxed) {
                 RUNNING => return Some(None),
+                RESTING if grow.is_some_and(|n| at - since < RETRY || n < 2 * s.rows.load(Relaxed) as usize) => return Some(None),
                 STARTING if at - since < START_WAIT => return Some(None),
                 FAILED if at - since < RETRY => return None,
                 _ => {}
@@ -172,7 +179,7 @@ pub(crate) unsafe fn request(index: pg_sys::Relation) -> bool {
         // started (an index dropped since keeps its slot until then).
         let stale = |s: &Slot| match s.state.load(Relaxed) {
             FREE => true,
-            FAILED => at - s.since.load(Relaxed) >= RETRY,
+            FAILED | RESTING => at - s.since.load(Relaxed) >= RETRY,
             STARTING => at - s.since.load(Relaxed) >= START_WAIT,
             _ => false,
         };
@@ -240,6 +247,7 @@ pub extern "C-unwind" fn proven_fold_main(arg: pg_sys::Datum) {
     }
     let t0 = std::time::Instant::now();
     // SAFETY: a connected worker, outside a transaction; the index opened, locked and closed in it.
+    let mut grown = None;
     let folded = unsafe {
         pg_sys::SetCurrentStatementStartTimestamp();
         pg_sys::StartTransactionCommand();
@@ -255,10 +263,15 @@ pub extern "C-unwind" fn proven_fold_main(arg: pg_sys::Datum) {
                 if pg_sys::ConditionalLockPage(rel, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) {
                     let mut meta = store::read_meta(rel);
                     let unfolded = meta.unfolded();
-                    let line = store::mapped_for_fold(rel, &mut meta).map(|m| crate::am::fold_line(m.seg.rows()));
-                    if line.is_some_and(|line| meta.unfolded() >= line) {
-                        store::fold(rel, None);
-                        folded = Some(unfolded);
+                    if meta.levels == 0 && meta.bytes == 0 {
+                        // An index built empty (or truncated) at GROW_ROWS rows: made a segment.
+                        grown = crate::am::grow(rel).map(|made| (made, unfolded));
+                    } else {
+                        let line = store::mapped_for_fold(rel, &mut meta).map(|m| crate::am::fold_line(m.seg.rows()));
+                        if line.is_some_and(|line| meta.unfolded() >= line) {
+                            store::fold(rel, None);
+                            folded = Some(unfolded);
+                        }
                     }
                     pg_sys::UnlockPage(rel, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
                     if folded.is_some() {
@@ -275,10 +288,21 @@ pub extern "C-unwind" fn proven_fold_main(arg: pg_sys::Datum) {
     if let Some(rows) = folded {
         debug1!("proven: a background worker folded {rows} rows into index {oid}'s cache in {:.1} s", t0.elapsed().as_secs_f64());
     }
+    if let Some((true, rows)) = grown {
+        debug1!("proven: a background worker made index {oid} a segment of its {rows} rows in {:.1} s", t0.elapsed().as_secs_f64());
+    }
     locked(t, || {
         let s = &t.slots[i];
         if s.pid.load(Relaxed) == me {
-            s.state.store(FREE, Relaxed);
+            // (a segment it could not make, it logged why: no worker tries again for RETRY and
+            // until the index has twice the rows, nor an insert, which would fare no better)
+            if let Some((false, rows)) = grown {
+                s.state.store(RESTING, Relaxed);
+                s.since.store(now(), Relaxed);
+                s.rows.store(rows as u64, Relaxed);
+            } else {
+                s.state.store(FREE, Relaxed);
+            }
             s.pid.store(0, Relaxed);
         }
     });

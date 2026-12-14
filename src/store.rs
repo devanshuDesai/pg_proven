@@ -877,15 +877,14 @@ pub(crate) unsafe fn set_calibrated(index: pg_sys::Relation, generation: u64, ta
     }
 }
 
-/// Adds one record to the delta, logged with the metapage's new length in one WAL record. `dim` is
-/// the record's vector dimension, which must be the index's. Returns the metapage as it now is, or
+/// Adds one record to the delta. A record that touches at most three pages is logged with the
+/// metapage's new length in one WAL record; a longer one (a row kept as a vector, of thousands of
+/// dimensions) has its earlier pages logged first, four to a record, and its last pages with the
+/// metapage, so the row counts only once all of it is written. `dim` is the record's vector dimension, which must be
+/// the index's. Returns the metapage as it now is, or
 /// `None`, adding nothing, if the index is no longer the `generation` the record was made for (it
 /// was given a segment since: `adopt`).
 pub(crate) unsafe fn append(index: pg_sys::Relation, record: &[u8], dim: usize, generation: u64) -> Option<Meta> {
-    // A record is logged with the metapage in one generic WAL record, which carries four pages.
-    if record.len() > 2 * CAPACITY {
-        ereport!(ERROR, PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("proven: a row of {dim} dimensions is too large to add to a built index"), "Create the index after loading such rows, or REINDEX.");
-    }
     // SAFETY: the metapage is locked exclusively for the whole append, so one backend appends at a
     // time and readers see the pages and the length change together.
     unsafe {
@@ -902,23 +901,51 @@ pub(crate) unsafe fn append(index: pg_sys::Relation, record: &[u8], dim: usize, 
         if meta.dim as usize != dim {
             error!("proven: the row has {dim} dimensions, the index {}", meta.dim);
         }
-        let state = pg_sys::GenericXLogStart(index);
-        let meta_page = pg_sys::GenericXLogRegisterBuffer(state, meta_buf.0, 0).cast::<u8>();
-        let (mut at, mut rest, mut held) = (meta.delta_bytes as usize, record, Vec::new());
-        while !rest.is_empty() {
-            let (block, within) = (meta.delta_start + (at / CAPACITY) as u32, at % CAPACITY);
+        // A generic WAL record carries four pages: the metapage and the last three pages the record
+        // reaches. A longer record (a row of more than 4,078 dimensions in an index with no segment,
+        // whose records hold the vector in floats) writes its earlier pages first, four to a WAL
+        // record. They lie past the length the metapage gives, so no reader reads them until the
+        // metapage's record; a crash before that leaves them to the next append (`Locked::extend`).
+        let (start, end) = (meta.delta_bytes as usize, meta.delta_bytes as usize + record.len());
+        let last = (end.max(start + 1) - 1) / CAPACITY;
+        let with_meta = start.max((last + 1).saturating_sub(pg_sys::MAX_GENERIC_XLOG_PAGES as usize - 1) * CAPACITY);
+        // One page's part of the record, from `at` up to `stop` at most: where it stopped.
+        let first = meta.delta_start;
+        let put = |state: *mut pg_sys::GenericXLogState, at: usize, stop: usize, held: &mut Vec<Locked>| -> usize {
+            let (block, within) = (first + (at / CAPACITY) as u32, at % CAPACITY);
             let buf = if within == 0 { Locked::extend(index, block) } else { Locked::read(index, block, pg_sys::BUFFER_LOCK_EXCLUSIVE) };
             let page = pg_sys::GenericXLogRegisterBuffer(state, buf.0, if within == 0 { pg_sys::GENERIC_XLOG_FULL_IMAGE as i32 } else { 0 }).cast::<u8>();
             if within == 0 {
                 pg_sys::PageInit(page.cast(), BLCKSZ, 0);
             }
-            let take = rest.len().min(CAPACITY - within);
-            std::ptr::copy_nonoverlapping(rest.as_ptr(), page.add(DATA_START + within), take);
+            let take = (stop - at).min(CAPACITY - within);
+            std::ptr::copy_nonoverlapping(record[at - start..].as_ptr(), page.add(DATA_START + within), take);
             (*page.cast::<pg_sys::PageHeaderData>()).pd_lower = (DATA_START + within + take) as u16;
-            (at, rest) = (at + take, &rest[take..]);
             held.push(buf);
+            at + take
+        };
+        let (mut at, mut lead) = (start, 0);
+        while at < with_meta {
+            let (state, mut held) = (pg_sys::GenericXLogStart(index), Vec::new());
+            while at < with_meta && held.len() < pg_sys::MAX_GENERIC_XLOG_PAGES as usize {
+                at = put(state, at, with_meta, &mut held);
+            }
+            lead = pg_sys::GenericXLogFinish(state);
         }
-        meta.delta_bytes = at as u64;
+        if lead != 0 && crate::fault("append_before_metapage") {
+            error!("proven: injected fault append_before_metapage");
+        }
+        if lead != 0 && crate::fault("append_crash_before_metapage") {
+            // (the earlier pages' records on disk, as a crash a moment later would leave them)
+            pg_sys::XLogFlush(lead);
+            ereport!(PANIC, PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "proven: injected fault append_crash_before_metapage");
+        }
+        let (state, mut held) = (pg_sys::GenericXLogStart(index), Vec::new());
+        let meta_page = pg_sys::GenericXLogRegisterBuffer(state, meta_buf.0, 0).cast::<u8>();
+        while at < end {
+            at = put(state, at, end, &mut held);
+        }
+        meta.delta_bytes = end as u64;
         put_meta(meta_page, &meta);
         pg_sys::GenericXLogFinish(state);
         Some(meta)
@@ -2582,7 +2609,8 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
             let (lo, hi) = (page * CAPACITY, ((page + 1) * CAPACITY).min(end));
             data.clear();
             read_run(index, meta.delta_start, lo, hi, &mut data);
-            if hi > meta.folded as usize {
+            // (an index with no segment has no cache to fold them into: `mapped` below is None)
+            if hi > meta.folded as usize && meta.bytes > 0 {
                 unfolded.extend_from_slice(&data[(meta.folded as usize).saturating_sub(lo)..]);
             }
             if verdict || meta.bytes == 0 {
@@ -2912,9 +2940,29 @@ pub(crate) unsafe fn adopt(index: pg_sys::Relation, meta: &Meta, made: &Made, mu
     }
 }
 
-/// `finish_cache` without the sweep, for a cache made by an insert or vacuum (`am::grow`): their
-/// catalog snapshot does not see an index another transaction is still creating, so a sweep from
-/// there could take its file. Best effort, as `finish_cache` is.
+/// `name_cache` with the map kept (the file is sealed past its end, so the map's bytes stay as they
+/// are): for `am::grow`, which names the file before the metapage names its segment (`adopt`), so
+/// that a backend that reads the metapage then finds the file, and the planner neither prices the
+/// index out nor starts a rebuild meanwhile. Best effort, as `name_cache` is.
+pub(crate) fn name_cache_kept(map: &MmapMut, tmp: &Path, path: &Path, id: Option<CacheId>) -> io::Result<()> {
+    let result = map.flush().and_then(|()| {
+        seal(tmp, map.len(), id.as_ref())?;
+        let file = File::open(tmp)?;
+        fs::rename(tmp, path)?;
+        sync_dir(path);
+        written(&file, path);
+        Ok(())
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+/// `finish_cache` without the sweep. (`am::grow`, in an insert, a vacuum or the fold worker, names
+/// its file without one too, by `name_cache_kept`: their catalog snapshot does not see an index
+/// another transaction is still creating, so a sweep from there could take its file.) Best effort,
+/// as `finish_cache` is.
 pub(crate) fn name_cache(map: MmapMut, tmp: &Path, path: &Path, id: Option<CacheId>) -> io::Result<()> {
     let len = map.len();
     let result = map.flush().and_then(|()| {

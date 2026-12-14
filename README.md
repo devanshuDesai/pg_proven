@@ -550,7 +550,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   followed by the rows added to it, with sketches. Vacuum folds (in its cleanup, and whenever it
   removes rows); `SELECT proven_fold('idx'::regclass)` folds now; and when the unfolded rows pass
   both 10,000 and a sixteenth of the folded ones, the insert that finds them there starts a
-  background worker that folds them, and goes on (`proven.background_fold`, on by default).
+  background worker that folds them, and goes on (`proven.background_fold`, on by default). An
+  index created empty hands its first segment's build to a worker the same way, at 10,000 rows.
   Inserts and queries go on meanwhile; the rows added during the fold stay unfolded until the
   next. The insert folds them itself, and waits, when the setting is off, when the table is
   temporary, when no worker can start (`max_worker_processes`) or the index's last worker failed
@@ -1498,16 +1499,29 @@ output folder).
   keep an HNSW L1 index beside it if the application needs one.
 - Under inner product, a row longer than the index admits (M: see Inner product) is refused until
   a `REINDEX`: it cannot be lifted, and the delta keeps no vectors once there is a segment.
-- An index with no segment keeps each row as 4-byte floats (a halfvec's too), so it takes rows of
-  at most 4,078 dimensions (4,080 with `codes_in_pages`; 2 fewer for each filter column); a longer row is refused with an error
-  that says so. A built index encodes its rows, which are smaller: an index built on rows of 4,096
-  dimensions (the width of Qwen3-Embedding-8B, NV-Embed-v2 and e5-mistral) takes more of them, and
-  is exact through inserts and VACUUM (once.py X12). An index has no segment when it was created
-  on an empty table, after a `TRUNCATE`, and on a partition created empty under a partitioned
-  table's proven index; for such wide columns, every insert into it fails until it is built on
-  rows. So for columns of more than 4,078 dimensions: create the index after the first load; drop
-  it before a `TRUNCATE` and create it again after the reload; load a new partition as a table of
-  its own, index it, then `ALTER TABLE ... ATTACH PARTITION`, which adopts that index.
+- An index with no segment keeps each row as 4-byte floats (a halfvec's too). An index has no
+  segment when it was created on an empty table, after a `TRUNCATE`, and on a partition created
+  empty under a partitioned table's proven index. Until it has one, each search measures every
+  row, and each backend that searches the index reads all of them into its own memory: 10,000
+  rows of 4,096 dimensions are 164 MB in each such backend, and of 16,000 dimensions 640 MB. For
+  wide columns and many connections, create the index after the first load.
+  - The insert that brings the index to 10,000 rows has a background worker make the segment
+    from them, as it hands folds to one, and goes on. Vacuum's cleanup and `proven_fold` make it
+    themselves. The build takes about 20 s for 10,000 rows of 4,096 dimensions (longer for wider
+    rows; not measured at 16,000), so if no worker can start, the insert makes it only up to
+    2,048 dimensions, and a wider index waits for vacuum.
+  - If the kernel refuses the rows (all alike, say), the index keeps them as they are, logs why,
+    and tries again at twice the rows. The rows it keeps meanwhile have no bound but the table's,
+    and every search reads them all: `REINDEX` once the table holds rows that differ. A build that
+    an error or cancel cuts short also waits for twice the rows.
+  - It takes rows of any width pgvector's types hold (16,000 dimensions). A record that spans more
+    than three pages goes to them in several WAL records, the metapage's last, so a crash or error
+    between them adds nothing. once.py X12 checks 4,096 and 16,000 dimensions, both formats, a
+    primary and a standby, and both faults. Builds up to commit d05841d refused rows of more than
+    4,078 dimensions in an index with no segment.
+  - A built index encodes its rows: one built on rows of 4,096 dimensions (the width of
+    Qwen3-Embedding-8B, NV-Embed-v2 and e5-mistral) is exact through inserts and VACUUM (once.py
+    X12).
 - Cancelling `CREATE INDEX` waits for the step of the kernel's build under way: a block of 4,096
   rows (well under a second at 1,024 dimensions on one thread; four times as long at twice the
   dimension), or the eigendecomposition. Writing the index's pages at the end does not look for

@@ -2943,12 +2943,22 @@ def t_x11_bypassed_vacuum_drops_dead_rows():
 
 def t_x12_wide_rows():
     """X12: rows of 4,096 dimensions, the width of several open embedding models (pgvector's indexes take at most
-    4,000): halfvec(4096) under L2 and vector(4096) under cosine, each row six Cohere rows side by side (so the rows
-    span thousands of directions, not 768). Built on 10,000 rows, the index is exact (index scan against sequential
+    4,000), and of 16,000, the most pgvector's vector type holds.
+    4,096: halfvec(4096) under L2 and vector(4096) under cosine, each row six Cohere rows side by side (so the rows
+    span thousands of directions, not 768). An index built on 10,000 rows is exact (index scan against sequential
     scan, same snapshot) after the build, after 2,000 inserts and after a VACUUM of 1 row in 7, and an approximate
-    search returns 10 rows. An index with no segment keeps rows as 4-byte floats in at most two pages (README), so
-    on an empty table and after a TRUNCATE a row of 4,096 dimensions is refused with an error that names the limit;
-    the test checks that refusal is that error and nothing worse."""
+    search returns 10 rows. An index created on the empty table keeps its rows as 4-byte floats, with no segment,
+    until it has 10,000: exact after 2,000 rows. The insert of its 10,000th row must return within 2 s (a background
+    worker makes the segment; built in the insert, it took about 20 s); exact after 12,000 rows, while the worker
+    builds, then with the worker's segment (waited for up to 300 s, before any VACUUM), then after the VACUUM; after
+    a TRUNCATE it takes rows again, exact.
+    16,000: vector(16000) with a filter column, in both formats, created on the empty table: each row's record spans
+    eight pages or nine, written in several WAL records with the metapage's last. Exact, unfiltered and under
+    cat = 3, on the primary and on a streaming standby. Then an insert fails between its earlier pages and the
+    metapage (proven.inject_fault 'append_before_metapage'), and another crashes the server there with those pages'
+    WAL flushed ('append_crash_before_metapage'). After each, 50 more rows go in; the index's delta must have grown by
+    exactly their records, proven_verify must find every row its own nearest, and both scans must agree, on the
+    primary and on the standby."""
     n = Node("x12", 28977).init().start()
     extensions(n)
     rows, more = 10_000, 2_000
@@ -2957,45 +2967,131 @@ def t_x12_wide_rows():
     q0 = np.fromfile(DATA / "cohere-100k" / "queries.f32", dtype=np.float32).reshape(-1, 768)
     qs = [np.concatenate([q0[(i + 37 * j) % len(q0)] for j in range(6)])[:4096] for i in range(10)]
 
-    def refused(sql_or_load):
-        try:
-            sql_or_load()
-            return "accepted"
-        except psycopg.Error as e:
-            return f"refused: {e.diag.message_primary}"
-
     for typ, ops, op in (("halfvec", "halfvec_l2_ops", "<->"), ("vector", "vector_cosine_ops", "<=>")):
-        t = f"w_{typ}"
-        n.sql(f"CREATE TABLE {t} (id int, embedding {typ}(4096), cat int)")
-        n.sql(f"CREATE INDEX {t}_ix ON {t} USING proven (embedding {ops})")
-        empty = refused(lambda: load(n, table=t, n=5, typ=typ, d=4096, vectors=wide, create=False))
-        n.sql(f"DROP INDEX {t}_ix")
-        load(n, table=t, n=rows, typ=typ, d=4096, vectors=wide, create=False)
-        t0 = time.time()
-        n.sql(f"CREATE INDEX {t}_ix ON {t} USING proven (embedding {ops})")
-        built = time.time() - t0
-        bad, plans = [], set()
-        for step in ("build", "inserts", "vacuum"):
-            if step == "inserts":
-                load(n, table=t, n=more, typ=typ, d=4096, vectors=wide[rows:], start_id=rows, create=False)
-            elif step == "vacuum":
-                n.sql(f"DELETE FROM {t} WHERE id % 7 = 0")
-                n.sql(f"VACUUM {t}")
-            b, p = exact(n, table=t, op=op, typ=typ, d=4096, qs=qs, plan="index")
-            bad.append(b)
-            plans |= p
         wrap = HalfVector if typ == "halfvec" else Vector
+        for empty in (False, True):
+            t = f"w_{typ}_{'empty' if empty else 'built'}"
+            n.sql(f"CREATE TABLE {t} (id int, embedding {typ}(4096), cat int)")
+            bad, plans, built, steps = [], set(), 0.0, []
+            log_at = len(n.log())
+
+            def step(name):
+                b, p = exact(n, table=t, op=op, typ=typ, d=4096, qs=qs, plan="index")
+                bad.append(b)
+                plans.update(p)
+                steps.append(f"{name}: {b}" + ("" if p == {"index"} else f" (plans {sorted(p)})"))
+
+            if empty:
+                n.sql(f"CREATE INDEX {t}_ix ON {t} USING proven (embedding {ops})")
+                load(n, table=t, n=more, typ=typ, d=4096, vectors=wide[rows:], start_id=rows, create=False)
+                raw = info(n, f"{t}_ix")["built_rows"]
+                step("2,000 rows")
+                # The row that brings the index to 10,000 hands the segment's build to a worker and
+                # returns: it is timed alone. Searches run while the worker builds.
+                load(n, table=t, n=7_999, typ=typ, d=4096, vectors=wide, create=False)
+                with n.connect() as c:
+                    t0 = time.time()
+                    c.execute(f"INSERT INTO {t} VALUES (7999, %s, 0)", (wrap(wide[7999]),))
+                    crossing = time.time() - t0
+                load(n, table=t, n=rows - 8_000, typ=typ, d=4096, vectors=wide[8_000:], start_id=8_000, create=False)
+                step("12,000 rows")
+                t0 = time.time()
+                while info(n, f"{t}_ix")["built_rows"] == 0 and time.time() - t0 < 300:
+                    time.sleep(1)
+                by_worker, worker_s = info(n, f"{t}_ix")["built_rows"], time.time() - t0
+                step("the worker's segment")
+            else:
+                load(n, table=t, n=rows, typ=typ, d=4096, vectors=wide, create=False)
+                t0 = time.time()
+                n.sql(f"CREATE INDEX {t}_ix ON {t} USING proven (embedding {ops})")
+                built = time.time() - t0
+                step("build")
+                load(n, table=t, n=more, typ=typ, d=4096, vectors=wide[rows:], start_id=rows, create=False)
+                step("inserts")
+            n.sql(f"DELETE FROM {t} WHERE id % 7 = 0")
+            n.sql(f"VACUUM {t}")
+            step("VACUUM")
+            segment = info(n, f"{t}_ix")["built_rows"]
+            with n.connect() as c:
+                register_vector(c)
+                c.execute("SET proven.recall = 0.9")
+                got = [len(c.execute(f"SELECT id FROM {t} ORDER BY embedding {op} %s LIMIT 10", (wrap(q),)).fetchall()) for q in qs]
+            if empty:
+                n.sql(f"TRUNCATE {t}")
+                load(n, table=t, n=5, typ=typ, d=4096, vectors=wide, create=False)
+                step("TRUNCATE, 5 rows")
+            grew = (raw == 0 and by_worker > 0 and crossing < 2 and segment > 0) if empty else segment > 0
+            check(f"X12: {typ}(4096) ({ops}), index {'created empty' if empty else 'built on 10,000 rows'}: exact after each step"
+                  + ("; no segment at 2,000 rows; the insert that reaches 10,000 returns within 2 s, and a background"
+                     " worker makes the segment, before any VACUUM; rows taken after TRUNCATE" if empty else ""),
+                  not any(bad) and plans == {"index"} and min(got) == 10 and grew,
+                  (f"built in {built:.1f} s; " if not empty else
+                   f"segment rows {raw} at 2,000 rows; the 10,000th row's insert {crossing:.2f} s; the worker's segment"
+                   f" {by_worker} rows, {worker_s:.0f} s after the load; ")
+                  + f"rebuilds that found the cache there: {n.log()[log_at:].count('when its rebuild began')}; "
+                  + f"{segment} after the VACUUM; differ: {'; '.join(steps)} ({sorted(plans)}); approximate rows {min(got)} to {max(got)}")
+
+    d16, n16 = 16_000, 400
+    w16 = np.hstack([base[j * n16:(j + 1) * n16] for j in range(21)])[:, :d16]
+    q16 = [np.concatenate([q0[(i + 37 * j) % len(q0)] for j in range(21)])[:d16] for i in range(10)]
+    tables = {}
+    for codes in (False, True):
+        t = f"w16_{'v4' if codes else 'v5'}"
+        n.sql(f"CREATE TABLE {t} (id int, embedding vector({d16}), cat int)")
+        n.sql(f"CREATE INDEX {t}_ix ON {t} USING proven (embedding vector_l2_ops, cat) WITH (codes_in_pages = {str(codes).lower()})")
+        load(n, table=t, n=300, typ="vector", d=d16, vectors=w16, create=False)
+        delta = info(n, f"{t}_ix")["delta_bytes"]
+        tables[t] = delta // 300
+
+    def both(node, t):
+        b1, p1 = exact(node, table=t, op="<->", typ="vector", d=d16, qs=q16, plan="index")
+        b2, p2 = exact(node, table=t, op="<->", typ="vector", d=d16, qs=q16, plan="index", where="WHERE cat = 3")
+        return b1 + b2, p1 | p2
+
+    s = Node("x12s", 28978).standby_of(n).start()
+    s.caught_up(n)
+    before = {t: both(s, t) for t in tables}
+    faults = {}
+    for t, size in tables.items():
         with n.connect() as c:
             register_vector(c)
-            c.execute("SET proven.recall = 0.9")
-            got = [len(c.execute(f"SELECT id FROM {t} ORDER BY embedding {op} %s LIMIT 10", (wrap(q),)).fetchall()) for q in qs]
-        n.sql(f"TRUNCATE {t}")
-        truncated = refused(lambda: load(n, table=t, n=5, typ=typ, d=4096, vectors=wide, create=False))
-        limit = lambda s: s.startswith("refused") and "4-byte floats" in s
-        check(f"X12: {typ}(4096) ({ops}): exact after the build, inserts and VACUUM; with no segment a row is refused with the limit",
-              bad == [0, 0, 0] and plans == {"index"} and min(got) == 10 and limit(empty) and limit(truncated),
-              f"built in {built:.1f} s on {rows} rows; {bad} differ ({sorted(plans)}); approximate rows {min(got)} to {max(got)}; "
-              f"empty index: {empty[:120]}; after TRUNCATE: {truncated[:60]}")
+            c.execute("SET proven.inject_fault = 'append_before_metapage'")
+            try:
+                c.execute(f"INSERT INTO {t} VALUES (-1, %s, 3)", (Vector(w16[n16 - 1]),))
+                failed = "accepted"
+            except psycopg.Error as e:
+                failed = e.diag.message_primary or ""
+        load(n, table=t, n=50, typ="vector", d=d16, vectors=w16[300:], start_id=300, create=False)
+        log0 = len(n.log())
+        try:
+            with n.connect() as c:
+                register_vector(c)
+                c.execute("SET proven.inject_fault = 'append_crash_before_metapage'")
+                c.execute(f"INSERT INTO {t} VALUES (-2, %s, 3)", (Vector(w16[n16 - 2]),))
+            crashed_ok = False
+        except psycopg.Error:
+            crashed_ok = True
+        back = up(n)
+        panicked = "injected fault append_crash_before_metapage" in n.log()[log0:]
+        load(n, table=t, n=50, typ="vector", d=d16, vectors=w16[350:], start_id=350, create=False)
+        grown = info(n, f"{t}_ix")["delta_bytes"] == 400 * size
+        verify = n.sql(f"SELECT \"check\", ok, detail FROM proven_verify('{t}_ix', 400)")
+        sound = any(r[0] == "exact answers" and r[1] is True for r in verify) and not any(r[1] is False for r in verify)
+        rows_now = n.one(f"SELECT count(*) FROM {t}")
+        b, p = both(n, t)
+        faults[t] = (failed, crashed_ok, back, panicked, grown, sound, rows_now, b, p, verify)
+    s.caught_up(n, timeout=300)
+    after = {t: both(s, t) for t in tables}
+    for t in tables:
+        failed, crashed_ok, back, panicked, grown, sound, rows_now, b, p, verify = faults[t]
+        check(f"X12: vector(16000) with a filter column ({'codes_in_pages' if t.endswith('v4') else 'format 5'}), created empty: "
+              "exact on primary and standby; an insert failed or crashed between its pages and the metapage leaves nothing",
+              before[t][0] == 0 and before[t][1] == {"index"} and "append_before_metapage" in failed and crashed_ok and back and panicked
+              and grown and sound and rows_now == 400 and b == 0 and p == {"index"} and after[t][0] == 0 and after[t][1] == {"index"},
+              f"record {tables[t]} bytes; standby before {before[t][0]} differ; failed insert: {failed[:80]}; crash {crashed_ok}, PANIC logged "
+              f"{panicked}, back {back}; delta grew by 100 records exactly {grown}; {rows_now} rows; proven_verify "
+              f"{[(r[0], r[1]) for r in verify]}; primary {b} differ ({sorted(p)}); standby after {after[t][0]} differ ({sorted(after[t][1])})")
+    s.destroy()
     n.destroy()
 
 
