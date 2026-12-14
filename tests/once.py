@@ -52,8 +52,9 @@ class Node:
         self.conf(f"listen_addresses = 'localhost'\nport = {self.port}\nwal_level = replica\nmax_wal_senders = 4\nhot_standby = on\n"
                   f"fsync = on\nmax_connections = 40\njit = off\nmax_wal_size = 512MB\nshared_buffers = 128MB\nmax_worker_processes = 16\n"
                   f"log_line_prefix = '%m [%p] '\nunix_socket_directories = '{self.dir}'\n"
-                  # (the tests written for proven.rebuild_wait's old default, 0; Q1c tests the new one, -1)
-                  "proven.rebuild_wait = 0\n"
+                  # (the tests written for proven.rebuild_wait's old default, 0; Q1c and Q1e test the new one, -1;
+                  # ONCE_REBUILD_WAIT runs the suite at another value, -1 to see which tests the new default changes)
+                  f"proven.rebuild_wait = {os.environ.get('ONCE_REBUILD_WAIT', '0')}\n"
                   + ("shared_preload_libraries = 'pg_proven'\n" if preload else "") + conf)
         return self
 
