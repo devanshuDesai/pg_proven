@@ -1327,6 +1327,75 @@ def t_q1b_wait_plans_index():
     n.destroy()
 
 
+def t_q1f_waiter_takes_cache():
+    """Q1f: at proven.rebuild_wait -1, scans that wait for the cache (another scan holds the one table pass, held in
+    its read by a test hook) take the cache once the rebuild ends, while the pass is still held: each returns a
+    sequential scan's rows within a few seconds of the cache, and no rebuild worker starts after the cache is there.
+    On library fb1eb542 a waiting scan started a new rebuild each time it looked, which found the cache and ended,
+    and the scan went on waiting for the pass or its statement_timeout."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=100_000)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    q = HalfVector(queries(1)[0])
+    sql = "SELECT id, embedding <=> %s AS d FROM items ORDER BY embedding <=> %s LIMIT 10"
+    with n.connect() as c:
+        c.execute("SET enable_indexscan = off")
+        c.execute("SET enable_bitmapscan = off")
+        want = c.execute(sql, (q, q)).fetchall()
+
+    def same(got):
+        return isinstance(got, list) and [r[0] for r in got] == [r[0] for r in want] and [r[1] for r in got] == [r[1] for r in want]
+
+    out = {}
+
+    def run(key, conn):
+        t = time.time()
+        try:
+            out[key] = conn.execute(sql, (q, q)).fetchall()
+        except psycopg.Error as e:
+            out[key] = e
+        out[key + "_at"] = time.time()
+        out[key + "_took"] = time.time() - t
+
+    lose_cache(n, "items_ix")
+    n.flag("proven_slow_chunks")  # (the rebuild held until the flag goes)
+    sessions = [n.connect() for _ in range(3)]
+    for c in sessions:
+        c.execute("SET proven.rebuild_wait = -1")
+        c.execute("SET statement_timeout = '120s'")
+    plan = plan_of(n, sql, q, q, conn=sessions[0])  # (the planner's look starts the rebuild)
+    n.flag("proven_pause_table_pass")
+    mark = len(n.log())
+    threads = [threading.Thread(target=run, args=(k, c)) for k, c in zip("abc", sessions)]
+    threads[0].start()
+    a_holds = n.wait_log("a scan pauses at table_pass", timeout=30, after=mark)
+    for t in threads[1:]:
+        t.start()
+    time.sleep(2.0)
+    waiting = all(t.is_alive() for t in threads[1:])
+    n.flag("proven_slow_chunks", False)
+    waited = wait_rebuilt(n, "items_ix", timeout=120)
+    ready_at, mark2 = time.time(), len(n.log())
+    for t in threads[1:]:
+        t.join(timeout=30)
+    a_still = threads[0].is_alive()
+    after = [round(out.get(k + "_at", ready_at + 99) - ready_at, 2) for k in "bc"]  # (99: not done)
+    time.sleep(1.0)
+    again = n.log()[mark2:].count("was there (or folded forward) when its rebuild began")
+    n.flag("proven_pause_table_pass", False)
+    threads[0].join(timeout=60)
+    for c in sessions:
+        c.close()
+    check("Q1f: rebuild_wait -1: scans waiting behind a held table pass take the cache once it is made, the pass still held; no rebuild starts again",
+          plan == "index" and a_holds and waiting and waited is not None and a_still and same(out.get("b")) and same(out.get("c"))
+          and max(after) < 5 and again == 0 and same(out.get("a")),
+          f"plan {plan}; holder in its read {a_holds}; two waiting at 2 s {waiting}; cache in {waited and round(waited, 1)} s; "
+          f"waiters done {after} s after the cache (holder still in its read: {a_still}); same rows {same(out.get('b'))}, {same(out.get('c'))}; "
+          f"rebuilds started after the cache: {again}; holder's rows same {same(out.get('a'))}")
+    n.destroy()
+
+
 def t_q1c_table_passes():
     """Q1c: at proven.rebuild_wait's default (-1), a query planned while the rebuild is under way takes the index.
     Its scan reads the table at once while fewer than proven.rebuild_passes (1) scans of the index read it, and

@@ -653,6 +653,11 @@ unsafe fn wait_or_pass(index: pg_sys::Relation, meta: &mut Meta) -> (Option<Rc<M
                 return (Some(m), None);
             }
             forget(index);
+        } else if shared().and_then(|t| slot_of(t, db, oid, meta.generation).map(|i| t.slots[i].state.load(Relaxed))) == Some(DONE) {
+            // The rebuild ended since the last look: its cache, before `request` starts another rebuild
+            // (which would find the cache, end, and leave this scan waiting for a pass, or its timeout).
+            look = true;
+            continue;
         }
         // SAFETY: as above.
         let slot = unsafe { request(index, meta) };
