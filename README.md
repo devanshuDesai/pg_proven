@@ -333,8 +333,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   A cache file is synced before it gets its name, and its directory after (since pg_proven
   181abd9), as Postgres's `durable_rename` does, so the name survives an OS crash; a file that
   loses its name all the same is folded forward from an older cache or made again from the table.
-  No test here crashes the OS or cuts the power: the crash tests stop Postgres with
-  `pg_ctl -m immediate` or kill it, and the OS keeps its page cache.
+  A power-cut test (open-search-bench `lab/vec/powercut.py`, JOURNAL P116) puts the data
+  directory on a FUSE layer that drops every page not synced (or keeps a random half, or also
+  undoes directory changes not synced) and cuts 40 times under writes, folds, VACUUM masks and
+  REINDEX CONCURRENTLY, at 20,000 rows: every cycle recovered, with no committed change lost, the
+  same exact answers as a sequential scan, and `proven_verify` sound. The layer takes an fsync as
+  durable at once, so a disk that loses a flushed write is not modelled.
   `proven.cache_dir` (set in
   `postgresql.conf`) puts the cache files in another directory, under one of this cluster's own:
   on a RAM-backed file system (`proven.cache_dir = '/dev/shm/pg_proven'`) the index takes no disk
