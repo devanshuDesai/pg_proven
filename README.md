@@ -1492,6 +1492,10 @@ output folder).
   executor's reorder queue: a Postgres quirk that affects every index using this protocol.
 - `sparsevec` of more than 16,000 dimensions: the kernel codes dense coordinates in a PCA basis,
   which a sparse vector of 100,000 dimensions does not fit. Jaccard distance on `bit`.
+- L1 distance (`<+>`, pgvector's `vector_l1_ops` and `halfvec_l1_ops`): the kernel bounds Euclidean
+  distance, and L1 is at least the Euclidean distance but up to the square root of the dimension
+  times it, a bound too loose to skip lists. A query ordered by `<+>` does not use a proven index;
+  keep an HNSW L1 index beside it if the application needs one.
 - Under inner product, a row longer than the index admits (M: see Inner product) is refused until
   a `REINDEX`: it cannot be lifted, and the delta keeps no vectors once there is a segment.
 - An index with no segment keeps each row as 4-byte floats (a halfvec's too), so it takes rows of
