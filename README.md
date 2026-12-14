@@ -2,8 +2,10 @@
 
 A Postgres index access method for pgvector columns on the [`proven`](https://github.com/devanshuDesai/proven)
 kernel, whose answers come with bounds. With the default settings an index scan is meant to
-return the rows `ORDER BY embedding <-> $1 LIMIT k` returns without an index, and on the current
-build with a sound cache file did on every query tested; a setting trades some of them for speed.
+return the rows `ORDER BY embedding <-> $1 LIMIT k` returns without an index, and with a sound
+cache file did on every query tested, on the builds tested (the full test suite and the benchmarks
+run on each build named in open-search-bench's JOURNAL; a commit newer than those is not yet
+tested); a setting trades some of them for speed.
 It is much faster than a sequential scan on most queries, not all: under a filter on a column the
 index was not given, one that keeps almost no rows, or 1% to 3% of them under an index of its own,
 can be slower (see "A filter that keeps almost nothing" and "Not yet"). Earlier builds returned wrong rows in cases now fixed and
@@ -439,7 +441,13 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   with `proven.preload`, a check of the database runs: at start, after a build is replayed, and
   every five minutes); and a database dropped
   by a backend that has not loaded pg_proven (one connected to another database:
-  `shared_preload_libraries = 'pg_proven'` loads it in every backend).
+  `shared_preload_libraries = 'pg_proven'` loads it in every backend). Tools that rewrite a table
+  outside these commands, such as pg_repack and pg_squeeze, are not tested. They build the index on
+  a new table and swap the two relations' file numbers in the catalog; a cache is named for its
+  index's OID and file number, so we expect each node to find no cache for the swapped index and
+  make one again (from the table for format 5, a gap as after a REINDEX; see Rebuilds), and the
+  next build or fold in the database to remove the file left behind. Run `proven_verify` on the
+  index after such a tool if you use one.
 - **halfvec.** `halfvec_l2_ops` and `halfvec_cosine_ops` (and `halfvec_set_l2_ops`,
   `halfvec_set_cosine_ops` for `halfvec[]`) index the floats a halfvec's halves stand for, which is
   exactly what pgvector's halfvec operators compute with: they convert each half to float4 and sum
@@ -838,8 +846,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   as the rows grew: 0.99 found 0.987 at 1M, 0.977 at 2M and 0.9885 at 4M, and 0.85 found 0.844,
   0.802 and 0.793. The table measures with the index's own rows, which past 1M rows are easier to
   search than Cohere's queries. `proven_calibrate` on 500 real queries held every target at 4M and
-  all but 0.9 and 0.95 at 2M (P110); those two missed because the timed queries were harder than
-  the calibration sample (P112). A count read between the two, which
+  all but 0.9 and 0.95 at 2M (P110), which found 0.884 and 0.9405. The timed queries were harder
+  than the calibration sample (P112): 2.3 to 2.7 standard errors of the difference harder than
+  queries 200 to 699, but only 0.6 to 1.5 harder than queries 700 to 999. The stored bound is a
+  lower bound for the mean over queries like the sample, not for any given set of queries: 200
+  other queries from the same source can fall 0.01 to 0.02 below a calibrated target. A count read between the two, which
   reaches the target in the table, missed it on every target at 10M (0.95 found 0.911), so
   `proven.recall` does not do that. On two older sets the margin missed by a little near the
   top: GloVe 1M (200 dimensions, cosine) 0.99 found 0.9886 (0.9 and 0.95 found 0.914 and 0.955),
