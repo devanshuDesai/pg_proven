@@ -163,10 +163,19 @@ def col_exprs(P, i, s):
         "meta": (f"CASE WHEN fz_r({i}, {k(s, 22)}) < 0.05 THEN NULL ELSE jsonb_build_object('color', (ARRAY['red','green','blue','black'])[1 + fz_h({i}, {k(s, 23)}) % 4], "
                  f"'n', fz_h({i}, {k(s, 24)}) % 50, 'tags', jsonb_build_array('t' || fz_h({i}, {k(s, 25)}) % 7)) END"),
         "note": f"'n' || {i}",
+        # float8 with NaN, -0, the infinities; numeric(10,2) with a fifth at 50.00; numeric whose values tie by
+        # their nearest float8 (1, 2 or 3, plus 0 to 4 times 1e-20), with NaN
+        "score": (f"CASE WHEN fz_r({i}, {k(s, 40)}) < 0.05 THEN NULL WHEN fz_r({i}, {k(s, 40)}) < 0.08 "
+                  f"THEN (ARRAY['NaN', '-0', 'Infinity', '-Infinity', '0']::float8[])[1 + fz_h({i}, {k(s, 41)}) % 5] "
+                  f"ELSE round((fz_r({i}, {k(s, 42)}) * 200 - 100)::numeric, 1)::float8 END"),
+        "price": (f"CASE WHEN fz_r({i}, {k(s, 43)}) < 0.05 THEN NULL WHEN fz_r({i}, {k(s, 43)}) < 0.25 THEN 50.00 "
+                  f"ELSE round((fz_r({i}, {k(s, 44)}) * 100)::numeric, 2) END"),
+        "amt": (f"CASE WHEN fz_r({i}, {k(s, 45)}) < 0.05 THEN NULL WHEN fz_r({i}, {k(s, 45)}) < 0.08 THEN 'NaN'::numeric "
+                f"ELSE 1 + fz_h({i}, {k(s, 46)}) % 3 + (fz_h({i}, {k(s, 47)}) % 5) * 1e-20 END"),
     }
 
 
-COLS = ["id", "embedding", "tenant", "big", "tag", "uid", "tags", "meta", "note"]
+COLS = ["id", "embedding", "tenant", "big", "tag", "uid", "tags", "meta", "note", "score", "price", "amt"]
 
 
 def insert_sql(P, lo, hi, s, **kw):
@@ -202,7 +211,7 @@ def gen_params(rng, seed):
     P["E"] = rng.choice([5, 20, 60])
     P["maxlen"] = rng.choice([1, 3, 6, 10])
     P["fillfactor"] = rng.choice([100, 90, 60])
-    P["filters"] = rng.sample(["tenant", "big", "tag", "uid", "tags"], k=rng.choice([0, 0, 1, 1, 2, 3, 5]))
+    P["filters"] = rng.sample(["tenant", "big", "tag", "uid", "tags", "score", "price", "amt"], k=rng.choice([0, 0, 1, 1, 2, 3, 5]))
     P["expr"] = rng.random() < 0.12
     P["partial"] = rng.choice([None] * 8 + PARTIALS)
     N = P["N0"]
@@ -251,7 +260,7 @@ def schema_sql(P):
     return [
         "DROP TABLE IF EXISTS t",
         "DROP TABLE IF EXISTS t_side",
-        f"CREATE TABLE t (id int PRIMARY KEY, embedding {P['typ']}({P['d']}), tenant int, big bigint, tag text, uid uuid, tags int[], meta jsonb, note text) "
+        f"CREATE TABLE t (id int PRIMARY KEY, embedding {P['typ']}({P['d']}), tenant int, big bigint, tag text, uid uuid, tags int[], meta jsonb, note text, score float8, price numeric(10,2), amt numeric) "
         f"WITH (fillfactor = {P['fillfactor']}, autovacuum_enabled = off)",
         f"CREATE TABLE t_side AS SELECT g AS tenant, g % 5 AS grp, 'tag' || (g % {P['K']}) AS tag FROM generate_series(0, {P['T'] + 1}) g",
         "INSERT INTO t_side VALUES (NULL, 0, NULL)",
@@ -277,9 +286,11 @@ def bound_cond(P, qexpr, bound):
     if bound is None:
         return []
     cmp, t = bound
+    # (a bound past float8's range, from vectors scaled near it, prints as inf: Postgres spells it 'Infinity')
+    t = repr(t) if math.isfinite(t) else f"'{'-' if t < 0 else ''}Infinity'::float8" if math.isinf(t) else "'NaN'::float8"
     if cmp == "sim":  # 1 - (embedding <=> q) > s
-        return [f"1 - ({dsql(P, qexpr)}) > {t!r}"]
-    return [f"{dsql(P, qexpr)} {cmp} {t!r}"]
+        return [f"1 - ({dsql(P, qexpr)}) > {t}"]
+    return [f"{dsql(P, qexpr)} {cmp} {t}"]
 
 
 def select_sql(P, spec, q, n=None, offset=None, ties=None, nolimit=False):
@@ -585,7 +596,8 @@ def known_class(spec, mode, r):
         return "K3 proven.probes with proven.tail = 1: index returned tuples in wrong order"
 
     def short(e):
-        m = re.match(r"row count (\d+), oracle (\d+)", e)
+        # (an approximate scan under LIMIT ... WITH TIES that leaves out a row is the same loss of recall)
+        m = re.match(r"row count (\d+), oracle (\d+)", e) or re.match(r"WITH TIES: (\d+) rows, fewer than min\(n, oracle's held rows\) = (\d+)", e)
         return bool(m) and int(m.group(1)) < int(m.group(2))
     if not is_exact(mode) and not r.get("bitmap") and errs and all(short(e) for e in errs):
         if (spec["form"] == "cursor" and not spec["cursor"]["limit"]) or spec["form"] == "order_id":
@@ -720,7 +732,7 @@ class Case:
                 v = vec_expr(P, "id", s, pnull=0.03, pzero=0.03, normvar=P["normvar"] * 0.8)
             return [f"UPDATE t SET embedding = {v} WHERE {sel}"]
         if kind == "update_filter":
-            col = rng.choice(["tenant", "big", "tag", "uid", "tags"])
+            col = rng.choice(["tenant", "big", "tag", "uid", "tags", "score", "price", "amt"])
             return [f"UPDATE t SET {col} = {col_exprs(P, 'id', s)[col]} WHERE {sel}"]
         if kind == "update_hot":
             if rng.random() < 0.5:
@@ -799,12 +811,15 @@ class Case:
 
     def atom(self, rng, col=None):
         P = self.P
-        col = col or rng.choice(["tenant"] * 3 + ["big", "tag", "tag", "uid", "tags", "tags", "meta", "meta", "id"])
+        col = col or rng.choice(["tenant"] * 3 + ["big", "tag", "tag", "uid", "tags", "tags", "meta", "meta", "id", "score", "price", "amt"])
         t = lambda: self.pick_tenant(rng)  # noqa: E731
         tg = lambda: f"'tag{rng.randint(0, P['K'])}'"  # noqa: E731
         ud = lambda: f"md5('u{rng.randint(0, P['U'])}')::uuid"  # noqa: E731
         el = lambda: str(rng.randint(0, P["E"]) if rng.random() < 0.3 else int(P["E"] * rng.random() ** 2))  # noqa: E731
         bg = lambda: str(rng.randint(-1000, 1000))  # noqa: E731
+        sc = lambda: str(rng.randint(-1000, 1000) / 10)  # noqa: E731
+        pr = lambda: f"{rng.randint(0, 10000) / 100:.2f}"  # noqa: E731
+        am = lambda: f"{1 + rng.randint(0, 2)}.{'0' * 19}{rng.randint(0, 5)}"  # noqa: E731
         g = rng.randint(0, 4)
         opts = {
             "tenant": [f"tenant = {t()}", f"tenant = {t()}", f"tenant IN ({t()}, {t()}, {t()})", f"tenant = ANY('{{{t()},{t()}}}'::int[])",
@@ -823,6 +838,13 @@ class Case:
             "meta": [f"meta->>'color' = '{rng.choice(['red', 'green', 'blue', 'black', 'pink'])}'",
                      f"meta @> '{{\"color\": \"{rng.choice(['red', 'green', 'blue'])}\"}}'", f"(meta->>'n')::int < {rng.randint(0, 50)}",
                      "meta IS NULL", f"meta @> '{{\"tags\": [\"t{rng.randint(0, 7)}\"]}}'"],
+            "score": [f"score < {sc()}", f"score >= {sc()}", f"score BETWEEN {sc()} AND {sc()}", "score = 'NaN'", "score > 'Infinity'",
+                      "score = 0", f"score <> {sc()}", f"score IN ({sc()}, {sc()}, 'NaN')", f"score < {sc()}::float4", "score IS NULL",
+                      "score < 'NaN'", "score >= '-Infinity'"],
+            "price": [f"price < {pr()}", f"price <= {pr()}", "price = 50", "price > 50.00", "price < 50", f"price BETWEEN {pr()} AND {pr()}",
+                      f"price IN ({pr()}, 50)", f"price < {pr()}5", f"price <> {pr()}", f"price > {pr()}::float8"],
+            "amt": [f"amt < {am()}", f"amt > {am()}", f"amt = {am()}", f"amt <= {am()}", f"amt >= {am()}", "amt >= 'NaN'",
+                    f"amt BETWEEN {am()} AND {am()}", f"amt IN ({am()}, {am()})", f"amt <> {am()}", "amt < 2"],
             "id": [f"id % {rng.choice([2, 3, 7, 50])} = {rng.randint(0, 1)}", f"id > {rng.randint(0, self.next_id)}", f"note LIKE 'n{rng.randint(1, 9)}%'"],
         }
         return rng.choice(opts[col])
@@ -962,7 +984,9 @@ class Case:
             choices = [None, ("int", "tenant = $3", lambda: str(self.pick_tenant(rng))), ("int", "tenant <= $3", lambda: str(self.pick_tenant(rng))),
                        ("text", "tag = $3", lambda: f"'tag{rng.randint(0, P['K'])}'"), ("bigint", "big < $3", lambda: str(rng.randint(-1000, 1000))),
                        ("int[]", "tags && $3", lambda: f"'{{{rng.randint(0, P['E'])},{rng.randint(0, P['E'])}}}'"),
-                       ("uuid", "uid = $3", lambda: f"'{uuid_of('u' + str(rng.randint(0, P['U'])))}'")]
+                       ("uuid", "uid = $3", lambda: f"'{uuid_of('u' + str(rng.randint(0, P['U'])))}'"),
+                       ("float8", "score < $3", lambda: str(rng.randint(-1000, 1000) / 10)),
+                       ("numeric", "amt <= $3", lambda: f"{1 + rng.randint(0, 2)}.{'0' * 19}{rng.randint(0, 5)}")]
             ch = rng.choice(choices)
             pr = {"execs": []}
             if ch:

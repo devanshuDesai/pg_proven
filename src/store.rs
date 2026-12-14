@@ -691,6 +691,19 @@ pub(crate) struct Live {
 }
 
 impl Live {
+    /// Bytes of this backend's own memory the delta holds: its records, in an index with no
+    /// segment; else the layout and heads of the batches it made itself (its last records, fewer
+    /// than `RUN_ROWS`, and any block whose file it could not write). Not the files it maps, which
+    /// the node's backends share in the page cache.
+    fn own_bytes(&self) -> usize {
+        self.delta.capacity() + self.batches.iter().filter(|(_, b)| b.map.is_none()).map(|(_, b)| b.extra.byte_len() + b.heads.len()).sum::<usize>()
+    }
+
+    /// The files of unfolded rows the delta maps.
+    fn maps(&self) -> usize {
+        self.batches.iter().filter(|(_, b)| b.map.is_some()).count()
+    }
+
     /// Each record's first `head` bytes (its id, null bits and filter columns: all that a scan's
     /// quals read, `am::record_kept`), in the order the records were added.
     pub(crate) fn heads(&self) -> Box<dyn Iterator<Item = &[u8]> + '_> {
@@ -1523,7 +1536,96 @@ unsafe fn live_once(index: pg_sys::Relation, meta: &Meta, mapped: Option<&Mapped
         _ => {}
     }
     LIVE.with(|m| m.borrow_mut().insert(rel, (key, ident(index), live.clone())));
+    keep_within_budget(Some((rel, &live)));
     live
+}
+
+/// Of the files of unfolded rows, how many a backend keeps mapped for indexes it is not scanning:
+/// half the maps the SIGBUS handler watches (`sigbus::SLOTS`), the rest left for caches.
+const KEPT_MAPS: usize = 16_384;
+
+/// Of each index whose delta this backend keeps (`LIVE`), the bytes of its own memory and the maps
+/// the delta held when it was last put back, and the search that put it back (`tick`, which counts
+/// them); with the sums of the bytes and of the maps.
+#[derive(Default)]
+struct Kept {
+    sizes: HashMap<Rel, (usize, usize, u64)>,
+    bytes: usize,
+    maps: usize,
+    tick: u64,
+}
+
+thread_local! {
+    static KEPT: RefCell<Kept> = RefCell::new(Kept::default());
+}
+
+/// Lets go of the deltas of the indexes this backend used least lately, until the rest hold at
+/// most `proven.delta_memory` of its own memory and `KEPT_MAPS` maps: as a search puts back
+/// `current`'s delta (which stays), and as a transaction ends (`None`: the delta searched last
+/// stays). Each index a backend searches keeps its delta between queries (`LIVE`): with no limit,
+/// a backend that has searched many partitions holds the unfolded rows of each (their vectors in
+/// floats, in an index with no segment: up to about 30 MB a partition at 768 dimensions) until it
+/// ends. One it let go of is read again from the index's pages (and its files mapped again) at its
+/// next search. A delta that a scan open in this backend holds stays as well: letting go of it
+/// would free nothing until the scan ends, and the scan's next rescan would read it all again (a
+/// LATERAL join over many partitions rescans each one for each outer row). The work is in the
+/// deltas let go of: the sums are kept as each delta is put back. At the end of a transaction that
+/// let go of 4 MB or more, the backend's free heap goes back to the system (`malloc_trim`): glibc
+/// keeps a freed block in the middle of its heap, and once it has freed a block of a few MB that it
+/// mapped, it takes later blocks of that size from the heap (its threshold for mapping one rises).
+/// On 40 partitions searched at once by a LATERAL join, the backend held 235 MB after the
+/// transaction without this, though it had let go of all but one delta.
+fn keep_within_budget(current: Option<(Rel, &Live)>) {
+    let budget = crate::DELTA_MEMORY.get().max(0) as usize * 1024;
+    KEPT.with(|k| {
+        let Ok(mut k) = k.try_borrow_mut() else { return };
+        let k = &mut *k;
+        if let Some((rel, live)) = current {
+            k.tick += 1;
+            let new = (live.own_bytes(), live.maps(), k.tick);
+            if let Some((b, n, _)) = k.sizes.insert(rel, new) {
+                (k.bytes, k.maps) = (k.bytes - b, k.maps - n);
+            }
+            (k.bytes, k.maps) = (k.bytes + new.0, k.maps + new.1);
+        }
+        LIVE.with(|m| {
+            let Ok(mut m) = m.try_borrow_mut() else { return };
+            // Every delta in `LIVE` was counted as it was put back (`live_once`), so the counts
+            // name each of its indexes, and more only if a delta was let go of elsewhere
+            // (`forget_live`, `forget`, `drop_maps_after_damage`).
+            if k.sizes.len() != m.len() {
+                k.sizes.retain(|r, _| m.contains_key(r));
+                (k.bytes, k.maps) = k.sizes.values().fold((0, 0), |(b, n), &(sb, sn, _)| (b + sb, n + sn));
+            }
+            if k.bytes <= budget && k.maps <= KEPT_MAPS {
+                return;
+            }
+            let keep = current.map(|(r, _)| r).or_else(|| k.sizes.iter().max_by_key(|(_, s)| s.2).map(|(&r, _)| r));
+            let mut order: Vec<(u64, Rel)> = m
+                .iter()
+                .filter(|&(r, (.., l))| Some(*r) != keep && Rc::strong_count(l) == 1)
+                .map(|(&r, _)| (k.sizes.get(&r).map_or(0, |s| s.2), r))
+                .collect();
+            order.sort_unstable_by_key(|&(t, _)| t);
+            let mut freed = 0;
+            for (_, r) in order {
+                if k.bytes <= budget && k.maps <= KEPT_MAPS {
+                    break;
+                }
+                m.remove(&r);
+                if let Some((b, n, _)) = k.sizes.remove(&r) {
+                    (k.bytes, k.maps, freed) = (k.bytes - b, k.maps - n, freed + b);
+                }
+            }
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            if current.is_none() && freed >= 4 << 20 {
+                // SAFETY: glibc's malloc_trim, on the backend's only thread (no build runs at a
+                // transaction's end); it gives back only free pages.
+                unsafe { libc::malloc_trim(0) };
+            }
+            let _ = freed;
+        });
+    });
 }
 
 /// The directories cache files may be in, where new ones go first: this cluster's directory under
@@ -3787,7 +3889,10 @@ unsafe extern "C-unwind" fn xact_event(event: pg_sys::XactEvent::Type, _arg: *mu
                 at_commit();
             }
         }
-        pg_sys::XactEvent::XACT_EVENT_COMMIT => after_commit(),
+        pg_sys::XactEvent::XACT_EVENT_COMMIT => {
+            after_commit();
+            keep_within_budget(None);
+        }
         // (a prepared transaction's builds are the sweep's, should it be rolled back; and nothing
         // is removed for what came after its pre-prepare step, which ROLLBACK PREPARED may undo)
         pg_sys::XactEvent::XACT_EVENT_PREPARE => {
@@ -3811,6 +3916,9 @@ unsafe extern "C-unwind" fn xact_event(event: pg_sys::XactEvent::Type, _arg: *mu
                 p.late_drops.clear();
                 p.late_generations.clear();
             });
+            // (the scans the transaction left open still hold their deltas: they go at its cleanup,
+            // after this, and the next search lets go of them)
+            keep_within_budget(None);
         }
         _ => {}
     }

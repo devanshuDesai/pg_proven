@@ -148,6 +148,9 @@ pub(crate) static CACHE_DIR: GucSetting<Option<std::ffi::CString>> = GucSetting:
 pub(crate) static CACHE_IN_BACKUPS: GucSetting<bool> = GucSetting::<bool>::new(true);
 /// Seconds a cache file that a fold (or a cache made again) replaced stays (see `store::remove_others`).
 pub(crate) static REPLACED_CACHE_KEEP: GucSetting<i32> = GucSetting::<i32>::new(3600);
+/// Kilobytes of its own memory a backend keeps for the unfolded rows of indexes it is not
+/// scanning (see `store::keep_within_budget`).
+pub(crate) static DELTA_MEMORY: GucSetting<i32> = GucSetting::<i32>::new(65536);
 /// Whether a search asks the system for the bytes of the lists it reads before reading them
 /// (`am::advise`): `auto` once a search in this backend waited on the disk, `on` always, `off` never.
 #[derive(PostgresGucEnum, Clone, Copy, PartialEq, Eq, Debug)]
@@ -316,6 +319,16 @@ pub extern "C-unwind" fn _PG_init() {
         i32::MAX,
         GucContext::Sighup,
         GucFlags::UNIT_S,
+    );
+    GucRegistry::define_int_guc(
+        c"proven.delta_memory",
+        c"How much of its own memory a backend keeps for the unfolded rows of indexes between their scans.",
+        c"A backend keeps what it read of each index's unfolded rows (their vectors, in an index with no segment yet; the last rows past the shared files, in one with a segment) for its next search of the index. Past this much, it lets go of the indexes it searched least lately, and reads their rows again from the index's pages when it next searches them: a backend that searches many partitions, each with a small index created empty, then holds at most this much of their rows between queries. The index it searched last is always kept, and a scan holds what it reads while it runs.",
+        &DELTA_MEMORY,
+        0,
+        i32::MAX,
+        GucContext::Userset,
+        GucFlags::UNIT_KB,
     );
     GucRegistry::define_int_guc(
         c"proven.rebuild_threads",

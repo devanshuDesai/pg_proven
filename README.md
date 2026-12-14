@@ -489,7 +489,16 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
 - **Filter columns.** Columns after the vector are stored beside the codes, as an int8 a row each.
   `int2`, `int4`, `int8`, `bool`, `date`, `timestamp` and `timestamptz` are kept as an int8 that
   orders as the type does, and their comparisons in WHERE (`<`, `<=`, `=`, `>=`, `>`, `<>`, and
-  `IN` lists or `= ANY(array)`; across int2, int4 and int8 too) are answered in the index. `uuid`
+  `IN` lists or `= ANY(array)`; across int2, int4 and int8 too) are answered in the index.
+  `float4` and `float8` are kept as an int8 in the order Postgres compares them (-0 as 0; NaN,
+  equal to itself, above Infinity), and all six comparisons are answered in the index, across
+  the two types too. `numeric` is kept as the int8 of its nearest float8. Two values that differ
+  past about 15 significant digits (or past float8's range) can then be kept alike, so the index
+  answers `<` as `<=` and `>` as `>=` on the kept values, and the executor's check drops the rows
+  that only tied. On `numeric(p, s)` with p at most 15 and s from 0 to p, no two values tie, and
+  `<` and `>` against a bound of 15 significant digits or fewer are answered as asked. `<>` on
+  numeric is left to the executor. A JSONB number becomes a filter column through an expression,
+  as `((doc->>'price')::float8)`. `uuid`
   and `text` (and `varchar`, which takes text's class), as multi-tenant tables key their tenants,
   are kept as a 64-bit hash of the value, made by the type's own hash function (its default hash
   class's, as a hash index uses) under the column's collation, and `=`, `IN` lists and
@@ -620,7 +629,20 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   name does. DROP INDEX removes the index's. The backend that
   writes a block holds its layout in memory meanwhile, once: about 2 KB a row for the largest
   block (about 1 GB at 10M rows' line). Before the first segment, an index keeps its rows as
-  vectors, and each backend still holds them.
+  vectors, and each backend reads its own copy of them: about 3 KB a row at 768 dimensions, up to
+  about 30 MB an index below the fold line. A backend keeps each index's rows between queries.
+  `proven.delta_memory` (default 64 MB) limits what one backend keeps of the indexes it is not
+  searching: past the limit, it lets go of those it searched least lately and reads them again at
+  their next search. The index searched last stays, and a scan holds what it reads until it ends,
+  so a query over many partitions at once (or a LATERAL join that rescans each of them) holds each
+  one's rows while it runs; the backend lets go of what passes the limit when the transaction
+  ends. Between queries, the limit also keeps a backend's maps of files of unfolded rows to
+  16,384. On 40 partitions of 2,000 rows each, a backend that searched every partition grew by
+  231 MB with no limit (`'1GB'`), 65 MB at the default and 18 MB at `'16MB'`, and answered exactly
+  at each; at `'16MB'`, a LATERAL join of 4 queries over all 40 at once read each partition's rows
+  once, and the backend was 7 MB larger after it (once.py X28). At the end of a transaction that
+  let go of 4 MB or more, the backend gives its free heap back to the system (glibc's
+  `malloc_trim`; without it, the backend stayed 235 MB larger after the join).
 - **Rebuilds when an index outgrows its lists.** A fold keeps the build's lists: one for every 64
   rows the table had then. On Cohere 800k, an index built on 400k or 200k rows and then loaded to
   800k was as fast at equal recall as the same rows indexed afresh (0.972 in 0.71 ms against 0.72
@@ -1130,8 +1152,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   locks the lists its answer depends on: those it read, those it passed over because they held no
   row, and one target more for rows farther out than the built rows. An insert checks the lock of
   the list its row goes to, and that target when its row is farther out. A search with an ORDER BY
-  under `=` or `IN` on a filter column the index holds (an integer, date, timestamp, boolean, uuid
-  or text column) locks those values in place of the lists it reads, before it reads: one lock a
+  under `=` or `IN` on a filter column the index holds (an integer, float, numeric, date, timestamp,
+  boolean, uuid or text column) locks those values in place of the lists it reads, before it reads: one lock a
   value. An insert checks the lock of each value its row holds. (Each lock is a target numbered
   from a hash of the column and the value, so two values can share a target: an extra conflict,
   never a missed one. With `=` or `IN` on two columns, the search locks the values of the one with
@@ -1598,9 +1620,9 @@ output folder).
   moment (64, plus 5 for each allowed backend; parallel queries take them), that statement fails
   with "too many dynamic shared memory segments" and rolls back. Later uses attach to the segment
   and take no slot.
-- Filter columns of other types (numeric, `char(n)`: anything that neither orders as an int8 nor
-  is uuid, text or an array), and ranges or `<>` on uuid and text filter columns, which a hash
-  cannot answer. Arrays with many distinct elements a row (more than about 10) pass `@>` falsely
+- Filter columns of other types (`char(n)`, `interval`, `money`: anything that orders neither as
+  an int8 nor as a float8 and is not uuid, text or an array), ranges or `<>` on uuid and text
+  filter columns, which a hash cannot answer, and `<>` on numeric. Arrays with many distinct elements a row (more than about 10) pass `@>` falsely
   more often. That costs the executor's check of more heap rows, not exactness, and under
   `proven.recall` it makes the search read more lists. The estimate of the rows that only collide
   has a margin of a quarter; data whose elements are grouped more tightly than in the test (groups

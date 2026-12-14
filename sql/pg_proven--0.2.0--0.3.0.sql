@@ -407,3 +407,21 @@ BEGIN
     RETURN NEXT;
 END
 $$;
+
+-- float4 and float8 are kept as int8 too, in the order Postgres compares them (-0 as 0; NaN, equal
+-- to itself, above Infinity): one family, so a comparison across them is answered too.
+CREATE OPERATOR FAMILY float_ops USING proven;
+CREATE OPERATOR CLASS float4_ops DEFAULT FOR TYPE float4 USING proven FAMILY float_ops AS
+    OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
+CREATE OPERATOR CLASS float8_ops DEFAULT FOR TYPE float8 USING proven FAMILY float_ops AS
+    OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
+ALTER OPERATOR FAMILY float_ops USING proven ADD
+    OPERATOR 1 < (float4, float8), OPERATOR 2 <= (float4, float8), OPERATOR 3 = (float4, float8),
+    OPERATOR 4 >= (float4, float8), OPERATOR 5 > (float4, float8), OPERATOR 6 <> (float4, float8),
+    OPERATOR 1 < (float8, float4), OPERATOR 2 <= (float8, float4), OPERATOR 3 = (float8, float4),
+    OPERATOR 4 >= (float8, float4), OPERATOR 5 > (float8, float4), OPERATOR 6 <> (float8, float4);
+-- numeric is kept as the int8 of its nearest float8, so values that differ past about 15
+-- significant digits may be kept alike: the executor checks every row the index returns and drops
+-- those. <> is left to the executor.
+CREATE OPERATOR CLASS numeric_ops DEFAULT FOR TYPE numeric USING proven AS
+    OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >;

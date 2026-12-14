@@ -254,7 +254,12 @@ pub(crate) unsafe fn array_elements(datum: pg_sys::Datum) -> Vec<pg_sys::Datum> 
         pg_sys::get_typlenbyvalalign((*array).elemtype, &mut len, &mut byval, &mut align);
         let (mut values, mut nulls, mut n) = (std::ptr::null_mut(), std::ptr::null_mut(), 0);
         pg_sys::deconstruct_array(array, (*array).elemtype, len as i32, byval, align, &mut values, &mut nulls, &mut n);
-        (0..n as usize).filter(|&i| !*nulls.add(i)).map(|i| *values.add(i)).collect()
+        let out = (0..n as usize).filter(|&i| !*nulls.add(i)).map(|i| *values.add(i)).collect();
+        // (the lists only: an element passed by reference points into the array, which stays; a
+        // rescan for each outer row of a join would otherwise leave them in the query's memory)
+        pg_sys::pfree(values.cast());
+        pg_sys::pfree(nulls.cast());
+        out
     }
 }
 

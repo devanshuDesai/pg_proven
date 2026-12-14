@@ -7357,6 +7357,220 @@ def t_x27_standby_mask_fold_runs():
     p.destroy()
 
 
+def t_x28_delta_budget():
+    """X28: the unfolded rows a backend keeps across many indexes. Each index a backend searches keeps its
+    unfolded rows between queries; in an index with no cache file (fewer rows than the fold line, as in a partition
+    created empty for a small tenant) they are the rows' vectors in floats, about 6 MB for 2,000 rows at 768 d, and
+    a backend that searched every partition held them all until it ended. proven.delta_memory (default 64 MB) now
+    limits what a backend keeps: past it, the backend lets go of the indexes it searched least lately, and reads
+    them again at their next search. 40 range partitions of 2,000 rows each, a proven index on each created empty.
+    (a) No partition's index has built rows (none has a segment yet), and each holds its 2,000 rows unfolded. (b) A backend at '1GB' (the
+    old behavior) that searches each partition once grows by more than 150 MB; one at the default grows by at most
+    the default and 32 MB more; one at '16MB' by at most 48 MB, over a first and a second pass. (c) The backend at
+    '16MB' answers exactly on 6 partitions after the passes, and after 100 rows more are filed in 3 of them by
+    another backend. (d) A cursor open on one partition while the same backend searches the other 39 returns the
+    same 50 rows as a sequential scan. (e) An ordered query over the parent (40 index scans under a MergeAppend, all
+    open at once, each holding its rows) answers exactly at '16MB'. (f) A LATERAL join of 4 queries over the parent
+    (each of the 40 scans rescanned for each query) at '16MB' answers exactly and reads the index pages of no more
+    than 1.5 times the deltas a backend at '1GB' reads for it (rows a scan holds are not let go of while it is open,
+    so a rescan does not read them again); and once the query ends, the backend lets go of what passes the limit:
+    it grows by at most 48 MB over the two runs."""
+    p = Node("budget", 28991).init().start()
+    extensions(p)
+    parts, per = 40, 2000
+    p.sql("CREATE TABLE t (id int, embedding halfvec(768), cat int) PARTITION BY RANGE (id)")
+    for k in range(parts):
+        p.sql(f"CREATE TABLE t_{k} PARTITION OF t FOR VALUES FROM ({k * per}) TO ({(k + 1) * per})")
+    p.sql("CREATE INDEX t_idx ON t USING proven (embedding halfvec_cosine_ops)")
+    base = cohere(parts * per + 300)
+    load(p, table="t", n=parts * per, create=False, vectors=base)
+    infos = [info(p, f"t_{k}_embedding_idx") for k in range(parts)]
+    check("X28 (a): 40 partitions' indexes created empty, then 2,000 rows each: none has built rows (no segment), each holds its rows unfolded",
+          all(i["built_rows"] == 0 and i["delta_bytes"] - i["folded"] >= per * 768 * 4 for i in infos),
+          f"built rows {sorted(set(i['built_rows'] for i in infos))}; "
+          f"unfolded bytes {min(i['delta_bytes'] - i['folded'] for i in infos)} to {max(i['delta_bytes'] - i['folded'] for i in infos)}")
+    q = HalfVector(queries(1)[0])
+
+    def conn(budget=None):
+        c = p.connect()
+        c.execute("SET enable_seqscan = off")
+        if budget:
+            c.execute(f"SET proven.delta_memory = '{budget}'")
+        return c
+
+    def sweep(c, skip=()):
+        for k in range(parts):
+            if k not in skip:
+                c.execute(f"SELECT id FROM t_{k} ORDER BY embedding <=> %s LIMIT 10", (q,)).fetchall()
+
+    def grown(budget, passes=1):
+        with conn(budget) as c:
+            pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+            c.execute("SELECT id FROM t_0 ORDER BY embedding <=> %s LIMIT 1", (q,)).fetchall()
+            before = rss_anon(pid)
+            out = []
+            for _ in range(passes):
+                sweep(c)
+                out.append(round(rss_anon(pid) - before, 1))
+            return out
+
+    old, default, small = grown("1GB"), grown(None, 2), grown("16MB", 2)
+    check("X28 (b): one search of each of 40 partitions: a backend at '1GB' grows > 150 MB; at the default (64 MB) <= 96 MB; at '16MB' <= 48 MB, two passes each",
+          old[0] > 150 and max(default) <= 64 + 32 and max(small) <= 16 + 32,
+          f"growth (MB, after each pass): 1GB {old}; default {default}; 16MB {small}")
+
+    with conn("16MB") as c:
+        sweep(c)
+        some = (0, 1, 13, 26, 38, 39)
+        bad = [exact(p, table=f"t_{k}", plan="index", nq=5, conn=c)[0] for k in some]
+        sweep(c)
+        with p.connect() as w:
+            for k in (1, 13, 38):
+                start = k * per + per - 100
+                w.execute(f"DELETE FROM t_{k} WHERE id >= {start}")
+                load(p, table="t", n=100, start_id=start, create=False, vectors=base[parts * per + 3 * k:])
+        bad2 = [exact(p, table=f"t_{k}", plan="index", nq=5, conn=c)[0] for k in some]
+        check("X28 (c): at '16MB', exact answers on 6 of 40 partitions after passes over all, and after 100 rows refiled in 3 of them by another backend",
+              sum(bad) == 0 and sum(bad2) == 0, f"differing (5 queries each) {dict(zip(some, bad))}; after the writes {dict(zip(some, bad2))}")
+
+        sql = "SELECT id, embedding <=> %s FROM t_7 ORDER BY embedding <=> %s LIMIT 50"
+        c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        c.execute("DECLARE cur NO SCROLL CURSOR FOR " + sql, (q, q))
+        first = c.execute("FETCH 10 FROM cur").fetchall()
+        sweep(c, skip=(7,))
+        rest = c.execute("FETCH ALL FROM cur").fetchall()
+        c.execute("CLOSE cur")
+        c.execute("SET LOCAL enable_indexscan = off")
+        c.execute("SET LOCAL enable_seqscan = on")
+        truth = c.execute(sql, (q, q)).fetchall()
+        c.execute("COMMIT")
+        got = first + rest
+        check("X28 (d): a cursor on one partition, open while the same backend at '16MB' searches the other 39, returns the sequential scan's 50 rows",
+              [r[1] for r in got] == [r[1] for r in truth] and len(set(r[0] for r in got)) == 50,
+              f"{len(got)} rows; first difference at {next((i for i, (a, b) in enumerate(zip(got, truth)) if a[1] != b[1]), None)}")
+
+        bad3, plans = exact(p, table="t", plan="index", nq=5, conn=c)
+        check("X28 (e): an ordered query over the parent (40 index scans open at once) at '16MB' answers exactly",
+              bad3 == 0 and plans == {"index"}, f"differing {bad3}; plans {plans}")
+
+    qs = [HalfVector(v) for v in queries(4)]
+    lat = ("SELECT v.n, x.id, x.d FROM (VALUES " + ", ".join(f"({i}, %s::halfvec(768))" for i in range(len(qs))) + ") v(n, q) "
+           "CROSS JOIN LATERAL (SELECT id, embedding <=> v.q AS d FROM t ORDER BY embedding <=> v.q LIMIT 10) x ORDER BY v.n, x.d")
+
+    def pages(c):
+        top = c.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + lat, qs).fetchone()[0][0]["Plan"]
+        return top["Shared Hit Blocks"] + top["Shared Read Blocks"]
+
+    with conn("1GB") as c:
+        big = [pages(c), pages(c)]
+        shape = json.dumps(c.execute("EXPLAIN (FORMAT JSON) " + lat, qs).fetchone()[0])
+    with conn("16MB") as c:
+        pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+        c.execute("SELECT id FROM t_0 ORDER BY embedding <=> %s LIMIT 1", (q,)).fetchall()
+        before = rss_anon(pid)
+        small = [pages(c), pages(c)]
+        after = round(rss_anon(pid) - before, 1)
+        got = c.execute(lat, qs).fetchall()
+        c.execute("BEGIN")
+        c.execute("SET LOCAL enable_indexscan = off")
+        c.execute("SET LOCAL enable_seqscan = on")
+        truth = c.execute(lat, qs).fetchall()
+        c.execute("COMMIT")
+    check("X28 (f): a LATERAL join of 4 queries over the parent at '16MB' answers exactly, reads at most 1.5 times the pages a backend at '1GB' reads, and grows <= 48 MB",
+          [(r[0], r[2]) for r in got] == [(r[0], r[2]) for r in truth] and len(got) == 40
+          and "Merge Append" in shape and max(small) <= 1.5 * big[0] and after <= 48,
+          f"pages (first run, second run): 1GB {big}; 16MB {small}; growth at 16MB {after} MB; {len(got)} rows; "
+          f"Merge Append in plan: {'Merge Append' in shape}")
+    p.destroy()
+
+
+def t_x29_float_numeric_filters():
+    """X29: float4, float8 and numeric filter columns. Before, a float or numeric column could not be a filter
+    column (no operator class), so a query filtered on a price or a score read the index unfiltered and left the
+    filter to the executor. float4 and float8 are kept as int8 in Postgres's order (-0 as 0, NaN above Infinity);
+    numeric as the int8 of its nearest float8, so values that differ past about 15 digits may tie, and the index
+    answers < as <= and > as >= (the executor checks each row), but as asked on numeric(p, s) with p <= 15 and a
+    bound of 15 digits or fewer. 20,000 Cohere rows with float8 (NaN, -0, 0, the infinities, NULL among them),
+    float4, numeric (values 1e-20 apart, NaN, the infinities), numeric(10,2) (a third at 50.00) and a JSONB number,
+    each a filter column (the last by an expression). (a) The comparisons are index conditions. (b) 30 filters, 5
+    queries each: every top 10 by index plans is the sequential scan's. (c) The same after 2,000 rows more are
+    inserted and folded. (d) At proven.recall 0.95, the recall under a float8 range, under numeric(10,2) < 50 (a
+    third of the rows at the bound) and under plain numeric < a bound that a third of the rows tie."""
+    p = Node("floats", 28991).init().start()
+    extensions(p)
+    n, more = 20_000, 2_000
+    base = cohere(n + more)
+    rng = np.random.default_rng(29)
+    specials8 = [float("nan"), -0.0, 0.0, float("inf"), float("-inf"), None, 5e-324, 1.7e308]
+    tie = "1.00000000000000000003"
+
+    def rows(start, count):
+        out = []
+        for i in range(start, start + count):
+            r = rng.random()
+            x8 = specials8[i % len(specials8)] if i % 50 == 0 else round(float(rng.normal()), 3)
+            x4 = float(np.float32(rng.random()))
+            nn = ["NaN", "Infinity", "-Infinity"][i % 3] if i % 70 == 0 else (tie if r < 1 / 3 else f"{1 + (i % 9) * 1e-20:.20f}" if r < 0.5 else f"{rng.normal():.6f}")
+            n2 = "50.00" if i % 3 == 0 else f"{rng.uniform(0, 100):.2f}"
+            out.append((i, HalfVector(np.asarray(base[i], dtype=np.float32)), x8, x4, nn, n2, json.dumps({"p": round(float(rng.random()), 4)})))
+        return out
+
+    def insert(start, count):
+        with p.connect() as c, c.cursor().copy("COPY f (id, embedding, x8, x4, n, n2, meta) FROM STDIN") as cp:
+            for r in rows(start, count):
+                cp.write_row(r)
+
+    p.sql("CREATE TABLE f (id int, embedding halfvec(768), x8 float8, x4 float4, n numeric, n2 numeric(10,2), meta jsonb)")
+    insert(0, n)
+    p.sql("ANALYZE f")
+    p.sql("CREATE INDEX f_idx ON f USING proven (embedding halfvec_cosine_ops, x8, x4, n, n2, ((meta->>'p')::float8))")
+    filters = ["x8 < 0", "x8 <= 0", "x8 = 0", "x8 > 0", "x8 = 'NaN'", "x8 >= 'Infinity'", "x8 <> 0.5", "x8 BETWEEN -0.5 AND 0.25",
+               "x8 IN (0.25, 'NaN', '-Infinity')", "x8 < 'NaN'", "x4 < 0.1", "x4 >= 0.5::float4", "x4 > 0.1::float8",
+               "x4 BETWEEN 0.2 AND 0.21", f"n < {tie}", f"n = {tie}", f"n > {tie}", f"n <= {tie}", "n < 1.000000000000000000025",
+               "n >= 'NaN'", "n < 'Infinity'", "n > '-Infinity'", "n2 < 50", "n2 > 50.00", "n2 = 50", "n2 < 49.995",
+               "n2 IN (50, 12.5)", "(meta->>'p')::float8 < 0.3", "x8 < 0.5 AND n2 >= 20", "x4 < 0.5 AND n > 0"]
+    with p.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        q = HalfVector(queries(1)[0])
+        conds = {}
+        for col, f in (("x8", "x8 < 0"), ("x4", "x4 < 0.1"), ("n", f"n < {tie}"), ("n2", "n2 < 50"), ("meta", "(meta->>'p')::float8 < 0.3")):
+            plan = "\n".join(r[0] for r in c.execute(f"EXPLAIN SELECT id FROM f WHERE {f} ORDER BY embedding <=> %s LIMIT 10", (q,)).fetchall())
+            conds[col] = "Index Cond" in plan and "Filter:" not in plan
+    check("X29 (a): comparisons on float8, float4, numeric, numeric(10,2) and a JSONB number cast to float8 are index conditions",
+          all(conds.values()), str(conds))
+
+    def bad_under():
+        return {f: exact(p, table="f", plan="index", nq=5, where=f"WHERE {f}") for f in filters}
+
+    got = bad_under()
+    wrong = {f: b for f, (b, plans) in got.items() if b or plans != {"index"}}
+    check("X29 (b): 30 filters on float, numeric and JSONB filter columns, 5 queries each: every top 10 by index plans is the sequential scan's",
+          not wrong, f"differing or not by the index: {wrong or 'none'}")
+    insert(n, more)
+    p.sql("SELECT proven_fold('f_idx'::regclass)")
+    got = bad_under()
+    wrong = {f: b for f, (b, plans) in got.items() if b or plans != {"index"}}
+    check("X29 (c): the same after 2,000 rows more inserted and folded", not wrong, f"differing or not by the index: {wrong or 'none'}")
+
+    def recall(where, nq=40):
+        found = []
+        with p.connect() as c:
+            c.execute("SET enable_seqscan = off")
+            for qv in queries(nq):
+                v = HalfVector(qv)
+                c.execute("SET proven.recall = 1")
+                truth = {r[0] for r in c.execute(f"SELECT id FROM f WHERE {where} ORDER BY embedding <=> %s LIMIT 10", (v,)).fetchall()}
+                c.execute("SET proven.recall = 0.95")
+                got = [r[0] for r in c.execute(f"SELECT id FROM f WHERE {where} ORDER BY embedding <=> %s LIMIT 10", (v,)).fetchall()]
+                found.append(len(truth & set(got)) / max(len(truth), 1))
+        return round(float(np.mean(found)), 4)
+
+    rec = {w: recall(w) for w in ("x8 BETWEEN -0.1 AND 0.1", "n2 < 50", f"n < {tie}")}
+    check("X29 (d): at proven.recall 0.95, mean recall at least 0.93 under a float8 range, numeric(10,2) < 50 and numeric < a tied bound",
+          min(rec.values()) >= 0.93, str(rec))
+    p.destroy()
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":

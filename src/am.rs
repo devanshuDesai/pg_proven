@@ -182,6 +182,23 @@ CREATE OPERATOR CLASS timestamp_ops DEFAULT FOR TYPE timestamp USING proven AS
     OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
 CREATE OPERATOR CLASS timestamptz_ops DEFAULT FOR TYPE timestamptz USING proven AS
     OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
+-- float4 and float8 are kept as int8 too, in the order Postgres compares them (-0 as 0; NaN, equal
+-- to itself, above Infinity): one family, so a comparison across them is answered too.
+CREATE OPERATOR FAMILY float_ops USING proven;
+CREATE OPERATOR CLASS float4_ops DEFAULT FOR TYPE float4 USING proven FAMILY float_ops AS
+    OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
+CREATE OPERATOR CLASS float8_ops DEFAULT FOR TYPE float8 USING proven FAMILY float_ops AS
+    OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
+ALTER OPERATOR FAMILY float_ops USING proven ADD
+    OPERATOR 1 < (float4, float8), OPERATOR 2 <= (float4, float8), OPERATOR 3 = (float4, float8),
+    OPERATOR 4 >= (float4, float8), OPERATOR 5 > (float4, float8), OPERATOR 6 <> (float4, float8),
+    OPERATOR 1 < (float8, float4), OPERATOR 2 <= (float8, float4), OPERATOR 3 = (float8, float4),
+    OPERATOR 4 >= (float8, float4), OPERATOR 5 > (float8, float4), OPERATOR 6 <> (float8, float4);
+-- numeric is kept as the int8 of its nearest float8, so values that differ past about 15
+-- significant digits may be kept alike: the executor checks every row the index returns and drops
+-- those. <> is left to the executor.
+CREATE OPERATOR CLASS numeric_ops DEFAULT FOR TYPE numeric USING proven AS
+    OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >;
 -- uuid and text (and varchar, which takes text's class) are kept as a 64-bit hash of each value,
 -- by the type's own hash function under the column's collation: = only (with IN lists and
 -- = ANY(array)). Values that differ can hash alike; the executor checks every row the index returns
@@ -422,14 +439,68 @@ pub(crate) unsafe fn floats(datum: pg_sys::Datum, kind: Kind, out: &mut Vec<f32>
 
 /// A value of a filter column's type (or one it is compared with) as the i64 the index keeps,
 /// which orders as the type does: integers as themselves, false and true as 0 and 1, a date as its
-/// days and a timestamp as its microseconds (their infinities as the extremes they are stored as).
+/// days and a timestamp as its microseconds (their infinities as the extremes they are stored as),
+/// a float4 or float8 as `float_key` of its value.
 fn int_of(ty: pg_sys::Oid, datum: pg_sys::Datum) -> i64 {
     match ty {
         pg_sys::INT2OID => datum.value() as i16 as i64,
         pg_sys::INT4OID | pg_sys::DATEOID => datum.value() as i32 as i64,
         pg_sys::INT8OID | pg_sys::TIMESTAMPOID | pg_sys::TIMESTAMPTZOID => datum.value() as i64,
         pg_sys::BOOLOID => (datum.value() as u8 != 0) as i64,
+        pg_sys::FLOAT4OID => float_key(f64::from(f32::from_bits(datum.value() as u32))),
+        pg_sys::FLOAT8OID => float_key(f64::from_bits(datum.value() as u64)),
         other => error!("proven: no support for filtering on a value of type {}", other.to_u32()),
+    }
+}
+
+/// A float8 (or a float4, which converts to one exactly) as an i64 in the order Postgres compares
+/// them: -0 as 0, which it takes as equal, and every NaN as one value above Infinity, as Postgres
+/// takes NaNs as equal to each other and greater than every other value. Of the other values, a
+/// positive one's bits order as the value; a negative one's, with all but the sign bit flipped,
+/// order as the value too, and below every positive one. Part of the index's format.
+fn float_key(x: f64) -> i64 {
+    if x.is_nan() {
+        return 0x7ff8_0000_0000_0000; // (above +Infinity's 0x7ff0_0000_0000_0000)
+    }
+    let bits = if x == 0.0 { 0 } else { x.to_bits() as i64 };
+    if bits < 0 { bits ^ i64::MAX } else { bits }
+}
+
+/// A numeric as `float_key` of its nearest float8 (an infinity past float8's range; NaN as NaN):
+/// Postgres's own conversion for its statistics, `numeric_float8_no_overflow`, which rounds
+/// correctly, so it never puts two values in the wrong order, but may give two values one key.
+/// What it allocates is freed: the build calls it for each row in one memory context.
+unsafe fn numeric_key(datum: pg_sys::Datum) -> i64 {
+    // SAFETY: a non-NULL numeric; the copy a short or toasted one is read into is ours to free.
+    unsafe {
+        let num = pg_sys::pg_detoast_datum(datum.cast_mut_ptr());
+        let x = call(pg_sys::numeric_float8_no_overflow, &[Some(pg_sys::Datum::from(num))]);
+        if num.cast() != datum.cast_mut_ptr::<std::ffi::c_void>() {
+            pg_sys::pfree(num.cast());
+        }
+        float_key(f64::from_bits(x.value() as u64))
+    }
+}
+
+/// Postgres function `f` (pg_sys's wrapper of a built-in) called with `args`, none NULL, as
+/// DirectFunctionCall does; the numeric functions called here never return NULL for them.
+unsafe fn call(f: unsafe fn(pg_sys::FunctionCallInfo) -> pg_sys::Datum, args: &[Option<pg_sys::Datum>]) -> pg_sys::Datum {
+    // SAFETY: a built-in that takes these arguments; the call info is allocated and freed for it.
+    unsafe { pgrx::fcinfo::direct_function_call_as_datum(f, args) }.unwrap_or_else(|| error!("proven: a numeric conversion returned NULL"))
+}
+
+/// Whether numeric `datum` is the value its nearest float8 prints as with 15 significant digits
+/// (`float8_numeric`): as a value of 15 or fewer significant digits, in float8's normal range, is.
+/// Two such values have the same nearest float8 only if they are equal, so a numeric column whose
+/// values all are such (`Filter::Rounded`) and a bound that is one compare by their keys exactly.
+unsafe fn numeric_round_trips(datum: pg_sys::Datum) -> bool {
+    // SAFETY: a non-NULL numeric; float8_numeric's result is a numeric we free.
+    unsafe {
+        let x = call(pg_sys::numeric_float8_no_overflow, &[Some(datum)]);
+        let back = call(pg_sys::float8_numeric, &[Some(x)]);
+        let same = call(pg_sys::numeric_eq, &[Some(datum), Some(back)]).value() != 0;
+        pg_sys::pfree(back.cast_mut_ptr());
+        same
     }
 }
 
@@ -459,6 +530,17 @@ enum Filter {
     /// bits, so the index never drops a row that matches; a row whose bits only collided passes,
     /// and the executor's check of every row the scan returns under quals drops it.
     Signature(pg_sys::FmgrInfo, pg_sys::Oid),
+    /// numeric: as `numeric_key` of each value, which keeps their order but may give two values
+    /// one key (those that differ past about 15 significant digits, or past float8's range). `=`
+    /// and the order comparisons are answered from the keys, `<` as `<=` and `>` as `>=`
+    /// (`Filters::strategy`), so the index never drops a row that matches; a row kept only for its
+    /// key's tie the executor's check of every row the scan returns under quals drops. Where the
+    /// column's type modifier allows no value of more than 15 significant digits or outside
+    /// float8's normal range (`numeric(p, s)` with p at most 15 and s from 0 to p: true here), and
+    /// the bound is such a value too (`numeric_round_trips`), keys tie only for equal values, and
+    /// `<` and `>` are answered as asked. `<>` is left to the executor: a row that matches but
+    /// ties the bound's key would be dropped unseen.
+    Rounded(bool),
 }
 
 /// The two bits of a filter signature (`Filter::Signature`) an array element with hash `h` sets.
@@ -525,6 +607,12 @@ impl Filters {
                     pg_sys::fmgr_info((*pg_sys::lookup_type_cache(element, pg_sys::TYPECACHE_HASH_EXTENDED_PROC as i32)).hash_extended_proc, &mut function);
                     Filter::Signature(function, *(*index).rd_indcollation.add(c))
                 }
+                pg_sys::NUMERICOID => {
+                    // numeric(p, s): (p << 16 | s & 0x7ff) + VARHDRSZ, s as an 11-bit signed number
+                    let typmod = PgTupleDesc::from_pg_unchecked((*index).rd_att).get(c).map_or(-1, |a| a.atttypmod) - 4;
+                    let (p, s) = ((typmod >> 16) & 0xffff, ((typmod & 0x7ff) ^ 1024) - 1024);
+                    Filter::Rounded(typmod >= 0 && p <= 15 && (0..=p).contains(&s))
+                }
                 ty => Filter::Ordered(ty),
             };
             Filters((1..keys).map(filter).collect())
@@ -535,11 +623,31 @@ impl Filters {
     unsafe fn value(&mut self, c: usize, datum: pg_sys::Datum) -> i64 {
         match &mut self.0[c] {
             Filter::Ordered(ty) => int_of(*ty, datum),
+            // SAFETY: a non-NULL numeric.
+            Filter::Rounded(_) => unsafe { numeric_key(datum) },
             // SAFETY: a value of the column's type, or of one binary-coercible to it (varchar's to
             // text), not NULL; the function the type's hash class has for it.
             Filter::Hashed(function, collation) => unsafe { pg_sys::FunctionCall2Coll(function, *collation, datum, FILTER_HASH_SEED.into()) }.value() as i64,
             // SAFETY: a non-NULL array of the column's type; its element type's hash function.
             Filter::Signature(function, collation) => unsafe { element_masks(function, *collation, datum) }.into_iter().fold(0, |sig, m| sig | m),
+        }
+    }
+
+    /// The comparison a scan key on filter column `c` makes of the keys `value` and `key_values`
+    /// give: the key's own, but on a numeric column whose keys may tie for values that differ
+    /// (`Filter::Rounded`), `<` as `<=` and `>` as `>=`.
+    unsafe fn strategy(&self, c: usize, key: &pg_sys::ScanKeyData) -> u16 {
+        let s = key.sk_strategy;
+        match self.0[c] {
+            Filter::Rounded(exact) if s == 1 || s == 5 => {
+                // SAFETY: a scan key on filter column `c`, not NULL: a numeric, or an array of them.
+                let bounds_exact = exact && unsafe {
+                    let datums = if key.sk_flags & pg_sys::SK_SEARCHARRAY as i32 != 0 { crate::vquery::array_elements(key.sk_argument) } else { vec![key.sk_argument] };
+                    datums.into_iter().all(|d| numeric_round_trips(d))
+                };
+                if bounds_exact { s } else if s == 1 { 2 } else { 4 }
+            }
+            _ => s,
         }
     }
 
@@ -572,6 +680,13 @@ impl Filters {
                         8 => masks.collect(),
                         s => error!("proven: an array filter column answers only @> and &&, not comparison {s}"),
                     }
+                }
+                Filter::Rounded(_) => {
+                    // (the operator class gives the column no other comparison)
+                    if key.sk_strategy == 6 {
+                        error!("proven: a numeric filter column does not answer <>");
+                    }
+                    datums.into_iter().map(|d| numeric_key(d)).collect()
                 }
                 Filter::Ordered(column) => {
                     let ty = if array {
@@ -5244,7 +5359,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
                 continue;
             }
             let column = key.sk_attno as usize - 2;
-            let Some(qual) = Qual::new(column, key.sk_strategy, st.filters.key_values(column, key)) else {
+            let Some(qual) = Qual::new(column, st.filters.strategy(column, key), st.filters.key_values(column, key)) else {
                 return; // = ANY of an array with no value but NULL keeps no row
             };
             st.quals.push(qual);
