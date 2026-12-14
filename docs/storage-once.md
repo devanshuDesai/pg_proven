@@ -462,8 +462,13 @@ A node tries these in order:
 - **Planning.** `amcostestimate` reads a shared-memory flag: does this node have a cache of the
   index's current generation? If not, the index costs `disable_cost`, and the worker is started. The
   planner then picks the exact sequential scan: 6.1 s at 10M (REPORT), the same answer, slower.
-- **Index scans already planned** (prepared statements, generic plans). `amrescan` waits for the
-  worker up to `proven.rebuild_wait` (default 0 s), then answers from a pass over the table: the
+- **Index scans already planned** (prepared statements, generic plans, and plans made while the
+  worker runs with `proven.rebuild_wait` not 0). `amrescan` answers from a pass over the table once
+  fewer than `proven.rebuild_passes` scans of the index (default 1) hold one on this node, and
+  waits for the cache or a free pass meanwhile (`rebuild_wait` -1, the default: a shared table of
+  (database, index, pid) entries, given back when the scan's memory context goes, and cleared for
+  a pid that is gone); at 0 or more it waits that long for the cache, then reads the table. The
+  pass: the
   heap AM's `index_build_range_scan` under the scan's MVCC snapshot yields each visible row under
   its HOT chain root's ctid (its index entry's), past the index's predicate. The index's
   expressions and predicate are computed by the user running the query, as Postgres computes them
@@ -507,8 +512,8 @@ A node tries these in order:
   each database's proven indexes at startup and after a build is replayed, and makes missing caches
   in the background. With it, a standby's window after a REINDEX starts when the REINDEX replays,
   not when the first query arrives after a failover.
-- **`proven.rebuild_threads`** (default `max_parallel_maintenance_workers + 1`) and
-  **`proven.rebuild_wait`**.
+- **`proven.rebuild_threads`** (default `max_parallel_maintenance_workers + 1`),
+  **`proven.rebuild_wait`** (default -1) and **`proven.rebuild_passes`** (default 1).
 - **`proven.cache_in_backups`** (`on`). When it is `off`, cache files are named with the `pgsql_tmp`
   prefix, which pg_basebackup and pg_rewind skip: backups shrink to 0.17 GB of index, and a restore
   rebuilds from the table.
@@ -554,7 +559,7 @@ A node tries these in order:
 | Recovery conflicts on a standby (truncation lock, buffer pins) | n/a | locks per chunk, pins per row; a cancelled chunk is retried | R9 |
 | Inserts during a rebuild | wait for the copy (seconds) | encode from the model in pages; never wait | P5 |
 | Vacuum during a rebuild (primary) | n/a | writes its verdict without a cache; the rebuild rechecks and folds forward | R5, F4 |
-| Queries during a rebuild | wait for the copy | new plans use a seq scan; already-planned scans wait up to `rebuild_wait`, then read the table once and are planned again | Q1–Q5 |
+| Queries during a rebuild | wait for the copy | new plans keep the index while the worker runs; `rebuild_passes` scans of an index (default 1) read the table at once, the others wait for the cache or a pass (`rebuild_wait` -1; at 0, new plans use a seq scan and planned scans read the table once and are planned again) | Q1–Q5 |
 | Cache on tmpfs, machine reboots | copy from pages (about 1 min) | table rebuild (3 to 7 min per 10M rows) | R1 |
 | Disk full while writing a cache | ERROR; temp file removed | same; seq scan plans remain; the worker retries with backoff | R8 |
 | Hash collision | n/a | a wrong member is taken only if a different vector in the same chain has the same keyed 64-bit hash: 2^-64 per comparison | K3 |
@@ -650,6 +655,14 @@ view.
   answer after the rebuild.
 - **Q3, planned scans of a set index (new risk).** Q2 for `vector[]` sets: `==>` as an index scan
   and as a bitmap scan, and the sets nearest a vector by their nearest member.
+- **Q1c, table passes (found by test: under 100 queries a second the passes of every scan made a
+  10 s rebuild of 500,000 rows take 104 s).** At `rebuild_wait` -1 the planner keeps the index;
+  one scan (a cursor's) reads the table at once and holds its pass; a second scan waits until the
+  cursor closes, a third ends at its statement_timeout, and a pass held by a terminated backend is
+  given back. After a failed rebuild a scan reads the table at once.
+- **Q1d, a format 4 cache under statement_timeout (found by test: none of 6,126 queries answered
+  in 61 s).** With a 100 ms timeout, shorter than making the cache from the pages, a rebuild worker
+  makes it, and queries answer.
 - **Q4, what a pass may not do (found by review).** A reader with only SELECT, whose temporary
   view an index expression's function finds first, runs no code as the owner. A nested loop with
   the set index on its inner side and `rebuild_wait = 1s` takes one wait, not one a rescan, and its

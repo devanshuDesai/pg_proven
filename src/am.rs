@@ -4153,6 +4153,9 @@ struct ScanState {
     table: Option<(pg_sys::Relation, pg_sys::Snapshot)>,
     /// Did a rescan of this scan wait for the cache in vain? Later ones then only look.
     waited: bool,
+    /// The table pass this scan holds while the node makes the index's cache (`rebuild::TablePass`,
+    /// at `proven.rebuild_wait` -1): held across rescans, given back at the scan's end.
+    pass: Option<crate::rebuild::TablePass>,
     /// In a serializable transaction, what the scan has read and locked (`serial`).
     reads: Option<crate::serial::Reads>,
     /// The scan's table and snapshot, which `short_of_visible` checks rows against (null: none),
@@ -4961,6 +4964,7 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             dim: 0,
             table: None,
             waited: false,
+            pass: None,
             reads: None,
             heap: std::ptr::null_mut(),
             index: std::ptr::null_mut(),
@@ -5185,18 +5189,27 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             };
             st.quals.push(qual);
         }
-        let mut mapped = store::mapped(index, &mut meta);
+        let mut mapped = crate::rebuild::mapped_for_scan(index, &mut meta);
         if mapped.is_none() && meta.v5() && meta.bytes > 0 {
             // No cache on this node, nor one to fold forward from: a worker makes it from the
             // table. A scan planned before that was known waits for it up to proven.rebuild_wait,
             // then reads the table itself: a pass under the scan's snapshot answers as the index
-            // would, at the cost of a sequential scan. (A scan with a snapshot that is not MVCC
-            // cannot; it raises an ERROR, as all of them did before.)
+            // would, at the cost of a sequential scan. At the default (-1) it waits only while
+            // proven.rebuild_passes other scans of the index read the table, and holds a pass while
+            // it reads: the sequential scans of many clients would take the CPU from the rebuild.
+            // (A scan with a snapshot that is not MVCC cannot; it raises an ERROR, as all of them
+            // did before.)
             let snapshot = (*scan).xs_snapshot;
             // (not a historic one, of logical decoding, in which a table scan is refused)
             let mvcc = !snapshot.is_null() && (*snapshot).snapshot_type == pg_sys::SnapshotType::SNAPSHOT_MVCC;
             // (a rescan, as of a nested loop's inner side, does not wait again once a wait ran out)
-            mapped = crate::rebuild::wait_for_cache(index, &mut meta, !mvcc, !st.waited);
+            let (got, pass) = crate::rebuild::wait_for_cache(index, &mut meta, !mvcc, !st.waited);
+            mapped = got;
+            if mapped.is_some() {
+                st.pass = None;
+            } else if pass.is_some() {
+                st.pass = pass;
+            }
             if mapped.is_none() {
                 // (the table is read, under the snapshot: its scan locks it whole, and so is the index)
                 if let Some(reads) = st.reads.as_mut() {

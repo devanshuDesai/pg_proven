@@ -96,7 +96,10 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   every index): twice the disk, a build or REINDEX writes as much WAL as the cache's size (176 MB
   on the 300,000 rows above), and a base backup holds the index twice; but a node with no cache
   makes it again from the pages (about a minute at 10M rows) rather than from the table, so a
-  standby is ready as soon as a REINDEX replays. Format 5 suits most: its cost is the time a node
+  standby is ready as soon as a REINDEX replays. A rebuild worker makes it, and index scans wait
+  for it: before this version each scan made it itself, so a `statement_timeout` shorter than the
+  making ended every attempt (on a promoted standby of 500,000 rows with a 500 ms timeout, none of
+  6,126 queries answered in 61 s; open-search-bench JOURNAL P119). Format 5 suits most: its cost is the time a node
   without a cache takes to make one, during which queries use a sequential scan. Those scans also
   take the CPU the rebuild needs. On a standby of 300,000 rows (Cohere, 768 d, 4 cores), the cache
   was ready 4.2 s after a REINDEX replayed with 2 queries a second, but 27 to 32 s after it with
@@ -144,7 +147,10 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   at once on a server; an index that needs one beyond them waits for a slot, and a rebuild in its
   pause keeps its slot. `SELECT * FROM proven_rebuilds` shows each:
   index, state, phase, rows done of the total, failures in a row, start. Meanwhile an index scan
-  waits up to `proven.rebuild_wait` (default 0) for the cache, then reads the table itself: one
+  reads the table itself if fewer than `proven.rebuild_passes` scans of the index (default 1) do
+  so on this node, and otherwise waits for the cache or for one of them to end (at
+  `proven.rebuild_wait` -1, the default; at 0 or more it waits that long for the cache, then reads
+  the table, as every scan did before this version): one
   pass under the scan's snapshot, as CREATE INDEX reads rows (each under its HOT chain's root,
   past the index's predicate), each row measured exactly. The index's expressions and predicate
   are computed by the user running the query, as an INSERT computes them, never as the table's
@@ -153,7 +159,7 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   sequential scan in one process (on 1,000,000 Cohere rows, 0.87 s against 0.72 s: each row is
   measured in f64 in one pass of eight lanes, and halves are read with the CPU's F16C
   instruction where it has it); the first pass prepares for 1,000 rows, and each rescan (a nested loop's inner side)
-  waits for the cache only once. At 0, that is only for
+  waits for the cache only once, and keeps its pass to the scan's end. At 0, that is only for
   plans made before (a prepared statement's generic plan). The first scan that finds the cache
   gone makes the node's backends plan the table's statements again (a relcache invalidation, as
   ANALYZE sends), so such a plan reads the table once, and its next execution takes the
@@ -164,11 +170,15 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   disabled path, which loses even to a sequential scan that `enable_seqscan = off` disables) and
   starts the worker, so new queries take the exact sequential scan until the cache is made (on
   100,000 rows: a sequential scan, then an index scan 1.8 s later). With `proven.rebuild_wait`
-  above 0 and the worker under way, the planner keeps the index: new queries wait for the cache,
-  and leave the CPU to the worker (see `codes_in_pages` above for numbers under load). After a
-  failed rebuild, it prices the index out again, as a wait would be for nothing. It is 0 by
-  default because a wait costs a lightly loaded node: a sequential scan of 1,000,000 rows answers
-  in under a second, and a rebuild at 10M rows takes minutes. A cache file that fails its
+  at -1 (the default) or above 0, and the worker under way, the planner keeps the index. At -1 a
+  lightly loaded node answers from the table at once, one scan of an index at a time (at
+  1,000,000 rows a pass takes under a second), and a loaded one leaves most of its CPU to the
+  worker: the scans that find no pass free wait, and the longest wait is about the rebuild's
+  time. Above 0, each scan waits up to that long for the cache, leaving the CPU to the worker
+  (see `codes_in_pages` above for numbers under load). After a failed rebuild, the planner prices
+  the index out again and a scan planned before reads the table at once, as a wait would be for
+  nothing. Before this version the default was 0: under load the table passes of every query took
+  the CPU from the worker. A cache file that fails its
   checksum is removed when a scan finds it so, and the planner stops counting on it. Inserts, updates and deletes never wait for a rebuild or fail for want of a
   cache; vacuum writes its verdict to the pages without a cache, and waits for the fold lock only
   while a rebuild publishes. A rebuild needs disk for the cache once, or twice when rows were

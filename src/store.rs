@@ -2244,6 +2244,25 @@ pub(crate) unsafe fn mapped_for_fold(index: pg_sys::Relation, meta: &mut Meta) -
     })
 }
 
+/// A format 4 index's cache as of `meta`, if this backend has it mapped or a file of it is on this
+/// node (mapped then); never made from the pages. (For a scan that waits while a worker makes it,
+/// `rebuild::mapped_for_scan`.)
+pub(crate) fn mapped_if_there(index: pg_sys::Relation, meta: &Meta) -> Option<Rc<Mapped>> {
+    drop_maps_after_damage();
+    let rel = rel(index);
+    if let Some(m) = MAPPED.with(|m| m.borrow().get(&rel).filter(|(k, ..)| *k == (meta.generation, meta.fold)).map(|(.., m)| m.clone())) {
+        return Some(m);
+    }
+    let m = roots().iter().find_map(|root| open_verified(&meta_path(root, index, meta), meta))?;
+    MAPPED.with(|ms| ms.borrow_mut().insert(rel, ((meta.generation, meta.fold), ident(index), m.clone())));
+    Some(m)
+}
+
+/// Has this backend found the pages of `index`'s build `meta` names damaged (`rebuild`)?
+pub(crate) fn pages_damaged(index: pg_sys::Relation, meta: &Meta) -> bool {
+    DAMAGED_PAGES.with(|d| d.borrow().get(&rel(index)).is_some_and(|(g, _)| *g == meta.generation))
+}
+
 /// `mapped`, or why the pages cannot give the cache (`rebuild`).
 unsafe fn map_or_damaged_pages(index: pg_sys::Relation, meta: &mut Meta) -> Result<Option<Rc<Mapped>>, String> {
     drop_maps_after_damage();

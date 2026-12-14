@@ -329,13 +329,23 @@ pub extern "C-unwind" fn _PG_init() {
     );
     GucRegistry::define_int_guc(
         c"proven.rebuild_wait",
-        c"How long an index scan of a format 5 index whose cache this node is making again from the table waits for it, before it reads the table itself.",
-        c"An index scan that finds no cache waits this long for the rebuild (cancellation and statement_timeout end the wait), then answers from a pass over the table under its snapshot: the same rows, at the cost of a sequential scan in one process. At 0 it reads the table at once, and a query planned while the node has no cache of the index uses a sequential scan (one planned before, as a generic plan, uses the index). Above 0, a query planned while the rebuild is under way uses the index too, and waits: the wait leaves the CPU to the rebuild, which the sequential scans of many clients would take.",
+        c"How long an index scan of a format 5 index whose cache this node is making again from the table waits for it, before it reads the table itself; -1 (the default) waits while proven.rebuild_passes other scans of the index read the table.",
+        c"An index scan that finds no cache waits this long for the rebuild (cancellation and statement_timeout end the wait), then answers from a pass over the table under its snapshot: the same rows, at the cost of a sequential scan in one process. At 0 it reads the table at once, and a query planned while the node has no cache of the index uses a sequential scan (one planned before, as a generic plan, uses the index). Above 0, a query planned while the rebuild is under way uses the index too, and waits: the wait leaves the CPU to the rebuild, which the sequential scans of many clients would take. At -1 a query planned while the rebuild is under way uses the index, and its scan reads the table at once if fewer than proven.rebuild_passes scans of the index read it on this node, or else waits for the cache or for one of them to end: a node under load answers a few queries from the table and leaves the rest of its CPU to the rebuild. With no rebuild under way (none could start, or the last failed) a scan reads the table at once.",
         &rebuild::REBUILD_WAIT,
-        0,
+        -1,
         i32::MAX,
         GucContext::Userset,
         GucFlags::UNIT_MS,
+    );
+    GucRegistry::define_int_guc(
+        c"proven.rebuild_passes",
+        c"With proven.rebuild_wait at -1: how many index scans of one index read its table at once on this node while its cache is made again.",
+        c"Each such scan is a sequential scan in one process. More answer more queries during a rebuild and leave the rebuild less CPU: at 500k rows of 768 dimensions under 100 queries a second on 4 cores, scans that all read the table made a 10 s rebuild take 104 s.",
+        &rebuild::REBUILD_PASSES,
+        1,
+        64,
+        GucContext::Sighup,
+        GucFlags::default(),
     );
     GucRegistry::define_int_guc(
         c"proven.verify_interval",

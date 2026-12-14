@@ -16,7 +16,9 @@
 //!
 //! A backend has its rebuild started by `request`; an index scan that finds no cache waits for it
 //! up to `proven.rebuild_wait` (`wait_for_cache`), then answers from a pass over the table
-//! (`am::each_table_row`). Inserts never wait.
+//! (`am::each_table_row`). At the default (-1) it waits only while `proven.rebuild_passes` other
+//! scans of the index read the table (`TablePass`): a node under load serves a few queries from
+//! the table and leaves the rest of its CPU to the rebuild. Inserts never wait.
 //! Which indexes this node has a cache of is kept in the same table (`have`, `noted`), for the
 //! planner.
 
@@ -29,12 +31,17 @@ use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering::Re
 
 /// Threads that encode a rebuild's rows; 0 takes max_parallel_maintenance_workers + 1.
 pub(crate) static REBUILD_THREADS: GucSetting<i32> = GucSetting::<i32>::new(0);
-/// How long an index scan that finds no cache waits for its rebuild, in milliseconds.
-pub(crate) static REBUILD_WAIT: GucSetting<i32> = GucSetting::<i32>::new(0);
+/// How long an index scan that finds no cache waits for its rebuild, in milliseconds; -1 (the
+/// default) waits while `REBUILD_PASSES` other scans of the index read its table.
+pub(crate) static REBUILD_WAIT: GucSetting<i32> = GucSetting::<i32>::new(-1);
+/// With `REBUILD_WAIT` at -1: how many index scans of one index read its table at once on this node
+/// while its cache is made again.
+pub(crate) static REBUILD_PASSES: GucSetting<i32> = GucSetting::<i32>::new(1);
 
 const SLOTS: usize = 64;
 const HAVE: usize = 1024;
-const NAME: &std::ffi::CStr = c"pg_proven rebuilds 2";
+const PASSES: usize = 256;
+const NAME: &std::ffi::CStr = c"pg_proven rebuilds 3";
 
 // A slot's states.
 const FREE: u32 = 0;
@@ -73,12 +80,22 @@ struct Have {
     nonce: AtomicU64,
 }
 
+/// A scan reading the table of index `index` while this node makes its cache (`TablePass`); free
+/// at pid 0.
+#[repr(C)]
+struct Pass {
+    db: AtomicU32,
+    index: AtomicU32,
+    pid: AtomicI32,
+}
+
 #[repr(C)]
 struct Shared {
     lock: AtomicU32,
     next_have: AtomicU32,
     slots: [Slot; SLOTS],
     have: [Have; HAVE],
+    passes: [Pass; PASSES],
 }
 
 #[pg_guard]
@@ -219,7 +236,7 @@ pub(crate) unsafe fn cache_ready(index: pg_sys::Relation) -> bool {
 /// clients would otherwise take (a standby under load after a REINDEX: 300,000 rows made in
 /// 29.5 s, against about 4 s with the CPU free).
 pub(crate) unsafe fn scan_waits(index: pg_sys::Relation) -> bool {
-    if REBUILD_WAIT.get() <= 0 {
+    if REBUILD_WAIT.get() == 0 {
         return false;
     }
     let Some(t) = shared() else { return false };
@@ -383,26 +400,191 @@ fn no_worker(t: &Shared, i: usize) {
     );
 }
 
+/// A pass over an index's table that this backend's scan holds while the node makes the index's
+/// cache (`wait_for_cache` at `proven.rebuild_wait` -1): one of `proven.rebuild_passes`. Given
+/// back when dropped, which the scan's memory context does at the scan's end, after an ERROR too;
+/// the entry of a backend that exited without that is cleared by the next scan that counts.
+pub(crate) struct TablePass(usize);
+
+impl Drop for TablePass {
+    fn drop(&mut self) {
+        if let Some(t) = shared() {
+            // SAFETY: reads this backend's pid.
+            let me = unsafe { pg_sys::MyProcPid };
+            let _ = t.passes[self.0].pid.compare_exchange(me, 0, Relaxed, Relaxed);
+        }
+    }
+}
+
+/// One of the `proven.rebuild_passes` table passes of index `oid` of database `db`, if one is free.
+fn take_pass(t: &Shared, db: u32, oid: u32) -> Option<TablePass> {
+    let most = REBUILD_PASSES.get().max(1) as usize;
+    // (passes of backends that are gone are cleared first, outside the lock: the look takes
+    // ProcArrayLock; a pass taken meanwhile has a live pid, and a cleared one a new pid)
+    for p in &t.passes {
+        let pid = p.pid.load(Relaxed);
+        // SAFETY: looks a pid up in the proc array.
+        if pid != 0 && p.db.load(Relaxed) == db && p.index.load(Relaxed) == oid && unsafe { pg_sys::BackendPidGetProc(pid) }.is_null() {
+            let _ = p.pid.compare_exchange(pid, 0, Relaxed, Relaxed);
+        }
+    }
+    // SAFETY: reads this backend's pid.
+    let me = unsafe { pg_sys::MyProcPid };
+    locked(t, || {
+        let held = t.passes.iter().filter(|p| p.pid.load(Relaxed) != 0 && p.db.load(Relaxed) == db && p.index.load(Relaxed) == oid).count();
+        if held >= most {
+            return None;
+        }
+        let i = t.passes.iter().position(|p| p.pid.load(Relaxed) == 0)?;
+        let p = &t.passes[i];
+        p.db.store(db, Relaxed);
+        p.index.store(oid, Relaxed);
+        p.pid.store(me, Relaxed);
+        Some(TablePass(i))
+    })
+}
+
 /// The index's cache, for an index scan that found none: has this node's rebuild of it started,
 /// and waits for it up to `proven.rebuild_wait` (honouring cancellation and statement_timeout).
-/// `None` if it is not there by then: the scan answers from the table instead, unless `or_error`
+/// No cache if it is not there by then: the scan answers from the table instead, unless `or_error`
 /// (a scan that cannot), which raises an ERROR. Without `patient` it only looks, and does not
-/// wait. `meta` may move on to a later fold.
-pub(crate) unsafe fn wait_for_cache(index: pg_sys::Relation, meta: &mut Meta, or_error: bool, patient: bool) -> Option<Rc<Mapped>> {
+/// wait. At `proven.rebuild_wait` -1 a patient scan waits while the index's rebuild is under way
+/// and `proven.rebuild_passes` other scans read its table, and returns the pass it then takes; with
+/// no rebuild under way (none started, or the last failed) it reads the table at once, holding none.
+/// `meta` may move on to a later fold.
+pub(crate) unsafe fn wait_for_cache(index: pg_sys::Relation, meta: &mut Meta, or_error: bool, patient: bool) -> (Option<Rc<Mapped>>, Option<TablePass>) {
+    if patient && !or_error && REBUILD_WAIT.get() < 0 {
+        // SAFETY: an open index of ours.
+        return unsafe { wait_or_pass(index, meta) };
+    }
     let limit = if patient { REBUILD_WAIT.get().max(0) as i64 * 1000 } else { 0 };
     // SAFETY: an open index of ours.
     let got = unsafe { wait(index, meta, Some(limit)) };
     if !or_error {
-        return got.ok();
+        return (got.ok(), None);
     }
-    Some(got.unwrap_or_else(|(done, all, why)| {
+    let got = Some(got.unwrap_or_else(|(done, all, why)| {
         let pct = if all > 0 { 100 * done / all } else { 0 };
         pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, format!("proven: the index's cache is being made again from the table ({pct}% done)"), pgrx::function_name!())
             .set_detail(format!("This node has no cache of the index's current build (a standby after a REINDEX, a restored backup, or a file that failed its checksum), so a background worker reads the table to make it{why}. New plans use a sequential scan meanwhile."))
             .set_hint("Retry once it is done (see the view proven_rebuilds), or SET enable_indexscan = off for the same rows from a sequential scan; proven.rebuild_wait makes index scans wait for it.")
             .report(PgLogLevel::ERROR);
         unreachable!()
-    }))
+    }));
+    (got, None)
+}
+
+thread_local! {
+    /// Is this process a rebuild worker (`proven_rebuild_main`)? Its map of a format 4 index makes
+    /// the cache from the pages itself.
+    static IN_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The state of this node's rebuild of `index`'s build `generation`, if a slot holds one.
+fn state_of(index: pg_sys::Relation, generation: u64) -> Option<u32> {
+    let t = shared()?;
+    let (db, oid) = (my_db(), oid_of(index));
+    locked(t, || {
+        t.slots
+            .iter()
+            .find(|s| s.db.load(Relaxed) == db && s.index.load(Relaxed) == oid && s.state.load(Relaxed) != FREE && s.generation.load(Relaxed) == generation)
+            .map(|s| s.state.load(Relaxed))
+    })
+}
+
+/// `store::mapped`, for an index scan. A format 4 index with no cache file on this node has a
+/// rebuild worker make it from the pages, and the scan waits for it (honouring cancellation and
+/// statement_timeout): a scan that made it itself would lose the work to its own timeout, and
+/// under a statement_timeout shorter than the making every scan would (on a promoted standby of
+/// 500,000 rows with 500 ms, none of 6,126 queries in 61 s answered). It makes it itself, as
+/// before, when no worker can (none free, or the last attempt failed: its pages may be damaged,
+/// which the scan's own attempt then reports), when the worker ended without a file this scan can
+/// map, or when its user may not read the table (as a rebuild's start needs).
+pub(crate) unsafe fn mapped_for_scan(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>> {
+    if meta.v5() || meta.bytes == 0 || IN_WORKER.get() {
+        // SAFETY: an open index of ours.
+        return unsafe { store::mapped(index, meta) };
+    }
+    if let Some(m) = store::mapped_if_there(index, meta) {
+        return Some(m);
+    }
+    // SAFETY: catalog lookups in the scan's transaction.
+    let readable = unsafe {
+        let heap = pg_sys::IndexGetRelation((*index).rd_id, true);
+        heap != pg_sys::InvalidOid && pg_sys::pg_class_aclcheck(heap, pg_sys::GetUserId(), pg_sys::ACL_SELECT as pg_sys::AclMode) == pg_sys::AclResult::ACLCHECK_OK
+    };
+    if store::pages_damaged(index, meta) || !readable || shared().is_none() {
+        // SAFETY: as above.
+        return unsafe { store::mapped(index, meta) };
+    }
+    let mut asked = false;
+    loop {
+        match state_of(index, meta.generation) {
+            Some(STARTING | RUNNING) => {}
+            Some(DONE | FAILED) if asked => {
+                // SAFETY: as above.
+                return unsafe { store::mapped(index, meta) };
+            }
+            _ => {
+                // SAFETY: as above.
+                if unsafe { request(index, meta) }.is_none() || matches!(state_of(index, meta.generation), Some(FAILED) | None) {
+                    // SAFETY: as above.
+                    return unsafe { store::mapped(index, meta) };
+                }
+                asked = true;
+            }
+        }
+        // SAFETY: the backend's own latch; a wait of 100 ms that ends early on a latch set.
+        unsafe {
+            pg_sys::WaitLatch(pg_sys::MyLatch, (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH) as i32, 100, pg_sys::PG_WAIT_EXTENSION);
+            pg_sys::ResetLatch(pg_sys::MyLatch);
+        }
+        pgrx::check_for_interrupts();
+        // (the worker makes the latest fold's cache, which a fold meanwhile moves on)
+        // SAFETY: as above.
+        let now_meta = unsafe { store::read_meta(index) };
+        if now_meta.generation != meta.generation {
+            error!("proven: the index was built again while this scan waited for its cache");
+        }
+        *meta = now_meta;
+        if let Some(m) = store::mapped_if_there(index, meta) {
+            return Some(m);
+        }
+    }
+}
+
+/// `wait_for_cache` at `proven.rebuild_wait` -1: the cache once it is there, or a table pass once
+/// one is free, whichever comes first; a table pass at once (holding none) with no rebuild under way.
+unsafe fn wait_or_pass(index: pg_sys::Relation, meta: &mut Meta) -> (Option<Rc<Mapped>>, Option<TablePass>) {
+    let (db, oid) = (my_db(), oid_of(index));
+    loop {
+        // SAFETY: an open index of ours.
+        if let Some(m) = unsafe { once::find(index, meta, once::Find::Forward) } {
+            return (Some(m), None);
+        }
+        forget(index);
+        // SAFETY: as above.
+        let slot = unsafe { request(index, meta) };
+        let (Some(t), Some(i)) = (shared(), slot) else { return (None, None) };
+        if !matches!(progress(t, i).0, STARTING | RUNNING | DONE) {
+            return (None, None);
+        }
+        if let Some(pass) = take_pass(t, db, oid) {
+            return (None, Some(pass));
+        }
+        // SAFETY: the backend's own latch; a wait of 100 ms that ends early on a latch set.
+        unsafe {
+            pg_sys::WaitLatch(pg_sys::MyLatch, (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH) as i32, 100, pg_sys::PG_WAIT_EXTENSION);
+            pg_sys::ResetLatch(pg_sys::MyLatch);
+        }
+        pgrx::check_for_interrupts();
+        // SAFETY: as above.
+        let now_meta = unsafe { store::read_meta(index) };
+        if now_meta.generation != meta.generation {
+            error!("proven: the index was built again while this scan waited for its cache");
+        }
+        *meta = now_meta;
+    }
 }
 
 /// Waits for the index's cache up to `limit` microseconds (forever for `None`): the cache, or
@@ -577,6 +759,7 @@ pub extern "C-unwind" fn proven_rebuild_main(arg: pg_sys::Datum) {
         })
     });
     let Some((db, oid, generation)) = claimed else { return };
+    IN_WORKER.set(true);
     // SAFETY: once, in a worker that asked for a database connection.
     unsafe {
         pg_sys::BackgroundWorkerInitializeConnectionByOid(pg_sys::Oid::from(db), pg_sys::InvalidOid, 0);
@@ -600,6 +783,7 @@ pub extern "C-unwind" fn proven_rebuild_main(arg: pg_sys::Datum) {
         ),
         Outcome::Found => log!("proven: the cache of index {oid} was there (or folded forward) when its rebuild began: the table was not read"),
         Outcome::Gone(why) => log!("proven: the rebuild of index {oid} stopped: {why}"),
+        Outcome::Pages => {}
     }
     locked(t, || {
         let s = &t.slots[i];
@@ -639,6 +823,8 @@ unsafe extern "C-unwind" fn on_exit(_code: std::ffi::c_int, arg: pg_sys::Datum) 
 enum Outcome {
     Made(usize, Found),
     Found,
+    /// A format 4 index's cache, made from its pages (logged there).
+    Pages,
     Gone(String),
 }
 
@@ -824,6 +1010,34 @@ struct Plan {
 
 /// The rebuild of index `oid`'s build `generation` in slot `i`.
 unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Outcome {
+    // 0. A format 4 index: its cache is made from its pages (`store::mapped`, as a scan made it
+    // before `mapped_for_scan`), here so that no scan's timeout or cancel ends the work.
+    // SAFETY: in the worker's transactions.
+    let pages = unsafe {
+        retrying(|| {
+            let Some((heap, index)) = open(oid) else { return Err("the index is gone".to_owned()) };
+            let mut meta = store::read_meta(index);
+            let r = if meta.generation != generation {
+                Err("the index was built again".to_owned())
+            } else if meta.v5() {
+                Ok(false)
+            } else {
+                let t0 = std::time::Instant::now();
+                if meta.bytes > 0 {
+                    store::mapped(index, &mut meta);
+                }
+                log!("proven: made the cache of index {} from its pages in {:.1} s", u32::from(oid), t0.elapsed().as_secs_f64());
+                Ok(true)
+            };
+            close(heap, index);
+            r
+        })
+    };
+    match pages {
+        Err(why) => return Outcome::Gone(why),
+        Ok(true) => return Outcome::Pages,
+        Ok(false) => {}
+    }
     // 1. What the pages hold (or a cache there after all, or one folded forward from).
     // SAFETY: in the worker's transactions.
     let plan = unsafe {
