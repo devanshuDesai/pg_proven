@@ -651,8 +651,9 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   an hour for a fold to try it again. It passes over indexes of temporary tables, and does not
   start unless the disk has room for a second cache (with a quarter more) and for the build's
   temporary file of every row (with a sixteenth more; see "Building within
-  `maintenance_work_mem`" under Not yet), counted together when both go to one file system, or
-  unless `temp_file_limit` admits that file. It logs which of these it lacked. An index whose
+  `maintenance_work_mem`" under Not yet), counted together when both go to one file system, and
+  unless `temp_file_limit` admits that file. It logs which of these it lacked (open-search-bench
+  JOURNAL P117 tests each case: the worker waits, then rebuilds once room comes back). An index whose
   `lists` the user named is not
   rebuilt for its growth (the rebuild would keep that number of lists), but is rebuilt, with the
   same `lists`, when vacuum has removed as many rows as its build had, or when rows unlike the
