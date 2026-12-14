@@ -1050,27 +1050,95 @@ pub(crate) fn roots() -> Vec<PathBuf> {
     roots
 }
 
-/// Bytes free on the file system where a new build of `index` would write its cache, and the
-/// length of the cache `meta` names: whether a REINDEX has room for a second cache beside it.
-pub(crate) fn build_room(meta: &Meta) -> (u64, u64) {
-    (free_at(roots().remove(0)), meta.cache_bytes)
+/// What a REINDEX of an index needs from the disk, and what the disk has free (`build_room`).
+#[derive(Clone)]
+pub(crate) struct BuildRoom {
+    /// Bytes free on the file system where a new build would write its cache (the first root).
+    pub(crate) cache_free: u64,
+    /// The length of the cache the index has now: the new one is about as long.
+    pub(crate) cache: u64,
+    /// Bytes free on the file system where the build's temporary file goes: the least of those
+    /// `temp_tablespaces` names, as the build takes any one of them (the database's tablespace
+    /// when it names none).
+    pub(crate) temp_free: u64,
+    /// Whether that file system is the cache's: then both need room on it at once.
+    pub(crate) shared: bool,
 }
 
-/// Bytes free on the file system that holds `dir` (a root; `u64::MAX` if that cannot be read).
-fn free_at(mut dir: PathBuf) -> u64 {
+/// Bytes free on the file systems a new build of the index `meta` names would write to, and the
+/// length of its cache now. The build writes a second cache beside the first and, as it reads the
+/// table, a temporary file of every row (`am::spool_bytes`), which it deletes at its end.
+/// SAFETY: in a transaction (temp_tablespaces is read for it).
+pub(crate) unsafe fn build_room(meta: &Meta) -> BuildRoom {
+    let cache_dir = existing(roots().remove(0));
+    let cache_dev = device(&cache_dir);
+    // SAFETY: as the caller says.
+    let temps: Vec<PathBuf> = unsafe { temp_dirs() }.into_iter().map(existing).collect();
+    let temp = temps.iter().min_by_key(|d| free_in(d)).cloned().unwrap_or_else(|| cache_dir.clone());
+    BuildRoom {
+        cache_free: free_in(&cache_dir),
+        cache: meta.cache_bytes,
+        temp_free: free_in(&temp),
+        shared: cache_dev.is_some() && device(&temp) == cache_dev,
+    }
+}
+
+/// The directories a temporary file of this transaction's may go to, relative to PGDATA, as
+/// Postgres's `OpenTemporaryFile` chooses them: each tablespace `temp_tablespaces` names (a name
+/// of the database's own tablespace stands for it), or the database's tablespace if it names none.
+/// SAFETY: in a transaction.
+unsafe fn temp_dirs() -> Vec<PathBuf> {
+    // SAFETY: as the caller says; reads temp_tablespaces once a transaction, then copies its oids.
+    unsafe {
+        pg_sys::PrepareTempTablespaces();
+        let mut oids = [pg_sys::InvalidOid; 64];
+        let n = pg_sys::GetTempTablespaces(oids.as_mut_ptr(), oids.len() as std::ffi::c_int).max(0) as usize;
+        let mut spaces: Vec<pg_sys::Oid> = oids[..n.min(oids.len())].iter().map(|&t| if t == pg_sys::InvalidOid { pg_sys::MyDatabaseTableSpace } else { t }).collect();
+        if spaces.is_empty() {
+            spaces.push(pg_sys::MyDatabaseTableSpace);
+        }
+        spaces
+            .into_iter()
+            .map(|t| {
+                let mut path = [0 as std::ffi::c_char; pg_sys::MAXPGPATH as usize];
+                pg_sys::TempTablespacePath(path.as_mut_ptr(), t);
+                PathBuf::from(std::ffi::CStr::from_ptr(path.as_ptr()).to_string_lossy().into_owned())
+            })
+            .collect()
+    }
+}
+
+/// `dir` (under PGDATA if it is relative), or its nearest ancestor that exists: a directory not
+/// made yet is on the same file system as that ancestor, or one that holds it.
+fn existing(mut dir: PathBuf) -> PathBuf {
     if dir.is_relative() {
         // SAFETY: set by the postmaster before any backend starts.
         dir = Path::new(&unsafe { std::ffi::CStr::from_ptr(pg_sys::DataDir) }.to_string_lossy().into_owned()).join(dir);
     }
-    // (the root may not exist yet: its nearest ancestor that does is on the same file system or
-    // one that holds it)
     while !dir.exists() && dir.pop() {}
+    dir
+}
+
+/// The device of the file system that holds `dir`, an existing directory.
+fn device(dir: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(dir).ok().map(|m| m.dev())
+}
+
+/// Bytes free on the file system that holds `dir`, an existing directory (`u64::MAX` if that
+/// cannot be read).
+fn free_in(dir: &Path) -> u64 {
     let free = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok().and_then(|c| {
         let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
         // SAFETY: a path and a statvfs of ours.
         (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
     });
     free.unwrap_or(u64::MAX)
+}
+
+/// Bytes free on the file system that holds `dir` (a root; `u64::MAX` if that cannot be read).
+fn free_at(dir: PathBuf) -> u64 {
+    free_in(&existing(dir))
 }
 
 /// Whether a fold of what `meta` names has room for the cache it writes in some root: (room, bytes

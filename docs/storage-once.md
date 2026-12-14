@@ -755,6 +755,11 @@ Phases 1 to 7 of the work plan; the tests are `tests/model.rs` in `proven` (K), 
   and writes only the cache directory.
 - **Phase 3. Failed rebuilds back off** before the next attempt: 2 s doubling to 5 minutes, reset
   by a success. A rebuild that has been starting for 60 s (its worker never ran) counts as failed.
+  No free background worker slot is not a failure: the rebuild is tried again a second later, and
+  each backend logs that at most once a minute. A rebuild in its pause keeps its slot: another
+  index takes a free slot, then a done one, then a stale or paused-out one, never a slot whose
+  pause runs (taking one ended its pause, so with more indexes to make than workers, as after a
+  restore of many partitions, every plan tried every index again and logged each miss).
 
 - **Phase 4. F1's bound is against the cache's size, not the pages'.** A fold-forward reads the
   built ctids (8 of the 16 bytes a built row has in the pages), the dead bits and the delta it adds.

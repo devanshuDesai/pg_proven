@@ -671,6 +671,16 @@ unsafe fn kind(index: pg_sys::Relation) -> Kind {
     }
 }
 
+/// Bytes a build of `index` writes to its temporary file (`Spool`) for `rows` rows of `d`
+/// dimensions: each row once, as 16-bit floats for `halfvec` and `bit`, 4-byte floats for
+/// `vector` and `sparsevec` (densified).
+/// SAFETY: an open index.
+pub(crate) unsafe fn spool_bytes(index: pg_sys::Relation, rows: usize, d: usize) -> u64 {
+    // SAFETY: as the caller says.
+    let width: u64 = if matches!(unsafe { kind(index) }, Kind::Half | Kind::Bit) { 2 } else { 4 };
+    (rows as u64).saturating_mul(d as u64).saturating_mul(width)
+}
+
 /// What an index orders by: pgvector's `<->`, `<=>`, `<#>` or `<~>`.
 ///
 /// The kernel measures Euclidean distance (between unit vectors for cosine). Inner product is

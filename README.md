@@ -138,7 +138,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   superuser in the index's database, and evaluates the index's expressions as the table's owner
   (with a restricted search_path, as REINDEX does), so a function in one runs with its owner's rights. A rebuild that fails (an error, a cancel, a full disk) leaves
   no file, and the next scan that needs it starts another once a pause has passed that doubles
-  with each failure in a row, from 2 s to 5 minutes. `SELECT * FROM proven_rebuilds` shows each:
+  with each failure in a row, from 2 s to 5 minutes. A rebuild that finds no free
+  `max_worker_processes` slot is tried again a second later; that is not counted as a failure, and
+  each backend logs it at most once a minute (with the misses since). Up to 64 rebuilds wait or run
+  at once on a server; an index that needs one beyond them waits for a slot, and a rebuild in its
+  pause keeps its slot. `SELECT * FROM proven_rebuilds` shows each:
   index, state, phase, rows done of the total, failures in a row, start. Meanwhile an index scan
   waits up to `proven.rebuild_wait` (default 0) for the cache, then reads the table itself: one
   pass under the scan's snapshot, as CREATE INDEX reads rows (each under its HOT chain's root,
@@ -641,7 +645,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   `_ccnew` or `_ccold`), and tries again 1, 2 and 4 minutes later (a load that ends with a manual
   `VACUUM` or `ANALYZE` cancels the rebuild under way). After a fourth failure, the index waits
   an hour for a fold to try it again. It passes over indexes of temporary tables, and does not
-  start unless the disk has room for a second cache. An index whose `lists` the user named is not
+  start unless the disk has room for a second cache (with a quarter more) and for the build's
+  temporary file of every row (with a sixteenth more; see "Building within
+  `maintenance_work_mem`" under Not yet), counted together when both go to one file system, or
+  unless `temp_file_limit` admits that file. It logs which of these it lacked. An index whose
+  `lists` the user named is not
   rebuilt for its growth (the rebuild would keep that number of lists), but is rebuilt, with the
   same `lists`, when vacuum has removed as many rows as its build had, or when rows unlike the
   build's crowd its lists `proven.reindex_growth` times past what the index's growth explains.
@@ -800,7 +808,13 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   800k, 0.773 at 16 lists where it says 0.814, and within 0.004 of it from 128 lists. The count
   that first reached the target is up to twice the one that reaches it in the table, and that
   margin kept Cohere's queries at or above targets from 0.95 (0.95, 0.97 and 0.99 found 0.955,
-  0.982 and 0.997 at 10M), but not below (0.93 found 0.900). A count read between the two, which
+  0.982 and 0.997 at 10M), but not below (0.93 found 0.900). Those 10M figures are from an older
+  build. On partial indexes of Cohere 10M (library 8e9affdf, JOURNAL P104) the margin did not hold
+  as the rows grew: 0.99 found 0.987 at 1M, 0.977 at 2M and 0.9885 at 4M, and 0.85 found 0.844,
+  0.802 and 0.793. The table measures with the index's own rows, which past 1M rows are easier to
+  search than Cohere's queries. `proven_calibrate` on 500 real queries held every target at 4M and
+  all but 0.9 and 0.95 at 2M (P110); those two missed because the timed queries were harder than
+  the calibration sample (P112). A count read between the two, which
   reaches the target in the table, missed it on every target at 10M (0.95 found 0.911), so
   `proven.recall` does not do that. On two older sets the margin missed by a little near the
   top: GloVe 1M (200 dimensions, cosine) 0.99 found 0.9886 (0.9 and 0.95 found 0.914 and 0.955),
@@ -1481,12 +1495,15 @@ output folder).
   Inserts), and the delta those vectors filled stays in the index's file, unused, until a `REINDEX`
   (the automatic rebuild runs one once the index has 40,000 rows).
 - The automatic rebuild is Postgres's `REINDEX CONCURRENTLY`: while it runs, the disk holds two
-  caches, and a build's CPU (`max_parallel_maintenance_workers` + 1 threads) competes with
-  queries. It has no cost limit of its own, as autovacuum has.
-- pg_proven keeps four small tables in named dynamic shared memory (Postgres's DSM registry, so
+  caches and, until the build has read the table, its temporary file of every row (15.4 GB at 10
+  million rows of `halfvec(768)`, beside a cache of 7.2 GB there), and a build's CPU
+  (`max_parallel_maintenance_workers` + 1 threads) competes with queries. It has no cost limit of
+  its own, as autovacuum has.
+- pg_proven keeps five small tables in named dynamic shared memory (Postgres's DSM registry, so
   `shared_preload_libraries` is not needed). The first use of each in a server's run makes its
-  segment: the first map of a cache file, the first fold, the first cache made from the table, and
-  the first fold that outgrows its lists. If every dynamic shared memory slot is taken at that
+  segment: the first map of a cache file (two: the caches checked, and a count of damaged files
+  found), the first fold, the first cache made from the table, and the first fold that outgrows
+  its lists. If every dynamic shared memory slot is taken at that
   moment (64, plus 5 for each allowed backend; parallel queries take them), that statement fails
   with "too many dynamic shared memory segments" and rolls back. Later uses attach to the segment
   and take no slot.

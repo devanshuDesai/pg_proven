@@ -504,8 +504,9 @@ struct Target {
     removed: usize,
     /// The last measured fold's lists over the build's (`crowded`), if it is to be logged.
     crowded: Option<f64>,
-    free: u64,
-    cache: u64,
+    /// The disk's room for a REINDEX (`store::build_room`), and the bytes of its temporary file.
+    room: store::BuildRoom,
+    spool: u64,
 }
 
 impl Target {
@@ -575,19 +576,31 @@ unsafe fn attempt(oid: pg_sys::Oid, last: &mut Option<Target>, measure: &mut Opt
     }
 }
 
-/// Whether the file system holds room for a second cache of the index.
+/// Whether the disk holds room for a REINDEX of the index: a second cache beside the first, with a
+/// quarter more, and the build's temporary file of every row, with a sixteenth more for rows added
+/// while it reads them, on the same file system or on the one `temp_tablespaces` names. And
+/// whether `temp_file_limit` admits that file: a build it stops would only be tried again.
 fn room(target: &Target) -> bool {
-    let need = target.cache + target.cache / 4;
-    if target.free < need {
-        log!(
-            "proven: index \"{}\" holds {}, but the disk has {} MB free, not the {} MB a REINDEX would need: not rebuilt",
-            target.shown(),
-            target.held(),
-            target.free >> 20,
-            need >> 20
-        );
+    let room = &target.room;
+    let cache = room.cache + room.cache / 4;
+    let spool = target.spool + target.spool / 16;
+    // SAFETY: a setting of this backend's.
+    let limit = unsafe { pg_sys::temp_file_limit };
+    let short = if limit >= 0 && spool > (limit as u64) << 10 {
+        Some(format!("a REINDEX would write a {} MB temporary file, over temp_file_limit ({} MB)", spool >> 20, limit >> 10))
+    } else if room.shared && room.cache_free < cache.saturating_add(spool) {
+        Some(format!("the disk has {} MB free, not the {} MB a REINDEX would need ({} MB for a second cache and {} MB for its temporary file)", room.cache_free >> 20, cache.saturating_add(spool) >> 20, cache >> 20, spool >> 20))
+    } else if !room.shared && room.cache_free < cache {
+        Some(format!("the disk has {} MB free, not the {} MB a REINDEX would need for a second cache", room.cache_free >> 20, cache >> 20))
+    } else if !room.shared && room.temp_free < spool {
+        Some(format!("temp_tablespaces' disk has {} MB free, not the {} MB a REINDEX's temporary file would need", room.temp_free >> 20, spool >> 20))
+    } else {
+        None
+    };
+    if let Some(why) = &short {
+        log!("proven: index \"{}\" holds {}, but {why}: not rebuilt", target.shown(), target.held());
     }
-    target.free >= need
+    short.is_none()
 }
 
 /// The REINDEX itself, of the index the target names if that is still `oid`. Whether it was done,
@@ -823,7 +836,6 @@ unsafe fn look(oid: pg_sys::Oid) -> Option<Target> {
             let schema = pg_sys::get_namespace_name(namespace);
             (outgrown(rel, &meta) && !schema.is_null()).then(|| {
                 let (rows, built) = rows_of(&meta);
-                let (free, cache) = store::build_room(&meta);
                 Target {
                     schema: CStr::from_ptr(schema).to_owned(),
                     name: CStr::from_ptr((*(*rel).rd_rel).relname.data.as_ptr()).to_owned(),
@@ -833,8 +845,8 @@ unsafe fn look(oid: pg_sys::Oid) -> Option<Target> {
                     built,
                     removed: meta.removed_rows(),
                     crowded: crowded(&meta, growth(), crate::am::lists_option(rel) != 0).then(|| meta.fold_crowd as f64 / meta.build_crowd as f64),
-                    free,
-                    cache,
+                    room: store::build_room(&meta),
+                    spool: crate::am::spool_bytes(rel, rows, meta.dim as usize),
                 }
             })
         } else {

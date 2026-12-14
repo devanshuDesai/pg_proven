@@ -294,7 +294,15 @@ pub(crate) unsafe fn request(index: pg_sys::Relation, meta: &Meta) -> Option<usi
                 _ => {}
             }
         }
-        let i = found.or_else(|| t.slots.iter().position(|s| matches!(s.state.load(Relaxed), FREE | DONE | FAILED) || stale(s)))?;
+        // Another index's slot: a free one first, then a done one, then one whose start went stale
+        // or whose failure's backoff has passed. Never a failure still in its backoff: taking it
+        // ends that backoff, and with more indexes to make than workers to make them (partitions
+        // after a restore) every plan would try every index again, and log each miss.
+        let state = |s: &Slot| s.state.load(Relaxed);
+        let open = |s: &Slot| stale(s) || (state(s) == FAILED && at >= s.retry_at.load(Relaxed));
+        let i = found.or_else(|| {
+            t.slots.iter().position(|s| state(s) == FREE).or_else(|| t.slots.iter().position(|s| state(s) == DONE)).or_else(|| t.slots.iter().position(open))
+        })?;
         let s = &t.slots[i];
         if !mine(s) || s.generation.load(Relaxed) != generation {
             s.failures.store(0, Relaxed);
@@ -325,7 +333,7 @@ pub(crate) unsafe fn request(index: pg_sys::Relation, meta: &Meta) -> Option<usi
             .set_notify_pid(pid)
             .load_dynamic();
         if worker.is_err() {
-            failed(t, i, "no background worker slot was free (max_worker_processes)");
+            no_worker(t, i);
         }
     }
     Some(i)
@@ -344,6 +352,35 @@ fn failed(t: &Shared, i: usize, why: &str) {
         n
     });
     log!("proven: the rebuild of index {} from the table failed ({n} in a row): {why}", s.index.load(Relaxed));
+}
+
+/// Marks slot `i`'s rebuild not started: no background worker slot was free (max_worker_processes),
+/// all taken by other rebuilds, folds, parallel queries. That is not the rebuild's failure: it is
+/// tried again in a second, when a worker may have ended, and adds nothing to the failures or their
+/// backoff. A backend logs it at most once a minute, with the misses since its last line.
+fn no_worker(t: &Shared, i: usize) {
+    let s = &t.slots[i];
+    let at = now();
+    locked(t, || {
+        s.state.store(FAILED, Relaxed);
+        s.pid.store(0, Relaxed);
+        s.retry_at.store(at + 1_000_000, Relaxed);
+    });
+    thread_local! {
+        // (when this backend last logged a miss, and the misses since)
+        static LOGGED: std::cell::Cell<(i64, u64)> = const { std::cell::Cell::new((i64::MIN, 0)) };
+    }
+    let (last, misses) = LOGGED.get();
+    if last != i64::MIN && at - last < 60_000_000 {
+        LOGGED.set((last, misses + 1));
+        return;
+    }
+    LOGGED.set((at, 0));
+    let more = if misses > 0 { format!(" ({misses} more misses in this backend since its last such line)") } else { String::new() };
+    log!(
+        "proven: no background worker slot was free (max_worker_processes) for the rebuild of index {} from the table: tried again in a second{more}",
+        s.index.load(Relaxed)
+    );
 }
 
 /// The index's cache, for an index scan that found none: has this node's rebuild of it started,
@@ -390,6 +427,7 @@ unsafe fn wait(index: pg_sys::Relation, meta: &mut Meta, limit: Option<i64>) -> 
         if limit.is_some_and(|l| now() - start >= l) {
             let why = match (slot, state) {
                 (None, _) => ", but every rebuild slot is taken".to_owned(),
+                (_, FAILED) if failures == 0 => ", but no background worker slot was free to make it (max_worker_processes)".to_owned(),
                 (_, FAILED) => format!(", and the last {failures} attempts failed (see the server log)"),
                 _ => String::new(),
             };
