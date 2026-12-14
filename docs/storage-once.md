@@ -463,11 +463,14 @@ A node tries these in order:
   index's current generation? If not, the index costs `disable_cost`, and the worker is started. The
   planner then picks the exact sequential scan: 6.1 s at 10M (REPORT), the same answer, slower.
 - **Index scans already planned** (prepared statements, generic plans, and plans made while the
-  worker runs with `proven.rebuild_wait` not 0). `amrescan` answers from a pass over the table once
-  fewer than `proven.rebuild_passes` scans of the index (default 1) hold one on this node, and
+  worker runs with `proven.rebuild_wait` not 0). A scan answers from a pass over the table once
+  fewer than `proven.rebuild_passes` scans of the index (default 1) read it on this node, and
   waits for the cache or a free pass meanwhile (`rebuild_wait` -1, the default: a shared table of
-  (database, index, pid) entries, given back when the scan's memory context goes, and cleared for
-  a pid that is gone); at 0 or more it waits that long for the cache, then reads the table. The
+  (database, index, pid) entries, each held only while its scan reads the table, given back on
+  ERROR when the scan's memory context goes, and cleared for a pid that is gone). Passes of one
+  lock group (a query's leader and its parallel workers) do not count against each other, and a
+  scan does not wait for a worker that has waited for a lock for 1 s or more. At 0 or more a scan
+  waits that long for the cache, then reads the table. The
   pass: the
   heap AM's `index_build_range_scan` under the scan's MVCC snapshot yields each visible row under
   its HOT chain root's ctid (its index entry's), past the index's predicate. The index's
@@ -656,13 +659,18 @@ view.
 - **Q3, planned scans of a set index (new risk).** Q2 for `vector[]` sets: `==>` as an index scan
   and as a bitmap scan, and the sets nearest a vector by their nearest member.
 - **Q1c, table passes (found by test: under 100 queries a second the passes of every scan made a
-  10 s rebuild of 500,000 rows take 104 s).** At `rebuild_wait` -1 the planner keeps the index;
-  one scan (a cursor's) reads the table at once and holds its pass; a second scan waits until the
-  cursor closes, a third ends at its statement_timeout, and a pass held by a terminated backend is
-  given back. After a failed rebuild a scan reads the table at once.
+  10 s rebuild of 500,000 rows take 104 s).** At `rebuild_wait` -1 the planner keeps the index; a
+  cursor left open after its FETCH holds no pass; while one scan reads the table (held there by a
+  test hook), a second waits until that read ends, a third ends at its statement_timeout, and a
+  pass held by a terminated backend is given back. After a failed rebuild a scan reads the table
+  at once.
 - **Q1d, a format 4 cache under statement_timeout (found by test: none of 6,126 queries answered
   in 61 s).** With a 100 ms timeout, shorter than making the cache from the pages, a rebuild worker
   makes it, and queries answer.
+- **Q1e, waits that would hang (found by review).** A UNION ALL of two scans of one index while
+  the rebuild is held does not wait for its own pass. A format 4 scan with no cache whose
+  transaction an ALTER TABLE waits behind, and one whose transaction holds ACCESS EXCLUSIVE on the
+  table, each see the worker wait for a lock, make the cache themselves, and answer.
 - **Q4, what a pass may not do (found by review).** A reader with only SELECT, whose temporary
   view an index expression's function finds first, runs no code as the owner. A nested loop with
   the set index on its inner side and `rebuild_wait = 1s` takes one wait, not one a rescan, and its

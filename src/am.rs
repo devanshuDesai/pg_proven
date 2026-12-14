@@ -2557,8 +2557,9 @@ unsafe extern "C-unwind" fn amcostestimate(
         let rows = (*info).tuples.max(1.0);
         // A format 5 index on a node with no cache of its build (and none to fold forward from)
         // is priced out while a worker makes it from the table: the planner takes the exact
-        // sequential scan meanwhile. With proven.rebuild_wait above 0 and the rebuild under way,
-        // it is not: the scan waits for the cache, and leaves the CPU to the rebuild.
+        // sequential scan meanwhile. With proven.rebuild_wait not 0 and the rebuild under way, it
+        // is not: the scan waits for the cache (at -1, only while proven.rebuild_passes other scans
+        // read the table), and leaves the CPU to the rebuild.
         let rel = pg_sys::index_open((*info).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
         let ready = crate::rebuild::cache_ready(rel) || crate::rebuild::scan_waits(rel);
         pg_sys::index_close(rel, pg_sys::NoLock as pg_sys::LOCKMODE);
@@ -4154,7 +4155,8 @@ struct ScanState {
     /// Did a rescan of this scan wait for the cache in vain? Later ones then only look.
     waited: bool,
     /// The table pass this scan holds while the node makes the index's cache (`rebuild::TablePass`,
-    /// at `proven.rebuild_wait` -1): held across rescans, given back at the scan's end.
+    /// at `proven.rebuild_wait` -1): taken at the scan's start or before a later pass over the table
+    /// (`table_pass`), given back after each.
     pass: Option<crate::rebuild::TablePass>,
     /// In a serializable transaction, what the scan has read and locked (`serial`).
     reads: Option<crate::serial::Reads>,
@@ -4564,6 +4566,21 @@ impl ScanState {
     /// snapshot (`each_table_row`) that measures each row the quals keep exactly, as `delta_hits`
     /// measures the delta's, and keeps what `search` keeps (`Nearest`). Returns those and how many
     /// rows the quals kept.
+    /// Before a pass over the table: at `proven.rebuild_wait` -1, a table pass, waited for while the
+    /// index's rebuild runs and the passes are taken (`rebuild::wait_pass`); held until the pass
+    /// ends, so that a cursor left open, or a query that goes on after its index scan, holds none.
+    fn table_pass(&mut self, index: pg_sys::Relation) {
+        if self.pass.is_none() && crate::rebuild::REBUILD_WAIT.get() < 0 {
+            // SAFETY: the scan's open index.
+            self.pass = unsafe { crate::rebuild::wait_pass(index) };
+        }
+        if self.pass.is_some() {
+            // SAFETY: a backend's latch and data directory. (For tests: holds the pass while the file
+            // `proven_pause_table_pass` is in the data directory.)
+            unsafe { crate::rebuild::pause("table_pass") };
+        }
+    }
+
     unsafe fn table_search(&self, index: pg_sys::Relation, snapshot: pg_sys::Snapshot, k: usize) -> (Vec<Hit>, usize) {
         let exact = Exact::new(self, self.dim);
         let mut near = Nearest::new(k);
@@ -4596,6 +4613,7 @@ impl ScanState {
         if let Some((index, snapshot)) = self.table {
             // No cache: every row the filter columns' quals keep, each checked on the heap.
             let mut rows: Vec<(u64, bool)> = Vec::new();
+            self.table_pass(index);
             // SAFETY: the scan's index and snapshot.
             unsafe {
                 each_table_row(index, snapshot, &self.quals, d, self.order == Order::Cosine, &mut |id, _| {
@@ -4604,6 +4622,7 @@ impl ScanState {
                     }
                 })
             };
+            self.pass = None;
             rows.sort_unstable();
             rows.dedup();
             return rows;
@@ -4759,8 +4778,10 @@ impl ScanState {
             // (each pass reads the whole table; keeping a thousand rows costs little beside that,
             // and saves the passes a larger LIMIT than the planner saw would take)
             let k = k.max(1000);
+            self.table_pass(index);
             // SAFETY: the scan's index and snapshot, which last as long as the scan.
             let (hits, rows) = unsafe { self.table_search(index, snapshot, k) };
+            self.pass = None;
             (self.hits, self.at, self.k, self.done) = (hits, 0, k, k >= rows);
             self.searches += 1;
             return;

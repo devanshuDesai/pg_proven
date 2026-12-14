@@ -2258,6 +2258,11 @@ pub(crate) fn mapped_if_there(index: pg_sys::Relation, meta: &Meta) -> Option<Rc
     Some(m)
 }
 
+/// Is a file of the cache `meta` names on this node (published by whoever made it)?
+pub(crate) fn published(index: pg_sys::Relation, meta: &Meta) -> bool {
+    roots().iter().any(|root| meta_path(root, index, meta).is_file())
+}
+
 /// Has this backend found the pages of `index`'s build `meta` names damaged (`rebuild`)?
 pub(crate) fn pages_damaged(index: pg_sys::Relation, meta: &Meta) -> bool {
     DAMAGED_PAGES.with(|d| d.borrow().get(&rel(index)).is_some_and(|(g, _)| *g == meta.generation))

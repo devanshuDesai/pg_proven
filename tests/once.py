@@ -1329,10 +1329,11 @@ def t_q1b_wait_plans_index():
 def t_q1c_table_passes():
     """Q1c: at proven.rebuild_wait's default (-1), a query planned while the rebuild is under way takes the index.
     Its scan reads the table at once while fewer than proven.rebuild_passes (1) scans of the index read it, and
-    holds that pass to its end: a second session's scan waits, a third's ends at its statement_timeout, and the
-    second reads the table once the first scan ends (the rebuild is still held), as it does once a holder's
-    backend is terminated. Every scan returns a sequential scan's rows. A failed rebuild leaves nothing to wait
-    for: the scan reads the table at once."""
+    gives the pass back when its read ends: a cursor left open after its FETCH holds none. While a scan holds the
+    pass (held there by a test hook), a second session's scan waits, a third's ends at its statement_timeout, and
+    the second reads the table once the first ends its read (the rebuild is still held), as it does once a
+    holder's backend is terminated. Every scan returns a sequential scan's rows. A failed rebuild leaves nothing
+    to wait for: the scan reads the table at once."""
     n = Node("r", 28975).init().start()
     extensions(n)
     load(n, n=100_000)
@@ -1345,27 +1346,13 @@ def t_q1c_table_passes():
         want = c.execute(sql, (q, q)).fetchall()
 
     def same(got):
-        return [r[0] for r in got] == [r[0] for r in want] and [r[1] for r in got] == [r[1] for r in want]
+        return isinstance(got, list) and [r[0] for r in got] == [r[0] for r in want] and [r[1] for r in got] == [r[1] for r in want]
 
     def session():
         c = n.connect()
         c.execute("SET proven.rebuild_wait = -1")
         return c
 
-    lose_cache(n, "items_ix")
-    n.flag("proven_slow_chunks")  # (a rebuild of some seconds, held until the flag goes)
-    log0 = len(n.log())
-    a = session()
-    plan = plan_of(n, sql, q, q, conn=a)  # (the planner's look starts the rebuild)
-    time.sleep(0.5)
-    state = n.one("SELECT state FROM proven_rebuilds WHERE index = 'items_ix'::regclass")
-    # The first scan: a cursor's, which holds its pass while the cursor is open. (That it is an index scan shows
-    # in the second session's wait: a sequential scan holds no pass.)
-    a.execute("BEGIN")
-    t0 = time.time()
-    a.execute("DECLARE cur CURSOR FOR " + sql, (q, q))
-    first = a.execute("FETCH ALL FROM cur").fetchall()
-    first_took = time.time() - t0
     out = {}
 
     def run(key, conn, timeout=None):
@@ -1379,7 +1366,32 @@ def t_q1c_table_passes():
         out[key + "_at"] = time.time()
         out[key + "_took"] = time.time() - t
 
+    def pauses(after):
+        return n.log()[after:].count("a scan pauses at table_pass")
+
+    lose_cache(n, "items_ix")
+    n.flag("proven_slow_chunks")  # (a rebuild of some seconds, held until the flag goes)
+    log0 = len(n.log())
+    a = session()
+    plan = plan_of(n, sql, q, q, conn=a)  # (the planner's look starts the rebuild)
+    time.sleep(0.5)
+    state = n.one("SELECT state FROM proven_rebuilds WHERE index = 'items_ix'::regclass")
+    # A cursor left open after its FETCH: its read is over, and it holds no pass.
+    a.execute("BEGIN")
+    t0 = time.time()
+    a.execute("DECLARE cur CURSOR FOR " + sql, (q, q))
+    first = a.execute("FETCH ALL FROM cur").fetchall()
+    first_took = time.time() - t0
     b, d = session(), session()
+    run("open", b, "20s")
+    a.execute("COMMIT")
+    # A scan held in its read (the hook): the second session's scan waits; the third ends at its timeout.
+    n.flag("proven_pause_table_pass")
+    mark = len(n.log())
+    ta = threading.Thread(target=run, args=("a", a))
+    ta.start()
+    a_holds = n.wait_log("a scan pauses at table_pass", timeout=30, after=mark)
+    b.execute("SET statement_timeout = 0")
     tb = threading.Thread(target=run, args=("b", b))
     tb.start()
     td = threading.Thread(target=run, args=("d", d, "1s"))
@@ -1389,38 +1401,50 @@ def t_q1c_table_passes():
     td.join(timeout=30)
     d_err = out.get("d")
     d_timeout = isinstance(d_err, psycopg.errors.QueryCanceled) and 0.8 < out.get("d_took", 0) < 5
-    closed_at = time.time()
-    a.execute("COMMIT")  # (the cursor's scan ends, and its pass with it)
+    freed_at = time.time()
+    n.flag("proven_pause_table_pass", False)  # (the first scan's read ends, and its pass with it)
+    ta.join(timeout=60)
     tb.join(timeout=60)
-    b_after = out.get("b_at", 0) - closed_at
+    b_after = out.get("b_at", 0) - freed_at
     held = n.one("SELECT state FROM proven_rebuilds WHERE index = 'items_ix'::regclass")
-    check("Q1c: rebuild_wait -1 plans the index; one scan reads the table at once and holds its pass; a second waits until it ends, a third ends at statement_timeout",
-          plan == "index" and state == "running" and same(first) and first_took < 30
-          and b_waits and d_timeout and isinstance(out.get("b"), list) and same(out["b"]) and 0 <= b_after < 10 and held == "running",
-          f"plan {plan}; rebuild {state} -> {held}; first scan {first_took:.2f} s, same rows {same(first)}; "
-          f"second waiting at 2 s: {b_waits}, done {b_after:.2f} s after the cursor closed, same rows {isinstance(out.get('b'), list) and same(out['b'])}; "
+    check("Q1c: rebuild_wait -1 plans the index; a cursor left open holds no pass; while one scan reads the table, a second waits until its read ends, a third ends at statement_timeout",
+          plan == "index" and state == "running" and same(first) and first_took < 30 and same(out.get("open")) and out.get("open_took", 99) < 10
+          and a_holds and b_waits and d_timeout and same(out.get("a")) and same(out.get("b")) and 0 <= b_after < 10 and held == "running",
+          f"plan {plan}; rebuild {state} -> {held}; cursor's scan {first_took:.2f} s, same rows {same(first)}; "
+          f"scan beside the open cursor {out.get('open_took', 0):.2f} s, same rows {same(out.get('open'))}; held in its read: {a_holds}; "
+          f"second waiting at 2 s: {b_waits}, done {b_after:.2f} s after the read ended, same rows {same(out.get('b'))}; "
           f"third: {type(d_err).__name__} after {out.get('d_took', 0):.2f} s")
-    # A holder whose backend is terminated: its pass goes with it.
-    a.execute("BEGIN")
-    a.execute("DECLARE cur CURSOR FOR " + sql, (q, q))
-    a.execute("FETCH ALL FROM cur").fetchall()
-    apid = a.execute("SELECT pg_backend_pid()").fetchone()[0]
+    # A holder whose backend is terminated: its pass goes with it (the waiter takes it, and the hook holds it).
+    a = session()
+    n.flag("proven_pause_table_pass")
+    mark = len(n.log())
     out.clear()
+    ta = threading.Thread(target=run, args=("a", a))
+    ta.start()
+    a_holds = n.wait_log("a scan pauses at table_pass", timeout=30, after=mark)
+    apid = a.info.backend_pid
     tb = threading.Thread(target=run, args=("b", b))
     tb.start()
     time.sleep(1.5)
-    b_waits2 = tb.is_alive()
+    b_waits2 = tb.is_alive() and pauses(mark) == 1
     killed_at = time.time()
     n.one("SELECT pg_terminate_backend(%s)", apid)
+    t0 = time.time()
+    while time.time() - t0 < 30 and pauses(mark) < 2:
+        time.sleep(0.05)
+    b_took_at = time.time() - killed_at
+    b_holds = pauses(mark) == 2
+    n.flag("proven_pause_table_pass", False)
+    ta.join(timeout=60)
     tb.join(timeout=60)
-    b_after2 = out.get("b_at", 0) - killed_at
     try:
         a.close()
     except psycopg.Error:
         pass
     check("Q1c: a pass held by a backend that is terminated is given back",
-          b_waits2 and isinstance(out.get("b"), list) and same(out["b"]) and 0 <= b_after2 < 10,
-          f"waiting at 1.5 s: {b_waits2}; done {b_after2:.2f} s after the terminate")
+          a_holds and b_waits2 and b_holds and b_took_at < 10 and isinstance(out.get("a"), psycopg.Error) and same(out.get("b")),
+          f"waiting at 1.5 s: {b_waits2}; took the pass {b_took_at:.2f} s after the terminate: {b_holds}; "
+          f"terminated scan: {type(out.get('a')).__name__}; same rows {same(out.get('b'))}")
     n.flag("proven_slow_chunks", False)
     waited = wait_rebuilt(n, "items_ix", timeout=120)
     made(n, log0)
@@ -1437,14 +1461,17 @@ def t_q1c_table_passes():
     paused = n.wait_log("pauses at before_fold", after=log0)
     a, b = session(), session()
     # (b's generic plan, made while the rebuild is under way: the index; it is kept after the rebuild fails)
-    b.execute("SET statement_timeout = '20s'")  # (a wait for a's pass would hang: a commits after b's scan)
+    b.execute("SET statement_timeout = '20s'")  # (a wait for a's pass would hang: a's read ends after b's scan)
     b.pgconn.exec_(b"PREPARE p(halfvec) AS SELECT id, embedding <=> $1 AS d FROM items ORDER BY embedding <=> $1 LIMIT 10")
     b.execute("SET plan_cache_mode = force_generic_plan")
     lit = n.one("SELECT %s::text", q)  # (simple protocol: EXECUTE takes the query vector as a literal)
     gplan = "\n".join(r[0] for r in b.execute(f"EXPLAIN EXECUTE p('{lit}')").fetchall())
-    a.execute("BEGIN")
-    a.execute("DECLARE cur CURSOR FOR " + sql, (q, q))
-    a.execute("FETCH ALL FROM cur").fetchall()  # (holds the pass while the rebuild is under way)
+    n.flag("proven_pause_table_pass")
+    mark = len(n.log())
+    out.clear()
+    ta = threading.Thread(target=run, args=("a", a))
+    ta.start()
+    a_holds = n.wait_log("a scan pauses at table_pass", timeout=30, after=mark)  # (holds the pass while the rebuild is under way)
     pid = n.one("SELECT pid FROM proven_rebuilds WHERE state = 'running'")
     n.one("SELECT pg_cancel_backend(%s)", pid)
     t0 = time.time()
@@ -1458,16 +1485,17 @@ def t_q1c_table_passes():
     except psycopg.Error as e:
         failed_rows = [repr(e)]
     failed_took = time.time() - t0
-    a.execute("COMMIT")
+    n.flag("proven_pause_table_pass", False)
+    ta.join(timeout=60)
     a.close()
     b.close()
     n.flag("proven_pause_before_fold", False)
     n.one("SELECT proven_rebuild('items_ix'::regclass)")
     check("Q1c: after a failed rebuild, a scan reads the table at once though another holds the pass; after the rebuild, index scans, exact",
-          bool(paused) and "Index Scan" in gplan and fstate == "failed" and same(failed_rows) and failed_took < 10
-          and waited is not None and after == "index" and bad == 0 and plans == {"index"},
+          bool(paused) and a_holds and "Index Scan" in gplan and fstate == "failed" and same(failed_rows) and failed_took < 10
+          and same(out.get("a")) and waited is not None and after == "index" and bad == 0 and plans == {"index"},
           f"rebuild {fstate}; generic plan index: {'Index Scan' in gplan}; scan {failed_took:.2f} s, same rows {same(failed_rows)}; "
-          f"cache in {waited and round(waited, 1)} s; plan after {after}; {bad} differ")
+          f"holder's rows same {same(out.get('a'))}; cache in {waited and round(waited, 1)} s; plan after {after}; {bad} differ")
     n.destroy()
 
 
@@ -1507,6 +1535,112 @@ def t_q1d_pages_cache_under_timeout():
     check("Q1d: under a statement_timeout shorter than making a format 4 cache, a worker makes it and queries answer; exact",
           plan == "index" and got is not None and same and bool(line) and bad == 0 and plans == {"index"},
           f"plan {plan}; first answer after {answered:.1f} s and {timeouts} timeouts; same rows {same}; worker: {line[-1].split('proven: ')[-1] if line else 'no line'}; {bad} differ")
+    n.destroy()
+
+
+def t_q1e_waits_never_hang():
+    """Q1e: the waits for a rebuild never hang a query. (1) At rebuild_wait -1, a UNION ALL of two scans of the
+    same index, while the rebuild is held: both scans start at the executor's start, and the second does not wait
+    for the pass its own backend holds. (2) A format 4 index (codes_in_pages) with no cache file, queried by a
+    transaction whose table lock an ALTER TABLE waits behind: the worker's lock waits behind the ALTER TABLE, so
+    the scan makes the cache itself once it sees the worker wait for a lock. (3) The same in a transaction that
+    holds an ACCESS EXCLUSIVE lock on the table. Each answers in a few seconds with a sequential scan's rows."""
+    n = Node("r", 28975).init().start()
+    extensions(n)
+    load(n, n=100_000)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    q1, q2 = (HalfVector(v) for v in queries(2))
+    one = "SELECT id, embedding <=> %s AS d FROM items ORDER BY embedding <=> %s LIMIT 10"
+    union = f"({one}) UNION ALL ({one})"
+    with n.connect() as c:
+        c.execute("SET enable_indexscan = off")
+        c.execute("SET enable_bitmapscan = off")
+        want = c.execute(union, (q1, q1, q2, q2)).fetchall()
+        want1 = c.execute(one, (q1, q1)).fetchall()
+
+    def same(got, w):
+        return isinstance(got, list) and [r[0] for r in got] == [r[0] for r in w] and [r[1] for r in got] == [r[1] for r in w]
+
+    def timed(c, sql, args):
+        t = time.time()
+        try:
+            return c.execute(sql, args).fetchall(), time.time() - t
+        except psycopg.Error as e:
+            return e, time.time() - t
+
+    lose_cache(n, "items_ix")
+    n.flag("proven_pause_before_fold")
+    log0 = len(n.log())
+    n.sql("SELECT proven_rebuild('items_ix'::regclass, false)")
+    paused = n.wait_log("pauses at before_fold", after=log0)
+    c = n.connect()
+    c.execute("SET proven.rebuild_wait = -1")
+    c.execute("SET statement_timeout = '20s'")
+    p = "\n".join(r[0] for r in c.execute("EXPLAIN " + union, (q1, q1, q2, q2)).fetchall())
+    got, took = timed(c, union, (q1, q1, q2, q2))
+    c.close()
+    n.flag("proven_pause_before_fold", False)
+    check("Q1e: a UNION ALL of two scans of the same index, while the rebuild is held, does not wait for its own pass",
+          bool(paused) and p.count("Index Scan") == 2 and same(got, want) and took < 10,
+          f"index scans in the plan: {p.count('Index Scan')}; {took:.2f} s; same rows {same(got, want)}"
+          + ("" if isinstance(got, list) else f"; {type(got).__name__}"))
+    wait_rebuilt(n, "items_ix", timeout=120)
+    # Format 4, no cache file; the scan's transaction holds an ACCESS SHARE lock an ALTER TABLE waits behind.
+    n.sql("DROP INDEX items_ix")
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops) WITH (codes_in_pages = true)")
+    lose_cache(n, "items_ix")
+    log0 = len(n.log())
+    a = n.connect(autocommit=False)
+    a.execute("SET statement_timeout = '30s'")
+    a.execute("SELECT 1 FROM items LIMIT 1")
+    zout = {}
+
+    def alter():
+        z = n.connect()
+        try:
+            z.execute("SET lock_timeout = '60s'")
+            z.execute("ALTER TABLE items ADD COLUMN zz int")
+            zout["ok"] = True
+        except psycopg.Error as e:
+            zout["ok"] = e
+        z.close()
+
+    tz = threading.Thread(target=alter)
+    tz.start()
+    t0 = time.time()
+    queued = False
+    while time.time() - t0 < 10 and not queued:
+        queued = n.one("SELECT count(*) FROM pg_locks WHERE relation = 'items'::regclass AND NOT granted") > 0
+        time.sleep(0.05)
+    plan = plan_of(n, one, q1, q1, conn=a)
+    got, took = timed(a, one, (q1, q1))
+    worker_waits = n.one("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'proven rebuild' AND wait_event_type = 'Lock'")
+    a.rollback()
+    tz.join(timeout=60)
+    a.close()
+    lines = [l.split("proven: ")[-1] for l in n.log()[log0:].splitlines() if "of index" in l and "proven:" in l]
+    check("Q1e: format 4, no cache, an ALTER TABLE queued behind the scan's transaction: the worker waits behind it, and the scan makes the cache itself",
+          queued and plan == "index" and same(got, want1) and took < 15 and zout.get("ok") is True,
+          f"ALTER TABLE queued: {queued}; plan {plan}; {took:.2f} s; same rows {same(got, want1)}"
+          + ("" if isinstance(got, list) else f" ({type(got).__name__})")
+          + f"; workers in a lock wait after: {worker_waits}; ALTER TABLE: {zout.get('ok')}; log: {lines[-2:]}")
+    # Format 4, no cache file; the scan's own transaction holds ACCESS EXCLUSIVE on the table.
+    n.sql("ALTER TABLE items DROP COLUMN zz")
+    lose_cache(n, "items_ix")
+    log0 = len(n.log())
+    a = n.connect(autocommit=False)
+    a.execute("SET statement_timeout = '30s'")
+    a.execute("LOCK TABLE items IN ACCESS EXCLUSIVE MODE")
+    plan = plan_of(n, one, q1, q1, conn=a)
+    got, took = timed(a, one, (q1, q1))
+    a.rollback()
+    a.close()
+    lines = [l.split("proven: ")[-1] for l in n.log()[log0:].splitlines() if "of index" in l and "proven:" in l]
+    bad, plans = exact(n, nq=20)
+    check("Q1e: format 4, no cache, in a transaction that holds ACCESS EXCLUSIVE on the table: the scan makes the cache itself; exact after",
+          plan == "index" and same(got, want1) and took < 15 and bad == 0 and plans == {"index"},
+          f"plan {plan}; {took:.2f} s; same rows {same(got, want1)}" + ("" if isinstance(got, list) else f" ({type(got).__name__})")
+          + f"; log: {lines[-2:]}; after: {bad} differ, plans {plans}")
     n.destroy()
 
 

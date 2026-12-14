@@ -99,7 +99,13 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   standby is ready as soon as a REINDEX replays. A rebuild worker makes it, and index scans wait
   for it: before this version each scan made it itself, so a `statement_timeout` shorter than the
   making ended every attempt (on a promoted standby of 500,000 rows with a 500 ms timeout, none of
-  6,126 queries answered in 61 s; open-search-bench JOURNAL P119). Format 5 suits most: its cost is the time a node
+  6,126 queries answered in 61 s; open-search-bench JOURNAL P119). A scan makes it itself when no
+  worker can (no shared memory for rebuilds, damaged pages), when the worker has waited for a
+  lock for a second or more (the lock can be behind the scan's own transaction), and when the
+  worker made a cache it could not publish (a rebuild during a standby's replay of a fold, or
+  after a crash between a fold's write and its metapage move, sees rows the cache holds marked
+  dead; until the next fold each backend then makes its own). In that last case a
+  `statement_timeout` shorter than the making still ends each attempt. Format 5 suits most: its cost is the time a node
   without a cache takes to make one, during which queries use a sequential scan. Those scans also
   take the CPU the rebuild needs. On a standby of 300,000 rows (Cohere, 768 d, 4 cores), the cache
   was ready 4.2 s after a REINDEX replayed with 2 queries a second, but 27 to 32 s after it with
@@ -159,8 +165,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   sequential scan in one process (on 1,000,000 Cohere rows, 0.87 s against 0.72 s: each row is
   measured in f64 in one pass of eight lanes, and halves are read with the CPU's F16C
   instruction where it has it); the first pass prepares for 1,000 rows, and each rescan (a nested loop's inner side)
-  waits for the cache only once, and keeps its pass to the scan's end. At 0, that is only for
-  plans made before (a prepared statement's generic plan). The first scan that finds the cache
+  waits for the cache only once. A scan holds its pass only while it reads the table, so a cursor
+  left open, or a query that goes on after its index scan, holds none; and the scans of one query
+  (a UNION ALL's two scans of the index, or a parallel query's processes) do not wait for each
+  other's passes. A scan does not wait for a worker that has waited for a lock for a second or
+  more: it reads the table at once, as the wait could be behind its own transaction's lock. At 0,
+  a table pass is only for plans made before (a prepared statement's generic plan). The first scan that finds the cache
   gone makes the node's backends plan the table's statements again (a relcache invalidation, as
   ANALYZE sends), so such a plan reads the table once, and its next execution takes the
   planner's sequential scan, in parallel where the settings allow it. When the cache is made again, the backends plan again once
