@@ -1499,8 +1499,15 @@ output folder).
 - Under inner product, a row longer than the index admits (M: see Inner product) is refused until
   a `REINDEX`: it cannot be lifted, and the delta keeps no vectors once there is a segment.
 - An index with no segment keeps each row as 4-byte floats (a halfvec's too), so it takes rows of
-  at most about 4,080 dimensions (fewer with filter columns); a longer row is refused with an error
-  that says so. A built index encodes its rows, which are smaller.
+  at most 4,078 dimensions (4,080 with `codes_in_pages`; 2 fewer for each filter column); a longer row is refused with an error
+  that says so. A built index encodes its rows, which are smaller: an index built on rows of 4,096
+  dimensions (the width of Qwen3-Embedding-8B, NV-Embed-v2 and e5-mistral) takes more of them, and
+  is exact through inserts and VACUUM (once.py X12). An index has no segment when it was created
+  on an empty table, after a `TRUNCATE`, and on a partition created empty under a partitioned
+  table's proven index; for such wide columns, every insert into it fails until it is built on
+  rows. So for columns of more than 4,078 dimensions: create the index after the first load; drop
+  it before a `TRUNCATE` and create it again after the reload; load a new partition as a table of
+  its own, index it, then `ALTER TABLE ... ATTACH PARTITION`, which adopts that index.
 - Cancelling `CREATE INDEX` waits for the step of the kernel's build under way: a block of 4,096
   rows (well under a second at 1,024 dimensions on one thread; four times as long at twice the
   dimension), or the eigendecomposition. Writing the index's pages at the end does not look for

@@ -2872,6 +2872,64 @@ def t_x11_bypassed_vacuum_drops_dead_rows():
     p.destroy()
 
 
+def t_x12_wide_rows():
+    """X12: rows of 4,096 dimensions, the width of several open embedding models (pgvector's indexes take at most
+    4,000): halfvec(4096) under L2 and vector(4096) under cosine, each row six Cohere rows side by side (so the rows
+    span thousands of directions, not 768). Built on 10,000 rows, the index is exact (index scan against sequential
+    scan, same snapshot) after the build, after 2,000 inserts and after a VACUUM of 1 row in 7, and an approximate
+    search returns 10 rows. An index with no segment keeps rows as 4-byte floats in at most two pages (README), so
+    on an empty table and after a TRUNCATE a row of 4,096 dimensions is refused with an error that names the limit;
+    the test checks that refusal is that error and nothing worse."""
+    n = Node("x12", 28977).init().start()
+    extensions(n)
+    rows, more = 10_000, 2_000
+    base = cohere(6 * (rows + more))
+    wide = np.hstack([base[j * (rows + more):(j + 1) * (rows + more)] for j in range(6)])[:, :4096]
+    q0 = np.fromfile(DATA / "cohere-100k" / "queries.f32", dtype=np.float32).reshape(-1, 768)
+    qs = [np.concatenate([q0[(i + 37 * j) % len(q0)] for j in range(6)])[:4096] for i in range(10)]
+
+    def refused(sql_or_load):
+        try:
+            sql_or_load()
+            return "accepted"
+        except psycopg.Error as e:
+            return f"refused: {e.diag.message_primary}"
+
+    for typ, ops, op in (("halfvec", "halfvec_l2_ops", "<->"), ("vector", "vector_cosine_ops", "<=>")):
+        t = f"w_{typ}"
+        n.sql(f"CREATE TABLE {t} (id int, embedding {typ}(4096), cat int)")
+        n.sql(f"CREATE INDEX {t}_ix ON {t} USING proven (embedding {ops})")
+        empty = refused(lambda: load(n, table=t, n=5, typ=typ, d=4096, vectors=wide, create=False))
+        n.sql(f"DROP INDEX {t}_ix")
+        load(n, table=t, n=rows, typ=typ, d=4096, vectors=wide, create=False)
+        t0 = time.time()
+        n.sql(f"CREATE INDEX {t}_ix ON {t} USING proven (embedding {ops})")
+        built = time.time() - t0
+        bad, plans = [], set()
+        for step in ("build", "inserts", "vacuum"):
+            if step == "inserts":
+                load(n, table=t, n=more, typ=typ, d=4096, vectors=wide[rows:], start_id=rows, create=False)
+            elif step == "vacuum":
+                n.sql(f"DELETE FROM {t} WHERE id % 7 = 0")
+                n.sql(f"VACUUM {t}")
+            b, p = exact(n, table=t, op=op, typ=typ, d=4096, qs=qs, plan="index")
+            bad.append(b)
+            plans |= p
+        wrap = HalfVector if typ == "halfvec" else Vector
+        with n.connect() as c:
+            register_vector(c)
+            c.execute("SET proven.recall = 0.9")
+            got = [len(c.execute(f"SELECT id FROM {t} ORDER BY embedding {op} %s LIMIT 10", (wrap(q),)).fetchall()) for q in qs]
+        n.sql(f"TRUNCATE {t}")
+        truncated = refused(lambda: load(n, table=t, n=5, typ=typ, d=4096, vectors=wide, create=False))
+        limit = lambda s: s.startswith("refused") and "4-byte floats" in s
+        check(f"X12: {typ}(4096) ({ops}): exact after the build, inserts and VACUUM; with no segment a row is refused with the limit",
+              bad == [0, 0, 0] and plans == {"index"} and min(got) == 10 and limit(empty) and limit(truncated),
+              f"built in {built:.1f} s on {rows} rows; {bad} differ ({sorted(plans)}); approximate rows {min(got)} to {max(got)}; "
+              f"empty index: {empty[:120]}; after TRUNCATE: {truncated[:60]}")
+    n.destroy()
+
+
 def t_x5_rebuild_writes_without_locks():
     """X5: a rebuild's last step writes the whole cache (seconds to minutes at 10M rows). Meanwhile (the worker paused
     there) VACUUM, which takes the index's fold lock, and an ALTER TABLE, behind which every INSERT would queue, must
