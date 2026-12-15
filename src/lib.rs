@@ -148,6 +148,8 @@ pub(crate) static CACHE_DIR: GucSetting<Option<std::ffi::CString>> = GucSetting:
 pub(crate) static CACHE_IN_BACKUPS: GucSetting<bool> = GucSetting::<bool>::new(true);
 /// Seconds a cache file that a fold (or a cache made again) replaced stays (see `store::remove_others`).
 pub(crate) static REPLACED_CACHE_KEEP: GucSetting<i32> = GucSetting::<i32>::new(3600);
+/// The most rows of an index whose view a standby's scan makes itself (`once::overlay`).
+pub(crate) static VIEW_ROWS_MAX: GucSetting<i32> = GucSetting::<i32>::new(2_000_000);
 /// Kilobytes of its own memory a backend keeps for the unfolded rows of indexes it is not
 /// scanning (see `store::keep_within_budget`).
 pub(crate) static DELTA_MEMORY: GucSetting<i32> = GucSetting::<i32>::new(65536);
@@ -320,6 +322,16 @@ pub extern "C-unwind" fn _PG_init() {
         i32::MAX,
         GucContext::Sighup,
         GucFlags::UNIT_S,
+    );
+    GucRegistry::define_int_guc(
+        c"proven.view_rows_max",
+        c"The most rows (built and folded) of an index whose view a scan on a node folding its cache forward makes itself.",
+        c"While a rebuild worker folds a node's cache forward (a standby after a replayed fold, a promoted standby), scans search a view: the older cache file less the rows removed since, by a mask the worker writes first. Where a fold is replayed while the worker folds forward to the one before, one scan of the node makes the new view's mask from the index's pages (8 bytes a row read and sorted) while the others wait for it; past this many rows they wait for the worker instead. 0: scans never make a view's mask.",
+        &VIEW_ROWS_MAX,
+        0,
+        i32::MAX,
+        GucContext::Sighup,
+        GucFlags::default(),
     );
     GucRegistry::define_int_guc(
         c"proven.delta_memory",

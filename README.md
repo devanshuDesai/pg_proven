@@ -96,13 +96,17 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   needs this has a rebuild worker do it, and searches a view meanwhile: the older cache file less
   the rows removed since (a bit mask made from the pages' row ids, dead-row bits and the first word
   of each folded record) and the rows past it as unfolded rows. The view returns the rows the folded
-  cache would. The worker makes the view's mask and writes it beside the caches before it folds
-  forward, and the node's queries read it, so a query waits only while the worker starts and
-  reads those words. Where a fold arrives while the worker folds forward to the one before, one
-  query of the node makes the new view's mask while the others wait for it, on an index of at most
-  2 million rows; on a larger one the queries wait for the worker. Under a 3 s fold forward and a
-  1 s `statement_timeout`, every query on a standby of about 25,000 rows answered, the first at once
-  (tests/once.py X31). A view is only made over a file this server has read whole since it started
+  cache would (tests/once.py X31 checks exact searches over views; recall over a view at
+  `proven.recall` below 1 was not measured). The worker makes the view's mask and writes it beside
+  the caches before it folds forward, and the node's queries read it, so a query waits while the
+  worker starts and reads those words, and, where this server has not read the older file whole
+  since it started, while the worker reads it for its checksum (7 GB at 10M rows). Where a fold
+  arrives while the worker folds forward to the one before, one query of the node makes the new
+  view's mask while the others wait for it, on an index of at most `proven.view_rows_max` rows
+  (2 million by default); on a larger one the queries wait for the worker. A promoted standby's
+  queries keep the worker's view (X32). Under a 3 s fold forward and a 1 s `statement_timeout`, one
+  backend's 4,338 queries in 6 s on a standby of about 25,000 rows all answered, the first at once
+  (X31). A view is only made over a file this server has read whole since it started
   (a query does not read a 7 GB file for its checksum). The server keeps that note in a shared table
   of 4,096 files; on a node with more cache and delta files than that, a note can give way to
   another's, and queries then wait for the worker. Searches over a view are slower than over

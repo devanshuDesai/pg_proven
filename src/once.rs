@@ -254,11 +254,24 @@ unsafe fn alive_of(index: pg_sys::Relation, meta: &Meta, from: &Mapped, id: &Cac
 }
 
 /// The most rows (built rows and folded records) of an index whose view a scan makes itself
-/// (`overlay`), where the worker made none for the fold (one replayed while it folded forward). One
-/// backend of the node makes it while the others wait; it reads 8 bytes a row from the pages and
-/// sorts them, about 0.1 s for each million rows. Past this, scans wait for the worker, which makes
-/// the view before it folds forward.
-const VIEW_ROWS_MAX: u64 = 2_000_000;
+/// (`overlay`), where the worker made none for the fold (one replayed while it folded forward):
+/// `proven.view_rows_max`, 2,000,000 by default. One backend of the node makes it while the others
+/// wait; it reads 8 bytes a row from the pages and sorts them. Past this, scans wait for the worker,
+/// which makes the view before it folds forward.
+fn view_rows_max() -> u64 {
+    crate::VIEW_ROWS_MAX.get().max(0) as u64
+}
+
+/// Was the file at `path` given its name (its change time: the rename after its last write) since
+/// this server started?
+fn named_since_start(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // (Postgres's timestamps count microseconds from 2000-01-01, 946,684,800 s after 1970-01-01)
+    let Ok(m) = fs::metadata(path) else { return false };
+    let named = (m.ctime() - 946_684_800) * 1_000_000 + m.ctime_nsec() / 1_000;
+    // SAFETY: set once by the postmaster before any backend starts.
+    named >= unsafe { pg_sys::PgStartTime }
+}
 
 /// The view of `from` (`id`) at the fold `meta` names (`overlay`): the metapage as a search over it
 /// reads it (`Meta::overlay`), or `meta` itself where the folds since the file only removed rows.
@@ -268,10 +281,15 @@ fn view_of(meta: &Meta, id: &CacheId) -> Meta {
 
 /// The mask of the view `view` of `from` (`id`) that a backend of this node wrote (`make_view`):
 /// made from the pages at the view's fold or later, which mark at least the rows that fold removed.
+/// Not a view's mask named before this server started: the pages it was made from may hold changes
+/// the node no longer has (one rewound onto another timeline by pg_rewind, which needs the server
+/// stopped, had a vacuum's marks replayed before the vacuum's metapage).
 fn view_mask(index: pg_sys::Relation, view: &Meta, from: &Mapped, id: &CacheId) -> Option<(Vec<u64>, usize)> {
     roots()
         .iter()
-        .filter_map(|root| read_mask(&mask_path(root, index, view.generation, view.fold, view.fold_nonce)))
+        .map(|root| mask_path(root, index, view.generation, view.fold, view.fold_nonce))
+        .filter(|path| !view.is_view() || named_since_start(path))
+        .filter_map(|path| read_mask(&path))
         .find(|mask| (mask.generation, mask.fold, mask.nonce) == (view.generation, view.fold, view.fold_nonce) && mask.base == (id.fold, id.nonce, from.seg.rows() as u64) && mask.base_sum == from.sum)
         .map(|mask| (mask.alive, mask.rows as usize))
 }
@@ -603,7 +621,7 @@ unsafe fn mask_forward(index: pg_sys::Relation, meta: &Meta, from: Rc<Mapped>, i
 /// The worker that folds forward writes the mask first (`forward`, `make_view`), so a scan reads
 /// it and does no more. A scan makes it itself only where the worker made none for this fold (a
 /// fold replayed while the worker folded forward to the one before), the index has at most
-/// `VIEW_ROWS_MAX` rows, and this server has read the file whole since it started (`held`): one
+/// `proven.view_rows_max` rows, and this server has read the file whole since it started (`held`): one
 /// backend of the node makes it, under a lock on its name, while the others wait (answering a
 /// cancel and statement_timeout) and then read it. Where the folds since the file only removed rows
 /// (vacuum's), the view is the fold's own mask (`mask_forward`'s), written under the fold's name,
@@ -633,7 +651,7 @@ pub(crate) unsafe fn overlay(index: pg_sys::Relation, meta: &Meta) -> Option<(Rc
         let view = view_of(meta, &id);
         let mask = match view_mask(index, &view, &from, &id) {
             Some(found) => found,
-            None if meta.rows as u64 + id.folded / meta.record_len() as u64 > VIEW_ROWS_MAX => continue,
+            None if meta.rows as u64 + id.folded / meta.record_len() as u64 > view_rows_max() => continue,
             // (a file of a format without checks on each read: its ids' check reads it whole,
             // `alive_of`, and a scan waits for the worker instead)
             None if !from.seg.checked() => continue,

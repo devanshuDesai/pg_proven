@@ -240,13 +240,14 @@ impl Meta {
     /// fold a metapage counts) and nonce name no cache file: they key this backend's delta (`LIVE`)
     /// and name the files of its unfolded rows (`run_path`) apart from those of the fold's own
     /// cache and of `id`'s, which start at other lines; and they change with each fold the pages
-    /// make, since a fold may mark rows removed (records past the line too). The nonce also changes
-    /// with the node's timeline: a view's mask is made from pages that may hold changes a node
-    /// rewound onto another timeline does not have (a vacuum's marks replayed before its metapage).
+    /// make, since a fold may mark rows removed (records past the line too). It stays across a
+    /// promotion, so the worker's mask still serves a promoted standby's scans; a mask made before
+    /// the server started is not used (`once::view_mask`), as a node rewound onto another timeline
+    /// has started since.
     pub(crate) fn overlay(&self, id: &CacheId) -> Meta {
         let mut v = *self;
         v.fold = OVERLAY_FOLD | self.fold;
-        v.fold_nonce = (self.fold_nonce ^ id.nonce.rotate_left(29) ^ id.fold.rotate_left(47) ^ (timeline() as u64).rotate_left(13) ^ 0x9e37_79b9_7f4a_7c15) | 1;
+        v.fold_nonce = (self.fold_nonce ^ id.nonce.rotate_left(29) ^ id.fold.rotate_left(47) ^ 0x9e37_79b9_7f4a_7c15) | 1;
         v.folded = id.folded;
         v
     }
@@ -2010,6 +2011,10 @@ pub(crate) struct MaskFile {
 /// Writes (synced, then named) the mask file of the cache (generation, fold, nonce) over the cache
 /// file `base` names: the bits `alive`, then the trailer. A few hundred KB where a cache is GBs.
 fn write_mask(path: &Path, generation: u64, fold: u64, nonce: u64, base: &CacheId, base_rows: usize, base_sum: u64, alive: &[u64], rows: usize) -> io::Result<()> {
+    if crate::fault("mask_write_fail") {
+        // (for tests: a mask that cannot be written, as on a full disk)
+        return Err(io::Error::other("an injected fault (mask_write_fail)"));
+    }
     let mut tmp = TempFile::new(path, "");
     let mut out: Vec<u8> = Vec::with_capacity(8 * alive.len() + MASK_TRAILER);
     alive.iter().for_each(|w| out.extend_from_slice(&w.to_le_bytes()));
@@ -2541,6 +2546,12 @@ pub(crate) fn sweep_this_database() {
     }
 }
 
+/// The fold a file of the build whose names start with `build` is of (`cache_path`): for a view's
+/// file (`Meta::overlay`), the pages' fold it was made at.
+fn fold_named(name: &str, build: &str) -> Option<u64> {
+    name.strip_prefix(build).and_then(|r| r.split(['.', '-']).next()).and_then(|f| f.parse::<u64>().ok()).map(|f| f & !OVERLAY_FOLD)
+}
+
 /// Removes the masks of the index's build (`Mask`) named before the mask at `path`, and its copies
 /// in other roots: the fold `path` gives holds the rows theirs did, less those removed since. (A
 /// backend that read the metapage before that fold finds the metapage moved on when it takes the
@@ -2553,6 +2564,7 @@ fn remove_older_masks(path: &Path) {
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
     let build = name.rsplit_once('-').map_or(String::new(), |(b, _)| b.to_owned() + "-");
     let Some(db) = db_of(path) else { return };
+    let Some(my_fold) = fold_named(&name, &build) else { return };
     remove_other_runs(db, &build, name.trim_end_matches(".mask"));
     let named = |m: &Metadata| m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128;
     let Ok(mine) = fs::metadata(path).map(|m| named(&m)) else { return };
@@ -2562,7 +2574,7 @@ fn remove_older_masks(path: &Path) {
             let other = entry.file_name().to_string_lossy().into_owned();
             // (and the lock files of views' masks, `once::overlay`, left by a backend that ended
             // while it made one)
-            if !other.starts_with(&build) || !(other.ends_with(".mask") || other.ends_with(".mask.lock")) || (other == name && same) {
+            if !other.starts_with(&build) || !(other.ends_with(".mask") || other.ends_with(".mask.lock")) || (other == name && same) || fold_named(&other, &build).is_none_or(|f| f > my_fold) {
                 continue;
             }
             if other == name || entry.metadata().ok().map(|m| named(&m)).is_some_and(|at| at < mine) {
@@ -2615,6 +2627,7 @@ fn remove_others(path: &Path) {
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
     let build = name.rsplit_once('-').map_or(String::new(), |(b, _)| b.to_owned() + "-");
     let Some(db) = db_of(path) else { return };
+    let Some(my_fold) = fold_named(&name, &build) else { return };
     remove_other_runs(db, &build, name.trim_end_matches(".seg"));
     // (when the file was given its name: the rename that does so comes after its last write, and
     // sets its change time)
@@ -2628,10 +2641,12 @@ fn remove_others(path: &Path) {
         let same = dir == path.parent().unwrap();
         for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
             let other = entry.file_name().to_string_lossy().into_owned();
-            // (the masks of folds before this file's: it holds what they gave, and is newer; and the
-            // lock files of views' masks, `once::make_view`)
+            // (the masks of this fold and those before it, named before this file: it holds what
+            // they gave, and is newer; and the lock files of views' masks, `once::make_view`. Not
+            // those of later folds: a view's mask made for a fold replayed while this file was
+            // written serves that fold's scans until its own cache is there)
             if other.starts_with(&build) && (other.ends_with(".mask") || other.ends_with(".mask.lock")) {
-                if entry.metadata().ok().map(|m| named(&m)).is_some_and(|at| at < mine) {
+                if fold_named(&other, &build).is_some_and(|f| f <= my_fold) && entry.metadata().ok().map(|m| named(&m)).is_some_and(|at| at < mine) {
                     let _ = fs::remove_file(entry.path());
                 }
                 continue;

@@ -737,13 +737,19 @@ unsafe fn forward_for_scan(index: pg_sys::Relation, meta: &mut Meta) -> Option<R
         return Some(m);
     }
     let (db, oid) = (my_db(), oid_of(index));
-    let (mut asked, mut since, mut worker_wait, mut restarts) = (false, None, None, 0u32);
+    let (mut asked, mut since, mut worker_wait, mut restarts, mut restarted_at) = (false, None, None, 0u32, None);
     loop {
         if asked && slot_of(t, db, oid, meta.generation).is_some_and(|i| t.slots[i].state.load(Relaxed) == DONE) {
             // (done since the last look: its file, or a fold replayed meanwhile)
             if let Some(m) = unsafe { once::find(index, meta, once::Find::Named) } {
                 return Some(m);
             }
+            // (a worker started again at this fold that ended with nothing this scan can map, as a
+            // mask it could not write: the scan makes the cache itself rather than start another)
+            if restarted_at == Some(meta.fold()) {
+                return unsafe { store::mapped(index, meta) };
+            }
+            restarted_at = Some(meta.fold());
             restarts += 1;
             if restarts > 8 {
                 return unsafe { store::mapped(index, meta) };
