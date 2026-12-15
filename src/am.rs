@@ -6889,6 +6889,32 @@ fn proven_index_info(index: pg_sys::Oid) -> TableIterator<'static, (name!(format
     TableIterator::new(vec![row])
 }
 
+/// The files this node keeps for the proven indexes of the current database, in every directory
+/// they may be in (`proven.cache_dir`, `$PGDATA/pg_proven` and its part that backups skip): what
+/// `pg_total_relation_size` does not count, as the index's pages hold about 16 bytes a built row
+/// and its cache some 600 at 768 dimensions (round 22, A6). One row a file: the index's oid (NULL
+/// where the name gives none), the kind (cache, mask, unfolded rows, temporary, lock, other), the
+/// bytes, whether the index still has that file (false for one the sweep will remove: its index
+/// dropped, REINDEXed or moved; a cache a fold replaced stays true until `proven.replaced_cache_keep`
+/// runs out), and the path: relative to the data directory, as `pg_relation_filepath` gives it, or
+/// absolute under `proven.cache_dir`. Only `pg_monitor` (and superusers) may run it: it shows paths.
+#[pg_extern(volatile, parallel_safe)]
+fn proven_files() -> TableIterator<'static, (name!(index, Option<pg_sys::Oid>), name!(kind, String), name!(bytes, i64), name!(kept, bool), name!(path, String))> {
+    // SAFETY: this backend's database, set before any query runs.
+    let db = unsafe { pg_sys::MyDatabaseId }.to_u32();
+    TableIterator::new(store::files_of(db).into_iter().map(|(id, kind, bytes, kept, path)| (id.map(pg_sys::Oid::from), kind.to_string(), bytes as i64, kept, path)))
+}
+
+extension_sql!(
+    r#"
+-- proven_files shows paths on the server: for monitoring roles only.
+REVOKE ALL ON FUNCTION proven_files() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION proven_files() TO pg_monitor;
+"#,
+    name = "proven_files_grant",
+    requires = [proven_files],
+);
+
 /// Reads the index's mapped bytes once so later searches find them in memory; returns how many.
 #[pg_extern(volatile, parallel_safe)]
 fn proven_prewarm(index: pg_sys::Oid) -> i64 {

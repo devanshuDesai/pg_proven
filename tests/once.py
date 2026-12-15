@@ -8647,6 +8647,55 @@ def t_x37_jsonb_plan_choice():
     n.destroy()
 
 
+def t_x38_files():
+    """X38: proven_files(), the files a node keeps for the current database's proven indexes (round 22, A6:
+    pg_total_relation_size counts the pages, about 16 bytes a built row, not the cache). 20,000 rows built under two
+    indexes, 3,000 more unfolded and searched. (a) Each file in the database's two directories is listed once with
+    its size; the first index's cache is listed as 'cache', kept; its unfolded rows as 'unfolded rows'. (b) After
+    DROP INDEX of the second index, no file of it is listed as kept. (c) A role without pg_monitor may not run it;
+    one with pg_monitor may."""
+    n = Node("files38", 28991).init().start()
+    extensions(n)
+    load(n, table="items", n=20_000)
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    n.sql("CREATE INDEX items_ix2 ON items USING proven (embedding halfvec_l2_ops)")
+    load(n, table="items", n=3_000, start_id=20_000, create=False)
+    with n.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        c.execute("SELECT id FROM items ORDER BY embedding <=> (SELECT embedding FROM items WHERE id = 1) LIMIT 5").fetchall()
+    ix, ix2 = n.one("SELECT 'items_ix'::regclass::oid"), n.one("SELECT 'items_ix2'::regclass::oid")
+    db = n.one("SELECT oid FROM pg_database WHERE datname = 'postgres'")
+    dirs = [n.dir / "pg_proven" / str(db), n.dir / "pg_proven" / "pgsql_tmp" / str(db)]
+
+    def disk():
+        return {str(f.relative_to(n.dir)): f.stat().st_size for d in dirs if d.exists() for f in d.iterdir() if f.is_file()}
+
+    rows = n.sql("SELECT index, kind, bytes, kept, path FROM proven_files()")
+    files = disk()
+    listed = {r[4]: r[2] for r in rows}
+    kinds = sorted({(r[0] == ix, r[1], r[3]) for r in rows})
+    check("X38 (a): proven_files lists each file in the database's directories once, with its size; the index's cache as 'cache' (kept) and its unfolded rows",
+          listed == files and len(rows) == len(listed) and (True, "cache", True) in kinds and (True, "unfolded rows", True) in kinds,
+          f"{len(rows)} rows, {len(files)} files on disk, same: {listed == files}; kinds (first index, kind, kept): {kinds}; "
+          f"bytes {sum(listed.values()) >> 10} KiB; only listed {sorted(set(listed) - set(files))[:3]}; only on disk "
+          f"{sorted(set(files) - set(listed))[:3]}; sizes differ {[p for p in listed if p in files and listed[p] != files[p]][:3]}")
+    n.sql("DROP INDEX items_ix2")
+    after = n.sql("SELECT index, kind, kept FROM proven_files() WHERE index = %s", ix2)
+    check("X38 (b): after DROP INDEX, no file of the dropped index is listed as kept", not any(r[2] for r in after), f"rows of the dropped index: {after}")
+    n.sql("CREATE ROLE plain38 LOGIN")
+    n.sql("CREATE ROLE mon38 LOGIN")
+    n.sql("GRANT pg_monitor TO mon38")
+    try:
+        n.sql("SELECT count(*) FROM proven_files()", user="plain38")
+        refused = ""
+    except psycopg.Error as e:
+        refused = str(e).splitlines()[0]
+    allowed = n.one("SELECT count(*) FROM proven_files()", user="mon38")
+    check("X38 (c): a role without pg_monitor may not run proven_files; one with pg_monitor may",
+          "permission denied" in refused and allowed == len(n.sql("SELECT 1 FROM proven_files()")), f"plain: {refused or 'allowed'}; pg_monitor: {allowed} rows")
+    n.destroy()
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":

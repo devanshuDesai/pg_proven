@@ -17,6 +17,13 @@ CREATE FUNCTION proven_index_info("index" oid) RETURNS TABLE (
     fold_crowd real)
     STRICT STABLE PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_index_info_wrapper';
 
+-- The files this node keeps for the current database's proven indexes (cache, masks, unfolded
+-- rows, temporary files), which pg_total_relation_size does not count; for monitoring roles only.
+CREATE FUNCTION proven_files() RETURNS TABLE ("index" oid, kind text, bytes bigint, kept bool, path text)
+    STRICT VOLATILE PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_files_wrapper';
+REVOKE ALL ON FUNCTION proven_files() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION proven_files() TO pg_monitor;
+
 -- What an index measured at build under a filter that keeps one row in 100: per list count, the
 -- share of the true 10 nearest kept rows found (proven.recall widens its count under quals by it).
 CREATE FUNCTION proven_filtered_recall("index" oid) RETURNS TABLE (lists int, recall real)

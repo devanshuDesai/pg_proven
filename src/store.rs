@@ -2437,6 +2437,38 @@ fn ident_of(stem: &str) -> Option<Ident> {
     Some((oid, spc, number))
 }
 
+/// The files in database `db`'s directories, one in each root (`am::proven_files`): the index's
+/// oid as the name gives it (None where it gives none), the kind, the bytes, whether the index still
+/// has that file (false for one the sweep will remove: its index dropped, REINDEXed or moved), and
+/// the path (relative to the data directory for the roots in it); by path.
+pub(crate) fn files_of(db: u32) -> Vec<(Option<u32>, &'static str, u64, bool, String)> {
+    let mut out = Vec::new();
+    for entry in db_dirs(db).iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten()) {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let kind = if name.contains("tmp.") {
+            "temporary"
+        } else if name.ends_with(".lock") {
+            "lock"
+        } else if name.ends_with(".seg") {
+            "cache"
+        } else if name.ends_with(".mask") {
+            "mask"
+        } else if name.ends_with(".run") {
+            "unfolded rows"
+        } else {
+            "other"
+        };
+        let id = if kind == "temporary" { None } else { ident_of(&name) };
+        out.push((id.map(|i| i.0), kind, meta.len(), id.is_some_and(alive), entry.path().display().to_string()));
+    }
+    out.sort_by(|a, b| a.4.cmp(&b.4));
+    out
+}
+
 /// Does the catalog, as this transaction sees it, have index `oid` with that file?
 fn in_catalog((oid, spc, number): Ident) -> bool {
     // SAFETY: a catalog lookup by oid; the tuple is released before it returns.
