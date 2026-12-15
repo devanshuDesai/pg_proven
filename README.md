@@ -864,6 +864,14 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   rows in the index, `REINDEX INDEX CONCURRENTLY` it: the old pages go with the old index, and its
   files as the transaction commits (see Giving the disk back; a backend that still maps one lets
   go of it at the end of its next transaction).
+- **Seeing the files.** `pg_total_relation_size` counts an index's pages, about 16 bytes a built
+  row, and not its cache, some 600 bytes a row at 768 dimensions. `SELECT * FROM proven_files()`
+  lists every file pg_proven keeps for the current database's indexes, in each directory it may
+  use: the index's oid, the kind (cache, mask, unfolded rows, temporary, lock, other), the bytes,
+  whether the index still has that file (false for one the next sweep removes), and the path,
+  relative to the data directory or absolute under `proven.cache_dir`. Only `pg_monitor` and
+  superusers may run it, as it shows paths on the server. For disk alerts:
+  `SELECT index::regclass, sum(bytes) FROM proven_files() GROUP BY 1`.
 - **A vacuum that skips the indexes.** When the dead rows are on under 2% of the table's pages,
   VACUUM does not vacuum the indexes, of any kind: it calls no `ambulkdelete`, and leaves those
   rows' line pointers dead (LP_DEAD) in the table. pg_proven's cleanup still folds the rows added
