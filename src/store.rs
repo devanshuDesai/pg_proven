@@ -1735,8 +1735,11 @@ thread_local! {
 /// floats, in an index with no segment: up to about 30 MB a partition at 768 dimensions) until it
 /// ends. One it let go of is read again from the index's pages (and its files mapped again) at its
 /// next search. A delta that a scan open in this backend holds stays as well: letting go of it
-/// would free nothing until the scan ends, and the scan's next rescan would read it all again (a
-/// LATERAL join over many partitions rescans each one for each outer row). The work is in the
+/// would free nothing until the scan lets go of it. A scan of an index with no segment lets go of
+/// its vectors once it has measured them (`am::ScanState::search`), so a query over many
+/// partitions holds about the limit, and a LATERAL join that rescans each partition for each outer
+/// row reads again, at each rescan, the deltas the limit let go of (least lately used first, so
+/// all of them where the partitions' deltas pass the limit). The work is in the
 /// deltas let go of: the sums are kept as each delta is put back. At the end of a transaction that
 /// let go of 4 MB or more, the backend's free heap goes back to the system (`malloc_trim`): glibc
 /// keeps a freed block in the middle of its heap, and once it has freed a block of a few MB that it

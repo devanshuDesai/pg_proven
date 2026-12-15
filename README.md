@@ -688,14 +688,19 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   about 30 MB an index below the fold line. A backend keeps each index's rows between queries.
   `proven.delta_memory` (default 64 MB) limits what one backend keeps of the indexes it is not
   searching: past the limit, it lets go of those it searched least lately and reads them again at
-  their next search. The index searched last stays, and a scan holds what it reads until it ends,
-  so a query over many partitions at once (or a LATERAL join that rescans each of them) holds each
-  one's rows while it runs; the backend lets go of what passes the limit when the transaction
-  ends. Between queries, the limit also keeps a backend's maps of files of unfolded rows to
-  16,384. On 40 partitions of 2,000 rows each, a backend that searched every partition grew by
+  their next search. The index searched last stays. A scan of an index with no segment measures
+  its rows once, keeps their bounds (24 bytes a row) and lets go of the vectors, so the limit holds
+  within a query too: a query over many partitions at once (a MergeAppend opens a scan of each)
+  holds about the limit, and a LATERAL join that rescans each partition reads the rows of those
+  past the limit again at each rescan. (Earlier builds held every open scan's rows until the query
+  ended: a new backend's ordered query over 100 partitions of 2,000 rows of 768 dimensions rose by
+  597 MB, against 80 MB at the default limit and 34 MB at `'16MB'` now; once.py X36.) Between queries, the limit
+  also keeps a backend's maps of files of unfolded rows to 16,384. On 40 partitions of 2,000 rows each, a backend that searched every partition grew by
   231 MB with no limit (`'1GB'`), 65 MB at the default and 18 MB at `'16MB'`, and answered exactly
-  at each; at `'16MB'`, a LATERAL join of 4 queries over all 40 at once read each partition's rows
-  once, and the backend was 7 MB larger after it (once.py X28). At the end of a transaction that
+  at each; at `'16MB'`, a LATERAL join of 4 queries over all 40 at once answered exactly, read
+  3.95 times the index pages of a backend at `'1GB'` (which keeps every partition's rows), and the
+  backend was 26 MB
+  larger after it (once.py X28). At the end of a transaction that
   let go of 4 MB or more, the backend gives its free heap back to the system (glibc's
   `malloc_trim`; without it, the backend stayed 235 MB larger after the join).
 - **Rebuilds when an index outgrows its lists.** A fold keeps the build's lists: one for every 64

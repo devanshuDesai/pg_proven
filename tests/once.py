@@ -1982,6 +1982,28 @@ def rss_anon(pid):
     return 0.0
 
 
+def peak_anon(c, sql, args=()):
+    """The rows of `sql` on connection c, and how far its backend's anonymous memory rose above where it was, at
+    most, while it ran (read every 2 ms by a second thread), in MB."""
+    pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+    before = rss_anon(pid)
+    top, stop = [before], threading.Event()
+
+    def poll():
+        while not stop.is_set():
+            top.append(rss_anon(pid))
+            time.sleep(0.002)
+
+    th = threading.Thread(target=poll)
+    th.start()
+    try:
+        rows = c.execute(sql, args).fetchall()
+    finally:
+        stop.set()
+        th.join()
+    return rows, round(max(top) - before, 1)
+
+
 def t_q4_table_pass_limits():
     """Q4: what a pass over the table may not do, found by a review of the fallback. (1) Run the owner's code in a
     reader's session as the owner: an index expression whose function sets search_path = public would find the
@@ -7379,11 +7401,11 @@ def t_x28_delta_budget():
     '16MB' answers exactly on 6 partitions after the passes, and after 100 rows more are filed in 3 of them by
     another backend. (d) A cursor open on one partition while the same backend searches the other 39 returns the
     same 50 rows as a sequential scan. (e) An ordered query over the parent (40 index scans under a MergeAppend, all
-    open at once, each holding its rows) answers exactly at '16MB'. (f) A LATERAL join of 4 queries over the parent
-    (each of the 40 scans rescanned for each query) at '16MB' answers exactly and reads the index pages of no more
-    than 1.5 times the deltas a backend at '1GB' reads for it (rows a scan holds are not let go of while it is open,
-    so a rescan does not read them again); and once the query ends, the backend lets go of what passes the limit:
-    it grows by at most 48 MB over the two runs."""
+    open at once; each lets go of its rows once it has measured them) answers exactly at '16MB'. (f) A LATERAL join of 4 queries over the parent
+    (each of the 40 scans rescanned for each query) at '16MB' answers exactly; its backend rises by at most 48 MB
+    while it runs (a scan lets go of the vectors once it has measured them: round 21, C3), and so reads a
+    partition's rows again at a rescan, at most once for each query (4.5 times the index pages a backend at '1GB'
+    reads, which keeps them all); and it grows by at most 48 MB over the two runs."""
     p = Node("budget", 28991).init().start()
     extensions(p)
     parts, per = 40, 2000
@@ -7479,17 +7501,20 @@ def t_x28_delta_budget():
         before = rss_anon(pid)
         small = [pages(c), pages(c)]
         after = round(rss_anon(pid) - before, 1)
-        got = c.execute(lat, qs).fetchall()
+        got, rose = peak_anon(c, lat, qs)
         c.execute("BEGIN")
         c.execute("SET LOCAL enable_indexscan = off")
         c.execute("SET LOCAL enable_seqscan = on")
+        # (no parallel workers for the reference: Postgres 18.7's Gather Merge, rescanned under a LIMIT the outer row
+        # sets, kept its workers' first bound and returned wrong rows: 18 of 50 missing, with no extension loaded)
+        c.execute("SET LOCAL max_parallel_workers_per_gather = 0")
         truth = c.execute(lat, qs).fetchall()
         c.execute("COMMIT")
-    check("X28 (f): a LATERAL join of 4 queries over the parent at '16MB' answers exactly, reads at most 1.5 times the pages a backend at '1GB' reads, and grows <= 48 MB",
+    check("X28 (f): a LATERAL join of 4 queries over the parent at '16MB' answers exactly, rises <= 48 MB while it runs, reads at most 4.5 times the pages a backend at '1GB' reads, and grows <= 48 MB",
           [(r[0], r[2]) for r in got] == [(r[0], r[2]) for r in truth] and len(got) == 40
-          and "Merge Append" in shape and max(small) <= 1.5 * big[0] and after <= 48,
-          f"pages (first run, second run): 1GB {big}; 16MB {small}; growth at 16MB {after} MB; {len(got)} rows; "
-          f"Merge Append in plan: {'Merge Append' in shape}")
+          and "Merge Append" in shape and rose <= 48 and max(small) <= 4.5 * big[0] and after <= 48,
+          f"pages (first run, second run): 1GB {big}; 16MB {small} ({max(small) / big[0]:.2f} times); rose {rose} MB while it ran; "
+          f"growth at 16MB {after} MB; {len(got)} rows; Merge Append in plan: {'Merge Append' in shape}")
     p.destroy()
 
 
@@ -8450,6 +8475,105 @@ def t_x35_jsonb_filter():
           bad_f == 0 and plans_f == {"index"} and conds_f == 2 and not short_f,
           f"differing {bad_f}; plans {plans_f}; Index Cond in {conds_f} of 2; short {short_f}; rows {counts_f}")
     n.destroy()
+
+def t_x36_open_scans_memory():
+    """X36: a query over many partitions whose indexes have no segment (round 21, C3). An index created empty keeps
+    its rows as vectors in each backend's own memory until GROW_ROWS (10,000) rows: about 6 MB for 2,000 rows of
+    768 dimensions. A scan held them until it ended, so a query over the parent (a MergeAppend opens a scan of each
+    partition at once) held every partition's rows: 200 partitions of 5,000 rows, about 3 GB in one backend. A
+    scan now measures its rows once and lets go of the vectors, and proven.delta_memory holds within the query.
+    100 range partitions of 2,000 rows (halfvec(768), cosine), the index created on the parent before the load.
+    (a) No partition's index has built rows. (b) A new backend at the default (64 MB) answers an ordered query over
+    the parent exactly (5 queries, by index plans), and its memory rises by at most 64 + 48 MB while the first
+    one runs. (c) At '16MB', by at most 16 + 48 MB. (d) A LATERAL join of 3 queries over the parent at the default
+    answers as the sequential scan, and rises by at most 64 + 48 MB. (e) A LATERAL join whose outer rows give only the
+    LIMIT (5, 10, 20): Postgres rescans every partition's scan before any of them searches; the same, rising by at most
+    64 + 48 MB. (f) One partition at proven.k = 1 (searches for 1 row, then more as the executor asks): its first 300
+    rows, and every row through a cursor, are the sequential scan's."""
+    p = Node("open36", 28991).init(conf="max_locks_per_transaction = 256").start()
+    extensions(p)
+    parts, per = 100, 2000
+    p.sql("CREATE TABLE t (id int, embedding halfvec(768), cat int) PARTITION BY RANGE (id)")
+    with p.connect() as c:
+        for k in range(parts):
+            c.execute(f"CREATE TABLE t_{k} PARTITION OF t FOR VALUES FROM ({k * per}) TO ({(k + 1) * per})")
+    p.sql("CREATE INDEX t_idx ON t USING proven (embedding halfvec_cosine_ops)")
+    load(p, table="t", n=parts * per, create=False, vectors=cohere(parts * per))
+    infos = [info(p, f"t_{k}_embedding_idx") for k in (0, 33, 66, 99)]
+    check("X36 (a): 100 partitions' indexes created empty, then 2,000 rows each: none has built rows (no segment)",
+          all(i["built_rows"] == 0 for i in infos), f"built rows {[i['built_rows'] for i in infos]}")
+    q = HalfVector(queries(1)[0])
+    top = "SELECT id, embedding <=> %s AS d FROM t ORDER BY embedding <=> %s LIMIT 10"
+
+    def conn(budget=None):
+        c = p.connect()
+        c.execute("SET enable_seqscan = off")
+        if budget:
+            c.execute(f"SET proven.delta_memory = '{budget}'")
+        return c
+
+    with conn() as c:
+        shape = json.dumps(c.execute("EXPLAIN (FORMAT JSON) " + top, (q, q)).fetchone()[0])
+        _, rose = peak_anon(c, top, (q, q))
+        bad, plans = exact(p, table="t", plan="index", nq=5, conn=c)
+    check("X36 (b): at the default (64 MB) an ordered query over the 100 partitions answers exactly by index plans, and its backend rises <= 112 MB while the first runs",
+          bad == 0 and plans == {"index"} and "Merge Append" in shape and rose <= 64 + 48,
+          f"differing {bad} of 5; plans {plans}; Merge Append in plan: {'Merge Append' in shape}; rose {rose} MB "
+          f"(the rows of all 100: about {parts * per * (16 + 4 * 768) / 2**20:.0f} MB)")
+    with conn("16MB") as c:
+        _, rose16 = peak_anon(c, top, (q, q))
+    check("X36 (c): at '16MB', the same query's backend rises <= 64 MB", rose16 <= 16 + 48, f"rose {rose16} MB")
+    qs = [HalfVector(v) for v in queries(3)]
+    lat = ("SELECT v.n, x.id, x.d FROM (VALUES " + ", ".join(f"({i}, %s::halfvec(768))" for i in range(len(qs))) + ") v(n, q) "
+           "CROSS JOIN LATERAL (SELECT id, embedding <=> v.q AS d FROM t ORDER BY embedding <=> v.q LIMIT 10) x ORDER BY v.n, x.d")
+    with conn() as c:
+        got, rose_l = peak_anon(c, lat, qs)
+        c.execute("BEGIN")
+        c.execute("SET LOCAL enable_indexscan = off")
+        c.execute("SET LOCAL enable_seqscan = on")
+        # (no parallel workers for the reference: Postgres 18.7's Gather Merge, rescanned under a LIMIT the outer row
+        # sets, kept its workers' first bound and returned wrong rows: 18 of 50 missing, with no extension loaded)
+        c.execute("SET LOCAL max_parallel_workers_per_gather = 0")
+        truth = c.execute(lat, qs).fetchall()
+        c.execute("COMMIT")
+    check("X36 (d): a LATERAL join of 3 queries over the 100 partitions at the default answers as the sequential scan, and rises <= 112 MB",
+          [(r[0], r[2]) for r in got] == [(r[0], r[2]) for r in truth] and len(got) == 30 and rose_l <= 64 + 48,
+          f"{len(got)} rows; rose {rose_l} MB")
+    lim = ("SELECT v.k, x.id, x.d FROM (VALUES (5), (10), (20)) v(k) CROSS JOIN LATERAL "
+           "(SELECT id, embedding <=> %s AS d FROM t ORDER BY embedding <=> %s LIMIT v.k) x ORDER BY v.k, x.d")
+    with conn() as c:
+        c.execute("EXPLAIN " + lim, (q, q)).fetchall()
+        got_k, rose_k = peak_anon(c, lim, (q, q))
+        c.execute("BEGIN")
+        c.execute("SET LOCAL enable_indexscan = off")
+        c.execute("SET LOCAL enable_seqscan = on")
+        # (no parallel workers for the reference: Postgres 18.7's Gather Merge, rescanned under a LIMIT the outer row
+        # sets, kept its workers' first bound and returned wrong rows: 18 of 50 missing, with no extension loaded)
+        c.execute("SET LOCAL max_parallel_workers_per_gather = 0")
+        truth_k = c.execute(lim, (q, q)).fetchall()
+        c.execute("COMMIT")
+    check("X36 (e): a LATERAL join whose outer rows give only the LIMIT (every partition's scan rescanned before any searches) answers as the sequential scan, and rises <= 112 MB",
+          [(r[0], r[2]) for r in got_k] == [(r[0], r[2]) for r in truth_k] and len(got_k) == 35 and rose_k <= 64 + 48,
+          f"{len(got_k)} rows; rose {rose_k} MB")
+    one = "SELECT id, embedding <=> %s AS d FROM t_0 ORDER BY embedding <=> %s LIMIT 300"
+    with conn() as c:
+        c.execute("SET proven.k = 1")
+        got1 = c.execute(one, (q, q)).fetchall()
+        c.execute("BEGIN")
+        c.execute("DECLARE cur NO SCROLL CURSOR FOR SELECT id, embedding <=> %s FROM t_0 ORDER BY embedding <=> %s", (q, q))
+        every = c.execute("FETCH ALL FROM cur").fetchall()
+        c.execute("CLOSE cur")
+        c.execute("SET LOCAL enable_indexscan = off")
+        c.execute("SET LOCAL enable_seqscan = on")
+        truth1 = c.execute(one, (q, q)).fetchall()
+        all_rows = c.execute("SELECT id, embedding <=> %s FROM t_0 ORDER BY embedding <=> %s", (q, q)).fetchall()
+        c.execute("COMMIT")
+    check("X36 (f): one partition at proven.k = 1: its first 300 rows, and all 2,000 through a cursor, are the sequential scan's",
+          [r[1] for r in got1] == [r[1] for r in truth1] and len(got1) == 300 and [r[1] for r in every] == [r[1] for r in all_rows] and len(every) == per,
+          f"{len(got1)} rows (same distances: {[r[1] for r in got1] == [r[1] for r in truth1]}); cursor {len(every)} rows "
+          f"(same: {[r[1] for r in every] == [r[1] for r in all_rows]})")
+    p.destroy()
+
 
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 

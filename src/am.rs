@@ -4404,6 +4404,10 @@ struct ScanState {
     drain_pos: usize,
     /// `drain_threshold`, once found (the plan and the snapshot stay the scan's).
     drain_every: Option<usize>,
+    /// In an index with no segment: the rows its quals keep, measured once by this scan's (or
+    /// rescan's) first search, as their bounds; and the rows its delta held (`search`).
+    measured_delta: Option<Vec<Hit>>,
+    delta_rows: usize,
     /// Rows through the scan's LIMIT when this scan (or rescan) began.
     through_before: f64,
     /// The rows handed out (`given`) that the last search's lists find at the target, as
@@ -5038,7 +5042,7 @@ impl ScanState {
         // Of those, the rows that must be visible to the scan: all but the share taken for dead rows.
         let live = if self.share < 1.0 { ((k as f64 / self.share).ceil() as usize).clamp(k, k.saturating_mul(100)) } else { k };
         // (every row the search could keep: the cache's and the delta's)
-        let rows = self.mapped.as_ref().map_or(0, |m| m.rows()) + self.live.as_ref().map_or(0, |l| l.rows);
+        let rows = self.mapped.as_ref().map_or(0, |m| m.rows()) + self.live.as_ref().map_or(self.delta_rows, |l| l.rows);
         let mut damaged = false;
         let mut hits = match &self.mapped {
             Some(m) => loop {
@@ -5143,7 +5147,25 @@ impl ScanState {
             (self.mapped, self.table) = (None, Some((self.index, self.snapshot)));
             return self.search(k, probes);
         }
-        let delta = self.delta_hits();
+        // An index with no segment keeps its rows as vectors in each backend's own memory
+        // (`store::Live::delta`: about 3 KB a row at 768 dimensions, up to GROW_ROWS rows). A scan
+        // measures them exactly as it is rescanned (`amrescan`; here if it was not) and keeps their
+        // bounds (24 bytes a row) for its searches; then it lets go of the vectors, which `store::keep_within_budget` frees
+        // when the backend holds more than `proven.delta_memory`, and a rescan reads them again
+        // from the index's pages. A scan that held them until it ended let a query over many such
+        // partitions (a MergeAppend opens a scan of each at once) hold every partition's vectors:
+        // 200 partitions of 5,000 rows, about 3 GB in one backend (round 21, C3).
+        let delta = if self.levels == 0 {
+            if self.measured_delta.is_none() {
+                self.measured_delta = Some(self.delta_hits());
+                if let Some(live) = self.live.take() {
+                    self.delta_rows = live.rows;
+                }
+            }
+            self.measured_delta.clone().unwrap_or_default()
+        } else {
+            self.delta_hits()
+        };
         if let Some(reads) = self.reads.as_mut() {
             // (what it read locked, and rows filed since it read the delta taken as read: `serial`)
             if self.mapped.is_none() {
@@ -5243,6 +5265,8 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             drained: None,
             drain_pos: 0,
             drain_every: None,
+            measured_delta: None,
+            delta_rows: 0,
             through_before: 0.0,
             covers: usize::MAX,
             check_at: usize::MAX,
@@ -5345,6 +5369,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         }
         (st.active, st.mapped, st.live, st.include, st.k, st.at, st.done, st.last) = (false, None, None, None, 0, 0, true, f64::NEG_INFINITY);
         (st.searches, st.guessed, st.matching, st.table, st.share) = (0, false, None, None, 1.0);
+        (st.measured_delta, st.delta_rows) = (None, 0);
         st.alive = live_share((*scan).heapRelation);
         (st.heap, st.snapshot, st.index) = ((*scan).heapRelation, (*scan).xs_snapshot, (*scan).indexRelation);
         (st.before, st.handed, st.dead, st.dead_at) = (f64::NEG_INFINITY, 0, 0, f64::NAN);
@@ -5562,6 +5587,16 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         } else {
             let lossy = st.quals.iter().any(|q| q.strategy == 7 || q.strategy == 8);
             st.drain_at = *st.drain_every.get_or_insert_with(|| drain_threshold(scan, st.node, lossy));
+            // An index with no segment: its rows measured here, and its vectors let go of (`search`),
+            // before the next scan's rescan reads its own. A rescan of a MergeAppend whose scans'
+            // parameters did not change (a LATERAL join whose outer row gives only the LIMIT)
+            // rescans every partition's scan before any of them searches.
+            if st.levels == 0 {
+                st.measured_delta = Some(st.delta_hits());
+                if let Some(live) = st.live.take() {
+                    st.delta_rows = live.rows;
+                }
+            }
         }
     }
 }

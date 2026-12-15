@@ -336,7 +336,7 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_int_guc(
         c"proven.delta_memory",
         c"How much of its own memory a backend keeps for the unfolded rows of indexes between their scans.",
-        c"A backend keeps what it read of each index's unfolded rows (their vectors, in an index with no segment yet; the last rows past the shared files, in one with a segment) for its next search of the index. Past this much, it lets go of the indexes it searched least lately, and reads their rows again from the index's pages when it next searches them: a backend that searches many partitions, each with a small index created empty, then holds at most this much of their rows between queries. The index it searched last is always kept, and a scan holds what it reads while it runs.",
+        c"A backend keeps what it read of each index's unfolded rows (their vectors, in an index with no segment yet; the last rows past the shared files, in one with a segment) for its next search of the index. Past this much, it lets go of the indexes it searched least lately, and reads their rows again from the index's pages when it next searches them: a backend that searches many partitions, each with a small index created empty, then holds at most this much of their rows, between queries and within one: a scan of an index with no segment lets go of the vectors once it has measured them, so a query over many partitions at once, past this much, reads a partition's rows again at each rescan. The index it searched last is always kept.",
         &DELTA_MEMORY,
         0,
         i32::MAX,
