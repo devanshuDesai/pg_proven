@@ -792,14 +792,18 @@ unsafe fn forward_for_scan(index: pg_sys::Relation, meta: &mut Meta) -> Option<R
 
 /// The view of the cache `meta` names that the scan searches while the cache is folded forward
 /// (`once::overlay`), kept for the fold (`store::keep_overlay`); `meta` becomes the view's
-/// metapage. Where the folds since the file only removed rows, the fold's own mask, and `meta`
-/// stays.
+/// metapage. Where the folds since the file only removed rows, the fold's own mask, kept as the
+/// fold's cache (`store::keep_masked`), and `meta` stays.
 unsafe fn view_for_scan(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>> {
     // SAFETY: an open index of ours.
     let (m, id, view) = unsafe { once::overlay(index, meta) }?;
     if view.is_view() {
         store::keep_overlay(index, meta, m.clone(), id);
         *meta = view;
+    } else {
+        // (the fold's own cache, as its mask gives it, though no file of the mask may be there:
+        // kept, so that the backend does not make the mask again at each scan)
+        store::keep_masked(index, meta, m.clone());
     }
     Some(m)
 }

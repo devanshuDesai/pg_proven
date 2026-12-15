@@ -103,7 +103,9 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   2 million rows; on a larger one the queries wait for the worker. Under a 3 s fold forward and a
   1 s `statement_timeout`, every query on a standby of about 25,000 rows answered, the first at once
   (tests/once.py X31). A view is only made over a file this server has read whole since it started
-  (a query does not read a 7 GB file for its checksum). Searches over a view are slower than over
+  (a query does not read a 7 GB file for its checksum). The server keeps that note in a shared table
+  of 4,096 files; on a node with more cache and delta files than that, a note can give way to
+  another's, and queries then wait for the worker. Searches over a view are slower than over
   the folded cache by the work for the rows past it, as with any unfolded rows, and the node lays
   those rows out again at each fold that arrives meanwhile. Without a view (no older file of the
   index's own file name that this server has read: one copied by `ALTER INDEX ... SET TABLESPACE`

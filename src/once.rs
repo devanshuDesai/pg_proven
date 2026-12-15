@@ -281,10 +281,10 @@ fn view_mask(index: pg_sys::Relation, view: &Meta, from: &Mapped, id: &CacheId) 
 /// that takes it (best effort). One backend of the node makes it, under a lock on its name
 /// (`lock_run`, whose waits answer a cancel and statement_timeout), so the worker and the scans
 /// make it once between them. Under the view's name, which names no cache file: it is removed with
-/// the build's older masks once the fold's own file or mask is written (`remove_others`,
-/// `remove_older_masks`); or under the fold's own name where the view is `meta`, as
-/// `mask_forward` writes it. `by` says who made it, for the log. `None` where the file's ids fail
-/// their check (`alive_of`).
+/// the build's older masks, and the lock's file with it, once the fold's own file or mask is
+/// written (`remove_others`, `remove_older_masks`); or under the fold's own name where the view is
+/// `meta`, as `mask_forward` writes it. `by` says who made it, for the log. `None` where the
+/// file's ids fail their check (`alive_of`).
 unsafe fn make_view(index: pg_sys::Relation, meta: &Meta, from: &Mapped, id: &CacheId, by: &str) -> Option<(Vec<u64>, usize)> {
     let view = view_of(meta, id);
     if let Some(found) = view_mask(index, &view, from, id) {
@@ -299,10 +299,9 @@ unsafe fn make_view(index: pg_sys::Relation, meta: &Meta, from: &Mapped, id: &Ca
         let wrote = roots().iter().any(|root| write_mask(&mask_path(root, index, view.generation, view.fold, view.fold_nonce), view.generation, view.fold, view.fold_nonce, id, from.seg.rows(), from.sum, &keep, rows).is_ok());
         Some(((keep, rows), Some(wrote)))
     });
-    // (the lock's file goes before the lock: a backend that waits for it then finds the mask)
-    if lock.is_some() {
-        let _ = fs::remove_file(first.with_file_name(format!("{}.lock", first.file_name().unwrap_or_default().to_string_lossy())));
-    }
+    // (the lock's file stays: one removed while another backend waits on it would let a third
+    // lock a new file of that name at once, and two would make the mask; `remove_others` removes it
+    // with the masks once the fold's own cache is there)
     drop(lock);
     let ((keep, rows), wrote) = made?;
     if let Some(wrote) = wrote {
@@ -460,7 +459,8 @@ unsafe fn forward(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>
     }
     let mut candidates: Vec<(PathBuf, u64, u64)> = files_of(index, meta.generation).into_iter().filter(|&(_, f, n)| meta.in_history(f, n).is_some()).collect();
     candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
-    // (a view for the newest file only, which scans search: not again for an older file tried after it)
+    // (a view for the newest file of the index's own name only, which scans search: not again for an
+    // older file tried after it)
     let mut viewed = false;
     for (from_path, fold, nonce) in candidates {
         let Ok(file) = File::open(&from_path) else { continue };
@@ -486,9 +486,15 @@ unsafe fn forward(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>
         // view the node's scans search while the cache is written (`overlay`), written first (or
         // the mask a scan of this node made for the view, which holds the same rows).
         // SAFETY: as above.
-        let alive = unsafe { if !viewed && is_own(index, &from_path) { make_view(index, meta, &from, &id, "the fold-forward") } else { alive_of(index, meta, &from, &id) } };
+        let view = !viewed && is_own(index, &from_path);
+        let alive = unsafe { if view { make_view(index, meta, &from, &id, "the fold-forward") } else { alive_of(index, meta, &from, &id) } };
         let Some((keep, _)) = alive else { continue };
-        viewed = true;
+        if view {
+            viewed = true;
+            // (the note that this server read the file whole, which scans need to search its view,
+            // `held`, made again: other files' notes may have taken its place since)
+            note_held(&from_path, &file, &stat);
+        }
         if crate::fault("fold_forward_slow") {
             // (for tests: a fold-forward that takes 3 s more, as one of a large cache does, and
             // answers a cancel meanwhile)
@@ -628,6 +634,9 @@ pub(crate) unsafe fn overlay(index: pg_sys::Relation, meta: &Meta) -> Option<(Rc
         let mask = match view_mask(index, &view, &from, &id) {
             Some(found) => found,
             None if meta.rows as u64 + id.folded / meta.record_len() as u64 > VIEW_ROWS_MAX => continue,
+            // (a file of a format without checks on each read: its ids' check reads it whole,
+            // `alive_of`, and a scan waits for the worker instead)
+            None if !from.seg.checked() => continue,
             // SAFETY: an open index of ours.
             None => match unsafe { make_view(index, meta, &from, &id, "a scan") } {
                 Some(made) => made,

@@ -240,11 +240,13 @@ impl Meta {
     /// fold a metapage counts) and nonce name no cache file: they key this backend's delta (`LIVE`)
     /// and name the files of its unfolded rows (`run_path`) apart from those of the fold's own
     /// cache and of `id`'s, which start at other lines; and they change with each fold the pages
-    /// make, since a fold may mark rows removed (records past the line too).
+    /// make, since a fold may mark rows removed (records past the line too). The nonce also changes
+    /// with the node's timeline: a view's mask is made from pages that may hold changes a node
+    /// rewound onto another timeline does not have (a vacuum's marks replayed before its metapage).
     pub(crate) fn overlay(&self, id: &CacheId) -> Meta {
         let mut v = *self;
         v.fold = OVERLAY_FOLD | self.fold;
-        v.fold_nonce = (self.fold_nonce ^ id.nonce.rotate_left(29) ^ id.fold.rotate_left(47) ^ 0x9e37_79b9_7f4a_7c15) | 1;
+        v.fold_nonce = (self.fold_nonce ^ id.nonce.rotate_left(29) ^ id.fold.rotate_left(47) ^ (timeline() as u64).rotate_left(13) ^ 0x9e37_79b9_7f4a_7c15) | 1;
         v.folded = id.folded;
         v
     }
@@ -1523,6 +1525,17 @@ pub(crate) fn held(path: &Path, file: &File, stat: &Metadata) -> bool {
     verified::holds(&Seen::of(stat, sum, path.file_name().unwrap_or_default().as_encoded_bytes()))
 }
 
+/// Notes again that this server read the cache file `path` whole and found it sound (as `held`
+/// reads it), for a caller that has just checked it. Best effort.
+pub(crate) fn note_held(path: &Path, file: &File, stat: &Metadata) {
+    use std::os::unix::fs::FileExt;
+    let mut tail = [0u8; 16];
+    let Some(at) = stat.len().checked_sub(16) else { return };
+    if file.read_exact_at(&mut tail, at).is_ok() {
+        verified::note(&Seen::of(stat, u64::from_le_bytes(tail[..8].try_into().unwrap()), path.file_name().unwrap_or_default().as_encoded_bytes()));
+    }
+}
+
 /// (database, file number): an index on this node.
 type Rel = (u32, u32);
 /// (generation, fold): which cache of it.
@@ -1561,6 +1574,15 @@ pub(crate) fn overlay_of(index: pg_sys::Relation, meta: &Meta) -> Option<(Rc<Map
 pub(crate) fn keep_overlay(index: pg_sys::Relation, meta: &Meta, view: Rc<Mapped>, id: CacheId) {
     let rel = rel(index);
     OVERLAY.with(|m| m.borrow_mut().insert(rel, ((meta.generation, meta.fold), meta.fold_nonce, ident(index), view, id)));
+}
+
+/// Keeps `m`, the cache of an earlier fold with the mask of its rows alive at `meta`'s fold, as this
+/// backend's cache of the index at that fold, as `once::find` keeps one a fold's mask gives: where
+/// the folds since only removed rows (`once::overlay`), and the mask could not be written for the
+/// node's other backends (a full disk). The next scan of this backend then takes it at once.
+pub(crate) fn keep_masked(index: pg_sys::Relation, meta: &Meta, m: Rc<Mapped>) {
+    MAPPED.with(|ms| ms.borrow_mut().insert(rel(index), ((meta.generation, meta.fold), ident(index), m)));
+    crate::rebuild::have(index, meta);
 }
 
 /// Lets go of this backend's view of the index's cache, if it has one (the fold's own cache is there).
@@ -2562,10 +2584,11 @@ fn remove_other_runs(db: u32, build: &str, stem: &str) {
     // is a view's, `Meta::overlay`, whose fold is the pages' fold with `OVERLAY_FOLD` set)
     let fold_of = |name: &str| name.strip_prefix(build).and_then(|r| r.split(['.', '-']).next()).and_then(|f| f.parse::<u64>().ok()).map(|f| (f & !OVERLAY_FOLD, f & OVERLAY_FOLD != 0));
     let Some((mine, mine_view)) = fold_of(stem) else { return };
-    // Those of earlier folds; of this fold, the views' (the fold's own cache replaces them) and,
-    // from the fold's own cache, those of its other names. A view keeps the fold's own runs: a
-    // backend that has the fold's cache uses them.
-    let earlier = |(f, view): (u64, bool)| f < mine || (f == mine && (view || !mine_view));
+    // Those of earlier folds; and, from the fold's own cache, those of this fold's views (the cache
+    // replaces them) and of its other names. A view leaves this fold's files alone: a backend that
+    // has the fold's own cache uses its runs, and one that took another view (over another file)
+    // uses that view's runs and their locks.
+    let earlier = |(f, _view): (u64, bool)| f < mine || (f == mine && !mine_view);
     for entry in db_dirs(db).iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten()) {
         let other = entry.file_name().to_string_lossy().into_owned();
         if other.starts_with(build) && (other.ends_with(".run") || other.ends_with(".run.lock")) && !other.starts_with(&ours) && fold_of(&other).is_some_and(earlier) {
@@ -2605,8 +2628,9 @@ fn remove_others(path: &Path) {
         let same = dir == path.parent().unwrap();
         for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
             let other = entry.file_name().to_string_lossy().into_owned();
-            // (the masks of folds before this file's: it holds what they gave, and is newer)
-            if other.starts_with(&build) && other.ends_with(".mask") {
+            // (the masks of folds before this file's: it holds what they gave, and is newer; and the
+            // lock files of views' masks, `once::make_view`)
+            if other.starts_with(&build) && (other.ends_with(".mask") || other.ends_with(".mask.lock")) {
                 if entry.metadata().ok().map(|m| named(&m)).is_some_and(|at| at < mine) {
                     let _ = fs::remove_file(entry.path());
                 }
@@ -3891,7 +3915,7 @@ fn superseded(stem: &str, id: Ident, current: &[(Ident, u64)]) -> bool {
 fn remove_dead(dir: &Path, oids: &std::collections::HashSet<u32>, current: &[(Ident, u64)], built: &std::collections::HashSet<u32>) {
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(stem) = name.strip_suffix(".seg").or_else(|| name.strip_suffix(".mask")).or_else(|| name.strip_suffix(".run")).or_else(|| name.strip_suffix(".run.lock")) else { continue };
+        let Some(stem) = name.strip_suffix(".seg").or_else(|| name.strip_suffix(".mask")).or_else(|| name.strip_suffix(".run")).or_else(|| name.strip_suffix(".run.lock")).or_else(|| name.strip_suffix(".mask.lock")) else { continue };
         let Some(id) = ident_of(stem) else { continue };
         if superseded(stem, id, current) || (oids.contains(&id.0) && !alive(id) && (built.contains(&id.0) || !exists(id.0))) {
             let _ = fs::remove_file(entry.path());
@@ -4001,7 +4025,7 @@ fn after_commit() {
     forget(|key, id| drops.contains(&id.0) || generations.iter().any(|&(c, generation)| c == *id && key.0 != generation));
     for entry in db_dirs(db).iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten()) {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(stem) = name.strip_suffix(".seg").or_else(|| name.strip_suffix(".mask")).or_else(|| name.strip_suffix(".run")).or_else(|| name.strip_suffix(".run.lock")) else { continue };
+        let Some(stem) = name.strip_suffix(".seg").or_else(|| name.strip_suffix(".mask")).or_else(|| name.strip_suffix(".run")).or_else(|| name.strip_suffix(".run.lock")).or_else(|| name.strip_suffix(".mask.lock")) else { continue };
         let Some(id) = ident_of(stem) else { continue };
         if drops.contains(&id.0) || superseded(stem, id, &generations) {
             let _ = fs::remove_file(entry.path());
