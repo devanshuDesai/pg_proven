@@ -2735,7 +2735,8 @@ fn remove_others(path: &Path) {
     // (when the file was given its name: the rename that does so comes after its last write, and
     // sets its change time)
     let named = |m: &Metadata| m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128;
-    let keep = crate::REPLACED_CACHE_KEEP.get().max(0) as i128 * 1_000_000_000;
+    // (`proven.erase_removed`: none kept, as it may hold rows vacuum removed)
+    let keep = if crate::ERASE_REMOVED.get() { 0 } else { crate::REPLACED_CACHE_KEEP.get().max(0) as i128 * 1_000_000_000 };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128);
     let Ok(mine) = fs::metadata(path).map(|m| named(&m)) else { return };
     let fresh = keep > 0 && now - mine < keep;
@@ -3473,6 +3474,12 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
         let meta = read_meta(index);
         let (size, end, verdict) = (meta.record_len(), meta.delta_bytes as usize, gone.is_some());
         let mut dead = |id: u64| id != GONE && gone.as_mut().is_some_and(|g| g(id));
+        // `proven.erase_removed`: the rows vacuum removed leave the cache file now (a whole cache
+        // written without them, not a mask), and their records' bytes after the ctid are zeroed in
+        // the pages (codes, or in an index with no segment, the vectors), with those of rows removed
+        // before. (Every reader of a record checks for `GONE` before it reads the rest.)
+        let erase = verdict && crate::ERASE_REMOVED.get();
+        let zero_records = erase;
         let mut removed = 0usize;
         // Vacuum's verdict on the built rows, a page of bits at a time: (block, bits to set).
         let mut bit_pages: Vec<(u32, Vec<usize>)> = Vec::new();
@@ -3500,6 +3507,9 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
         // ... and on the records, a page at a time: (block, records' starts on it). The unfolded
         // records are kept, to be folded.
         let (mut mark_pages, mut unfolded, mut data, mut alive) = (Vec::<(u32, Vec<usize>)>::new(), Vec::new(), Vec::new(), 0usize);
+        // (`zero_records`: (block, (start, length) of the bytes to zero on it); and the record that
+        // the last page ended inside of: whether it is removed, and the byte of the delta it ends at)
+        let (mut zero_pages, mut carry) = (Vec::<(u32, Vec<(usize, usize)>)>::new(), None::<(bool, usize)>);
         // (records past the fold already marked removed: by a mask fold, which leaves them
         // unfolded, or by a fold whose metapage was never written: see below)
         let mut gone_past = 0usize;
@@ -3516,19 +3526,42 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
             if verdict || meta.bytes == 0 {
                 // the records whose first 8 bytes (the ctid) are on this page
                 let mut newly = Vec::new();
+                let mut zero = Vec::new();
+                let wipe = |from: usize, to: usize, zero: &mut Vec<(usize, usize)>| {
+                    if from < to && data[from..to].iter().any(|&b| b != 0) {
+                        zero.push((from, to - from));
+                    }
+                };
+                if let Some((true, ends)) = carry.filter(|_| zero_records) {
+                    wipe(0, ends.min(hi) - lo, &mut zero);
+                }
+                carry = carry.filter(|&(_, ends)| ends > hi);
                 for s in (lo.div_ceil(size)..hi.div_ceil(size)).map(|i| i * size - lo) {
                     let id = u64::from_le_bytes(data[s..s + 8].try_into().unwrap());
-                    if dead(id) {
+                    let now = dead(id);
+                    if now {
                         newly.push(s);
                     } else if id != GONE {
                         alive += 1;
                     } else if lo + s >= meta.folded as usize {
                         gone_past += 1;
                     }
+                    if zero_records {
+                        let out = now || id == GONE;
+                        if out {
+                            wipe(s + 8, (s + size).min(hi - lo), &mut zero);
+                        }
+                        if lo + s + size > hi {
+                            carry = Some((out, lo + s + size));
+                        }
+                    }
                 }
                 removed += newly.len();
                 if !newly.is_empty() {
                     mark_pages.push((meta.delta_start + page as u32, newly));
+                }
+                if !zero.is_empty() {
+                    zero_pages.push((meta.delta_start + page as u32, zero));
                 }
             }
             pgrx::check_for_interrupts();
@@ -3569,8 +3602,11 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
             // a cache this backend made for itself alone.
             let chain = from.mask.get().zip(from.id).map_or(0, |(m, id)| m.fold - id.fold);
             let maskable = verdict && meta.v5() && from.id.is_some() && !from.private && (removed > 0 || stale) && chain + 2 < HISTORY as u64;
-            let worth = maskable && chain < (HISTORY / 2) as u64 && 4 * kept >= 3 * from.seg.rows() && unfolded.len() / size < crate::am::fold_line(from.seg.rows());
+            let worth = maskable && !erase && chain < (HISTORY / 2) as u64 && 4 * kept >= 3 * from.seg.rows() && unfolded.len() / size < crate::am::fold_line(from.seg.rows());
             if maskable && (worth || !fold_room(&meta).0) {
+                if erase {
+                    warning!("proven: no room for a cache of index \"{}\" without the rows vacuum removed: a mask hides them, and their codes stay in the cache file until a fold has room (proven.erase_removed)", name_of(index));
+                }
                 let keep = keep.expect("a verdict");
                 let base = from.id.expect("format 5");
                 // The mask was made from the file's ids, read through the map: they are checked
@@ -3605,7 +3641,10 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
                 (next.fold, next.fold_nonce) = (meta.fold + 1, nonce);
                 // (`next.folded` is the metapage's: the unfolded records stay so, those removed marked gone)
                 left = kept + unfolded.chunks_exact(size).filter(|r| word(r, 0) != GONE && !dead(word(r, 0))).count();
-            } else if removed > 0 || !unfolded.is_empty() || stale || from.private {
+            } else if removed > 0 || !unfolded.is_empty() || stale || from.private || (erase && alive.is_some() && fold_room(&meta).0) {
+                // (`erase`: a cache with a mask, from vacuums before, is written anew without the
+                // rows it hides, though this vacuum removed none; not without room, where it would
+                // fail every vacuum of the table with nothing to remove)
                 // (no root with room: an error before any byte is written, so a partial file does
                 // not take the room the table's own writes need meanwhile)
                 let (room, need, free) = fold_room(&meta);
@@ -3684,6 +3723,13 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
         }
         for (block, starts) in &mark_pages {
             change(*block, &|data| starts.iter().for_each(|&s| data.add(s).cast::<u64>().write_unaligned(GONE)));
+        }
+        // (after the marks. A reader that reads a record across two pages may still put together its
+        // ctid from before the mark and zeros from after: the row is dead to every snapshot that
+        // reads this fold, zeros read as list 0 and codes inside the range, and the next fold's
+        // marks leave the row out. Readers skip a record marked `GONE` before they read the rest.)
+        for (block, ranges) in &zero_pages {
+            change(*block, &|data| ranges.iter().for_each(|&(s, n)| std::ptr::write_bytes(data.add(s), 0, n)));
         }
         if (!bit_pages.is_empty() || !mark_pages.is_empty()) && crate::fault("fold_before_metapage") {
             error!("proven: injected fault fold_before_metapage");

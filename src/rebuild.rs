@@ -685,6 +685,9 @@ thread_local! {
     /// Is this process a rebuild worker (`proven_rebuild_main`)? Its map of a format 4 index makes
     /// the cache from the pages itself.
     static IN_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// (index, generation, fold) this backend last asked a worker to fold forward to a whole file
+    /// over a mask, under `proven.erase_removed` on a standby (`forward_for_scan`).
+    static ASKED_WHOLE: std::cell::Cell<Option<(u32, u64, u64)>> = const { std::cell::Cell::new(None) };
 }
 
 /// `store::mapped`, for an index scan. A format 4 index with no cache file on this node has a
@@ -799,6 +802,16 @@ unsafe fn forward_for_scan(index: pg_sys::Relation, meta: &mut Meta) -> Option<R
     // SAFETY: an open index of ours (for each call below).
     if let Some(m) = unsafe { once::find(index, meta, once::Find::Named) } {
         store::drop_overlay(index);
+        // (`proven.erase_removed` on a standby: a mask over the older file, a view's a scan made
+        // or one the worker fell back to, is the fold's cache only until the worker writes the
+        // fold's own file without the rows vacuum removed. Asked once a fold by each backend: a
+        // worker without room for the file falls back to the mask again.)
+        if m.alive().is_some() && once::erasing_standby() && !store::published(index, meta) {
+            let key = (oid_of(index), meta.generation, meta.fold());
+            if ASKED_WHOLE.with(|a| a.replace(Some(key)) != Some(key)) {
+                let _ = unsafe { request(index, meta) };
+            }
+        }
         return Some(m);
     }
     let Some(t) = shared() else {

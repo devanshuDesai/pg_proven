@@ -879,10 +879,30 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   see Deletes), in a replaced cache file for `proven.replaced_cache_keep` (an hour by default), in
   the files of unfolded rows until the next fold, and in the index pages' delta records until the
   index is built again, as Postgres's own pages keep dead tuples until vacuum and WAL keeps them
-  until it is recycled. Standbys and backups hold their own copies. To leave no trace of deleted
-  rows in the index, `REINDEX INDEX CONCURRENTLY` it: the old pages go with the old index, and its
-  files as the transaction commits (see Giving the disk back; a backend that still maps one lets
-  go of it at the end of its next transaction).
+  until it is recycled. Standbys and backups hold their own copies. `proven.erase_removed = on`
+  (in postgresql.conf, on every node) takes removed rows out at each VACUUM instead: VACUUM writes
+  the whole cache without them (as a fold does: seconds at millions of rows, and the cache's size
+  in bytes written, against a mask's few hundred KB), removes the file it replaced at once, and
+  zeroes their records in the pages after the ctid, those of rows removed before included (a WAL
+  record, which standbys replay); a standby folds forward to a whole file too. Run `VACUUM
+  (INDEX_CLEANUP ON)` on the table to be sure it reaches the index. Without room for a whole cache,
+  a format 5 index writes the mask and warns, and the next VACUUM with room writes the whole
+  cache; a `codes_in_pages` index, or one with many masks in a row since its last whole cache,
+  fails the VACUUM with a disk-full error instead, as a fold does. As it keeps no replaced file
+  (`proven.replaced_cache_keep` does not apply), a base backup taken across such a VACUUM may hold
+  no cache, and a node restored from it makes the cache again from the table. What it does not
+  remove: a built row's ctid, the keyed hash of its vector and its filter values, which stay in
+  the pages until a REINDEX (format 5 keeps no codes there; a `codes_in_pages` index keeps its
+  built rows' codes there too); in an index built empty that later grew a segment, the rows
+  added before it grew, vectors and all, in the pages it left unused, until a REINDEX; the old
+  pages in WAL and in backups; the blocks of a removed file, until the file system uses them
+  again (a backend that maps the file keeps it until it next maps the index's cache, and
+  `proven_files()` lists such a file as `removed, still mapped`); and the
+  table's own dead tuples. once.py X40 searches the files and pages for removed rows' filter
+  values, in an index with a segment and in one built empty. To
+  leave no trace of deleted rows in the index, `REINDEX INDEX CONCURRENTLY` it: the old pages go
+  with the old index, and its files as the transaction commits (see Giving the disk back; a
+  backend that still maps one lets go of it at the end of its next transaction).
 - **Seeing the files.** `pg_total_relation_size` counts an index's pages, about 16 bytes a built
   row, and not its cache, some 600 bytes a row at 768 dimensions. `SELECT * FROM proven_files()`
   lists every file pg_proven keeps for the current database's indexes, in each directory it may

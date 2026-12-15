@@ -427,7 +427,11 @@ pub(crate) unsafe fn find(index: pg_sys::Relation, meta: &mut Meta, how: Find) -
     let rel = rel(index);
     let key = (meta.generation, meta.fold);
     if let Some(m) = MAPPED.with(|m| m.borrow().get(&rel).filter(|(k, ..)| *k == key).map(|(.., m)| m.clone())).filter(|m| m.serves().is_some_and(|(_, nonce)| nonce == meta.fold_nonce)) {
-        return Some(m);
+        // (`proven.erase_removed` on a standby: a mask over the older file only until the fold's own
+        // file is there, which holds none of the rows vacuum removed: then the older file is let go)
+        if !(m.alive().is_some() && erasing_standby() && crate::store::published(index, meta)) {
+            return Some(m);
+        }
     }
     let remember = |m: Rc<Mapped>, meta: &Meta| {
         MAPPED.with(|ms| ms.borrow_mut().insert(rel, ((meta.generation, meta.fold), ident(index), m.clone())));
@@ -444,8 +448,10 @@ pub(crate) unsafe fn find(index: pg_sys::Relation, meta: &mut Meta, how: Find) -
     if let Some(m) = roots().iter().find_map(|root| open_named(&meta_path(root, index, meta), meta)) {
         return Some(remember(m, meta));
     }
-    // (a fold that wrote no file, and the mask it wrote instead: as good as a file of its name)
-    if let Some(m) = masked(index, meta) {
+    // (a fold that wrote no file, and the mask it wrote instead: as good as a file of its name. Not
+    // for a fold-forward on a standby with `proven.erase_removed`: that writes the whole file
+    // without the rows vacuum removed, `forward`)
+    if let Some(m) = (how == Find::Named || !erasing_standby()).then(|| masked(index, meta)).flatten() {
         return Some(remember(m, meta));
     }
     if how == Find::Named {
@@ -460,6 +466,13 @@ pub(crate) unsafe fn find(index: pg_sys::Relation, meta: &mut Meta, how: Find) -
     found.map(|m| remember(m, meta))
 }
 
+/// A standby with `proven.erase_removed` on: it folds its cache forward to a whole file without the
+/// rows vacuum removed, and does not take a mask over the older file for the fold's cache.
+pub(crate) fn erasing_standby() -> bool {
+    // SAFETY: reads shared memory's recovery flag.
+    crate::ERASE_REMOVED.get() && unsafe { pg_sys::RecoveryInProgress() }
+}
+
 /// Under the fold lock: the cache the metapage names now, if another backend made it meanwhile, or
 /// one folded forward from the latest cache of the build in its history that verifies.
 unsafe fn forward(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>> {
@@ -472,7 +485,10 @@ unsafe fn forward(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>
     if let Some(m) = roots().iter().find_map(|root| open_named(&meta_path(root, index, meta), meta)) {
         return Some(m);
     }
-    if let Some(m) = masked(index, meta) {
+    // (a mask of this fold, the primary's or a view's a scan made: on a standby with
+    // `proven.erase_removed`, the whole file is written instead, and the mask taken only where
+    // there is no room for it, below)
+    if let Some(m) = (!erasing_standby()).then(|| masked(index, meta)).flatten() {
         return Some(m);
     }
     let mut candidates: Vec<(PathBuf, u64, u64)> = files_of(index, meta.generation).into_iter().filter(|&(_, f, n)| meta.in_history(f, n).is_some()).collect();
@@ -492,7 +508,10 @@ unsafe fn forward(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>
         // mask of its rows alive in the pages, and nothing to write but the mask. Not for a file of
         // the index's file before a SET TABLESPACE: a mask is found by the index's name now, and
         // so is the file it is over (`masked`); that file is folded forward to the new name below.
-        if id.folded == meta.folded && id.fold < meta.fold && is_own(index, &from_path) {
+        // (`proven.erase_removed`: a whole file without those rows, as the primary's vacuum wrote;
+        // the mask only where there is no room for it, below)
+        let maskable = id.folded == meta.folded && id.fold < meta.fold && is_own(index, &from_path);
+        if maskable && !crate::ERASE_REMOVED.get() {
             // SAFETY: as above.
             match unsafe { mask_forward(index, meta, from, &id) } {
                 Some(m) => return Some(m),
@@ -547,7 +566,18 @@ unsafe fn forward(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>
                 }
                 return Some(m);
             }
-            Err(e) => warning!("proven: could not fold the cache forward: {e}"),
+            Err(e) => {
+                warning!("proven: could not fold the cache forward: {e}");
+                // (not where the file folded from is damaged: `write_fold` removed it, and the next
+                // candidate, or the table, gives the cache)
+                if maskable && crate::ERASE_REMOVED.get() && !source_damaged(&e) {
+                    warning!("proven: index {} at fold {}: a mask hides the rows vacuum removed, and their codes stay in the cache file until a fold-forward has room (proven.erase_removed)", ident(index).0, meta.fold);
+                    // SAFETY: as above.
+                    if let Some(m) = unsafe { mask_forward(index, meta, from, &id) } {
+                        return Some(m);
+                    }
+                }
+            }
         }
     }
     None
@@ -721,11 +751,13 @@ unsafe fn fold_forward(index: pg_sys::Relation, meta: &Meta, from: &Mapped, id: 
                 return Ok((path, m));
             }
             Err(e) => {
-                let stop = source_damaged(&e); // (the same bytes in any directory)
-                failed = Some(io::Error::new(e.kind(), format!("could not write cache file {}: {e}", path.display())));
-                if stop {
+                // (the same bytes in any directory; and the error kept as it is, so that the caller
+                // sees it is the source's: `forward`)
+                if source_damaged(&e) {
+                    failed = Some(e);
                     break;
                 }
+                failed = Some(io::Error::new(e.kind(), format!("could not write cache file {}: {e}", path.display())));
             }
         }
         pgrx::check_for_interrupts();

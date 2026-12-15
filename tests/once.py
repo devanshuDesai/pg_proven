@@ -9059,6 +9059,267 @@ def t_x39_measure_recall():
     n.destroy()
 
 
+def t_x40_erase_removed():
+    """X40: proven.erase_removed (round 22, A5: "a deleted row's codes stay in your files"). Off (the default), a VACUUM
+    that removes rows writes a mask, and their codes and filter values stay in the cache file; a removed row filed
+    after the build keeps its record in the pages. On, VACUUM writes the whole cache without them, removes the file it
+    replaced, and zeroes their records in the pages after the ctid, those of rows removed before included; a standby
+    with it on folds forward to a whole file. 20,000 rows built under an index with a bigint filter column of random
+    values, 2,000 filed after; a standby. 300 built and 300 later rows deleted, VACUUM with it off; then it is turned
+    on on both nodes, 300 and 300 more deleted, VACUUM. The index's files and pages are searched for each row's value
+    as 8 bytes. (a) With it off, all 600 values are found (the test sees them). (b) With it on, the primary keeps one
+    cache file of the index and no mask, none of the 1,200 values is in its files, and none of the 600 later rows' is
+    in its pages; (c) the same on the standby, after a CHECKPOINT on each (its fold-forward writes a whole file here
+    with the setting off too, as the fold moved past unfolded rows: this checks the replayed zeroing and that the
+    file it replaced is gone); (f) with nothing unfolded, 300 more built rows deleted and VACUUM: each node writes a
+    new whole cache file, and the standby takes no mask (where it would without the setting); (d) live rows' values
+    are found; (e) both answer exactly; (g) in an index built empty, whose pages hold its rows as vectors, 300
+    removed rows' values are gone from both nodes' pages. Only the 8-byte filter values are searched for, not the
+    codes or vectors around them, which the same zeroing covers."""
+    # (wal_keep_size: the test checkpoints right after each VACUUM, and with no slot a standby a megabyte behind lost
+    # the segment it was streaming, twice: "requested WAL segment ... has already been removed")
+    p = Node("erase40", 28991).init("autovacuum = off\nwal_keep_size = '512MB'\n").start()
+    extensions(p)
+    rng = np.random.default_rng(40)
+    secret = [(0x5EC << 52) | int(x) for x in rng.integers(0, 1 << 52, 22_000)]
+    base = cohere(22_000)
+
+    def put(lo, hi, table="e"):
+        with p.connect() as c:
+            register_vector(c)
+            with c.cursor().copy(f"COPY {table} (id, embedding, secret) FROM STDIN WITH (FORMAT BINARY)") as cp:
+                cp.set_types(["int4", "halfvec", "int8"])
+                for i in range(lo, hi):
+                    cp.write_row((i, HalfVector(np.asarray(base[i], dtype=np.float32)), secret[i]))
+
+    p.sql("CREATE TABLE e (id int, embedding halfvec(768), secret bigint)")
+    put(0, 20_000)
+    p.sql("ANALYZE e")
+    p.sql("CREATE INDEX e_idx ON e USING proven (embedding halfvec_cosine_ops, secret)")
+    put(20_000, 22_000)
+    sb = Node("erase40-sb", 28992).standby_of(p, cache=True).start()
+    sb.caught_up(p)
+    exact(sb, table="e", plan="index", nq=5)
+    oid, rel = p.one("SELECT 'e_idx'::regclass::oid"), p.one("SELECT pg_relation_filepath('e_idx')")
+
+    def files(node):
+        return [f for f in (node.dir / "pg_proven").rglob(f"{oid}-*") if f.is_file()]
+
+    def found(blobs, ids):
+        return [i for i in ids if any(secret[i].to_bytes(8, "little") in b for b in blobs)]
+
+    def read(node):
+        """(the index's files: cache files, masks, files of unfolded rows), its pages; and its cache and mask files' names.
+        A file removed between the listing and its read (a temporary file a fold-forward renames) is passed over."""
+        got = []
+        for f in files(node):
+            try:
+                got.append((f, f.read_bytes()))
+            except FileNotFoundError:
+                pass
+        return ([b for _, b in got], (node.dir / rel).read_bytes(), sorted(f.name for f, _ in got if f.suffix == ".seg"),
+                sorted(f.name for f, _ in got if f.suffix == ".mask"))
+
+    A = list(range(0, 300)) + list(range(20_000, 20_300))
+    B = list(range(300, 600)) + list(range(20_300, 20_600))
+    later = A[300:] + B[300:]
+    live = list(range(1_000, 1_050)) + list(range(21_000, 21_050))
+    p.sql("DELETE FROM e WHERE id < 300 OR (id >= 20000 AND id < 20300)")
+    p.sql("VACUUM (INDEX_CLEANUP ON) e")
+    p.sql("CHECKPOINT")
+    caches, pages, segs, masks = read(p)
+    seen = found(caches + [pages], A)
+    check("X40 (a): with proven.erase_removed off, the 600 removed rows' values stay in the index's files or pages after VACUUM",
+          len(seen) == len(A), f"{len(seen)} of {len(A)} found (in the files {len(found(caches, A))}, in the pages {len(found([pages], A))}); cache files {segs}; masks {masks}")
+    for node in (p, sb):
+        node.conf("proven.erase_removed = on")
+        node.one("SELECT pg_reload_conf()")
+    time.sleep(1)
+    def settled(before):
+        """Waits (60 s at most) until the standby keeps one cache file of the index, another than `before`, and no mask."""
+        sb.caught_up(p)
+        t0 = time.time()
+        while time.time() - t0 < 60:
+            exact(sb, table="e", plan="index", nq=2)
+            _, _, s_segs, s_masks = read(sb)
+            if len(s_segs) == 1 and s_segs != before and not s_masks:
+                break
+            time.sleep(0.5)
+
+    sb_before = read(sb)[2]
+    p.sql("DELETE FROM e WHERE (id >= 300 AND id < 600) OR (id >= 20300 AND id < 20600)")
+    t0 = time.time()
+    p.sql("VACUUM (INDEX_CLEANUP ON) e")
+    took = time.time() - t0
+    p.sql("CHECKPOINT")
+    settled(sb_before)
+    sb.sql("CHECKPOINT")
+    for name, node, label in (("X40 (b)", p, "the primary"), ("X40 (c)", sb, "the standby")):
+        caches, pages, segs, masks = read(node)
+        in_files, in_pages = found(caches, A + B), found([pages], later)
+        check(f"{name}: with it on, {label} keeps one cache file of the index and no mask; none of the 1,200 removed rows' values is in its files, nor the 600 filed after the build in its pages",
+              len(segs) == 1 and not masks and not in_files and not in_pages,
+              f"cache files {segs}; masks {masks}; values in files {len(in_files)} {in_files[:4]}, in pages {len(in_pages)} {in_pages[:4]}; built rows' "
+              f"values still in the pages (documented) {len(found([pages], A[:300] + B[:300]))} of 600" + (f"; VACUUM {took:.2f} s" if node is p else ""))
+    # With nothing unfolded, a fold that only removes rows leaves `folded` where it was: a standby would take a mask
+    # over its older file (`once::mask_forward`) where proven.erase_removed is off.
+    C = list(range(600, 900))
+    sb_before = read(sb)[2]
+    p.sql("DELETE FROM e WHERE id >= 600 AND id < 900")
+    p.sql("VACUUM (INDEX_CLEANUP ON) e")
+    settled(sb_before)
+    for node, label in ((p, "primary"), (sb, "standby")):
+        caches, _, segs, masks = read(node)
+        in_files = found(caches, C)
+        check(f"X40 (f): with nothing unfolded, a VACUUM that removes 300 built rows: the {label} keeps one cache file, a new one, and no mask, without their values",
+              len(segs) == 1 and not masks and not in_files and (node is p or segs != sb_before), f"cache files {segs} (standby's before {sb_before}); masks {masks}; values in files {len(in_files)}")
+    caches, pages, _, _ = read(p)
+    alive_files, alive_pages = found(caches, live[:50]), found([pages], live[50:])
+    check("X40 (d): live rows' values are still found: 50 built ones in the cache file, 50 filed after the build in the pages",
+          len(alive_files) == 50 and len(alive_pages) == 50, f"{len(alive_files)}, {len(alive_pages)}")
+    bad_p, bad_s = exact(p, table="e", plan="index", nq=20)[0], exact(sb, table="e", plan="index", nq=20)[0]
+    check("X40 (e): both nodes answer exactly by index plans", bad_p == 0 and bad_s == 0, f"differing {bad_p}, {bad_s}")
+    # (g) An index built empty keeps its rows as vectors in the pages (no segment) until it has 10,000 (GROW_ROWS).
+    p.sql("CREATE TABLE e2 (id int, embedding halfvec(768), secret bigint)")
+    p.sql("CREATE INDEX e2_idx ON e2 USING proven (embedding halfvec_cosine_ops, secret)")
+    put(0, 2_000, table="e2")
+    p.sql("DELETE FROM e2 WHERE id < 300")
+    p.sql("VACUUM (INDEX_CLEANUP ON) e2")
+    p.sql("CHECKPOINT")
+    sb.caught_up(p)
+    sb.sql("CHECKPOINT")
+    rel2 = p.one("SELECT pg_relation_filepath('e2_idx')")
+    oid2 = p.one("SELECT 'e2_idx'::regclass::oid")
+    segs2 = [f.name for f in (p.dir / "pg_proven").rglob(f"{oid2}-*.seg")]
+    left2 = {nm: found([(nd.dir / rel2).read_bytes()], range(300)) for nm, nd in (("primary", p), ("standby", sb))}
+    alive2 = {nm: found([(nd.dir / rel2).read_bytes()], range(1_000, 1_050)) for nm, nd in (("primary", p), ("standby", sb))}
+    bad2 = exact(p, table="e2", plan="index", nq=10)[0], exact(sb, table="e2", plan="index", nq=10)[0]
+    check("X40 (g): in an index built empty (2,000 rows, kept as vectors in the pages), none of 300 removed rows' values is left in either node's pages, 50 live rows' are, and both answer exactly",
+          not segs2 and not any(left2.values()) and all(len(v) == 50 for v in alive2.values()) and bad2 == (0, 0),
+          f"cache files {segs2}; removed values left {({k: len(v) for k, v in left2.items()})}; live found {({k: len(v) for k, v in alive2.items()})}; differing {bad2}")
+    sb.destroy()
+    p.destroy()
+
+
+def t_x41_pitr_cache_dir():
+    """X41: round 22's C4, a restore in place to a point in time with proven.cache_dir set. The cache directory is
+    outside the data directory, so the base backup holds no cache, and a restore to the same data directory finds,
+    in its cluster's directory under cache_dir, the files the old timeline made after the restore point: a fold
+    whose VACUUM removed 2,000 rows that are alive at the restore point and a later fold, of the same index and build
+    (kept for proven.replaced_cache_keep), and the cache of a REINDEX CONCURRENTLY of a second index. The restored node
+    must use none of them: (a) at the restore point's fold and nonce, from its own file of that fold (no table read),
+    exact, and the rows deleted after the restore point found through the index by their own vectors; (b) on its new
+    timeline, a fold and a VACUUM that reach the old timeline's fold numbers draw other nonces, and a REINDEX
+    CONCURRENTLY of the second index (which may get the old timeline's REINDEX's oid, as the oid counter is back at
+    the restore point) another generation, exact after each."""
+    arch, cdir, base = ROOT / "once-arch41", ROOT / "once-cdir41", ROOT / "once-base41"
+    for d in (arch, cdir, base):
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(mode=0o700)
+        if AS:
+            shutil.chown(d, "vecbench")
+    before = set(Node.made)
+    try:
+        n = Node("x41", 28993).init(conf=f"proven.cache_dir = '{cdir}'\narchive_mode = on\narchive_command = 'cp %p {arch}/%f'").start()
+        extensions(n)
+        load(n, n=20_000)
+        n.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+        n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        n.sql("CREATE INDEX items_ix2 ON items USING proven (embedding halfvec_l2_ops)")
+        oid0 = n.one("SELECT 'items_ix'::regclass::oid")
+        n.pg("pg_basebackup", "-h", "localhost", "-p", n.port, "-U", "bench", "-D", base, "-X", "stream", "-c", "fast")
+        in_backup = sorted(str(f.relative_to(base)) for f in base.rglob("*.seg"))
+        more_rows(n, 300, 100_000, 30_000)
+        n.sql("SELECT proven_fold('items_ix'::regclass)")
+        at_rp = info(n, "items_ix")
+        n.sql("SELECT pg_create_restore_point('x41')")
+        rows_rp = n.one("SELECT count(*) FROM items")
+        # After the restore point, on the old timeline: a VACUUM that removes 2,000 rows, a fold, a REINDEX.
+        n.sql("DELETE FROM items WHERE id < 2000")
+        n.sql("VACUUM (INDEX_CLEANUP ON) items")
+        old_vac = info(n, "items_ix")
+        more_rows(n, 300, 200_000, 31_000)
+        n.sql("SELECT proven_fold('items_ix'::regclass)")
+        old_fold = info(n, "items_ix")
+        n.sql("REINDEX INDEX CONCURRENTLY items_ix2")
+        old_oid = n.one("SELECT 'items_ix2'::regclass::oid")
+        old_build = info(n, "items_ix2")
+        seg = n.one("SELECT pg_walfile_name(pg_current_wal_lsn())")
+        n.sql("SELECT pg_switch_wal()")
+        t0 = time.time()
+        while (n.one("SELECT last_archived_wal FROM pg_stat_archiver") or "") < seg and time.time() - t0 < 60:
+            time.sleep(0.2)
+        r = n.pg("pg_ctl", "-D", n.dir, "-m", "fast", "-w", "-t", "120", "stop", check=False)
+        t0 = time.time()
+        while (n.dir / "postmaster.pid").exists() and time.time() - t0 < 60:
+            time.sleep(0.2)
+        if r.returncode or (n.dir / "postmaster.pid").exists():
+            raise RuntimeError(f"the node did not stop: rc {r.returncode} {r.stdout[-300:]} {r.stderr[-300:]}")
+        later = {old_vac["cache_file"], old_fold["cache_file"], old_build["cache_file"]}
+        old_files = sorted(f.name for f in cdir.rglob("*") if f.is_file())
+        mine_left = sorted(f for f in old_files if f.startswith(f"{oid0}-") and f.endswith(".seg"))
+        # The restore in place: the backup in the same data directory, recovery to the restore point.
+        shutil.rmtree(n.dir)
+        base.rename(n.dir)
+        (n.dir / "server.log").unlink(missing_ok=True)
+        # (the backup copied the socket's lock file, which this test keeps in the data directory: a restore removes it)
+        for f in n.dir.glob(".s.PGSQL.*"):
+            f.unlink()
+        n.conf(f"archive_mode = off\nrestore_command = 'cp {arch}/%f %p'\nrecovery_target_name = 'x41'\nrecovery_target_action = 'promote'")
+        (n.dir / "recovery.signal").write_text("")
+        if AS:
+            shutil.chown(n.dir / "recovery.signal", "vecbench")
+        n.start()
+        t0 = time.time()
+        while n.one("SELECT pg_is_in_recovery()") and time.time() - t0 < 120:
+            time.sleep(0.2)
+        restored = info(n, "items_ix")
+        oid_r = n.one("SELECT 'items_ix'::regclass::oid")
+        log0 = len(n.log())
+        n.one("SELECT proven_rebuild('items_ix'::regclass)")
+        log = n.log()[log0:]
+        now = info(n, "items_ix")
+        rows = n.one("SELECT count(*) FROM items")
+        low = n.one("SELECT count(*) FROM items WHERE id < 2000")
+        bad, plans = exact(n, plan="index", nq=40)
+        gone_q = cohere(2000)[0:2000:100]  # (rows 0, 100, ..., 1900: deleted after the restore point)
+        bad_gone, _ = exact(n, plan="index", qs=gone_q, k=1)
+        check("X41 (a): restored in place to the restore point with the old timeline's later files in cache_dir: its fold and nonce, none of the later files, exact, the rows deleted later found",
+              restored["fold"] == at_rp["fold"] == now["fold"] and restored["nonce"] == at_rp["nonce"] and oid_r == oid0 and now["cache_file"] not in later
+              and rows == rows_rp == 20_300 and low == 2000 and bad == 0 and bad_gone == 0 and plans == {"index"}
+              and f"making the cache of index {oid0} again from the table" not in log and any(f in later for f in mine_left),
+              f"restore point fold {at_rp['fold']}.{at_rp['nonce']}, restored {restored['fold']}.{restored['nonce']} ({now['cache_file']}); "
+              f"old timeline later: vacuum fold {old_vac['fold']}.{old_vac['nonce']}, fold {old_fold['fold']}.{old_fold['nonce']}, REINDEX oid {old_oid}; "
+              f"{len(old_files)} files in cache_dir ({len(mine_left)} caches of this index: {mine_left}), {len(in_backup)} cache files in the backup; "
+              f"made from the table {f'making the cache of index {oid0} again from the table' in log}; "
+              f"{rows} rows ({rows_rp} at the restore point), {low} of the 2,000 deleted later; {bad} differ, {bad_gone} of 20 deleted-later rows not found")
+        # (b) The new timeline reaches the old timeline's fold numbers, then builds again.
+        n.sql("DELETE FROM items WHERE id < 2000")
+        n.sql("VACUUM (INDEX_CLEANUP ON) items")
+        new_vac = info(n, "items_ix")
+        more_rows(n, 300, 300_000, 32_000)
+        n.sql("SELECT proven_fold('items_ix'::regclass)")
+        new_fold = info(n, "items_ix")
+        bad1, _ = exact(n, plan="index", nq=40)
+        n.sql("REINDEX INDEX CONCURRENTLY items_ix2")
+        new_oid = n.one("SELECT 'items_ix2'::regclass::oid")
+        new_build = info(n, "items_ix2")
+        bad2, plans2 = exact(n, plan="index", nq=40)
+        rows2 = n.one("SELECT count(*) FROM items")
+        check("X41 (b): on the new timeline, the old timeline's fold numbers get other nonces and a new REINDEX another generation; exact after each",
+              new_vac["fold"] == old_vac["fold"] and new_vac["nonce"] != old_vac["nonce"] and new_fold["fold"] == old_fold["fold"] and new_fold["nonce"] != old_fold["nonce"]
+              and new_build["generation"] != old_build["generation"] and new_build["cache_file"] not in later and bad1 == 0 and bad2 == 0 and plans2 == {"index"} and rows2 == 18_600,
+              f"vacuum fold {new_vac['fold']}.{new_vac['nonce']} (old {old_vac['nonce']}), fold {new_fold['fold']}.{new_fold['nonce']} (old {old_fold['nonce']}); "
+              f"REINDEX oid {new_oid} (old timeline's {old_oid}{', the same' if new_oid == old_oid else ''}), generation {new_build['generation']} (old {old_build['generation']}); "
+              f"{rows2} rows; {bad1} and {bad2} differ")
+        n.destroy()
+    finally:
+        for node in Node.made - before:
+            node.stop("immediate")
+        for d in (arch, cdir, base):
+            shutil.rmtree(d, ignore_errors=True)
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":

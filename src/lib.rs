@@ -148,6 +148,9 @@ pub(crate) static CACHE_DIR: GucSetting<Option<std::ffi::CString>> = GucSetting:
 pub(crate) static CACHE_IN_BACKUPS: GucSetting<bool> = GucSetting::<bool>::new(true);
 /// Seconds a cache file that a fold (or a cache made again) replaced stays (see `store::remove_others`).
 pub(crate) static REPLACED_CACHE_KEEP: GucSetting<i32> = GucSetting::<i32>::new(3600);
+/// Does vacuum take the rows it removes out of the cache file and the pages at once (see
+/// `store::fold`)?
+pub(crate) static ERASE_REMOVED: GucSetting<bool> = GucSetting::<bool>::new(false);
 /// The most rows of an index whose view a standby's scan makes itself (`once::overlay`).
 pub(crate) static VIEW_ROWS_MAX: GucSetting<i32> = GucSetting::<i32>::new(2_000_000);
 /// Kilobytes of its own memory a backend keeps for the unfolded rows of indexes it is not
@@ -310,6 +313,14 @@ pub extern "C-unwind" fn _PG_init() {
         c"Whether base backups (pg_basebackup) and pg_rewind copy the cache files under $PGDATA.",
         c"On (the default), a backup holds each index twice in format 4 (its pages and its cache) and its cache besides its small pages in format 5, and a node restored from it maps or folds forward that cache at once. Off puts new cache files in $PGDATA/pg_proven/pgsql_tmp, a directory both tools skip: backups are smaller by the caches' size, and a node restored from one makes each cache again, from the table (format 5) or the pages (format 4). Files already written stay where they are, and are used, until a fold or rebuild replaces them.",
         &CACHE_IN_BACKUPS,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"proven.erase_removed",
+        c"Whether vacuum takes the rows it removes out of the index's cache file and pages at once.",
+        c"Off (the default), a vacuum that removes rows writes a mask that hides them, and their codes stay in the cache file until a fold writes it anew; the file a fold replaced stays for proven.replaced_cache_keep; and a removed row's record in the pages keeps its codes until a REINDEX. On, a vacuum that removes rows writes the whole cache without them (where the file system has room for it: else, in format 5, a mask with a warning), removes the files it replaced at once (proven.replaced_cache_keep does not apply, so a base backup taken meanwhile may hold no cache), and zeroes the removed rows' records in the pages (a WAL record, which standbys replay). On a standby, it folds the cache forward to a whole file instead of a mask. Set it on every node. Each such vacuum then writes the whole cache, as every fold does.",
+        &ERASE_REMOVED,
         GucContext::Sighup,
         GucFlags::default(),
     );
