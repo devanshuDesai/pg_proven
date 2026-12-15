@@ -595,6 +595,17 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   and scalars, values stored out of line, `<@`, `@> ANY`) gave the sequential scan's rows, and
   every row that matches when read to the end, before and after inserts and a fold, and under a
   generic plan.
+  Each row that only collides costs the executor a read of the table and a check, so a filter
+  that few rows match is slower through the proven scan than through a GIN index and a sort. The
+  planner prices those rows from the cache's bit counts, once the backend has mapped the cache
+  (it maps none itself; a scan does), and with a GIN index on the column it then takes the GIN
+  plan for such filters. On Cohere 1M with vecs's metadata (frameworks.py, `meta` in the proven
+  index and a GIN `jsonb_path_ops` index beside it): `meta @> '{"rare": 1}'` (10 rows) took 0.5 to
+  0.7 ms at the median, as GIN's plan does, but a new backend's first such query is planned before
+  the map and took the proven scan (218 ms; once.py X37 shows the same at 50,000 rows). At 1% of
+  the rows (`{"cat": 3}`) the planner keeps the proven scan, 26 ms exact, where GIN and a sort take
+  13 ms; at 25% (`{"lang": "en"}`), 31 ms exact and 2.5 ms at `proven.recall` 0.95, where a plan
+  without the index takes 235 ms.
 - **Inserts.** A row added after the build is encoded with the segment's basis, filed under its
   nearest list and appended to a delta in the index's pages (generic WAL). The node lays out the
   rows not yet folded once, in files that every backend maps (see Memory for unfolded rows); a
