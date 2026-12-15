@@ -46,7 +46,9 @@ SELECT id FROM photos ORDER BY faces <=> $1 LIMIT 10;                          -
 
 ## Install
 
-Postgres 17 or 18 with pgvector, and cargo-pgrx 0.20.1:
+Postgres 18 with pgvector (0.8.x; every test ran 0.8.7), and cargo-pgrx 0.20.1. It builds for
+Postgres 17 too (`--features pg17`), but the current version was last tested on 17 at 56e6926
+(2026-12-09):
 
 ```bash
 cargo install --locked cargo-pgrx --version 0.20.1
