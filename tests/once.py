@@ -5276,8 +5276,9 @@ def t_x44_alter_column_type():
     """X44: round 23's A6. A binary-coercible ALTER COLUMN TYPE on a filter column (varchar(36) to varchar(64), then
     numeric(10,2) to numeric(12,2)) makes Postgres drop the index and create it again under a new oid that keeps the
     old file and skips the build. The index must answer exactly after each, through the index, on a primary and a
-    standby that keeps its cache, and proven_files() must list no file as kept for an oid that is gone. Recorded:
-    the oid and file number before and after, and whether each node made the cache again from the table."""
+    standby that keeps its cache, and proven_files() must list no file as kept for an oid that is gone. Neither node
+    may make the cache again from the table: the new index takes over the old oid's cache, which is of its pages' build
+    (round 23, A6; before, both nodes read the table). Recorded: the oid and file number before and after."""
     p = Node("pri", 28999).init().start()
     extensions(p)
     where = "WHERE tag IN ('t3', 't7', 't11') AND price < 60"
@@ -5302,14 +5303,19 @@ def t_x44_alter_column_type():
             s.caught_up(p)
             bad_p, plans_p = exact(p, plan="index", nq=20, where=where)
             bad_s, plans_s = exact(s, plan="index", nq=20, where=where)
+            # (the first exact search asks for the cache; give the workers a moment to take it over)
+            t0 = time.time()
+            while time.time() - t0 < 30 and not all("forward" in n.log()[lg] or "again from the table" in n.log()[lg] for n, lg in ((p, log_p), (s, log_s))):
+                time.sleep(0.2)
             remade = ("again from the table" in p.log()[log_p:], "again from the table" in s.log()[log_s:])
+            taken = ("forward" in p.log()[log_p:], "forward" in s.log()[log_s:])
             stale = [r for r in p.sql("SELECT index::int, kind, kept FROM proven_files()") if r[2] and r[0] != after[0]]
-            out.append(dict(step=step, before=before, after=after, bad=(bad_p, bad_s), plans=(plans_p, plans_s), remade=remade, stale=stale))
+            out.append(dict(step=step, before=before, after=after, bad=(bad_p, bad_s), plans=(plans_p, plans_s), remade=remade, taken=taken, stale=stale))
         check("X44: a binary-coercible ALTER COLUMN TYPE on filter columns: exact through the index on the primary and a standby, "
-              "no file of a gone oid kept",
-              all(o["bad"] == (0, 0) and o["plans"] == ({"index"}, {"index"}) and not o["stale"] for o in out),
+              "no file of a gone oid kept, and the cache taken over, not made from the table",
+              all(o["bad"] == (0, 0) and o["plans"] == ({"index"}, {"index"}) and not o["stale"] and o["remade"] == (False, False) for o in out),
               "; ".join(f"{o['step']}: oid, file {o['before']} to {o['after']}; {o['bad'][0]} and {o['bad'][1]} of 20 differ {o['plans']}; "
-                        f"made again from the table (primary, standby) {o['remade']}; kept files of other oids {o['stale']}" for o in out))
+                        f"made again from the table (primary, standby) {o['remade']}; folded forward {o['taken']}; kept files of other oids {o['stale']}" for o in out))
     finally:
         if s is not None:
             s.destroy()

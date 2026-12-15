@@ -378,9 +378,11 @@ pub(crate) fn damaged(path: &Path, stat: &fs::Metadata) {
 /// nonce) by their names. Those of the index's earlier file too (its tablespace and file number
 /// before an `ALTER INDEX ... SET TABLESPACE`, which copies the pages as they are, build and fold
 /// history with them, until the sweep removes them): a build's number is drawn at random, so a file
-/// of the same index and build is a cache of these pages' build whatever file it was made for.
+/// of the same index and build is a cache of these pages' build whatever file it was made for. And
+/// those of another oid with the index's own tablespace and file number: a binary-coercible ALTER
+/// COLUMN TYPE gives the index a new oid that keeps the old file and its pages (`store::held_by_file`).
 pub(crate) fn files_of(index: pg_sys::Relation, generation: u64) -> Vec<(PathBuf, u64, u64)> {
-    let ((oid, ..), db) = (ident(index), rel(index).0);
+    let ((oid, spc, number), db) = (ident(index), rel(index).0);
     let (oid, build) = (oid.to_string(), format!("{generation:016x}-"));
     let mut out = Vec::new();
     for dir in db_dirs(db) {
@@ -388,7 +390,8 @@ pub(crate) fn files_of(index: pg_sys::Relation, generation: u64) -> Vec<(PathBuf
             let name = entry.file_name().to_string_lossy().into_owned();
             // (<oid>-<tablespace>-<file number>-<build>-<fold>[.<nonce>].seg)
             let mut parts = name.splitn(4, '-');
-            let ours = parts.next() == Some(&oid) && parts.next().is_some_and(|t| t.parse::<u32>().is_ok()) && parts.next().is_some_and(|n| n.parse::<u32>().is_ok());
+            let (o, t, n) = (parts.next(), parts.next().and_then(|t| t.parse::<u32>().ok()), parts.next().and_then(|n| n.parse::<u32>().ok()));
+            let ours = (o == Some(&oid) && t.is_some() && n.is_some()) || (o.is_some_and(|o| o.parse::<u32>().is_ok()) && t == Some(spc) && n == Some(number));
             let Some(rest) = parts.next().filter(|_| ours).and_then(|r| r.strip_prefix(&build)).and_then(|r| r.strip_suffix(".seg")) else { continue };
             let (fold, nonce) = match rest.split_once('.') {
                 Some((f, n)) => (f.parse().ok(), u64::from_str_radix(n, 16).ok()),

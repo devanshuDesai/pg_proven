@@ -2562,7 +2562,7 @@ fn in_catalog((oid, spc, number): Ident) -> bool {
 /// sequential scans until its cache was made again (tests/once.py X3). Not as the transaction
 /// commits (`at_commit`, which removes what it dropped, holding the same locks).
 fn alive(id: Ident) -> bool {
-    if in_catalog(id) {
+    if in_catalog(id) || held_by_file(id) {
         return true;
     }
     let oid = pg_sys::Oid::from(id.0);
@@ -2588,6 +2588,40 @@ fn alive(id: Ident) -> bool {
         let alive = in_catalog(id);
         pg_sys::UnlockRelationOid(oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
         alive
+    }
+}
+
+/// Does another proven index now have the file a cache of index `id` is named for (its tablespace and
+/// file number)? A binary-coercible ALTER COLUMN TYPE on an indexed column (varchar(36) to
+/// varchar(64), numeric(10,2) to numeric(12,2)) drops the index and makes it again under a new oid
+/// that keeps the old file and skips the build (round 23, A6): its pages are the old build's, and so
+/// is this cache, which the new index takes over (`once::files_of`, folded forward to its own name)
+/// rather than read the table. A file number is unique in its tablespace while the relation lives,
+/// and a cache is of a build whose number is drawn at random, so a cache of another build kept this
+/// way is taken by nothing and goes when the file does.
+fn held_by_file((oid, spc, number): Ident) -> bool {
+    unsafe extern "C-unwind" {
+        // (utils/relfilenumbermap.h, which pgrx does not bind; Postgres 16 and later)
+        fn RelidByRelfilenumber(reltablespace: pg_sys::Oid, relfilenumber: pg_sys::Oid) -> pg_sys::Oid;
+    }
+    // SAFETY: catalog lookups (the relfilenumber map and pg_class), in a transaction as `alive`'s
+    // callers are, the map's through pgrx's guard (it may raise an ERROR); the tuple is released
+    // before it returns.
+    unsafe {
+        let rel = pg_sys::ffi::pg_guard_ffi_boundary(|| RelidByRelfilenumber(pg_sys::Oid::from(spc), pg_sys::Oid::from(number)));
+        if rel == pg_sys::InvalidOid || rel.to_u32() == oid {
+            return false;
+        }
+        let tuple = pg_sys::SearchSysCache1(pg_sys::SysCacheIdentifier::RELOID as i32, rel.into());
+        if tuple.is_null() {
+            return false;
+        }
+        let data = (*tuple).t_data;
+        let class = data.cast::<u8>().add((*data).t_hoff as usize).cast::<pg_sys::FormData_pg_class>();
+        let am = pg_sys::get_am_oid(c"proven".as_ptr(), true);
+        let ours = (*class).relkind as u8 == b'i' && am != pg_sys::InvalidOid && (*class).relam == am;
+        pg_sys::ReleaseSysCache(tuple);
+        ours
     }
 }
 
