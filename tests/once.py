@@ -7983,7 +7983,9 @@ def t_x32_standby_view_edges():
         when the worker publishes the earlier fold's cache: that cleanup removes only masks of its fold and earlier.
     (c) A fold that only removed rows, with its mask unwritable (mask_write_fail) and view_rows_max = 0: one backend's
         queries answer exactly, and the node makes the mask at most 3 times for them (two workers, then the backend
-        itself), not up to 9 workers a query."""
+        itself), not up to 9 workers a query.
+    (d) At view_rows_max = 0, a fold replayed while the worker folds forward (3 s) to the fold before: a view worker
+        makes the new fold's mask, so a new backend's query answers under a 1 s timeout, before the worker ends."""
     qs = queries(20)
     slow = "proven.inject_fault = 'fold_forward_slow'\n"
 
@@ -8085,6 +8087,40 @@ def t_x32_standby_view_edges():
     check("X32 (c): a removal-only fold whose mask cannot be written: one backend's queries answer exactly, the mask made at most 3 times",
           i1["fold"] > i0["fold"] and bad_c == 0 and bad_c2 == 0 and plans_c == {"index"} and 1 <= len(masks) <= 3 and len(unwritten) == len(masks),
           f"fold {i0['fold']} -> {i1['fold']}; {bad_c} and {bad_c2} of 5 differ ({plans_c}); masks made {len(masks)}, not written {len(unwritten)}")
+    s.destroy()
+    p.destroy()
+
+    # (d) the path of a large index: a fold replayed while the worker folds forward to the fold before; a view worker
+    # makes the new fold's mask, so a new backend's query answers under a 1 s timeout (round 20, B1)
+    p, s = nodes("proven.view_rows_max = 0\n" + slow)
+    more_rows(p, 1500, 20_000, 20_000)
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    s.caught_up(p)
+    fold_1 = info(p, "items_ix")["fold"]
+    log0 = len(s.log())
+    t1, _ = ask(s, qs[0], timeout="10s")  # (starts the worker toward fold_1: it makes that view, then sleeps 3 s)
+    more_rows(p, 500, 21_500, 21_500)
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    s.caught_up(p)
+    fold_2 = info(p, "items_ix")["fold"]
+    forwarded_early = f"to fold {fold_1} " in s.log()[log0:]
+    t2, err_d = ask(s, qs[1])
+    by_worker = [l for l in views(s, log0, fold_2) if "made by a view worker" in l]
+    done_d = False
+    for _ in range(120):  # (queries go on, as on a standby in service: a scan has the cache of fold_2 folded forward)
+        ask(s, qs[2], timeout="10s")
+        if f"to fold {fold_2} " in s.log()[log0:]:
+            done_d = True
+            break
+        time.sleep(0.5)
+    s.conf("proven.inject_fault = ''")
+    s.sql("SELECT pg_reload_conf()")
+    bad_d, plans_d = exact(s, plan="index", nq=10)
+    check("X32 (d): at view_rows_max 0, a fold replayed during a fold-forward: a view worker makes its mask, a query answers under a 1 s timeout",
+          t1 is not None and not forwarded_early and t2 is not None and t2 < 1.0 and len(by_worker) == 1 and done_d and bad_d == 0 and plans_d == {"index"},
+          f"first query {t1 if t1 is None else round(t1, 3)} s; fold {fold_2} replayed before the fold-forward to fold {fold_1} ended: "
+          f"{not forwarded_early}; then a new backend's query {t2 if t2 is None else round(t2, 3)} s ({err_d}); views made at fold {fold_2} by a "
+          f"view worker {len(by_worker)}; cache of fold {fold_2} there {done_d}; {bad_d} of 10 differ")
     s.destroy()
     p.destroy()
 

@@ -103,7 +103,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   since it started, while the worker reads it for its checksum (7 GB at 10M rows). Where a fold
   arrives while the worker folds forward to the one before, one query of the node makes the new
   view's mask while the others wait for it, on an index of at most `proven.view_rows_max` rows
-  (2 million by default); on a larger one the queries wait for the worker. A promoted standby's
+  (2 million by default); on a larger one a view worker, started once for that fold, makes it
+  while the queries wait, and the fold-forward goes on (X32). A promoted standby's
   queries keep the worker's view (X32). Under a 3 s fold forward and a 1 s `statement_timeout`, one
   backend's 4,338 queries in 6 s on a standby of about 25,000 rows all answered, the first at once
   (X31). A view is only made over a file this server has read whole since it started

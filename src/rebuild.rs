@@ -41,7 +41,7 @@ pub(crate) static REBUILD_PASSES: GucSetting<i32> = GucSetting::<i32>::new(1);
 const SLOTS: usize = 64;
 const HAVE: usize = 1024;
 const PASSES: usize = 1024;
-const NAME: &std::ffi::CStr = c"pg_proven rebuilds 3";
+const NAME: &std::ffi::CStr = c"pg_proven rebuilds 4";
 
 // A slot's states.
 const FREE: u32 = 0;
@@ -77,6 +77,8 @@ struct Slot {
     retry_at: AtomicI64,
     /// The fold a format 4 cache was made for (`UNPUBLISHED`).
     fold: AtomicU64,
+    /// The pages' fold, plus one, that a view worker was started for (`request_view`); 0: none.
+    view_fold: AtomicU64,
 }
 
 /// A cache this node has: of the index's file `number` (its relfilenode), build `generation`, at
@@ -387,6 +389,84 @@ pub(crate) unsafe fn request(index: pg_sys::Relation, meta: &Meta) -> Option<usi
         }
     }
     Some(i)
+}
+
+/// Starts a view worker for the fold `meta` names, once for that fold (`proven_view_main`), where slot
+/// `i`'s worker folds the index's cache forward to an earlier fold and the scans may not make the
+/// view's mask themselves (an index of more than `proven.view_rows_max` rows): else the scans would
+/// wait for the whole fold-forward, then for another (red team round 20, B1). Best effort.
+pub(crate) fn request_view(index: pg_sys::Relation, meta: &Meta, i: usize) {
+    let Some(t) = shared() else { return };
+    let (db, oid, want) = (my_db(), oid_of(index), meta.fold() + 1);
+    let s = &t.slots[i];
+    let launch = locked(t, || {
+        let ours = s.db.load(Relaxed) == db && s.index.load(Relaxed) == oid && s.generation.load(Relaxed) == meta.generation;
+        let folding = s.state.load(Relaxed) == RUNNING && s.phase.load(Relaxed) == FORWARD;
+        (ours && folding && s.view_fold.load(Relaxed) != want).then(|| s.view_fold.store(want, Relaxed)).is_some()
+    });
+    if !launch {
+        return;
+    }
+    let worker = pgrx::bgworkers::BackgroundWorkerBuilder::new(&format!("proven view of index {oid}"))
+        .set_type("proven view")
+        .set_library("pg_proven")
+        .set_function("proven_view_main")
+        .set_argument(Some(pg_sys::Datum::from(i)))
+        .enable_spi_access()
+        .set_start_time(pgrx::bgworkers::BgWorkerStartTime::ConsistentState)
+        .set_restart_time(None);
+    if worker.load_dynamic().is_err() {
+        // (no worker process free: a later scan may start it)
+        locked(t, || {
+            if s.view_fold.load(Relaxed) == want {
+                s.view_fold.store(0, Relaxed);
+            }
+        });
+    }
+}
+
+/// A view worker (`request_view`): makes the mask of the view the scans of slot `i`'s index search at
+/// the fold the slot names (`once::view_in_worker`), and ends. It holds no snapshot and no lock on
+/// the table while it reads the pages, as the rebuild worker folding forward (red team round 19,
+/// C2), and leaves the slot to that worker.
+#[pg_guard]
+#[no_mangle]
+pub extern "C-unwind" fn proven_view_main(arg: pg_sys::Datum) {
+    let i = arg.value();
+    let Some(t) = shared() else { return };
+    // SAFETY: a background worker's start: its signals, as `proven_rebuild_main` sets them.
+    unsafe {
+        crate::set_signal(pg_sys::SIGTERM, Some(crate::fold::on_sigterm));
+        crate::set_signal(pg_sys::SIGHUP, Some(on_sighup));
+        pg_sys::BackgroundWorkerUnblockSignals();
+    }
+    let s = &t.slots[i];
+    let (db, oid, generation, want) = locked(t, || (s.db.load(Relaxed), s.index.load(Relaxed), s.generation.load(Relaxed), s.view_fold.load(Relaxed)));
+    if want == 0 {
+        return;
+    }
+    IN_WORKER.set(true);
+    // SAFETY: once, in a worker that asked for a database connection.
+    unsafe {
+        pg_sys::BackgroundWorkerInitializeConnectionByOid(pg_sys::Oid::from(db), pg_sys::InvalidOid, 0);
+        catalog_search_path();
+        pg_sys::SetConfigOption(c"default_transaction_isolation".as_ptr(), c"read committed".as_ptr(), pg_sys::GucContext::PGC_SUSET, pg_sys::GucSource::PGC_S_OVERRIDE);
+    }
+    // SAFETY: in the worker's transactions.
+    unsafe {
+        retrying(|| {
+            let Some((heap, index)) = open(pg_sys::Oid::from(oid)) else { return };
+            pg_sys::table_close(heap, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+            pg_sys::PopActiveSnapshot();
+            pg_sys::InvalidateCatalogSnapshot();
+            let meta = store::read_meta(index);
+            if meta.generation == generation && meta.fold() + 1 == want {
+                once::view_in_worker(index, &meta);
+            }
+            pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot());
+            pg_sys::index_close(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        })
+    }
 }
 
 /// Marks slot `i`'s rebuild failed, to be tried again after a backoff that doubles with each
@@ -767,6 +847,10 @@ unsafe fn forward_for_scan(index: pg_sys::Relation, meta: &mut Meta) -> Option<R
         }
         let s = &t.slots[i];
         let (state, phase) = locked(t, || (s.state.load(Relaxed), s.phase.load(Relaxed)));
+        if state == RUNNING && phase == FORWARD && once::view_skipped_for_size() {
+            // (the worker folds forward to an earlier fold: a view worker makes this fold's mask)
+            request_view(index, meta, i);
+        }
         match state {
             STARTING | RUNNING if matches!(phase, 0 | FORWARD) => {}
             // (it reads the table: nothing to fold forward from after all)

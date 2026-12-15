@@ -630,6 +630,32 @@ unsafe fn mask_forward(index: pg_sys::Relation, meta: &Meta, from: Rc<Mapped>, i
 /// damaged), or the scan should wait for the worker. Only a file of the index's own file name (not
 /// one from before a SET TABLESPACE).
 pub(crate) unsafe fn overlay(index: pg_sys::Relation, meta: &Meta) -> Option<(Rc<Mapped>, CacheId, Meta)> {
+    // SAFETY: as the caller's.
+    unsafe { overlay_by(index, meta, false) }
+}
+
+thread_local! {
+    /// Whether this backend's last `overlay` passed over a file whose view no backend had made, for
+    /// the index's size alone (`proven.view_rows_max`): a view worker can make it (`rebuild::request_view`).
+    static SKIPPED_FOR_SIZE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Did this backend's last `overlay` pass over a file only for the index's size?
+pub(crate) fn view_skipped_for_size() -> bool {
+    SKIPPED_FOR_SIZE.get()
+}
+
+/// In a view worker (`rebuild::proven_view_main`): makes the mask of the view the scans search at
+/// the fold `meta` names, whatever the index's size, over a file it reads whole for its checksum
+/// where this server has not (`map_cache`); one maker at a time, as for a scan (`make_view`).
+pub(crate) unsafe fn view_in_worker(index: pg_sys::Relation, meta: &Meta) {
+    // SAFETY: as the caller's.
+    let _ = unsafe { overlay_by(index, meta, true) };
+}
+
+/// `overlay`, by a scan (`worker` false) or a view worker.
+unsafe fn overlay_by(index: pg_sys::Relation, meta: &Meta, worker: bool) -> Option<(Rc<Mapped>, CacheId, Meta)> {
+    SKIPPED_FOR_SIZE.set(false);
     if !meta.v5() || meta.bytes == 0 || crate::fault("no_overlay") {
         return None;
     }
@@ -640,7 +666,7 @@ pub(crate) unsafe fn overlay(index: pg_sys::Relation, meta: &Meta) -> Option<(Rc
         let Ok(stat) = file.metadata() else { continue };
         // (a file this server has not read whole since it started: a scan does not read 7 GB for
         // its checksum, as a worker that folds it forward does, and waits for the worker)
-        if !held(&path, &file, &stat) {
+        if !worker && !held(&path, &file, &stat) {
             continue;
         }
         let Some(from) = map_cache(&path, meta, &file, Check::Sum(stat.clone()), false) else {
@@ -651,16 +677,23 @@ pub(crate) unsafe fn overlay(index: pg_sys::Relation, meta: &Meta) -> Option<(Rc
         let view = view_of(meta, &id);
         let mask = match view_mask(index, &view, &from, &id) {
             Some(found) => found,
-            None if meta.rows as u64 + id.folded / meta.record_len() as u64 > view_rows_max() => continue,
+            None if !worker && meta.rows as u64 + id.folded / meta.record_len() as u64 > view_rows_max() => {
+                SKIPPED_FOR_SIZE.set(true);
+                continue;
+            }
             // (a file of a format without checks on each read: its ids' check reads it whole,
             // `alive_of`, and a scan waits for the worker instead)
-            None if !from.seg.checked() => continue,
+            None if !worker && !from.seg.checked() => continue,
             // SAFETY: an open index of ours.
-            None => match unsafe { make_view(index, meta, &from, &id, "a scan") } {
+            None => match unsafe { make_view(index, meta, &from, &id, if worker { "a view worker" } else { "a scan" }) } {
                 Some(made) => made,
                 None => continue,
             },
         };
+        if worker {
+            note_held(&path, &file, &stat);
+            return None;
+        }
         let _ = from.mask.set(Mask { alive: mask.0.into(), rows: mask.1, fold: view.fold, nonce: view.fold_nonce });
         return Some((from, id, view));
     }

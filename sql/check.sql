@@ -99,6 +99,16 @@ COMMIT;
 SELECT pg_temp.differing('after it committed', op) FROM unnest(ARRAY['<->', '<=>']) op;
 -- Enough inserts that one of them has the rest folded: by a background worker (proven.background_fold,
 -- on by default), so that insert does not wait for the fold. Queries while it may run, then after.
+-- Whether index ix has its first segment within 60 s: an index built empty gets it from a worker that
+-- the insert bringing it to 10,000 rows starts (pg_proven a23c8f2), not in that insert.
+CREATE FUNCTION pg_temp.await_segment(ix regclass) RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN
+  FOR i IN 1..600 LOOP
+    IF (SELECT count(*) > 0 FROM proven_recall(ix)) THEN RETURN true; END IF;
+    PERFORM pg_sleep(0.1);
+  END LOOP;
+  RETURN false;
+END $$;
 CREATE FUNCTION pg_temp.wait_fold(ix regclass, after bigint) RETURNS boolean LANGUAGE plpgsql AS $$
 BEGIN
   FOR i IN 1..600 LOOP
@@ -236,7 +246,7 @@ INSERT INTO proven_ip SELECT i, pg_temp.scaled(pg_temp.vec(i), 0.5 + 1.5 * rando
 SELECT pg_temp.differing('inner product, an index built empty (or truncated)', '<#>', 'proven_ip');
 -- ... and given a segment by the insert that brings it to 10,000 rows (with lengths up to 2.2).
 INSERT INTO proven_ip SELECT 10000 + i, pg_temp.scaled(pg_temp.vec(i + 11), 0.5 + 1.7 * random()) FROM generate_series(1, 7500) i;
-SELECT count(*) > 0 AS truncated_ip_index_has_a_segment FROM proven_recall('proven_ip_ip'::regclass);
+SELECT pg_temp.await_segment('proven_ip_ip'::regclass) AS truncated_ip_index_has_a_segment;
 SELECT pg_temp.differing('inner product, grown from empty', '<#>', 'proven_ip');
 -- Grown from its first rows, it admits rows up to twice as long as the longest of them (not
 -- norm_headroom's 1.1), and refuses a longer one with a HINT to REINDEX.
@@ -266,7 +276,7 @@ SELECT pg_temp.differing('built empty, 9000 rows as vectors', op, 'proven_grow')
 DELETE FROM proven_grow WHERE id % 10 = 3;
 VACUUM proven_grow;
 INSERT INTO proven_grow SELECT i, pg_temp.vec(i) FROM generate_series(9001, 12000) i;
-SELECT (SELECT count(*) > 0 FROM proven_recall('proven_grow_l2'::regclass)) AND (SELECT count(*) > 0 FROM proven_recall('proven_grow_cos'::regclass)) AS an_insert_gave_a_segment;
+SELECT pg_temp.await_segment('proven_grow_l2'::regclass) AND pg_temp.await_segment('proven_grow_cos'::regclass) AS an_insert_gave_a_segment;
 SELECT pg_temp.differing('grown from empty by an insert', op, 'proven_grow') FROM unnest(ARRAY['<->', '<=>']) op;
 INSERT INTO proven_grow SELECT i, pg_temp.vec(i) FROM generate_series(12001, 13000) i;
 UPDATE proven_grow SET embedding = pg_temp.vec(id + 1) WHERE id % 50 = 1;
@@ -326,7 +336,10 @@ VACUUM proven_alike;
 SELECT (SELECT count(*) FROM proven_recall('proven_alike_l2'::regclass)) + (SELECT count(*) FROM proven_recall('proven_alike_ip'::regclass)) = 0 AS identical_rows_have_no_segment;
 SELECT pg_temp.same_distances('identical rows, built and vacuumed', op, 'proven_alike') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
 INSERT INTO proven_alike SELECT i, pg_temp.vec(i) FROM generate_series(20001, 33000) i;
-SELECT (SELECT count(*) > 0 FROM proven_recall('proven_alike_l2'::regclass)) AND (SELECT count(*) > 0 FROM proven_recall('proven_alike_ip'::regclass)) AND (SELECT count(*) > 0 FROM proven_recall('proven_alike_cos'::regclass)) AS rows_that_differ_give_a_segment;
+-- (After a build the kernel refused, the grow worker rests a minute and tries again at twice the
+-- rows, on a later insert; proven_fold gives the segment now, as vacuum's cleanup does.)
+SELECT proven_fold('proven_alike_l2'::regclass) >= 0 AND proven_fold('proven_alike_ip'::regclass) >= 0 AND proven_fold('proven_alike_cos'::regclass) >= 0 AS folded_by_hand;
+SELECT pg_temp.await_segment('proven_alike_l2'::regclass) AND pg_temp.await_segment('proven_alike_ip'::regclass) AND pg_temp.await_segment('proven_alike_cos'::regclass) AS rows_that_differ_give_a_segment;
 SELECT pg_temp.same_distances('identical rows, then rows that differ', op, 'proven_alike') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
 -- Zero vectors (not indexed under cosine distance, which they have none of).
 TRUNCATE proven_alike;
@@ -855,7 +868,7 @@ TRUNCATE proven_sparse;
 INSERT INTO proven_sparse SELECT i, pg_temp.sparse(i + 3) FROM generate_series(1, 3000) i;
 SELECT pg_temp.differing('sparsevec, an index built empty (or truncated)', op, 'proven_sparse', 'sparsevec') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
 INSERT INTO proven_sparse SELECT 10000 + i, pg_temp.sparse(i + 11) FROM generate_series(1, 7500) i;
-SELECT count(*) > 0 AS sparse_index_grown_from_empty FROM proven_recall('proven_sparse_ip'::regclass);
+SELECT pg_temp.await_segment('proven_sparse_ip'::regclass) AS sparse_index_grown_from_empty;
 SELECT pg_temp.differing('sparsevec, grown from empty', op, 'proven_sparse', 'sparsevec') FROM unnest(ARRAY['<->', '<=>', '<#>']) op;
 DROP TABLE proven_sparse;
 -- A sparsevec of more dimensions than a row can be indexed as is refused, with a HINT: when the
@@ -1189,6 +1202,7 @@ SET proven.tail = 1;
 INSERT INTO proven_hedge_grown_wide SELECT * FROM proven_hedge_grown ORDER BY id;
 RESET proven.hedge;
 RESET proven.tail;
+SELECT pg_temp.await_segment('proven_hedge_grown_idx'::regclass) AND pg_temp.await_segment('proven_hedge_grown_wide_idx'::regclass) AS grown_indexes_have_segments;
 SELECT pg_temp.check(pg_temp.recall_table('proven_hedge_grown_wide_idx') = pg_temp.recall_table('proven_hedge_grown_idx') AND pg_temp.recall_table('proven_hedge_grown_idx') IS NOT NULL,
   format('an index grown by an insert at proven.hedge 1 and proven.tail 1 measures recall as one grown at the defaults (%s; %s)',
          pg_temp.recall_table('proven_hedge_grown_wide_idx'), pg_temp.recall_table('proven_hedge_grown_idx'))) AS recall_table;
@@ -1563,7 +1577,10 @@ SELECT pg_temp.differing('after the move back rolled back', '<->', 'proven_drop'
 ALTER INDEX proven_drop_a SET TABLESPACE pg_default;
 SELECT pg_temp.differing('moved back', '<->', 'proven_drop', 'vector', ARRAY['']);
 SELECT pg_temp.check(pg_temp.files(:a) = ARRAY[(SELECT proven_rebuild(:a, false))], 'moved back, one file, named for it') AS moved;
-SELECT pg_temp.check(coalesce((SELECT started::text FROM proven_rebuilds WHERE index_oid = :a), '') = :'a_started', 'no move read the table') AS moved;
+-- (A worker may start to fold the cache forward to the new file's name, since pg_proven d0c9669; one
+-- that reads the table counts its rows, rows_done.)
+SELECT pg_temp.check(coalesce((SELECT started::text FROM proven_rebuilds WHERE index_oid = :a), '') = :'a_started'
+                     OR coalesce((SELECT rows_done = 0 FROM proven_rebuilds WHERE index_oid = :a), false), 'no move read the table') AS moved;
 DROP TABLESPACE proven_moved;
 DELETE FROM proven_drop WHERE id > 4000;
 -- REINDEX: the old file goes at the commit; rolled back, the new one goes and the old one stays.
@@ -1661,6 +1678,9 @@ SELECT pg_temp.check(cardinality(pg_temp.files(:p)) = 1 AND pg_temp.files(:p) <>
 BEGIN;
 TRUNCATE proven_drop2;
 INSERT INTO proven_drop2 SELECT i, (SELECT array_agg(cos(i * 0.21 + j * 0.7) + (i % 7) * 0.3 * sin(j) ORDER BY j) FROM generate_series(1, 16) j)::vector(16) FROM generate_series(1, 10000) i;
+-- (The insert hands the first segment to a worker, which waits for the TRUNCATE's lock until the
+-- commit, since pg_proven a23c8f2; proven_fold makes it in the transaction.)
+SELECT proven_fold('proven_drop2_p'::regclass) >= 0 AS grown_in_the_transaction;
 SELECT pg_temp.check(cardinality(pg_temp.files(:p)) = 2, 'TRUNCATE and 10,000 inserts give the index a segment, and a file') AS drop;
 SELECT pg_temp.check(pg_temp.in_parallel('SELECT count(*) FROM proven_drop_rows') > 0, 'a parallel query had a worker') AS parallel;
 SELECT pg_temp.check(cardinality(pg_temp.files(:p)) = 2, 'a parallel query leaves that file') AS drop;
@@ -1717,6 +1737,7 @@ CREATE INDEX proven_drop4_i ON proven_drop4 USING proven (embedding);
 SELECT 'proven_drop4_i'::regclass::oid AS t4 \gset
 TRUNCATE proven_drop4;
 INSERT INTO proven_drop4 SELECT * FROM proven_drop2;
+SELECT proven_fold('proven_drop4_i'::regclass) >= 0 AS grown_in_the_transaction; -- (as above: no worker sees this table before the commit)
 SELECT pg_temp.check(cardinality(pg_temp.files(:t4)) = 2, 'TRUNCATE in place and 10,000 inserts: the old build''s file and the new segment''s') AS drop;
 COMMIT;
 SELECT pg_temp.check(cardinality(pg_temp.files(:t4)) = 1, 'the commit leaves one file') AS drop;
