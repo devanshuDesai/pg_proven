@@ -3070,6 +3070,13 @@ pub(crate) fn mapped_if_there(index: pg_sys::Relation, meta: &Meta) -> Option<Rc
     Some(m)
 }
 
+/// The index's cache as this backend last mapped it, of whatever fold, if it has: for the
+/// planner's estimates (`am::chance_priced`), which neither map a file nor make one.
+pub(crate) fn mapped_lately(index: pg_sys::Relation) -> Option<Rc<Mapped>> {
+    let (rel, ident) = (rel(index), ident(index));
+    MAPPED.with(|m| m.try_borrow().ok()?.get(&rel).filter(|(_, i, _)| *i == ident).map(|(.., m)| m.clone()))
+}
+
 /// Is a file of the cache `meta` names on this node (published by whoever made it)?
 pub(crate) fn published(index: pg_sys::Relation, meta: &Meta) -> bool {
     roots().iter().any(|root| meta_path(root, index, meta).is_file())

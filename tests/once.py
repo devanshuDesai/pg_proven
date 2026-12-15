@@ -8575,6 +8575,77 @@ def t_x36_open_scans_memory():
     p.destroy()
 
 
+def t_x37_jsonb_plan_choice():
+    """X37: a GIN index (jsonb_path_ops) beside a proven index on (embedding, meta). Rows whose signatures only collide
+    with a filter's pass the proven scan, and the executor reads and drops each: about 3% of the rows for a
+    one-scalar filter against rows of 6 scalars. The proven scan was priced as reading only the rows that match, so
+    with meta in the index the planner took it for a filter 10 rows of a million match, and it took 125 ms where
+    GIN and a sort took 0.4 ms (frameworks.py, vecs rare @>). The planner now prices those rows from the index's
+    cache (`chance_priced`), once the backend has mapped it. 50,000 rows of 16 dimensions with 6 scalars of
+    metadata each. In a backend that has mapped the cache: (a) for `meta @> '{"rare": 1}'` (10 rows) the plan is not
+    the proven scan, and answers as the sequential scan; (b) for `meta @> '{"lang": "en"}'` (a quarter of the rows)
+    it is the proven scan, and answers as the sequential scan; (c) the plan chosen for (a) is not slower than the
+    proven scan forced, over 20 runs each. A new backend's first plan for (a), priced before any map, is reported."""
+    n = Node("plan37", 28991).init().start()
+    extensions(n)
+    d, rows = 16, 50_000
+    n.sql(f"CREATE TABLE g (id int PRIMARY KEY, embedding vector({d}), meta jsonb)")
+    with n.connect() as c:
+        c.execute("SELECT setseed(0.37)")
+        c.execute(f"""INSERT INTO g SELECT i, (SELECT array_agg(random()::real) FROM generate_series(1, {d}) WHERE i >= 0)::vector({d}),
+            jsonb_build_object('cat', i % 100, 'lang', (ARRAY['en', 'fr', 'de', 'ja'])[1 + i % 4], 'year', 2000 + i % 25,
+                               'tags', jsonb_build_array('t' || (i % 7), 't' || (i % 11)), 'src', 'doc' || (i % 50))
+              || CASE WHEN i % 5000 = 0 THEN '{{"rare": 1}}'::jsonb ELSE '{{}}'::jsonb END
+            FROM generate_series(0, {rows - 1}) i""")
+    n.sql("CREATE INDEX g_gin ON g USING gin (meta jsonb_path_ops)")
+    n.sql("CREATE INDEX g_proven ON g USING proven (embedding vector_l2_ops, meta)")
+    n.sql("ANALYZE g")
+    rng = np.random.default_rng(37)
+    q = Vector(rng.random(d, dtype=np.float32))
+    sql = "SELECT id FROM g WHERE meta @> %s::jsonb ORDER BY embedding <-> %s LIMIT 10"
+    rare, common = '{"rare": 1}', '{"lang": "en"}'
+
+    def plan(c, f):
+        return json.dumps(c.execute("EXPLAIN (FORMAT JSON) " + sql, (f, q)).fetchone()[0])
+
+    def truth(c, f):
+        c.execute("BEGIN")
+        c.execute("SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off")
+        ids = [r[0] for r in c.execute(sql, (f, q)).fetchall()]
+        c.execute("COMMIT")
+        return ids
+
+    def ms(c, f, runs=20):
+        out = []
+        for _ in range(runs):
+            t0 = time.perf_counter()
+            c.execute(sql, (f, q)).fetchall()
+            out.append((time.perf_counter() - t0) * 1000)
+        return float(np.median(out))
+
+    with n.connect() as c:
+        first = plan(c, rare)
+    with n.connect() as c:
+        c.execute("SELECT id FROM g ORDER BY embedding <-> %s LIMIT 1", (q,)).fetchall()  # (maps the cache)
+        p_rare, p_common = plan(c, rare), plan(c, common)
+        got_rare, got_common = [r[0] for r in c.execute(sql, (rare, q)).fetchall()], [r[0] for r in c.execute(sql, (common, q)).fetchall()]
+        want_rare, want_common = truth(c, rare), truth(c, common)
+        chosen = ms(c, rare)
+        c.execute("SET enable_bitmapscan = off; SET enable_seqscan = off")
+        forced_plan = plan(c, rare)
+        forced = ms(c, rare)
+        c.execute("RESET enable_bitmapscan; RESET enable_seqscan")
+    check("X37 (a): beside a GIN index, a filter 10 of 50,000 rows match is not planned as the proven scan once the backend has mapped its cache, and answers as the sequential scan",
+          "g_proven" not in p_rare and got_rare == want_rare and len(want_rare) == 10,
+          f"plan uses g_proven: {'g_proven' in p_rare} (Bitmap: {'Bitmap' in p_rare}); {len(got_rare)} rows, same as the sequential scan: {got_rare == want_rare}; "
+          f"a new backend's first plan uses g_proven: {'g_proven' in first}")
+    check("X37 (b): a filter a quarter of the rows match is planned as the proven scan, and answers as the sequential scan",
+          "g_proven" in p_common and got_common == want_common, f"plan uses g_proven: {'g_proven' in p_common}; same: {got_common == want_common}")
+    check("X37 (c): the plan chosen for the rare filter is not slower than the proven scan forced (median of 20)",
+          chosen <= forced * 1.1 and "g_proven" in forced_plan, f"chosen {chosen:.2f} ms; proven forced {forced:.2f} ms (plan uses g_proven: {'g_proven' in forced_plan})")
+    n.destroy()
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":

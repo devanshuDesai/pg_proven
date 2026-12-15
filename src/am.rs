@@ -2840,6 +2840,19 @@ unsafe extern "C-unwind" fn amcostestimate(
         // per row than a sort would, so only a LIMIT wins.
         *startup = rows * pg_sys::cpu_operator_cost * (0.002 + 0.02 * kept);
         *total = *startup + rows * kept * pg_sys::cpu_index_tuple_cost;
+        // The rows a signature column's quals keep only by chance (`chance_priced`): each one the
+        // executor reads from the table (pages as an index scan reads them), checks and drops. The
+        // LIMIT takes the share of them that its share of the matching rows needs: where few rows
+        // match (10 of Cohere 1M's under vecs's `meta @> '{"rare": 1}'`), all of them, and a GIN
+        // index's bitmap scan and a sort wins (0.4 ms, against 125 ms for the proven scan, which
+        // was priced as reading 10 rows).
+        let chanced = chance_priced(root, info, (*path).indexclauses);
+        if chanced >= 1.0 {
+            let mut random = 0.0;
+            pg_sys::get_tablespace_page_costs((*rel).reltablespace, &mut random, std::ptr::null_mut());
+            let fetched = pg_sys::index_pages_fetched(chanced, (*rel).pages, (*info).pages as f64, root);
+            *total += fetched * random + chanced * (pg_sys::cpu_tuple_cost + 2.0 * pg_sys::cpu_operator_cost);
+        }
         (*selectivity, *correlation, *pages) = (kept, 0.0, (*info).pages as f64);
         price_out(startup, total);
     }
@@ -3802,7 +3815,6 @@ fn kept(quals: &[Qual], mapped: &store::Mapped) -> Result<(std::rc::Rc<[u64]>, f
 /// one row. (Its passes over the columns check their sums, as `kept`'s do: the damage, if not.)
 fn true_share(quals: &[Qual], mapped: &store::Mapped, kept: usize) -> Result<f64, store::ColumnDamage> {
     const MARGIN: f64 = 1.25;
-    let chance = |p: usize, m: i64| -> f64 { (0..(m as u64).count_ones() as usize).map(|i| (p as f64 - i as f64).max(0.0) / (64 - i) as f64).product() };
     let mut share = 1.0;
     for q in quals.iter().filter(|q| q.strategy >= 7) {
         let s = signatures(mapped, q.column)?;
@@ -3826,25 +3838,124 @@ fn true_share(quals: &[Qual], mapped: &store::Mapped, kept: usize) -> Result<f64
         if kept == 0.0 || mean == 0.0 {
             continue;
         }
-        let masks: Vec<i64> = match q.strategy {
-            // (@> of no element, or `@> ANY` of an array with such a value: every row truly passes)
-            7 if q.values.iter().any(|&m| m == 0) => Vec::new(),
-            // (@> of one value; or `@> ANY(array)` on a jsonb column, whose rows pass by chance with
-            // any value's bits: the chances added, a bound, as for &&)
-            _ => q.values.clone(),
-        };
-        // The rows that pass by chance, were `truly` rows (each with every bit of a `@>` mask) to match.
-        let by_chance = |truly: f64| -> f64 {
-            let others = (s.rows as f64 - truly).max(1.0);
-            let lift = |m: i64| -> f64 { (0..64).filter(|&b| (m as u64) >> b & 1 == 1).map(|b| (s.bits[b] as f64 - truly).max(0.0) / others / mean).product() };
-            let lifts: Vec<f64> = masks.iter().map(|&m| lift(m)).collect();
-            (0..=64).map(|p| s.set[p] as f64 * others / s.rows as f64 * masks.iter().zip(&lifts).map(|(&m, l)| chance(p, m) * l).sum::<f64>().min(1.0)).sum()
-        };
+        let by_chance = |truly: f64| chance_rows(&s, q, truly);
         let low = (kept - MARGIN * by_chance(0.0)).max(0.0);
         let chanced = if q.strategy == 7 && low > 0.0 { by_chance(low) } else { by_chance(0.0) };
         share *= ((kept - MARGIN * chanced).max(1.0) / kept).min(1.0);
     }
     Ok(share)
+}
+
+/// Of the rows of a signature column whose signatures `s` counts, how many pass `q` (`@>` or `&&`)
+/// only by chance, were `truly` of them (each with every bit of a `@>` mask) to match it: the
+/// estimate `true_share` explains, without its margin.
+fn chance_rows(s: &store::Signatures, q: &Qual, truly: f64) -> f64 {
+    let mean = s.set.iter().enumerate().map(|(p, &n)| (p as u64 * n) as f64).sum::<f64>() / (64 * s.rows.max(1)) as f64;
+    if mean == 0.0 || s.rows == 0 {
+        return 0.0;
+    }
+    let masks: Vec<i64> = match q.strategy {
+        // (@> of no element, or `@> ANY` of an array with such a value: every row truly passes)
+        7 if q.values.iter().any(|&m| m == 0) => Vec::new(),
+        // (@> of one value; or `@> ANY(array)` on a jsonb column, whose rows pass by chance with
+        // any value's bits: the chances added, a bound, as for &&)
+        _ => q.values.clone(),
+    };
+    let chance = |p: usize, m: i64| -> f64 { (0..(m as u64).count_ones() as usize).map(|i| (p as f64 - i as f64).max(0.0) / (64 - i) as f64).product() };
+    let others = (s.rows as f64 - truly).max(1.0);
+    let lift = |m: i64| -> f64 { (0..64).filter(|&b| (m as u64) >> b & 1 == 1).map(|b| (s.bits[b] as f64 - truly).max(0.0) / others / mean).product() };
+    let lifts: Vec<f64> = masks.iter().map(|&m| lift(m)).collect();
+    (0..=64).map(|p| s.set[p] as f64 * others / s.rows as f64 * masks.iter().zip(&lifts).map(|(&m, l)| chance(p, m) * l).sum::<f64>().min(1.0)).sum()
+}
+
+/// For the planner: the rows of the index's cache that the path's quals on a signature column
+/// (an array's `@>` and `&&`, jsonb's `@>`) keep only by chance (`chance_rows`), each qual's rows
+/// that truly match taken from the planner's own estimate for it; the most of any one qual. The
+/// scan hands each of them out, and the executor reads it from the table, checks it and drops it:
+/// for jsonb, about one row in 50 for a query of one scalar against rows of 5. 0 where no such
+/// qual compares the column with a constant (a generic plan's parameter), or where this backend
+/// has not mapped the index's cache: the planner maps no file (`store::mapped_lately`), and a
+/// backend's first plan is priced without them.
+unsafe fn chance_priced(root: *mut pg_sys::PlannerInfo, info: *mut pg_sys::IndexOptInfo, indexclauses: *mut pg_sys::List) -> f64 {
+    // SAFETY: the planner's path and index; the index is opened under the planner's lock.
+    unsafe {
+        let clauses: Vec<*mut pg_sys::IndexClause> = pgrx::PgList::<pg_sys::IndexClause>::from_pg(indexclauses).iter_ptr().filter(|c| (**c).indexcol >= 1).collect();
+        if clauses.is_empty() {
+            return 0.0;
+        }
+        let index = pg_sys::index_open((*info).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
+        let mut chanced = 0.0f64;
+        if let Some(mapped) = store::mapped_lately(index) {
+            let mut filters = Filters::of(index);
+            for c in clauses {
+                let col = (*c).indexcol as usize;
+                let column = col - 1;
+                if !matches!(filters.0.get(column), Some(Filter::Signature(..) | Filter::Paths)) {
+                    continue;
+                }
+                for r in pgrx::PgList::<pg_sys::RestrictInfo>::from_pg((*c).indexquals).iter_ptr() {
+                    let Some((strategy, datum, array)) = constant_key(r, *(*info).opfamily.add(col)) else { continue };
+                    if strategy != 7 && strategy != 8 {
+                        continue;
+                    }
+                    let mut key: pg_sys::ScanKeyData = std::mem::zeroed();
+                    key.sk_flags = if array { pg_sys::SK_SEARCHARRAY as i32 } else { 0 };
+                    key.sk_attno = col as pg_sys::AttrNumber + 1;
+                    key.sk_strategy = strategy;
+                    key.sk_collation = *(*info).indexcollations.add(col);
+                    key.sk_argument = datum;
+                    let Some(q) = Qual::new(column, strategy, filters.key_values(column, &key)) else { continue };
+                    let Ok(s) = signatures(&mapped, column) else { continue };
+                    let share = pg_sys::clause_selectivity(root, (*r).clause.cast(), (*(*info).rel).relid as i32, pg_sys::JoinType::JOIN_INNER, std::ptr::null_mut());
+                    chanced = chanced.max(chance_rows(&s, &q, (share * s.rows as f64).min(s.rows as f64)));
+                }
+            }
+        }
+        pg_sys::index_close(index, pg_sys::NoLock as pg_sys::LOCKMODE);
+        chanced
+    }
+}
+
+/// An index qual that compares the index column with a constant, as (strategy in `opfamily`,
+/// the constant, whether it is an array for `= ANY`): `meta @> '...'`, or `'...' <@ meta` through
+/// the operator's commutator. None for a NULL constant, or any other form.
+unsafe fn constant_key(r: *mut pg_sys::RestrictInfo, opfamily: pg_sys::Oid) -> Option<(u16, pg_sys::Datum, bool)> {
+    // SAFETY: a planner's RestrictInfo and its clause.
+    unsafe {
+        let clause = (*r).clause.cast::<pg_sys::Node>();
+        let (opno, args, array) = match (*clause).type_ {
+            pg_sys::NodeTag::T_OpExpr => {
+                let e = clause.cast::<pg_sys::OpExpr>();
+                ((*e).opno, (*e).args, false)
+            }
+            pg_sys::NodeTag::T_ScalarArrayOpExpr if (*clause.cast::<pg_sys::ScalarArrayOpExpr>()).useOr => {
+                let e = clause.cast::<pg_sys::ScalarArrayOpExpr>();
+                ((*e).opno, (*e).args, true)
+            }
+            _ => return None,
+        };
+        let args = pgrx::PgList::<pg_sys::Node>::from_pg(args);
+        let (Some(left), Some(right), 2) = (args.get_ptr(0), args.get_ptr(1), args.len()) else { return None };
+        let strip = |mut n: *mut pg_sys::Node| {
+            while !n.is_null() && (*n).type_ == pg_sys::NodeTag::T_RelabelType {
+                n = (*n.cast::<pg_sys::RelabelType>()).arg.cast();
+            }
+            n
+        };
+        let is_const = |n: *mut pg_sys::Node| !n.is_null() && (*n).type_ == pg_sys::NodeTag::T_Const;
+        let (konst, op) = if is_const(strip(right)) {
+            (strip(right).cast::<pg_sys::Const>(), opno)
+        } else if !array && is_const(strip(left)) {
+            (strip(left).cast::<pg_sys::Const>(), pg_sys::get_commutator(opno))
+        } else {
+            return None;
+        };
+        if op == pg_sys::InvalidOid || (*konst).constisnull {
+            return None;
+        }
+        let strategy = pg_sys::get_op_opfamily_strategy(op, opfamily);
+        (strategy > 0).then_some((strategy as u16, (*konst).constvalue, array))
+    }
 }
 
 /// The `Signatures` of array filter column `column`: one pass over it, once a map. The pass checks
