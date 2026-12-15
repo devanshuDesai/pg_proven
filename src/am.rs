@@ -2719,7 +2719,11 @@ unsafe fn dead_line_pointers(heap: pg_sys::Relation, strategy: pg_sys::BufferAcc
             if short {
                 break;
             }
-            pg_sys::vacuum_delay_point(false); // (and interrupts)
+            // (and interrupts; Postgres 18 added the argument)
+            #[cfg(feature = "pg18")]
+            pg_sys::vacuum_delay_point(false);
+            #[cfg(not(feature = "pg18"))]
+            pg_sys::vacuum_delay_point();
         }
         if vm != pg_sys::InvalidBuffer as pg_sys::Buffer {
             pg_sys::ReleaseBuffer(vm);
