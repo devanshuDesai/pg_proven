@@ -604,15 +604,16 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   generic plan.
   Each row that only collides costs the executor a read of the table and a check, so a filter
   that few rows match is slower through the proven scan than through a GIN index and a sort. The
-  planner prices those rows from the cache's bit counts, once the backend has mapped the cache
-  (it maps none itself; a scan does), and with a GIN index on the column it then takes the GIN
-  plan for such filters. On Cohere 1M with vecs's metadata (frameworks.py, `meta` in the proven
-  index and a GIN `jsonb_path_ops` index beside it): `meta @> '{"rare": 1}'` (10 rows) took 0.5 to
-  0.7 ms at the median, as GIN's plan does, but a new backend's first such query is planned before
-  the map and took the proven scan (218 ms; once.py X37 shows the same at 50,000 rows). At 1% of
-  the rows (`{"cat": 3}`) the planner keeps the proven scan, 26 ms exact, where GIN and a sort take
-  13 ms; at 25% (`{"lang": "en"}`), 31 ms exact and 2.5 ms at `proven.recall` 0.95, where a plan
-  without the index takes 235 ms.
+  planner prices those rows from the cache's bit counts where the backend has mapped the cache
+  (it maps none itself; a scan does), and before that from a prior: each row's signature with 10
+  of its 64 bits set (2.2% of the rows pass a mask of 2 bits by chance, 0.03% one of 4). With a
+  GIN index on the column it then takes the GIN plan for such filters, in a new backend too
+  (once.py X37). On Cohere 1M with vecs's metadata (frameworks.py, `meta` in the proven index and
+  a GIN `jsonb_path_ops` index beside it): `meta @> '{"rare": 1}'` (10 rows) took 0.52 ms at the
+  median and 0.8 ms at most, each query through GIN, the first of a new backend included (218 ms
+  through the proven scan before the prior). At 1% of the rows (`{"cat": 3}`) the planner keeps
+  the proven scan, 24 ms exact, where GIN and a sort take 12 ms; at 25% (`{"lang": "en"}`), 25 ms
+  exact and 2.2 ms at `proven.recall` 0.95, where a plan without the index takes 320 ms.
 - **Inserts.** A row added after the build is encoded with the segment's basis, filed under its
   nearest list and appended to a delta in the index's pages (generic WAL). The node lays out the
   rows not yet folded once, in files that every backend maps (see Memory for unfolded rows); a
