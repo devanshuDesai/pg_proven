@@ -8581,11 +8581,12 @@ def t_x37_jsonb_plan_choice():
     one-scalar filter against rows of 6 scalars. The proven scan was priced as reading only the rows that match, so
     with meta in the index the planner took it for a filter 10 rows of a million match, and it took 125 ms where
     GIN and a sort took 0.4 ms (frameworks.py, vecs rare @>). The planner now prices those rows from the index's
-    cache (`chance_priced`), once the backend has mapped it. 50,000 rows of 16 dimensions with 6 scalars of
-    metadata each. In a backend that has mapped the cache: (a) for `meta @> '{"rare": 1}'` (10 rows) the plan is not
-    the proven scan, and answers as the sequential scan; (b) for `meta @> '{"lang": "en"}'` (a quarter of the rows)
+    cache (`chance_priced`), once the backend has mapped it, and from a prior (`chance_prior`) before. 50,000 rows of
+    16 dimensions with 6 scalars of metadata each. (a) For `meta @> '{"rare": 1}'` (10 rows) the plan is not the
+    proven scan, in a new backend's first plan and once the backend has mapped the cache, and answers as the
+    sequential scan; (b) for `meta @> '{"lang": "en"}'` (a quarter of the rows)
     it is the proven scan, and answers as the sequential scan; (c) the plan chosen for (a) is not slower than the
-    proven scan forced, over 20 runs each. A new backend's first plan for (a), priced before any map, is reported."""
+    proven scan forced, over 20 runs each."""
     n = Node("plan37", 28991).init().start()
     extensions(n)
     d, rows = 16, 50_000
@@ -8635,8 +8636,8 @@ def t_x37_jsonb_plan_choice():
         forced_plan = plan(c, rare)
         forced = ms(c, rare)
         c.execute("RESET enable_bitmapscan; RESET enable_seqscan")
-    check("X37 (a): beside a GIN index, a filter 10 of 50,000 rows match is not planned as the proven scan once the backend has mapped its cache, and answers as the sequential scan",
-          "g_proven" not in p_rare and got_rare == want_rare and len(want_rare) == 10,
+    check("X37 (a): beside a GIN index, a filter 10 of 50,000 rows match is not planned as the proven scan, in a new backend's first plan nor once the backend has mapped its cache, and answers as the sequential scan",
+          "g_proven" not in p_rare and "g_proven" not in first and got_rare == want_rare and len(want_rare) == 10,
           f"plan uses g_proven: {'g_proven' in p_rare} (Bitmap: {'Bitmap' in p_rare}); {len(got_rare)} rows, same as the sequential scan: {got_rare == want_rare}; "
           f"a new backend's first plan uses g_proven: {'g_proven' in first}")
     check("X37 (b): a filter a quarter of the rows match is planned as the proven scan, and answers as the sequential scan",

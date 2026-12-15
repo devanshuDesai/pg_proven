@@ -3868,14 +3868,27 @@ fn chance_rows(s: &store::Signatures, q: &Qual, truly: f64) -> f64 {
     (0..=64).map(|p| s.set[p] as f64 * others / s.rows as f64 * masks.iter().zip(&lifts).map(|(&m, l)| chance(p, m) * l).sum::<f64>().min(1.0)).sum()
 }
 
+/// Without the cache's bit counts: the rows of `rows` that pass `q` only by chance, were each row's
+/// signature to have 10 of its 64 bits set (5 elements or scalars of 2 bits each), each bit as
+/// common as any other: for a mask of 2 bits, 2.2% of the rows; of 4, 0.03%.
+fn chance_prior(q: &Qual, rows: f64) -> f64 {
+    const SET: usize = 10;
+    if q.strategy == 7 && q.values.iter().any(|&m| m == 0) {
+        return 0.0;
+    }
+    let chance = |m: i64| -> f64 { (0..(m as u64).count_ones() as usize).map(|i| (SET as f64 - i as f64).max(0.0) / (64 - i) as f64).product() };
+    rows * q.values.iter().map(|&m| chance(m)).sum::<f64>().min(1.0)
+}
+
 /// For the planner: the rows of the index's cache that the path's quals on a signature column
 /// (an array's `@>` and `&&`, jsonb's `@>`) keep only by chance (`chance_rows`), each qual's rows
 /// that truly match taken from the planner's own estimate for it; the most of any one qual. The
 /// scan hands each of them out, and the executor reads it from the table, checks it and drops it:
 /// for jsonb, about one row in 50 for a query of one scalar against rows of 5. 0 where no such
-/// qual compares the column with a constant (a generic plan's parameter), or where this backend
-/// has not mapped the index's cache: the planner maps no file (`store::mapped_lately`), and a
-/// backend's first plan is priced without them.
+/// qual compares the column with a constant (a generic plan's parameter). Where this backend has
+/// not mapped the index's cache (the planner maps no file: `store::mapped_lately`), the rows are
+/// `chance_prior`'s: without it, a new backend's first plan for a filter 10 of Cohere 1M's rows
+/// match took the proven scan, 218 ms, where GIN and a sort took 0.6 ms.
 unsafe fn chance_priced(root: *mut pg_sys::PlannerInfo, info: *mut pg_sys::IndexOptInfo, indexclauses: *mut pg_sys::List) -> f64 {
     // SAFETY: the planner's path and index; the index is opened under the planner's lock.
     unsafe {
@@ -3885,7 +3898,8 @@ unsafe fn chance_priced(root: *mut pg_sys::PlannerInfo, info: *mut pg_sys::Index
         }
         let index = pg_sys::index_open((*info).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
         let mut chanced = 0.0f64;
-        if let Some(mapped) = store::mapped_lately(index) {
+        {
+            let mapped = store::mapped_lately(index);
             let mut filters = Filters::of(index);
             for c in clauses {
                 let col = (*c).indexcol as usize;
@@ -3905,7 +3919,11 @@ unsafe fn chance_priced(root: *mut pg_sys::PlannerInfo, info: *mut pg_sys::Index
                     key.sk_collation = *(*info).indexcollations.add(col);
                     key.sk_argument = datum;
                     let Some(q) = Qual::new(column, strategy, filters.key_values(column, &key)) else { continue };
-                    let Ok(s) = signatures(&mapped, column) else { continue };
+                    let Some(m) = mapped.as_ref() else {
+                        chanced = chanced.max(chance_prior(&q, (*info).tuples.max(0.0)));
+                        continue;
+                    };
+                    let Ok(s) = signatures(m, column) else { continue };
                     let share = pg_sys::clause_selectivity(root, (*r).clause.cast(), (*(*info).rel).relid as i32, pg_sys::JoinType::JOIN_INNER, std::ptr::null_mut());
                     chanced = chanced.max(chance_rows(&s, &q, (share * s.rows as f64).min(s.rows as f64)));
                 }
