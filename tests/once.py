@@ -8125,6 +8125,189 @@ def t_x32_standby_view_edges():
     p.destroy()
 
 
+def t_x33_large_delta():
+    """X33: more than 65,536 unfolded rows on a primary (round 20, B6). The fold line is a sixteenth of the built rows
+    (at least 10,000), so an index of more than 1,048,576 built rows holds more than 65,536 unfolded rows before each
+    fold (625,000 at 10M rows). No block of unfolded rows that the backends share as a file passes 65,536 rows
+    (`store::blocks`); past it a search reads one block more for each 65,536 rows. 2,200,000 rows of 8 dimensions
+    built (fold line 137,500), a proven index on (embedding, cat), a standby; then 135,000 rows filed in one
+    statement. (a) No fold ran: 135,000 rows unfolded. (b) The primary's files of unfolded rows tile the 134,976 rows
+    of whole 64-row groups, two of them 65,536 rows and none more. (c) 10 queries near unfolded rows and 10 at random
+    answer as the sequential scan by index plans, unfiltered and under cat = 3. (d) A second backend's searches map
+    the same files (no file made again). (e) The standby answers exactly too, from files of its own, none of more
+    than 65,536 rows. (f) 3,000 rows more pass the fold line: a fold runs, both nodes answer exactly after it, and
+    the primary has no file of the earlier fold's unfolded rows left. Search times by a warm backend with 135,000
+    rows unfolded and after the fold are reported, not checked."""
+    import re as _re
+    p = Node("delta33", 28991).init().start()
+    extensions(p)
+    built, filed, d = 2_200_000, 135_000, 8
+    p.sql(f"CREATE TABLE t (id int, embedding vector({d}), cat int) WITH (autovacuum_enabled = false)")
+
+    def fill(lo, hi, seed):
+        with p.connect() as c:
+            c.execute("SELECT setseed(%s)", (seed,))
+            c.execute(f"INSERT INTO t SELECT i, (SELECT array_agg(random()::real) FROM generate_series(1, {d}) WHERE i >= 0)::vector({d}), "
+                      f"i % 10 FROM generate_series({lo}, {hi - 1}) i")
+
+    fill(0, built, 0.33)
+    p.sql("ANALYZE t")
+    p.sql("CREATE INDEX t_idx ON t USING proven (embedding vector_l2_ops, cat)")
+    oid = p.one("SELECT 't_idx'::regclass::oid")
+    dboid = p.one("SELECT oid FROM pg_database WHERE datname = current_database()")
+    i0 = info(p, "t_idx")
+    sb = Node("delta33-sb", 28992).standby_of(p, cache=True).start()
+    sb.caught_up(p)
+    fill(built, built + filed, 0.44)
+    i1 = info(p, "t_idx")
+    left_bytes = i1["delta_bytes"] - i1["folded"]
+    check("X33 (a): 135,000 rows filed past 2,200,000 built (fold line 137,500): no fold, all unfolded",
+          i1["fold"] == i0["fold"] and i1["built_rows"] == built and left_bytes % filed == 0 and 40 <= left_bytes // filed <= 256,
+          f"fold {i0['fold']} -> {i1['fold']}; built {i1['built_rows']}; unfolded bytes {left_bytes} ({left_bytes / filed:.2f} a row filed)")
+    rng = np.random.default_rng(33)
+    near = [np.asarray(r[0].to_numpy(), dtype=np.float32) + rng.normal(0, 1e-3, d).astype(np.float32)
+            for r in p.sql("SELECT embedding FROM t WHERE id = ANY(%s)", [int(x) for x in rng.integers(built, built + filed, 10)])]
+    qs = near + [rng.random(d, dtype=np.float32) for _ in range(10)]
+
+    def runs(node):
+        dd = node.dir / "pg_proven" / "pgsql_tmp" / str(dboid)
+        out = {}
+        for f in (dd.glob(f"{oid}-*.run") if dd.exists() else []):
+            m = _re.search(r"\.t(\d+)\.r(\d+)_(\d+)\.run$", f.name)
+            if m:
+                out[f.name] = (int(m[1]), int(m[2]), int(m[3]), f.stat().st_ino)
+        return out
+
+    def tiles(files):
+        spans = sorted((a, b) for _, a, b, _ in files.values())
+        return spans and all(x[1] == y[0] for x, y in zip(spans, spans[1:])) and spans[-1][1] - spans[0][0] == filed // 64 * 64
+
+    def timed(node, n=3):
+        with node.connect() as c:
+            c.execute("SET enable_seqscan = off")
+            ms = []
+            for _ in range(n):
+                for q in qs:
+                    t0 = time.perf_counter()
+                    c.execute("SELECT id FROM t ORDER BY embedding <-> %s LIMIT 10", (Vector(q),)).fetchall()
+                    ms.append((time.perf_counter() - t0) * 1e3)
+            return round(float(np.median(ms)), 2), round(float(np.percentile(ms, 95)), 2)
+
+    bad_a, plans_a = exact(p, table="t", op="<->", typ="vector", d=d, plan="index", qs=qs)
+    bad_b, plans_b = exact(p, table="t", op="<->", typ="vector", d=d, plan="index", qs=qs, where="WHERE cat = 3")
+    files1 = runs(p)
+    lens = sorted(b - a for _, a, b, _ in files1.values())
+    check("X33 (b): the primary's files of unfolded rows tile the 134,976 rows of whole groups; two of 65,536 rows, none more",
+          bool(tiles(files1)) and lens.count(65_536) == 2 and max(lens, default=0) == 65_536,
+          f"{len(files1)} files, rows {lens}")
+    check("X33 (c): 20 queries (10 near unfolded rows) answer as the sequential scan by index plans, unfiltered and under cat = 3",
+          bad_a == 0 and bad_b == 0 and plans_a == {"index"} and plans_b == {"index"},
+          f"differing {bad_a} and {bad_b} of 20; plans {plans_a}, {plans_b}")
+    warm = timed(p)
+    files2 = runs(p)
+    check("X33 (d): a second backend's searches map the same files (none made again)",
+          files2 == files1, f"{len(files1)} files before, {len(files2)} after; changed {sorted(set(files1.items()) ^ set(files2.items()))[:4]}")
+    sb.caught_up(p)
+    bad_c, plans_c = exact(sb, table="t", op="<->", typ="vector", d=d, plan="index", qs=qs)
+    bad_d, plans_d = exact(sb, table="t", op="<->", typ="vector", d=d, plan="index", qs=qs, where="WHERE cat = 3")
+    sfiles = runs(sb)
+    slens = sorted(b - a for _, a, b, _ in sfiles.values())
+    check("X33 (e): the standby answers exactly by index plans, from files of its own on timeline 1, none of more than 65,536 rows",
+          bad_c == 0 and bad_d == 0 and plans_c == {"index"} and plans_d == {"index"} and bool(tiles(sfiles))
+          and max(slens, default=0) == 65_536 and {t for t, _, _, _ in sfiles.values()} == {1},
+          f"differing {bad_c} and {bad_d} of 20; {len(sfiles)} files, rows {slens}")
+    fill(built + filed, built + filed + 3000, 0.55)
+    t0, i2 = time.time(), info(p, "t_idx")
+    while i2["fold"] == i1["fold"] and time.time() - t0 < 300:
+        time.sleep(0.5)
+        i2 = info(p, "t_idx")
+    folded_s = round(time.time() - t0, 1)
+    bad_e, _ = exact(p, table="t", op="<->", typ="vector", d=d, plan="index", qs=qs)
+    sb.caught_up(p)
+    bad_f, _ = exact(sb, table="t", op="<->", typ="vector", d=d, plan="index", qs=qs, where="WHERE cat = 3")
+    after = timed(p)
+    left = [n for n in runs(p) if n in files1]
+    check("X33 (f): 3,000 rows more pass the fold line: a fold runs; both nodes answer exactly; no file of the earlier fold's unfolded rows left on the primary",
+          i2["fold"] > i1["fold"] and bad_e == 0 and bad_f == 0 and not left,
+          f"fold {i1['fold']} -> {i2['fold']} in {folded_s} s; differing {bad_e}, {bad_f}; left {left[:3]}; "
+          f"search median, p95 (ms) by a warm backend: {warm} with 135,000 unfolded, {after} after the fold")
+    sb.destroy()
+    p.destroy()
+
+
+def t_x34_many_noted_files():
+    """X34: more cache and delta files than the server's table of notes (round 20, B5). A backend maps a cache file
+    or a file of unfolded rows without reading it whole only if the server noted it sound (`verified`), and a
+    standby makes a view over a cache only from a noted file. The table held 4,096 notes in groups of 8 that a
+    file's inode chooses, so a node with more files, or a group with more than 8, lost notes: each new backend
+    read the files whose notes had given way whole again (at 1,000 partitions of 10,000 rows of 768 dimensions,
+    about 6 MB each). It now holds 65,536 (4 MB of shared memory). 1,000 range partitions of 600 rows built and 960
+    unfolded (8 dimensions), a proven index on each: a cache file and 4 files of unfolded rows each, 5,000 files on
+    each node. On the standby: (a) a query over the parent answers as the sequential scan by index plans, 5
+    queries; (b) after two backends have run it, each of 3 new backends reads at most 10 of the 5,000 files whole
+    (DEBUG1 lines); (c) the same on the primary."""
+    import re as _re
+    parts, built, filed, d = 1000, 600, 960, 8
+    per = built + filed
+    p = Node("notes34", 28991).init(conf="max_locks_per_transaction = 256").start()
+    extensions(p)
+    p.sql(f"CREATE TABLE t (id int, embedding vector({d}), cat int) PARTITION BY RANGE (id)")
+    with p.connect() as c:
+        for k in range(parts):
+            c.execute(f"CREATE TABLE t_{k} PARTITION OF t FOR VALUES FROM ({k * per}) TO ({(k + 1) * per}) WITH (autovacuum_enabled = false)")
+
+    def fill(lo, hi, seed):
+        with p.connect() as c:
+            c.execute("SELECT setseed(%s)", (seed,))
+            c.execute(f"INSERT INTO t SELECT k * {per} + j, (SELECT array_agg(random()::real) FROM generate_series(1, {d}) WHERE j >= 0)::vector({d}), "
+                      f"j % 10 FROM generate_series(0, {parts - 1}) k, generate_series({lo}, {hi - 1}) j")
+
+    fill(0, built, 0.34)
+    p.sql("ANALYZE t")
+    p.sql("CREATE INDEX t_idx ON t USING proven (embedding vector_l2_ops)")
+    sb = Node("notes34-sb", 28992).standby_of(p, cache=True).start()
+    fill(built, per, 0.43)
+    sb.caught_up(p)
+    rng = np.random.default_rng(34)
+    qs = [rng.random(d, dtype=np.float32) for _ in range(5)]
+
+    def files(node):
+        segs = runs = 0
+        for f in (node.dir / "pg_proven").rglob("*"):
+            segs += f.name.endswith(".seg")
+            runs += f.name.endswith(".run")
+        return segs, runs
+
+    def whole_reads(node, n=5):
+        """Each of n new backends runs one query over the parent at DEBUG1; the files each read whole, in order."""
+        out = []
+        for _ in range(n):
+            at = len(node.log())
+            with node.connect() as c:
+                pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+                c.execute("SET log_min_messages = debug1")
+                c.execute("SET enable_seqscan = off")
+                c.execute("SELECT id FROM t ORDER BY embedding <-> %s LIMIT 10", (Vector(qs[0]),)).fetchall()
+            time.sleep(0.3)
+            out.append(sum(1 for line in node.log()[at:].splitlines() if f"[{pid}]" in line and "read it whole" in line))
+        return out
+
+    bad_s, plans_s = exact(sb, table="t", op="<->", typ="vector", d=d, plan="index", qs=qs)
+    s_reads = whole_reads(sb)
+    s_files = files(sb)
+    check("X34 (a): 1,000 partitions, a cache file and 4 files of unfolded rows each: the standby answers a query over the parent as the sequential scan by index plans",
+          bad_s == 0 and plans_s == {"index"} and s_files[0] >= parts and s_files[1] >= 4 * parts,
+          f"differing {bad_s} of 5; plans {plans_s}; cache files {s_files[0]}, files of unfolded rows {s_files[1]}")
+    check("X34 (b): on the standby, after two new backends ran the query, each of 3 more reads at most 10 of the 5,000 files whole",
+          max(s_reads[2:]) <= 10, f"files read whole by 5 new backends in turn: {s_reads}")
+    bad_p, _ = exact(p, table="t", op="<->", typ="vector", d=d, plan="index", qs=qs[:2])
+    p_reads = whole_reads(p)
+    check("X34 (c): on the primary, the same: exact, and each of 3 later new backends reads at most 10 files whole",
+          bad_p == 0 and max(p_reads[2:]) <= 10, f"differing {bad_p} of 2; files read whole by 5 new backends in turn: {p_reads}; files {files(p)}")
+    sb.destroy()
+    p.destroy()
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":
@@ -8135,6 +8318,8 @@ if __name__ == "__main__":
             TESTS[name]()
         except Exception as e:  # a test that breaks is a failure, not the end of the run
             record(name, False, f"raised {type(e).__name__}: {str(e)[:300]}")
+            for node in list(Node.made):  # and its clusters go, so that the next test can use their ports
+                node.destroy()
         print(f"      ({name}: {time.time() - t0:.0f} s)", flush=True)
     for node in list(Node.made):
         node.destroy()

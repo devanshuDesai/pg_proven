@@ -43,12 +43,17 @@ use std::fs::Metadata;
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{fence, AtomicU64, Ordering};
 
-/// Slots of the table, in groups of `WAYS` that a file's device and inode choose between.
-const SLOTS: usize = 4096;
+/// Slots of the table, in groups of `WAYS` that a file's device and inode choose between: 4 MB of
+/// shared memory. A file's notes go in one group, so a group that more than `WAYS` of the node's
+/// files choose loses notes: with 4,096 slots that began well before 4,096 files (at 3,000 files,
+/// one group in seven on average), and each new backend read the files whose notes gave way whole
+/// again (once.py X34: 1,000 partitions of 5 files each). With 65,536 slots, about one group in
+/// 1,000 has more than `WAYS` of 20,000 files, and one in 240 of 25,000.
+const SLOTS: usize = 65_536;
 const WAYS: usize = 8;
 /// The table's name in the DSM registry: a library of another layout, loaded by new backends
 /// while older ones still run, must not take this one's segment for its own (change the number).
-const NAME: &std::ffi::CStr = c"pg_proven verified caches 1";
+const NAME: &std::ffi::CStr = c"pg_proven verified caches 2";
 /// The count of cache files found damaged in this run of the server, a segment of its own.
 const DAMAGE: &std::ffi::CStr = c"pg_proven damaged caches 1";
 

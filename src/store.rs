@@ -1128,8 +1128,11 @@ fn map_run(path: &Path, seg: &Segment, head: usize, span: (u64, u64), generation
         remove();
         return None;
     }
-    if !held && file.metadata().is_ok_and(|after| Seen::of(&after, sum, name) == seen) {
-        verified::note(&seen);
+    if !held {
+        debug1!("proven: mapped {} (unfolded rows), read it whole and found it sound", path.display());
+        if file.metadata().is_ok_and(|after| Seen::of(&after, sum, name) == seen) {
+            verified::note(&seen);
+        }
     }
     let rows = (span.1 - span.0) as usize;
     let (at, n) = (word(40) as usize, word(48) as usize);
