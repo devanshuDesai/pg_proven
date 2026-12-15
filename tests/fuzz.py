@@ -194,8 +194,11 @@ def gen_params(rng, seed):
     P = {"seed": seed, "salt": seed % 99991}
     P["typ"] = rng.choice(["vector", "vector", "halfvec"])
     P["metric"] = rng.choice(["l2", "cos", "ip"])
-    P["d"] = rng.choice([3, 4, 5, 8, 12, 16, 24, 32, 48, 64, 96, rng.randint(3, 96)])
-    P["N0"] = rng.choice([2000, 2000, 3000, 5000, 5000, 8000, 12000, 20000, 30000])
+    # FUZZ_DIMS="768,1536,3072,4000,8000,16000" fuzzes those widths instead (round 21, C1: the bound's float
+    # allowance at high dimensions), with fewer rows (a 16,000-d row is 64 kB)
+    dims = os.environ.get("FUZZ_DIMS")
+    P["d"] = rng.choice([int(x) for x in dims.split(",")]) if dims else rng.choice([3, 4, 5, 8, 12, 16, 24, 32, 48, 64, 96, rng.randint(3, 96)])
+    P["N0"] = rng.choice([2000, 2000, 3000, 5000] if P["d"] > 512 else [2000, 2000, 3000, 5000, 5000, 8000, 12000, 20000, 30000])
     P["nclus"] = rng.choice([1, 3, 10, 40])
     P["sigma"] = rng.choice([0.05, 0.2, 0.6, 1.5])
     P["quant"] = rng.choice([0, 0, 0, 0.25, 0.5])

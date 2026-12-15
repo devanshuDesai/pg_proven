@@ -5305,8 +5305,15 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             p => (p.max(0) as usize, false),
         };
         // What pgvector's float4 arithmetic can add to or take from the squared distance: its sums
-        // run in single precision over `dim` terms.
-        let unit = (dim as f64 + 8.0) / (1u64 << 24) as f64;
+        // run in single precision over `dim` terms. A sum of k terms in any order is within
+        // gamma(k) = k u / (1 - k u) of the true sum's magnitude (u = 2^-24, the unit roundoff;
+        // Higham, Accuracy and Stability of Numerical Algorithms, 3.1), with k = dim + 8 for the
+        // subtractions, squares and the final steps. k u alone, the first-order term, falls short of
+        // gamma(k) by about (k u)^2, which passes the 8 spare terms' 8 u above about 11,600
+        // dimensions (pgvector takes up to 16,000): a bound that tight could drop a true neighbour
+        // there (round 21, C1).
+        let k = dim as f64 + 8.0;
+        let unit = k / (1u64 << 24) as f64 / (1.0 - k / (1u64 << 24) as f64);
         st.unit = unit;
         st.tol = match st.order {
             // (The absolute part: a float4 square below the smallest normal number loses its low bits.)
