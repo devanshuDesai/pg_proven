@@ -57,6 +57,16 @@ CREATE OPERATOR CLASS array_ops DEFAULT FOR TYPE anyarray USING proven AS
     OPERATOR 7 @> (anyarray, anyarray),
     OPERATOR 8 && (anyarray, anyarray);
 
+-- jsonb, as applications keep metadata (vecs, and the match_documents function of Supabase's guides,
+-- filter with meta @> '{"key": value}'), is kept as a 64-bit signature of its paths: each scalar sets two
+-- bits, chosen by the hash of the keys above it and its own value, as GIN's jsonb_path_ops hashes
+-- them (array levels add nothing to the path). @> is answered from the signatures: a value that
+-- contains the query has every path and scalar of the query's, so its signature has every bit they
+-- set. A row whose signature only collided passes too; the executor checks every row the index
+-- returns and drops it.
+CREATE OPERATOR CLASS jsonb_ops DEFAULT FOR TYPE jsonb USING proven AS
+    OPERATOR 7 @> (jsonb, jsonb);
+
 -- A recall table measured on the user's own queries, which proven.recall reads in place of the
 -- build's (format 5): proven_set_calibration stores it, proven_calibration shows it, and
 -- proven_calibrate measures and stores it.

@@ -345,6 +345,15 @@ def t_p3_p4():
     except psycopg.Error as e:
         refused = str(e)
     check("P3: proven_calibrate refuses a 0.2.0 (format 4) index, naming REINDEX", "format 5" in refused and "REINDEX" in refused and not n.sql("SELECT * FROM proven_calibration('items_ix'::regclass)"), refused.strip()[:120])
+    opclasses = ("SELECT string_agg(c.opcname || ':' || t.typname || ':' || c.opcdefault || ':' || (SELECT string_agg(o.amopstrategy || '=' || o.amopopr::regoperator::text, ' ' "
+                 "ORDER BY o.amopstrategy, o.amopopr::regoperator::text) FROM pg_amop o WHERE o.amopfamily = c.opcfamily), ',' ORDER BY c.opcname, t.typname) "
+                 "FROM pg_opclass c JOIN pg_am a ON a.oid = c.opcmethod JOIN pg_type t ON t.oid = c.opcintype WHERE a.amname = 'proven'")
+    updated = n.one(opclasses)
+    n.sql("CREATE DATABASE fresh")
+    extensions(n, db="fresh")
+    fresh = n.one(opclasses, db="fresh")
+    check("P3: after ALTER EXTENSION UPDATE the operator classes, their defaults and operators are those of a fresh CREATE EXTENSION (jsonb_ops among them)",
+          updated == fresh and "jsonb_ops:jsonb:true:7=@>(jsonb,jsonb)" in fresh, f"same: {updated == fresh}; fresh {fresh}")
     n.sql("CREATE INDEX items_v5 ON items USING proven (embedding halfvec_cosine_ops)")
     n.sql("DROP INDEX items_ix")
     n.stop()
@@ -8307,6 +8316,140 @@ def t_x34_many_noted_files():
     sb.destroy()
     p.destroy()
 
+
+def t_x35_jsonb_filter():
+    """X35: jsonb filter columns (operator class jsonb_ops): `meta @> value` answered in the index from a signature of
+    each row's paths, the executor's check dropping the rows whose bits only collided (round 21). 20,000 rows of 16
+    dimensions, their metadata in the shapes frameworks write: a category of 100, a language, an array of tags, a
+    nested object two levels deep, a number written 7 or 7.0, a boolean or a JSON null, an array of objects, an array
+    of arrays; some rows NULL, '{}', a top-level array, a top-level scalar, or a value of about 8 kB stored out of
+    line. A proven index on (embedding, meta). (a) Each of 27 filters (one key; two keys; nested keys; array elements;
+    objects in arrays; arrays in arrays; a number as 7, 7.0 and 7.00; true; null; '{}'; a key no row has; a scalar where
+    the rows hold an array; top-level arrays and scalars; the out-of-line value; `<@` with the column on the right;
+    `@> ANY(array)`; two `@>` on the column) answers 4 queries as the sequential scan, by an index plan with the filter
+    in its Index Cond, and the index read to the end returns every row the filter keeps. (b) The same after 2,000 rows
+    more (unfolded) and (c) after proven_fold. (d) At proven.recall 0.9 under the 1% category, the mean share of the true
+    10 found is at least 0.85. (e) With the filter a parameter of a statement forced to a generic plan, the plan holds
+    it in its Index Cond, and 3 filters and a NULL answer as the sequential scan. (f) An index on (embedding,
+    (meta->'nested')) answers `meta->'nested' @> ...` the same way."""
+    import hashlib
+    import re as _re
+    n = Node("jsonb35", 28991).init().start()
+    extensions(n)
+    d = 16
+    n.sql(f"CREATE TABLE j (id int, embedding vector({d}), meta jsonb) WITH (autovacuum_enabled = false)")
+
+    def fill(lo, hi, seed):
+        with n.connect() as c:
+            c.execute("SELECT setseed(%s)", (seed,))
+            c.execute(f"""INSERT INTO j SELECT i, (SELECT array_agg(random()::real) FROM generate_series(1, {d}) WHERE i >= 0)::vector({d}),
+                CASE WHEN i % 97 = 0 THEN NULL
+                     WHEN i % 89 = 0 THEN '{{}}'::jsonb
+                     WHEN i % 83 = 0 THEN jsonb_build_array('x' || (i % 3), i % 5)
+                     WHEN i % 79 = 0 THEN CASE WHEN i % 2 = 0 THEN to_jsonb('x' || (i % 3)) ELSE to_jsonb(i % 5) END
+                     WHEN i % 71 = 0 THEN jsonb_build_object('cat', i % 100, 'blob', (SELECT string_agg(md5(i::text || g::text), '') FROM generate_series(1, 250) g))
+                     ELSE jsonb_build_object('cat', i % 100, 'lang', (ARRAY['en', 'fr', 'de', 'ja'])[1 + i % 4],
+                          'tags', jsonb_build_array(i % 7, 't' || (i % 11)),
+                          'nested', jsonb_build_object('k', i % 5, 'b', i % 2 = 0, 'deep', jsonb_build_object('z', i % 3)),
+                          'price', CASE WHEN i % 2 = 0 THEN (i % 50)::numeric ELSE (i % 50)::numeric + 0.0 END,
+                          'flag', CASE WHEN i % 13 = 0 THEN 'null'::jsonb ELSE to_jsonb(i % 3 = 0) END,
+                          'items', jsonb_build_array(jsonb_build_object('a', i % 3, 'b', i % 5), jsonb_build_object('a', 10 + i % 2)),
+                          'grid', jsonb_build_array(jsonb_build_array(i % 3, i % 4), jsonb_build_array(9)))
+                END
+                FROM generate_series({lo}, {hi - 1}) i""")
+
+    fill(0, 20_000, 0.35)
+    n.sql("ANALYZE j")
+    n.sql("CREATE INDEX j_idx ON j USING proven (embedding vector_l2_ops, meta)")
+    blob = "".join(hashlib.md5(f"71{g}".encode()).hexdigest() for g in range(1, 251))
+    # (the 8 kB value is kept out of line in the TOAST table: pg_column_toast_chunk_id is not NULL)
+    toasted = n.one("SELECT pg_column_toast_chunk_id(meta) IS NOT NULL FROM j WHERE id = 71")
+    literals = ['{"cat": 3}', '{"cat": 3, "lang": "ja"}', '{"nested": {"k": 2}}', '{"nested": {"deep": {"z": 1}, "b": true}}',
+                '{"tags": [3]}', '{"tags": ["t5", 2]}', '{"tags": 3}', '{"price": 7}', '{"price": 7.0}', '{"price": 7.00}',
+                '{"flag": true}', '{"flag": null}', '{}', '{"missing": 1}', '["x1"]', '"x2"', '{"lang": "fr", "nested": {"k": 1}}',
+                '{"items": [{"a": 1}]}', '{"items": [{"a": 1, "b": 1}]}', '{"items": [{"a": 1}, {"a": 11}]}', '{"grid": [[2]]}',
+                '{"grid": [2]}', '3', '{"blob": "' + blob + '"}']
+    wheres = [f"WHERE meta @> '{f}'::jsonb" for f in literals] + [
+        "WHERE '{\"cat\": 4}'::jsonb <@ meta",
+        "WHERE meta @> ANY(ARRAY['{\"cat\": 3}', '{\"lang\": \"fr\", \"cat\": 5}']::jsonb[])",
+        "WHERE meta @> '{\"cat\": 3}' AND meta @> '{\"lang\": \"ja\"}'"]
+    rng = np.random.default_rng(35)
+    qs = [rng.random(d, dtype=np.float32) for _ in range(4)]
+
+    def sweep(table="j", ws=wheres, col=r"\(*meta @>"):
+        bad, plans, conds, short, counts = 0, set(), 0, [], []
+        for w in ws:
+            b, p = exact(n, table=table, op="<->", typ="vector", d=d, plan="index", qs=qs, where=w)
+            bad += b
+            plans |= p
+            want = n.one(f"SELECT count(*) FROM {table} {w}")
+            with n.connect() as c:
+                c.execute("SET enable_seqscan = off")
+                plan = "\n".join(r[0] for r in c.execute(f"EXPLAIN SELECT id FROM {table} {w} ORDER BY embedding <-> %s LIMIT 10", (Vector(qs[0]),)).fetchall())
+                conds += bool(_re.search(r"Index Cond: \(*" + col, plan))
+                got = len(c.execute(f"SELECT id FROM {table} {w} ORDER BY embedding <-> %s LIMIT 100000", (Vector(qs[1]),)).fetchall())
+            counts.append(want)
+            if got != want:
+                short.append((w[:60], got, want))
+        return bad, plans, conds, short, counts
+
+    bad_a, plans_a, conds_a, short_a, counts_a = sweep()
+    check("X35 (a): 27 jsonb filters answer as the sequential scan by index plans, each in the Index Cond, and the index read to the end returns every row each keeps",
+          bad_a == 0 and plans_a == {"index"} and conds_a == len(wheres) and not short_a and toasted,
+          f"differing {bad_a} of {4 * len(wheres)}; plans {plans_a}; Index Cond in {conds_a} of {len(wheres)}; short {short_a}; out of line {toasted}; rows each keeps {counts_a}")
+    fill(20_000, 22_000, 0.53)
+    i = info(n, "j_idx")
+    bad_b, plans_b, conds_b, short_b, counts_b = sweep()
+    check("X35 (b): the same with 2,000 rows unfolded",
+          bad_b == 0 and plans_b == {"index"} and conds_b == len(wheres) and not short_b and i["delta_bytes"] > i["folded"],
+          f"differing {bad_b}; plans {plans_b}; Index Cond in {conds_b}; short {short_b}; unfolded bytes {i['delta_bytes'] - i['folded']}; rows {counts_b}")
+    n.sql("SELECT proven_fold('j_idx'::regclass)")
+    i = info(n, "j_idx")
+    bad_c, plans_c, conds_c, short_c, _ = sweep()
+    check("X35 (c): the same after proven_fold", bad_c == 0 and plans_c == {"index"} and conds_c == len(wheres) and not short_c and i["delta_bytes"] == i["folded"],
+          f"differing {bad_c}; plans {plans_c}; Index Cond in {conds_c}; short {short_c}; unfolded bytes {i['delta_bytes'] - i['folded']}")
+    found = []
+    qs20 = [rng.random(d, dtype=np.float32) for _ in range(20)]
+    with n.connect() as c:
+        for q in qs20:
+            c.execute("SET enable_indexscan = off")
+            truth = {r[0] for r in c.execute("SELECT id FROM j WHERE meta @> '{\"cat\": 3}' ORDER BY embedding <-> %s LIMIT 10", (Vector(q),)).fetchall()}
+            c.execute("RESET enable_indexscan; SET enable_seqscan = off; SET proven.recall = 0.9")
+            got = {r[0] for r in c.execute("SELECT id FROM j WHERE meta @> '{\"cat\": 3}' ORDER BY embedding <-> %s LIMIT 10", (Vector(q),)).fetchall()}
+            c.execute("RESET ALL")
+            found.append(len(truth & got) / max(1, len(truth)))
+    check("X35 (d): at proven.recall 0.9 under the 1% category, the mean share of the true 10 found is at least 0.85",
+          float(np.mean(found)) >= 0.85, f"mean {np.mean(found):.3f}, least {min(found):.1f}, over 20 queries")
+    bad_e, cond_e, runs_e = 0, False, 0
+    with n.connect() as c:
+        c.execute("SET plan_cache_mode = force_generic_plan")
+        c.execute(f"PREPARE s(jsonb, vector({d})) AS SELECT id, embedding <-> $2 FROM j WHERE meta @> $1 ORDER BY embedding <-> $2 LIMIT 10")
+        # (EXECUTE's arguments as literals: a bound parameter in a utility statement has no type to infer)
+        lit = lambda f: "NULL" if f is None else "'" + f.replace("'", "''") + "'"
+        vlit = lambda q: "'[" + ",".join(f"{x:.9g}" for x in q) + "]'"
+        for f in ['{"cat": 3}', '{"nested": {"k": 2}}', '{"tags": ["t5"]}', None]:
+            for q in qs:
+                run = f"EXECUTE s({lit(f)}::jsonb, {vlit(q)})"
+                c.execute("SET enable_seqscan = off")
+                plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + run).fetchall())
+                cond_e = cond_e or ("Index Cond: (meta @> $1)" in plan)
+                a = [r[1] for r in c.execute(run).fetchall()]
+                c.execute("SET enable_indexscan = off; SET enable_seqscan = on")
+                b = [r[1] for r in c.execute(run).fetchall()]
+                c.execute("RESET enable_indexscan")
+                bad_e += a != b
+                runs_e += 1
+    check("X35 (e): a generic plan with the filter as a parameter holds it in its Index Cond and answers as the sequential scan (3 filters and NULL)",
+          bad_e == 0 and cond_e, f"differing {bad_e} of {runs_e}; Index Cond with $1: {cond_e}")
+    n.sql("CREATE TABLE j2 AS SELECT * FROM j")
+    n.sql("ANALYZE j2")
+    n.sql("CREATE INDEX j2_idx ON j2 USING proven (embedding vector_l2_ops, (meta->'nested'))")
+    bad_f, plans_f, conds_f, short_f, counts_f = sweep("j2", ["WHERE meta->'nested' @> '{\"k\": 2}'", "WHERE meta->'nested' @> '{\"deep\": {\"z\": 1}}'"],
+                                                       col=r"\(*\(?meta -> 'nested'::text\)? @>")
+    check("X35 (f): an index on (embedding, (meta->'nested')) answers meta->'nested' @> ... as the sequential scan, in its Index Cond, every row",
+          bad_f == 0 and plans_f == {"index"} and conds_f == 2 and not short_f,
+          f"differing {bad_f}; plans {plans_f}; Index Cond in {conds_f} of 2; short {short_f}; rows {counts_f}")
+    n.destroy()
 
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 

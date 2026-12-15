@@ -217,6 +217,15 @@ CREATE OPERATOR CLASS text_ops DEFAULT FOR TYPE text USING proven AS
 CREATE OPERATOR CLASS array_ops DEFAULT FOR TYPE anyarray USING proven AS
     OPERATOR 7 @> (anyarray, anyarray),
     OPERATOR 8 && (anyarray, anyarray);
+-- jsonb, as applications keep metadata (vecs, and the match_documents function of Supabase's guides,
+-- filter with meta @> '{\"key\": value}'), is kept as a 64-bit signature of its paths: each scalar sets two
+-- bits, chosen by the hash of the keys above it and its own value, as GIN's jsonb_path_ops hashes
+-- them (array levels add nothing to the path). @> is answered from the signatures: a value that
+-- contains the query has every path and scalar of the query's, so its signature has every bit they
+-- set. A row whose signature only collided passes too; the executor checks every row the index
+-- returns and drops it.
+CREATE OPERATOR CLASS jsonb_ops DEFAULT FOR TYPE jsonb USING proven AS
+    OPERATOR 7 @> (jsonb, jsonb);
 ",
     name = "proven_opclasses",
     requires = [proven_handler]
@@ -530,6 +539,10 @@ enum Filter {
     /// bits, so the index never drops a row that matches; a row whose bits only collided passes,
     /// and the executor's check of every row the scan returns under quals drops it.
     Signature(pg_sys::FmgrInfo, pg_sys::Oid),
+    /// jsonb (operator class `jsonb_ops`): as a 64-bit signature of its paths (`jsonb_signature`):
+    /// `@>` (strategy 7) is answered from the signatures as an array's is, and the executor's check
+    /// drops the rows whose bits only collided.
+    Paths,
     /// numeric: as `numeric_key` of each value, which keeps their order but may give two values
     /// one key (those that differ past about 15 significant digits, or past float8's range). `=`
     /// and the order comparisons are answered from the keys, `<` as `<=` and `>` as `>=`
@@ -576,6 +589,70 @@ unsafe fn element_masks(function: &mut pg_sys::FmgrInfo, collation: pg_sys::Oid,
     }
 }
 
+/// The signature of jsonb `datum` (`Filter::Paths`): for each scalar it holds (a key's value, an
+/// array's element, or the value itself), the two bits `element_bits` gives the hash of the keys on
+/// its path and its own value. The hash is GIN's `jsonb_path_ops` (`gin_extract_jsonb_path`): each
+/// key and the scalar are mixed in with `JsonbHashScalarValue` (strings by their bytes, numbers so
+/// that equal numerics hash alike, as `1.0` and `1`), and arrays add nothing to the path, so
+/// `{"a": [1, 2]}` holds the path of `{"a": 1}`. If a value contains another (`@>`), each scalar
+/// of the other lies at the same keys in it (or in an array there), so the signature of the one has
+/// every bit of the other's: the index never drops a row that matches. Rows whose bits only
+/// collide (more often the more scalars a row holds: about one in 50 for a one-scalar query against
+/// rows of 5 scalars) pass, and the executor's check drops them. Part of the index's format: the
+/// hashing never changes. What it allocates is freed.
+unsafe fn jsonb_signature(datum: pg_sys::Datum) -> i64 {
+    // SAFETY: a non-NULL jsonb, read by Postgres's own iterator, which frees its levels as it ends them.
+    unsafe {
+        let jb = pg_sys::pg_detoast_datum(datum.cast_mut_ptr()).cast::<pg_sys::Jsonb>();
+        let mut it = pg_sys::JsonbIteratorInit(&mut (*jb).root);
+        let mut v = std::mem::zeroed::<pg_sys::JsonbValue>();
+        // The hash of the path at each open level (the outermost, 0, holds no container), as
+        // gin_extract_jsonb_path's stack: a key is mixed into its level's, which a scalar's hash
+        // starts from, and which is reset to the level above's after each value.
+        let mut stack: Vec<u32> = vec![0];
+        let mut signature = 0i64;
+        loop {
+            match pg_sys::JsonbIteratorNext(&mut it, &mut v, false) {
+                pg_sys::JsonbIteratorToken::WJB_DONE => break,
+                pg_sys::JsonbIteratorToken::WJB_BEGIN_ARRAY | pg_sys::JsonbIteratorToken::WJB_BEGIN_OBJECT => {
+                    let outer = *stack.last().unwrap_or(&0);
+                    stack.push(outer);
+                }
+                pg_sys::JsonbIteratorToken::WJB_KEY => {
+                    if let Some(top) = stack.last_mut() {
+                        pg_sys::JsonbHashScalarValue(&v, top);
+                    }
+                }
+                pg_sys::JsonbIteratorToken::WJB_ELEM | pg_sys::JsonbIteratorToken::WJB_VALUE => {
+                    let n = stack.len();
+                    let mut hash = stack[n - 1];
+                    pg_sys::JsonbHashScalarValue(&v, &mut hash);
+                    // (a 64-bit mix of the 32-bit hash, so that both bits' six come from all of it)
+                    let mixed = ((hash as u64) ^ FILTER_HASH_SEED as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    signature |= element_bits(mixed >> 32);
+                    if n >= 2 {
+                        stack[n - 1] = stack[n - 2];
+                    }
+                }
+                pg_sys::JsonbIteratorToken::WJB_END_ARRAY | pg_sys::JsonbIteratorToken::WJB_END_OBJECT => {
+                    stack.pop();
+                    let n = stack.len();
+                    if n >= 2 {
+                        stack[n - 1] = stack[n - 2];
+                    } else if n == 1 {
+                        stack[0] = 0;
+                    }
+                }
+                r => error!("proven: unexpected jsonb iterator token {r}"),
+            }
+        }
+        if jb.cast() != datum.cast_mut_ptr::<std::ffi::c_void>() {
+            pg_sys::pfree(jb.cast());
+        }
+        signature
+    }
+}
+
 /// How the index keeps each of its filter columns' values (`Filter`): looked up once for a build,
 /// a statement's inserts, a scan or a pass over the table, and used for every value they read.
 struct Filters(Vec<Filter>);
@@ -607,6 +684,7 @@ impl Filters {
                     pg_sys::fmgr_info((*pg_sys::lookup_type_cache(element, pg_sys::TYPECACHE_HASH_EXTENDED_PROC as i32)).hash_extended_proc, &mut function);
                     Filter::Signature(function, *(*index).rd_indcollation.add(c))
                 }
+                pg_sys::JSONBOID => Filter::Paths,
                 pg_sys::NUMERICOID => {
                     // numeric(p, s): (p << 16 | s & 0x7ff) + VARHDRSZ, s as an 11-bit signed number
                     let typmod = PgTupleDesc::from_pg_unchecked((*index).rd_att).get(c).map_or(-1, |a| a.atttypmod) - 4;
@@ -630,6 +708,8 @@ impl Filters {
             Filter::Hashed(function, collation) => unsafe { pg_sys::FunctionCall2Coll(function, *collation, datum, FILTER_HASH_SEED.into()) }.value() as i64,
             // SAFETY: a non-NULL array of the column's type; its element type's hash function.
             Filter::Signature(function, collation) => unsafe { element_masks(function, *collation, datum) }.into_iter().fold(0, |sig, m| sig | m),
+            // SAFETY: a non-NULL jsonb.
+            Filter::Paths => unsafe { jsonb_signature(datum) },
         }
     }
 
@@ -680,6 +760,17 @@ impl Filters {
                         8 => masks.collect(),
                         s => error!("proven: an array filter column answers only @> and &&, not comparison {s}"),
                     }
+                }
+                Filter::Paths => {
+                    // (the operator class gives the column no other comparison)
+                    if key.sk_strategy != 7 {
+                        error!("proven: a jsonb filter column answers only @>, not comparison {}", key.sk_strategy);
+                    }
+                    // the bits of all the query's paths, which a row must all have; under
+                    // `@> ANY(array)`, one such signature for each element, of which a row must
+                    // have one's bits (`Qual::passes`). A query with no scalar (`{}`, `[]`) gives 0,
+                    // which every non-NULL row has: the executor's check decides.
+                    datums.into_iter().map(|d| jsonb_signature(d)).collect()
                 }
                 Filter::Rounded(_) => {
                     // (the operator class gives the column no other comparison)
@@ -3736,8 +3827,10 @@ fn true_share(quals: &[Qual], mapped: &store::Mapped, kept: usize) -> Result<f64
             continue;
         }
         let masks: Vec<i64> = match q.strategy {
-            7 if q.values[0] == 0 => Vec::new(), // (@> of no element: every row truly passes)
-            7 => vec![q.values[0]],
+            // (@> of no element, or `@> ANY` of an array with such a value: every row truly passes)
+            7 if q.values.iter().any(|&m| m == 0) => Vec::new(),
+            // (@> of one value; or `@> ANY(array)` on a jsonb column, whose rows pass by chance with
+            // any value's bits: the chances added, a bound, as for &&)
             _ => q.values.clone(),
         };
         // The rows that pass by chance, were `truly` rows (each with every bit of a `@>` mask) to match.
@@ -5183,7 +5276,7 @@ unsafe fn equal_values(scan: pg_sys::IndexScanDesc, filters: &mut Filters) -> Op
                 continue;
             }
             let column = key.sk_attno as usize - 2;
-            if matches!(filters.0.get(column), None | Some(Filter::Signature(..))) {
+            if matches!(filters.0.get(column), None | Some(Filter::Signature(..)) | Some(Filter::Paths)) {
                 continue;
             }
             let mut values = filters.key_values(column, key);
