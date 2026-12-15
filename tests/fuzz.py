@@ -13,6 +13,10 @@ sort) in the same snapshot, and the answers are compared.
   equals the oracle's. Recall is reported, never failed on.
 - In both: an error of the index run that the oracle does not raise fails; so does a crash, an
   assertion failure or a PANIC in server.log.
+- Forms with no ORDER BY by distance (`filter_only`: the count and sum of ids WHERE the filter; `filter_dml`: a
+  DELETE by it, in a savepoint rolled back): the same count and sum in every mode. Postgres 18 runs them through
+  the proven bitmap when enable_seqscan is off (round 23, once.py X42); otherwise their plan has no proven scan
+  and the check is skipped.
 
 Allowances (README): rows with a NULL vector and, under cosine, a zero vector (NaN distance) are not
 indexed, so the index may return fewer rows than the oracle when the oracle's last rows are exactly
@@ -312,7 +316,12 @@ def select_sql(P, spec, q, n=None, offset=None, ties=None, nolimit=False):
 
 
 def form_sql(P, spec, q):
-    """The query of a plain spec (basic, order_id, ties, offset, bound, subquery, ids_only, window)."""
+    """The query of a plain spec (basic, order_id, ties, offset, bound, subquery, ids_only, window, filter_only,
+    filter_dml)."""
+    if spec["form"] == "filter_only":
+        return f"SELECT count(*), coalesce(sum(id), 0) FROM t{where_sql(spec['where'])}"
+    if spec["form"] == "filter_dml":
+        return f"WITH gone AS (DELETE FROM t{where_sql(spec['where'])} RETURNING id) SELECT count(*), coalesce(sum(id), 0) FROM gone"
     if spec["form"] == "ids_only":
         return re.sub(r"^SELECT id, .*? AS d FROM t", "SELECT id FROM t", select_sql(P, spec, q), count=1)
     if spec["form"] == "window":
@@ -421,6 +430,17 @@ def script(P, spec, mode):
         osql = select_sql(P, spec, spec["q"], n=spec["n"] if cu["limit"] else total)
         a("EXPLAIN (FORMAT JSON) " + osql, "oexplain")
         a(osql, "oracle")
+    elif form == "filter_dml":
+        sql = form_sql(P, spec, spec["q"])
+        a("SAVEPOINT fzd")
+        a("EXPLAIN (FORMAT JSON) " + sql, "explain")
+        a(sql, "index")
+        a("ROLLBACK TO SAVEPOINT fzd")
+        for x in ORACLE_SETS:
+            a(x, "oracle_setup")
+        a("EXPLAIN (FORMAT JSON) " + sql, "oexplain")
+        a(sql, "oracle")
+        a("ROLLBACK TO SAVEPOINT fzd")
     else:
         sql = form_sql(P, spec, spec["q"])
         a("EXPLAIN (FORMAT JSON) " + sql, "explain")
@@ -532,6 +552,16 @@ def judge(idx, ora, recheck, spec, exact):
                     def inner(rows):
                         return {i for i, d in rows if not (lo is not None and feq(d, lo)) and not (hi is not None and feq(d, hi))}
                     a, b = inner(idx), inner(exp)
+                    if len(idx) != len(ora):
+                        # (fewer rows than the oracle's, the rest NULL or NaN: which of the oracle's NaN
+                        # rows are the index's is not known here, as exp takes the first of them in the
+                        # oracle's order. Those compared as a subset; the rows of finite distance as a
+                        # set. Seed 2112152622: a zero query under cosine and WITH TIES, where the oracle
+                        # put two zero vectors, which the index does not hold, among its first 63 rows)
+                        nan_idx = {i for i, d in idx if not finite(d)}
+                        if not nan_idx <= {i for i, d in ora if not finite(d)}:
+                            errs.append(f"NaN-distance ids the oracle has not: {sorted(nan_idx - {i for i, d in ora if not finite(d)})[:10]}")
+                        a, b = a - nan_idx, b - {i for i, d in exp if not finite(d)}
                     if a != b:
                         errs.append(f"ids nearer than the boundary differ: index only {sorted(a - b)[:10]}, oracle only {sorted(b - a)[:10]}")
     else:
@@ -592,6 +622,9 @@ def known_class(spec, mode, r):
     errs = r.get("errors") or []
     if spec and spec.get("iso") == "ser" and errs and all("40001" in e and "could not serialize" in e for e in errs):
         return "A3 (allowed) a serialization failure under SERIALIZABLE, which the application retries (README: a scan that sees the index given a new delta)"
+    if spec and spec.get("form") == "filter_dml" and errs and all("55P03" in e for e in errs):
+        return ("A4 (allowed) a DELETE by the filter waited past lock_timeout for a row that connection B's open transaction "
+                "changed: the oracle's DELETE needs the same row lock")
     if errs and all("cosine distance needs vectors of length between" in e for e in errs):
         return "A2 (allowed, README) cosine query norm outside [1e-15, 1e15]: the index scan raises, the sequential scan answers"
     if (errs and all("index returned tuples in wrong order" in e for e in errs)
@@ -936,7 +969,7 @@ class Case:
         return [cmp, float(t)]
 
     FORMS = [("basic", 24), ("order_id", 7), ("ties", 8), ("offset", 8), ("bound", 8), ("subquery", 6), ("lateral", 6), ("cursor", 9),
-             ("prep_generic", 5), ("prep_auto", 5), ("ids_only", 5), ("window", 5)]
+             ("prep_generic", 5), ("prep_auto", 5), ("ids_only", 5), ("window", 5), ("filter_only", 5), ("filter_dml", 3)]
 
     def gen_spec(self, rng):
         form = rng.choices(*zip(*self.FORMS))[0]
@@ -1110,6 +1143,12 @@ class Case:
             else:
                 idx = out["index"].get(j, [])
                 ora = out["oracle"].get(j, [])
+            if spec["form"] in ("filter_only", "filter_dml"):
+                # (no ORDER BY by distance: the same count and sum of ids in every mode)
+                errs = [] if idx == ora else [f"{spec['form']}: (count, sum of ids) {idx} through the index, {ora} by the oracle"]
+                res.append({"status": "fail" if errs else "ok", "j": j, "errors": errs, "recall": None, "bitmap": True,
+                            "observed": str(idx), "expected": str(ora)})
+                continue
             extra = []
             if spec["form"] == "ids_only":
                 # (the distance is not shown: take it from the row, in this snapshot)

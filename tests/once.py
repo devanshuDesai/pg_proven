@@ -4673,8 +4673,10 @@ def t_v8_filter_scan_checks_the_ids():
     scan); then 4 KiB in the middle of the cache's ids are inverted through a second mapping. That backend's next scan
     must match the sequential scan, with a WARNING that names the damage, and the file is removed (logged); a new
     backend's scan matches too. The control, an index WITH (read_checks = false) and the same damage: the mapping
-    backend's count must be wrong (it uses whatever ids it read, so rows go missing), with no WARNING; a new backend
-    reads the file whole as it maps it, and its count matches. No server crash."""
+    backend reads the damaged ids with no WARNING, and its count is still right, as such a scan's bitmap is every page
+    of the table (X42: the index does not hold rows with a NULL vector, so it cannot say which rows the filter keeps;
+    before that fix the count was wrong); a new backend reads the file whole as it maps it, and its count matches. No
+    server crash."""
     p = Node("pri", 28999).init().start()
     extensions(p)
     q = "SELECT count(*), sum(id) FROM items WHERE cat = 3"
@@ -4711,11 +4713,11 @@ def t_v8_filter_scan_checks_the_ids():
         control = out.pop()
         ok = (all(g0 == want and pl0 == "index" and g1 == want and pl1 == "index" and w and r and g2 == want
                   for _, g0, pl0, _, _, g1, pl1, w, r, g2, _ in out)
-              and control[1] == want and control[5] != want and not control[7] and control[9] == want
+              and control[1] == want and control[5] == want and not control[7] and control[9] == want
               and want[0] > 0 and not crashed(p.log()))
         out.append(control)
         check("V8: a filter-only bitmap scan that reads damaged ids answers from the table, warns, and has the cache made "
-              "again (formats 5 and 4; without read checks, the control, its count is wrong)", ok,
+              "again (formats 5 and 4; without read checks, the control, no warning, and the count right: every page is read)", ok,
               f"want (count, sum) {want}; " +
               "; ".join(f"format {f}: before {g0} ({pl0}); {n // 8} of {count} ids damaged; the mapping backend {g1} ({pl1}), "
                         f"warned {w}, removed {r}; a new backend {g2} ({pl2})"
@@ -4777,8 +4779,9 @@ def t_v9_filter_columns_checked():
     distances, position by position, as a sequential scan's). It must warn that the values are damaged, and the file is
     removed (logged); a new backend answers both right. Again for format 5 with 4,096 of the column's NULL bits set
     instead (those rows look NULL). The control, an index WITH (read_checks = false) and the same damage (values, then
-    NULL bits): the mapping backend's count must be wrong and its searches differ (it uses what it read: rows go
-    missing), with no WARNING; a new backend reads the file whole as it maps it, and answers right. Again for format 5
+    NULL bits): the mapping backend's searches must differ (it uses what it read: rows go missing), with no WARNING,
+    and its count is right (a filter-only bitmap scan's bitmap is every page of the table: X42); a new backend reads
+    the file whole as it maps it, and answers right. Again for format 5
     with the whole column, its NULL bits and its sums zeroed (every row reads as a non-NULL 0, and sums that started
     from 0 would match): found as damage; without read checks the answers are wrong. Then `==>` with a
     filter: an index of sets of vectors (as V6's) with cat a filter column, format 5, the same damage to its values
@@ -4891,13 +4894,14 @@ def t_v9_filter_columns_checked():
         control = [o for o in out if "without" in o["fmt"]]
         ok = (all(o["before"] and o["magic"] == "PROVEN09" and o["changed"] > 0 and o["right1"] and o["plan1"] == "index" and o["warned"]
                   and o["removed"] and o["new"] for o in checked)
-              and all(o["before"] and o["magic"] == "PROVEN08" and o["changed"] > 0 and not o["right1"] and o["plan1"] == "index"
-                      and not o["warned"] and o["new"] for o in control)
+              and all(o["before"] and o["magic"] == "PROVEN08" and o["changed"] > 0 and o["right1"] == (o["scan"] == "bitmap")
+                      and o["plan1"] == "index" and not o["warned"] and o["new"] for o in control)
               and len(checked) == 9 and len(control) == 7 and want[0] > 0 and min(len(w or []) for w in swant) > 0 and not crashed(p.log()))
         got = lambda o: o["got1"] if o["scan"] == "bitmap" else f"{o['got1']} of {20 if o['scan'] == 'ordered' else len(asks)} differ"
         new = lambda o: f"{o['new_got'][0]} of {len(asks)} differ" if o["scan"] == "==>" else f"{o['new_got'][0]}, {o['new_got'][1]} of 20 differ"
         check("V9: a scan that reads damaged filter column values or NULL bits answers from the table, warns, and has the "
-              "cache made again (formats 5 and 4; bitmap, ordered and ==> scans; without read checks, the control, it is wrong)", ok,
+              "cache made again (formats 5 and 4; bitmap, ordered and ==> scans; without read checks, the control, the searches "
+              "are wrong and the count right)", ok,
               f"want (count, sum) {want}; ==> rows matched per query {[len(w or []) for w in swant]}; " +
               "; ".join(f"format {o['fmt']} ({o['magic']}), {o['what']}, {o['scan']}: {o['changed']} damaged; the mapping backend "
                         f"{got(o)} ({o['plan1']}), warned {o['warned']}, removed {o['removed']}; a new backend {new(o)} {o['new_plans']}"
@@ -5089,6 +5093,264 @@ def t_v11_damaged_page_columns():
               + f"; crashed {crashed(p.log())[:1]}")
     finally:
         p.destroy()
+
+
+def t_x42_filter_only_bitmap_every_row():
+    """X42: round 23's A1. On Postgres 18 a bitmap heap path counts only `enable_bitmapscan` as disabled, not its index
+    path, so with `enable_seqscan = off` the planner runs a query whose only indexable quals are on proven filter
+    columns through the proven index, though amcostestimate prices that path out. The index does not hold rows whose
+    vector is NULL or, under cosine, zero; before this fix such a scan left them out (a count came back short, and a
+    DELETE by tenant left rows behind). Its bitmap is now every page of the table, and the executor checks each row.
+    A table of 20,000 rows, one in 7 with a NULL vector and one in 11 with a zero vector, a proven cosine index on
+    (embedding, tenant) and no other index on tenant; with `enable_seqscan = off`: (a) the plan is a Bitmap Index Scan
+    on the index, and count(*) and sum(id) WHERE tenant = 3 equal a sequential scan's; (b) DELETE ... WHERE tenant = 3
+    deletes as many rows and leaves none (rolled back); (c) a foreign key ON DELETE CASCADE from tenants, its query
+    run through the index (auto_explain), leaves no row of the deleted tenant; (d) under SERIALIZABLE, two transactions
+    that each count one tenant through the scan and insert a row with a NULL vector into the other's tenant cannot
+    both commit; (e) a partial index whose predicate the query implies, scanned with no key, counts right; (f) an
+    index of a table whose vectors are all NULL (no row indexed) counts right. (A plain index scan of such a scan
+    raises an error rather than leave rows out; it is never planned, as every other path is disabled less often.) On
+    Postgres 17 the planner keeps to the sequential scan, and (a) to (f) are checked for the answers only."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    pg18 = int(p.one("SHOW server_version_num")) >= 180000
+    q = "SELECT count(*), coalesce(sum(id), 0) FROM docs WHERE tenant = 3"
+    try:
+        p.sql("CREATE TABLE tenants (id int PRIMARY KEY)")
+        p.sql("INSERT INTO tenants SELECT generate_series(0, 49)")
+        p.sql("CREATE TABLE docs (id int PRIMARY KEY, tenant int REFERENCES tenants ON DELETE CASCADE, embedding vector(64))")
+        p.sql("INSERT INTO docs SELECT i, i % 50, CASE WHEN i % 7 = 0 THEN NULL WHEN i % 11 = 0 THEN array_fill(0::real, ARRAY[64])::vector "
+              "ELSE (SELECT array_agg(sin(i * j + j))::vector(64) FROM generate_series(1, 64) j) END FROM generate_series(1, 20000) i")
+        p.sql("ALTER TABLE docs SET (autovacuum_enabled = off)")
+        p.sql("CREATE INDEX docs_ix ON docs USING proven (embedding vector_cosine_ops, tenant)")
+        p.sql("ANALYZE docs")
+        unindexed = p.one("SELECT count(*) FROM docs WHERE tenant = 3 AND (embedding IS NULL OR vector_norm(embedding) = 0)")
+
+        def seq(c, sql):
+            with c.transaction():
+                c.execute("SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off")
+                return c.execute(sql).fetchone()
+
+        def by_index(c, sql, index="docs_ix"):
+            with c.transaction():
+                c.execute("SET LOCAL enable_seqscan = off")
+                plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + sql).fetchall())
+                return c.execute(sql).fetchone(), f"Bitmap Index Scan on {index}" in plan
+
+        with p.connect() as c:
+            want = seq(c, q)
+            got_a, plan_a = by_index(c, q)
+            # (b) DELETE by tenant, rolled back
+            c.execute("BEGIN")
+            c.execute("SET LOCAL enable_seqscan = off")
+            plan_b = "Bitmap Index Scan on docs_ix" in "\n".join(r[0] for r in c.execute("EXPLAIN DELETE FROM docs WHERE tenant = 3").fetchall())
+            deleted = c.execute("DELETE FROM docs WHERE tenant = 3").rowcount
+            c.execute("SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = on")
+            left_b = c.execute("SELECT count(*) FROM docs WHERE tenant = 3").fetchone()[0]
+            c.execute("ROLLBACK")
+        # (c) the cascade, in a new backend (the foreign key's query is planned at its first use), with its plan logged
+        with p.connect() as c:
+            c.execute("LOAD 'auto_explain'")
+            c.execute("SET auto_explain.log_min_duration = 0; SET auto_explain.log_nested_statements = on")
+            log0 = len(p.log())
+            c.execute("BEGIN")
+            c.execute("SET LOCAL enable_seqscan = off")
+            want_c = c.execute("SELECT count(*) FROM docs WHERE tenant = 5").fetchone()[0]  # (through the index too: fixed)
+            c.execute("DELETE FROM tenants WHERE id = 5")
+            c.execute("SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = on")
+            left_c = c.execute("SELECT count(*) FROM docs WHERE tenant = 5").fetchone()[0]
+            c.execute("ROLLBACK")
+            log = p.log()[log0:]
+            plan_c = "DELETE FROM ONLY" in log and "Bitmap Index Scan on docs_ix" in log.split("DELETE FROM ONLY", 1)[-1]
+        # (d) SERIALIZABLE: write skew through rows the index never sees
+        a, b = p.connect(), p.connect()
+        failed = {"a": False, "b": False}
+        try:
+            for conn, mine in ((a, 10), (b, 11)):
+                conn.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+                conn.execute("SET LOCAL enable_seqscan = off")
+                conn.execute(f"SELECT count(*) FROM docs WHERE tenant = {mine}").fetchone()
+            for name, conn, sql in (("a", a, "INSERT INTO docs VALUES (100001, 11, NULL)"), ("b", b, "INSERT INTO docs VALUES (100002, 10, NULL)"),
+                                    ("a", a, "COMMIT"), ("b", b, "COMMIT")):
+                if failed[name]:
+                    continue
+                try:
+                    conn.execute(sql)
+                except psycopg.errors.SerializationFailure:
+                    failed[name] = True
+                    conn.execute("ROLLBACK")
+        finally:
+            a.close()
+            b.close()
+        outcome = sorted("40001" if f else "commit" for f in failed.values())
+        p.sql("DELETE FROM docs WHERE id > 100000")
+        # (e) a partial index scanned with no key, as the only index on docs
+        p.sql("DROP INDEX docs_ix")
+        p.sql("CREATE INDEX docs_pix ON docs USING proven (embedding vector_cosine_ops) WHERE tenant = 7")
+        p.sql("ANALYZE docs")
+        q7 = "SELECT count(*), coalesce(sum(id), 0) FROM docs WHERE tenant = 7"
+        with p.connect() as c:
+            want_e = seq(c, q7)
+            got_e, plan_e = by_index(c, q7, "docs_pix")
+        # (f) every vector NULL: an index with no row
+        p.sql("CREATE TABLE empt (id int, tenant int, embedding vector(64))")
+        p.sql("INSERT INTO empt SELECT i, i % 50, NULL FROM generate_series(1, 1000) i")
+        p.sql("CREATE INDEX empt_ix ON empt USING proven (embedding vector_cosine_ops, tenant)")
+        p.sql("ANALYZE empt")
+        qf = "SELECT count(*), coalesce(sum(id), 0) FROM empt WHERE tenant = 3"
+        with p.connect() as c:
+            want_f = seq(c, qf)
+            got_f, plan_f = by_index(c, qf, "empt_ix")
+        planned = (not pg18) or (plan_a and plan_b and plan_c and plan_e and plan_f)
+        check("X42: a scan with only filter-column quals (Postgres 18, enable_seqscan off) finds the rows the index does not hold: "
+              "count, DELETE, a cascade, SERIALIZABLE, a partial index with no key, an index with no row",
+              want == got_a and deleted == want[0] and left_b == 0 and left_c == 0 and want_c > 0 and "40001" in outcome
+              and want_e == got_e and want_f == got_f and want[0] > unindexed > 0 and want_f[0] == 20 and planned,
+              f"Postgres 18 {pg18}; (a) want {want}, through the index {got_a} (bitmap {plan_a}; {unindexed} of the tenant's rows not "
+              f"indexed); (b) deleted {deleted}, left {left_b} (bitmap {plan_b}); (c) the cascade left {left_c} of {want_c} (its query "
+              f"through the index {plan_c}); (d) {outcome}; (e) partial index {got_e} of {want_e} (bitmap {plan_e}); (f) no row indexed "
+              f"{got_f} of {want_f} (bitmap {plan_f})")
+    finally:
+        p.destroy()
+
+
+def t_x43_first_map_answers_cancel():
+    """X43: round 23's A2, in part. After a restart the server's notes of sound cache files are gone, and each backend
+    that maps a cache file reads it whole before its first answer (1 to 2 s at 10M rows). That read now answers a
+    cancel and statement_timeout every 32 MB; before, it ran to its end. With `proven_pause_whole_read` in the data
+    directory a backend waits at the read's first tick, answering interrupts: (a) a query with statement_timeout
+    300 ms is cancelled (SQLSTATE 57014) within 3 s; (b) pg_cancel_backend cancels another backend held there; (c) with
+    the file removed, a new backend reads the file whole and answers exactly, through the index."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    sql = "SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10"
+    try:
+        load(p, n=20_000)
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        p.stop()
+        p.start()
+        p.flag("proven_pause_whole_read")
+        v = HalfVector(queries(1)[0])
+        t0 = time.time()
+        with p.connect() as c:
+            c.execute("SET statement_timeout = '300ms'; SET enable_seqscan = off")
+            try:
+                c.execute(sql, (v,)).fetchall()
+                err_a = None
+            except psycopg.Error as e:
+                err_a = e.sqlstate
+        took_a = time.time() - t0
+        holder = {}
+
+        def run():
+            with p.connect() as c:
+                holder["pid"] = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+                c.execute("SET enable_seqscan = off")
+                try:
+                    c.execute(sql, (v,)).fetchall()
+                    holder["err"] = None
+                except psycopg.Error as e:
+                    holder["err"] = e.sqlstate
+
+        log0 = len(p.log())
+        th = threading.Thread(target=run)
+        th.start()
+        held = p.wait_log("pauses at whole_read", timeout=30, after=log0)
+        t1 = time.time()
+        if "pid" in holder:
+            p.sql("SELECT pg_cancel_backend(%s)", holder["pid"])
+        th.join(timeout=30)
+        took_b = time.time() - t1
+        p.flag("proven_pause_whole_read", on=False)
+        bad, plans = exact(p, plan="index", nq=20)
+        check("X43: the first map's whole read answers statement_timeout and pg_cancel_backend; then exact",
+              err_a == "57014" and took_a < 3 and held and holder.get("err") == "57014" and not th.is_alive() and took_b < 5
+              and bad == 0 and plans == {"index"},
+              f"(a) {err_a} after {took_a:.2f} s; (b) held {held}, {holder.get('err')} {took_b:.2f} s after the cancel; (c) {bad} of 20 differ {plans}")
+    finally:
+        p.flag("proven_pause_whole_read", on=False)
+        p.destroy()
+
+
+def t_x44_alter_column_type():
+    """X44: round 23's A6. A binary-coercible ALTER COLUMN TYPE on a filter column (varchar(36) to varchar(64), then
+    numeric(10,2) to numeric(12,2)) makes Postgres drop the index and create it again under a new oid that keeps the
+    old file and skips the build. The index must answer exactly after each, through the index, on a primary and a
+    standby that keeps its cache, and proven_files() must list no file as kept for an oid that is gone. Recorded:
+    the oid and file number before and after, and whether each node made the cache again from the table."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    where = "WHERE tag IN ('t3', 't7', 't11') AND price < 60"
+    s = None
+    try:
+        load(p, n=20_000)
+        p.sql("ALTER TABLE items ADD COLUMN tag varchar(36), ADD COLUMN price numeric(10,2)")
+        p.sql("UPDATE items SET tag = 't' || (id % 40), price = (id % 1000) / 10.0")
+        p.sql("VACUUM ANALYZE items")
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, tag, price)")
+        s = Node("sby", 28998).standby_of(p, cache=True).start()
+        s.caught_up(p)
+        rel = "SELECT oid::int, relfilenode::int FROM pg_class WHERE relname = 'items_ix'"
+        out = []
+        for step, ddl in (("varchar(36) to varchar(64)", "ALTER TABLE items ALTER COLUMN tag TYPE varchar(64)"),
+                          ("numeric(10,2) to numeric(12,2)", "ALTER TABLE items ALTER COLUMN price TYPE numeric(12,2)")):
+            before = tuple(p.sql(rel)[0])
+            log_p, log_s = len(p.log()), len(s.log())
+            p.sql(ddl)
+            after = tuple(p.sql(rel)[0])
+            s.caught_up(p)
+            bad_p, plans_p = exact(p, plan="index", nq=20, where=where)
+            bad_s, plans_s = exact(s, plan="index", nq=20, where=where)
+            remade = ("again from the table" in p.log()[log_p:], "again from the table" in s.log()[log_s:])
+            stale = [r for r in p.sql("SELECT index::int, kind, kept FROM proven_files()") if r[2] and r[0] != after[0]]
+            out.append(dict(step=step, before=before, after=after, bad=(bad_p, bad_s), plans=(plans_p, plans_s), remade=remade, stale=stale))
+        check("X44: a binary-coercible ALTER COLUMN TYPE on filter columns: exact through the index on the primary and a standby, "
+              "no file of a gone oid kept",
+              all(o["bad"] == (0, 0) and o["plans"] == ({"index"}, {"index"}) and not o["stale"] for o in out),
+              "; ".join(f"{o['step']}: oid, file {o['before']} to {o['after']}; {o['bad'][0]} and {o['bad'][1]} of 20 differ {o['plans']}; "
+                        f"made again from the table (primary, standby) {o['remade']}; kept files of other oids {o['stale']}" for o in out))
+    finally:
+        if s is not None:
+            s.destroy()
+        p.destroy()
+
+
+def t_x45_removed_but_mapped_listed():
+    """X45: round 23's A5. A backend lets go of an index's replaced cache at its next search of that index, so an idle
+    connection keeps the file of the fold it last searched after a fold removes it (here proven.replaced_cache_keep
+    = 0): the disk keeps its blocks and no directory lists it. proven_files() must list it as 'removed, still mapped',
+    not kept, with its bytes and the idle backend's pid; once that backend searches again, the row is gone."""
+    n = Node("pri", 28999).init(conf="proven.replaced_cache_keep = 0").start()
+    extensions(n)
+    idle = None
+    try:
+        load(n, n=20_000)
+        n.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+        n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        old = info(n, "items_ix")["cache_file"]
+        v = HalfVector(queries(1)[0])
+        search = "SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10"
+        idle = n.connect()
+        idle.execute("SET enable_seqscan = off")
+        idle.execute(search, (v,)).fetchall()
+        pid = idle.execute("SELECT pg_backend_pid()").fetchone()[0]
+        more_rows(n, 500, 100_000, 30_000)
+        n.sql("SELECT proven_fold('items_ix'::regclass)")
+        new = info(n, "items_ix")["cache_file"]
+        unlinked = not (n.cache_dir() / old).exists()
+        listed = "SELECT kind, bytes, kept, path FROM proven_files() WHERE kind = 'removed, still mapped'"
+        rows = n.sql(listed)
+        mine = [r for r in rows if f"/{old} (mapped by process " in "/" + r[3] and str(pid) in r[3].rsplit("process ", 1)[-1].replace(")", "").split(", ")]
+        idle.execute(search, (v,)).fetchall()
+        after = [r for r in n.sql(listed) if f"/{old} " in "/" + r[3]]
+        check("X45: proven_files lists a removed cache file an idle backend still maps, with its pid, until that backend searches again",
+              new != old and unlinked and len(mine) == 1 and mine[0][1] > 0 and not mine[0][2] and not after,
+              f"fold replaced {old} with {new}; unlinked {unlinked}; listed {mine or rows}; after the next search {after}")
+    finally:
+        if idle is not None:
+            idle.close()
+        n.destroy()
 
 
 def t_v3_fold_checks_its_source():
@@ -8670,7 +8932,7 @@ def t_x38_files():
     def disk():
         return {str(f.relative_to(n.dir)): f.stat().st_size for d in dirs if d.exists() for f in d.iterdir() if f.is_file()}
 
-    rows = n.sql("SELECT index, kind, bytes, kept, path FROM proven_files()")
+    rows = n.sql("SELECT index, kind, bytes, kept, path FROM proven_files() WHERE kind <> 'removed, still mapped'")
     files = disk()
     listed = {r[4]: r[2] for r in rows}
     kinds = sorted({(r[0] == ix, r[1], r[3]) for r in rows})
@@ -8693,6 +8955,107 @@ def t_x38_files():
     allowed = n.one("SELECT count(*) FROM proven_files()", user="mon38")
     check("X38 (c): a role without pg_monitor may not run proven_files; one with pg_monitor may",
           "permission denied" in refused and allowed == len(n.sql("SELECT 1 FROM proven_files()")), f"plain: {refused or 'allowed'}; pg_monitor: {allowed} rows")
+    n.destroy()
+
+
+def t_x39_measure_recall():
+    """X39: proven_measure_recall (round 22, A7: "nothing measures recall online"). 20,000 Cohere rows under a proven
+    index, 60 queries from rows not in the table. (a) At target 0.9 its mean share equals the one this test measures
+    itself, query by query (the exact rows against the rows at the target, a row as near as the 10th exact one
+    counting as found, the same settings), recall_low <= recall, worst is this test's least share, and the timings are
+    positive; (b) at target 1 it gives 1 with no query below; (c) it refuses a target of 0 or 1.5, an empty array and a
+    B-tree index, and a role that may not read the table gets permission denied; (d) with 8,000 rows added past the
+    build it still equals this test's own measure; (e) review fixes: a superuser that does not own the table may not
+    measure an index on an expression, nor a role without BYPASSRLS one on a table with row security (the owner's
+    functions would run as them), while the owner and a superuser may; a NULL query is skipped."""
+    n = Node("recall39", 28991).init().start()
+    extensions(n)
+    base = cohere(20_060)
+    load(n, table="items", n=20_000, vectors=base[:20_000])
+    load(n, table="q39", n=60, vectors=base[20_000:20_060])
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+    n.sql("CREATE INDEX items_id ON items (id)")
+    n.sql("ANALYZE items")
+    sql = "SELECT id, embedding <=> %s FROM items ORDER BY embedding <=> %s LIMIT 10"
+    call = "SELECT measured, recall, recall_low, worst, below, target_ms, exact_ms FROM proven_measure_recall('items_ix', %s, ARRAY(SELECT embedding FROM q39 ORDER BY id), 10)"
+
+    def own(target):
+        with n.connect() as c:
+            register_vector(c)
+            qs = [r[0] for r in c.execute("SELECT embedding FROM q39 ORDER BY id").fetchall()]
+            c.execute("SET proven.probes = 0; SET enable_seqscan = off; SET enable_bitmapscan = off")
+            shares = []
+            for q in qs:
+                c.execute("SET proven.recall = 1")
+                truth = c.execute(sql, (q, q)).fetchall()
+                ids, last = {r[0] for r in truth}, max(r[1] for r in truth)
+                c.execute("SET proven.recall = %s" % target)
+                got = c.execute(sql, (q, q)).fetchall()
+                shares.append(min(len(truth), sum(1 for r in got if r[0] in ids or r[1] <= last)) / len(truth))
+            return float(np.mean(shares)), min(shares)
+
+    r = n.sql(call, 0.9)[0]
+    mine, least = own(0.9)
+    check("X39 (a): at target 0.9 the mean share equals this test's own measure; recall_low <= recall; worst is the least share; timings positive",
+          r[0] == 60 and abs(r[1] - mine) < 1e-6 and r[2] <= r[1] and abs(r[3] - least) < 1e-6 and r[3] <= r[1] and r[5] > 0 and r[6] > 0,
+          f"measured {r[0]}; recall {r[1]:.4f} (own {mine:.4f}); low {r[2]:.4f}; worst {r[3]:.2f} (own {least:.2f}); below {r[4]}; "
+          f"{r[5]:.2f} ms at the target, {r[6]:.2f} ms exact")
+    r1 = n.sql(call, 1.0)[0]
+    check("X39 (b): at target 1 the recall is 1, with no query below", r1[1] == 1.0 and r1[4] == 0 and r1[3] == 1.0, f"recall {r1[1]}; below {r1[4]}; worst {r1[3]}")
+    refused = {}
+    for what, q in [("target 0", call % "0"), ("target 1.5", call % "1.5"),
+                    ("empty", "SELECT * FROM proven_measure_recall('items_ix', 0.9, '{}'::halfvec[])"),
+                    ("btree", "SELECT * FROM proven_measure_recall('items_id', 0.9, ARRAY(SELECT embedding FROM q39))")]:
+        try:
+            n.sql(q)
+            refused[what] = "allowed"
+        except psycopg.Error as e:
+            refused[what] = e.sqlstate
+    n.sql("CREATE ROLE plain39 LOGIN")
+    n.sql("GRANT SELECT ON q39 TO plain39")
+    try:
+        n.sql(call % "0.9", user="plain39")
+        refused["no SELECT on items"] = "allowed"
+    except psycopg.Error as e:
+        refused["no SELECT on items"] = str(e).splitlines()[0]
+    check("X39 (c): refuses a target of 0 or 1.5, an empty array and a B-tree index; a role that may not read the table gets permission denied",
+          refused["target 0"] == "22023" and refused["target 1.5"] == "22023" and refused["empty"] == "22023" and refused["btree"] == "42809"
+          and "permission denied" in refused["no SELECT on items"], f"{refused}")
+    load(n, table="items", n=8_000, start_id=20_000, create=False, vectors=cohere(28_060)[20_060:28_060])
+    r2 = n.sql(call, 0.9)[0]
+    mine2, _ = own(0.9)
+    check("X39 (d): with 8,000 rows added past the build, it still equals this test's own measure",
+          r2[0] == 60 and abs(r2[1] - mine2) < 1e-6, f"recall {r2[1]:.4f} (own {mine2:.4f}); below {r2[4]}")
+    n.sql("CREATE ROLE own39 LOGIN")
+    n.sql("CREATE ROLE mon39 LOGIN")
+    n.sql("GRANT CREATE ON SCHEMA public TO own39")
+    n.sql("GRANT SELECT ON items, q39 TO own39")
+    n.sql("GRANT SELECT ON q39 TO mon39")
+    for s in ["CREATE TABLE ex39 (id int, embedding halfvec(768))",
+              "INSERT INTO ex39 SELECT id, embedding FROM items WHERE id < 4000",
+              "CREATE INDEX ex39_ix ON ex39 USING proven ((l2_normalize(embedding)) halfvec_cosine_ops)",
+              "CREATE TABLE rls39 (id int, embedding halfvec(768))",
+              "INSERT INTO rls39 SELECT id, embedding FROM items WHERE id < 4000",
+              "CREATE INDEX rls39_ix ON rls39 USING proven (embedding halfvec_cosine_ops)",
+              "ALTER TABLE rls39 ENABLE ROW LEVEL SECURITY",
+              "CREATE POLICY p39 ON rls39 USING (true)",
+              "GRANT SELECT ON ex39, rls39 TO mon39"]:
+        n.sql(s, user="own39")
+    n.sql("ANALYZE ex39")
+    n.sql("ANALYZE rls39")
+    each = "SELECT measured FROM proven_measure_recall('%s', 0.9, ARRAY(SELECT embedding FROM q39 ORDER BY id))"
+    seen = {}
+    for what, ix, user in [("expression, superuser", "ex39_ix", None), ("expression, owner", "ex39_ix", "own39"),
+                           ("row security, mon39", "rls39_ix", "mon39"), ("row security, superuser", "rls39_ix", None),
+                           ("row security, owner", "rls39_ix", "own39")]:
+        try:
+            seen[what] = n.one(each % ix, **({"user": user} if user else {}))
+        except psycopg.Error as e:
+            seen[what] = e.sqlstate
+    nulls = n.one("SELECT measured FROM proven_measure_recall('items_ix', 0.9, ARRAY[NULL::halfvec] || ARRAY(SELECT embedding FROM q39 ORDER BY id))")
+    check("X39 (e): a non-owner superuser may not measure an index on an expression, nor a role without BYPASSRLS one on a table with row security; the owner and a superuser may; a NULL query is skipped",
+          seen["expression, superuser"] == "42501" and seen["row security, mon39"] == "42501" and seen["expression, owner"] == 60
+          and seen["row security, superuser"] == 60 and seen["row security, owner"] == 60 and nulls == 60, f"{seen}; with a NULL query first: {nulls}")
     n.destroy()
 
 

@@ -2439,11 +2439,21 @@ fn ident_of(stem: &str) -> Option<Ident> {
 
 /// The files in database `db`'s directories, one in each root (`am::proven_files`): the index's
 /// oid as the name gives it (None where it gives none), the kind, the bytes, whether the index still
-/// has that file (false for one the sweep will remove: its index dropped, REINDEXed or moved), and
-/// the path (relative to the data directory for the roots in it); by path.
+/// has that file (false for one the sweep will remove: its index dropped, REINDEXed or moved; for a
+/// temporary file, whether the process that writes it still runs), and the path (relative to the
+/// data directory for the roots in it); by path. A directory that cannot be read (other than one
+/// that does not exist) gets a warning.
 pub(crate) fn files_of(db: u32) -> Vec<(Option<u32>, &'static str, u64, bool, String)> {
     let mut out = Vec::new();
-    for entry in db_dirs(db).iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten()) {
+    let mut entries = Vec::new();
+    for dir in db_dirs(db) {
+        match fs::read_dir(&dir) {
+            Ok(list) => entries.extend(list.flatten()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => warning!("proven: could not list {}: {e}", dir.display()),
+        }
+    }
+    for entry in entries {
         let Ok(meta) = entry.metadata() else { continue };
         if !meta.is_file() {
             continue;
@@ -2462,11 +2472,66 @@ pub(crate) fn files_of(db: u32) -> Vec<(Option<u32>, &'static str, u64, bool, St
         } else {
             "other"
         };
-        let id = if kind == "temporary" { None } else { ident_of(&name) };
-        out.push((id.map(|i| i.0), kind, meta.len(), id.is_some_and(alive), entry.path().display().to_string()));
+        // (a temporary file is named `pgsql_tmp<the file's name>.<what>tmp.<pid>`: `TempFile::new`)
+        let (id, kept) = if kind == "temporary" {
+            let id = ident_of(name.trim_start_matches("pgsql_tmp"));
+            let pid = name.rsplit_once("tmp.").and_then(|(_, p)| p.parse::<u32>().ok());
+            (id, pid.is_some_and(|p| Path::new("/proc").join(p.to_string()).exists()))
+        } else {
+            let id = ident_of(&name);
+            (id, id.is_some_and(alive))
+        };
+        out.push((id.map(|i| i.0), kind, meta.len(), kept, entry.path().display().to_string()));
     }
+    out.extend(removed_but_mapped(db));
     out.sort_by(|a, b| a.4.cmp(&b.4));
     out
+}
+
+/// The files of database `db`'s directories that were removed (by a fold, the sweep or DROP INDEX)
+/// and that a process of this server still maps: the disk keeps their blocks until the last process
+/// lets go, and no directory lists them. A backend lets go of an index's replaced cache at its next
+/// search of that index, so an idle one keeps it (round 23, A5). One row a file, its bytes as mapped,
+/// counted once, and the processes that map it after its path. Read from `/proc/<pid>/maps` of the
+/// postmaster's children; a process whose maps cannot be read is passed over.
+fn removed_but_mapped(db: u32) -> Vec<(Option<u32>, &'static str, u64, bool, String)> {
+    // SAFETY: the data directory's path and the postmaster's pid, set at startup.
+    let (data, postmaster) = unsafe { (PathBuf::from(std::ffi::CStr::from_ptr(pg_sys::DataDir).to_string_lossy().into_owned()), pg_sys::PostmasterPid) };
+    let dirs: Vec<String> = db_dirs(db).into_iter().map(|d| format!("{}/", if d.is_absolute() { d } else { data.join(d) }.display())).collect();
+    let mut files: std::collections::BTreeMap<String, std::collections::BTreeMap<u32, u64>> = Default::default();
+    let Ok(procs) = fs::read_dir("/proc") else { return Vec::new() };
+    for proc_dir in procs.flatten() {
+        let Some(pid) = proc_dir.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        // (the parent's pid is the second field after the command, which is in parentheses)
+        let Ok(stat) = fs::read_to_string(proc_dir.path().join("stat")) else { continue };
+        let parent = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(1)).and_then(|f| f.parse::<i32>().ok());
+        if parent != Some(postmaster) {
+            continue;
+        }
+        let Ok(maps) = fs::read_to_string(proc_dir.path().join("maps")) else { continue };
+        for line in maps.lines() {
+            // (`start-end perms offset dev inode path`, and ` (deleted)` after a removed file's path)
+            let Some(line) = line.strip_suffix(" (deleted)") else { continue };
+            let Some(path) = line.find('/').map(|at| &line[at..]) else { continue };
+            if !dirs.iter().any(|d| path.starts_with(d.as_str())) || !(path.ends_with(".seg") || path.ends_with(".mask") || path.ends_with(".run")) {
+                continue;
+            }
+            let range = line.split_whitespace().next().and_then(|r| r.split_once('-'));
+            let bytes = range.and_then(|(a, b)| Some(u64::from_str_radix(b, 16).ok()?.saturating_sub(u64::from_str_radix(a, 16).ok()?))).unwrap_or(0);
+            *files.entry(path.to_owned()).or_default().entry(pid).or_default() += bytes;
+        }
+    }
+    let prefix = format!("{}/", data.display());
+    files
+        .into_iter()
+        .map(|(path, by)| {
+            let name = Path::new(&path).file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+            let bytes = by.values().copied().max().unwrap_or(0);
+            let pids: Vec<String> = by.keys().map(u32::to_string).collect();
+            let shown = path.strip_prefix(prefix.as_str()).unwrap_or(&path);
+            (ident_of(&name).map(|i| i.0), "removed, still mapped", bytes, false, format!("{shown} (mapped by process {})", pids.join(", ")))
+        })
+        .collect()
 }
 
 /// Does the catalog, as this transaction sees it, have index `oid` with that file?
@@ -2745,7 +2810,15 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
             debug1!("proven: mapped {} ({} MB) in {mapped:.2} ms, without reading it: this server found it sound before", path.display(), len >> 20);
         } else {
             let t1 = std::time::Instant::now();
-            if sealed_sum(checksum(&map[..len]), id.as_ref()) != sum || map.failed().is_some() {
+            // (answering a cancel and statement_timeout every 32 MB: after a restart every backend that
+            // maps the file before one has noted it reads it whole, 1 to 2 s at 10M rows. For tests,
+            // `proven_pause_whole_read` in the data directory holds it at its first tick.)
+            let tick = || {
+                pgrx::check_for_interrupts();
+                // SAFETY: a backend's or a worker's latch, as any wait.
+                unsafe { crate::rebuild::pause("whole_read") };
+            };
+            if sealed_sum(checksum_ticked(&map[..len], tick), id.as_ref()) != sum || map.failed().is_some() {
                 return None;
             }
             debug1!("proven: mapped {} ({} MB) in {mapped:.2} ms, read it whole and found it sound in {:.1} ms", path.display(), len >> 20, ms(t1));

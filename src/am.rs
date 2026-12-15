@@ -4478,6 +4478,7 @@ struct ScanState {
     unknown: bool, // is that share the planner's guess, for quals with parameters (a generic plan's)? (Said in the first search's DEBUG1 line.)
     bound: Option<(f64, bool)>, // the plan keeps only rows with a distance below this (or at it, if true): `distance_bound`
     past: bool, // was the row handed out last past that bound (with some lists searched)? Then the scan ends, unless it was dead.
+    every_page: bool, // a scan with no ORDER BY and no ==> query: its bitmap is every page of the table (`amgetbitmap`)
     limit: f64,  // the rows the plan's nearest LIMIT above takes (0: none known), as planned
     kept_rows: usize, // the segment rows the index's own quals keep (all of them without quals)
     widening: Option<Widening>, // the lists proven.recall chose, before `passes` is applied (at the first search, and again when it proves too high)
@@ -5354,6 +5355,7 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             unknown: false,
             bound: None,
             past: false,
+            every_page: false,
             limit: 0.0,
             kept_rows: usize::MAX,
             widening: None,
@@ -5512,10 +5514,23 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         (st.drain_at, st.drained, st.drain_pos) = (0, None, 0);
         st.query.clear();
         st.quals.clear();
-        let keys = std::slice::from_raw_parts((*scan).keyData, (*scan).numberOfKeys as usize);
+        // (keyData is NULL for a scan with no keys: a partial index's scan whose predicate the query implies.)
+        let keys: &[pg_sys::ScanKeyData] = if (*scan).numberOfKeys > 0 { std::slice::from_raw_parts((*scan).keyData, (*scan).numberOfKeys as usize) } else { &[] };
         let ordered = (*scan).numberOfOrderBys == 1;
         if (*scan).numberOfOrderBys > 1 {
             error!("proven: a scan orders by one distance at most");
+        }
+        // No ORDER BY and no ==> query on the first column: only quals on filter columns. The index
+        // does not hold rows whose vector is NULL (or, under cosine, zero), so it cannot say which of
+        // the table's rows those quals keep. The planner prices such a scan out (`amcostestimate`),
+        // but Postgres 18 can still take it: a bitmap heap path counts only `enable_bitmapscan` as
+        // disabled, not its index path, so with `enable_seqscan = off` it beats the sequential scan
+        // at any cost. Its bitmap is then every page of the table, lossy (`amgetbitmap`), and the
+        // executor checks each row, as a sequential scan would. (The scan still reads and checks its
+        // own rows below, so that damage to them is found and the cache made again, as in any scan.)
+        st.every_page = !ordered && !keys.iter().any(|k| k.sk_attno == 1);
+        if st.every_page {
+            st.active = true;
         }
         if ordered && (*(*scan).orderByData).sk_flags & pg_sys::SK_ISNULL as i32 != 0 {
             return; // ordering by distance to NULL: no row has one
@@ -5862,6 +5877,11 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
     // SAFETY: the scan we began and its state.
     unsafe {
         let st = &mut *(*scan).opaque.cast::<ScanState>();
+        if st.every_page {
+            // (See amrescan: the index cannot hand out the rows it does not hold. The planner never
+            // takes this path, priced out and disabled twice; an error rather than missing rows.)
+            error!("proven: an index scan needs an ORDER BY by distance or a ==> query; run it as a bitmap or a sequential scan");
+        }
         if !st.active {
             return false;
         }
@@ -6363,6 +6383,23 @@ unsafe extern "C-unwind" fn amgetbitmap(scan: pg_sys::IndexScanDesc, tbm: *mut p
     // SAFETY: the scan we began and its state; the bitmap is the executor's.
     unsafe {
         let st = &mut *(*scan).opaque.cast::<ScanState>();
+        if st.every_page {
+            // (See amrescan.) A scan that reads the whole table: under SERIALIZABLE it locks the
+            // table, as a sequential scan does, so that a row inserted later (one with a NULL vector,
+            // which the index never sees, too) is checked against it.
+            let index = (*scan).indexRelation;
+            let table = pg_sys::relation_open((*(*index).rd_index).indrelid, pg_sys::NoLock as pg_sys::LOCKMODE);
+            let blocks = pg_sys::RelationGetNumberOfBlocksInFork(table, pg_sys::ForkNumber::MAIN_FORKNUM);
+            if crate::serial::serializable() {
+                pg_sys::PredicateLockRelation(table, (*scan).xs_snapshot);
+            }
+            pg_sys::relation_close(table, pg_sys::NoLock as pg_sys::LOCKMODE);
+            for block in 0..blocks {
+                pg_sys::tbm_add_page(tbm, block);
+            }
+            // (Pages, not rows, as BRIN's estimate.)
+            return blocks as i64 * 10;
+        }
         let Some(rows) = st.matching.as_ref().filter(|_| st.active) else { return 0 };
         // (with filter quals, every row is checked on the heap: see amgettuple)
         let all = !st.quals.is_empty();
@@ -6598,10 +6635,11 @@ BEGIN
         RAISE EXCEPTION 'proven_calibrate: % has no list counts to measure (built on too few rows, or on none: proven.recall searches every list)', "index"
             USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
-    query := format('SELECT array_agg(ctid) FROM (SELECT ctid FROM %s%s ORDER BY %s OPERATOR(%s) $1::%s LIMIT %s) s',
+    query := format('SELECT array_agg(ctid) FROM (SELECT ctid FROM ONLY %s%s ORDER BY %s OPERATOR(%s) $1::%s LIMIT %s) s',
                     tbl, CASE WHEN pred IS NULL THEN '' ELSE ' WHERE ' || pred END, col, op, typ, k);
-    -- (another index could be planned for the same ORDER BY: then this would measure that one)
-    FOR plan IN EXECUTE 'EXPLAIN ' || query USING queries[array_lower(queries, 1)] LOOP
+    -- (another index could be planned for the same ORDER BY: then this would measure that one. ONLY
+    -- above: an index covers its own table's rows, not those of tables that inherit from it)
+    FOR plan IN EXECUTE 'EXPLAIN ' || query USING (SELECT u.v FROM unnest(queries) AS u(v) WHERE u.v IS NOT NULL LIMIT 1) LOOP
         EXIT WHEN plan LIKE '%Index Scan using ' || name || ' on %';
         plan := NULL;
     END LOOP;
@@ -6613,7 +6651,8 @@ BEGIN
     sum2 := array_fill(0::float8, ARRAY[cardinality(counts)]);
     sum3 := array_fill(0::float8, ARRAY[cardinality(counts)]);
     hits := array_fill(0::float8, ARRAY[cardinality(counts)]);
-    FOR q IN SELECT v FROM unnest(queries) AS v LOOP
+    -- (a NULL query is skipped: a distance to NULL orders nothing, so the rows it returns are any)
+    FOR q IN SELECT u.v FROM unnest(queries) AS u(v) WHERE u.v IS NOT NULL LOOP
         PERFORM set_config('proven.probes', '0', true);
         EXECUTE query INTO truth USING q.v;
         CONTINUE WHEN truth IS NULL;
@@ -6655,6 +6694,161 @@ $$;
 "#,
     name = "proven_calibrate",
     requires = [proven_set_calibration, proven_calibration, proven_index_info, proven_recall]
+);
+
+extension_sql!(
+    r#"
+-- Measures, on the queries given (an array of the indexed type: a sample of the queries your
+-- application ran, say the last hour's), the share of their true k nearest that a search at
+-- proven.recall = target finds now, against the exact search (proven.recall = 1): the recall the
+-- target gives on your queries and your rows today, which moves as rows are added and as queries
+-- drift from those a calibration measured. It stores nothing. Any role that may read the table may
+-- call it, but only the table's owner where the index's first key is an expression or the index
+-- has a predicate, or where the table's row security applies to the caller: those can call
+-- functions of the owner, which would run as the caller. A row the search at the target returns
+-- counts as one of the true k nearest if it is one of them, or if it is as near as the k-th of
+-- them (a tie, or a row written between the two searches). Run it in a REPEATABLE READ
+-- transaction so that both searches of a query see the same rows. Returns the queries that found
+-- a row (measured), the mean share (recall), a lower bound for it at about 97.5% confidence
+-- (recall_low: proven_calibrate's margin, from the shares' spread and skew, and at most the Wilson
+-- bound of all the true nearest found), the least share of one query (worst), the queries whose
+-- share was below the target (below: a target holds for the mean, not for each query), and the
+-- mean milliseconds of a search at the target and of the exact one. The searches use the caller's
+-- proven.tail, proven.hedge and proven.half_basis: set them as the application does. Each query is
+-- searched twice, and the exact search reads every list (about 40 ms at 1M rows of 768
+-- dimensions). Run it from pg_cron into a table to watch a recall objective.
+CREATE FUNCTION proven_measure_recall("index" regclass, target float8, queries anyarray, k int DEFAULT 10)
+RETURNS TABLE (measured int, recall real, recall_low real, worst real, below int, target_ms real, exact_ms real)
+VOLATILE LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+SET proven.probes = 0 SET proven.recall = 1 SET proven.k = 0
+SET enable_seqscan = off SET enable_bitmapscan = off
+AS $$
+DECLARE
+    tbl regclass; tbl_owner oid; me oid; exempt bool; rls bool; valid bool; kind "char"; am name; col text; typ text; pred text;
+    op text; name text; sets bool; query text; plan text; truth tid[]; dists float8[]; got tid[]; got_d float8[]; q record;
+    n int := 0; m int := 0; hit int; share float8; s1 float8 := 0; s2 float8 := 0; s3 float8 := 0; hits float8 := 0;
+    asked float8 := 0; least_share float8 := 1; under int := 0; t0 timestamptz; t_exact float8 := 0; t_target float8 := 0;
+    mean float8; v float8; g float8; p float8; se float8;
+BEGIN
+    IF target IS NULL OR NOT (target > 0 AND target <= 1) OR k IS NULL OR k < 1 OR k > 1000 THEN
+        RAISE EXCEPTION 'proven_measure_recall: target must be above 0 and at most 1, and k from 1 to 1000' USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+    SELECT x.indrelid::regclass, t.relowner, t.relrowsecurity, x.indisvalid, c.relkind, a.amname
+      INTO tbl, tbl_owner, rls, valid, kind, am
+      FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid JOIN pg_am a ON a.oid = c.relam JOIN pg_class t ON t.oid = x.indrelid
+     WHERE x.indexrelid = "index";
+    IF tbl IS NULL OR am IS DISTINCT FROM 'proven' THEN
+        RAISE EXCEPTION 'proven_measure_recall: % is not a proven index', "index" USING ERRCODE = 'wrong_object_type';
+    END IF;
+    IF kind = 'I' THEN
+        RAISE EXCEPTION 'proven_measure_recall: % is the index of a partitioned table: measure the index of each partition', "index"
+            USING ERRCODE = 'wrong_object_type';
+    END IF;
+    -- An expression (the first key, which the queries compute) or a predicate can call functions of
+    -- the table's owner, as can its row security policies, and they would run as the caller: a role
+    -- that watches every index (pg_cron's, say) may have rights the owner has not.
+    SELECT r.oid, r.rolsuper OR r.rolbypassrls INTO me, exempt FROM pg_roles r WHERE r.rolname = current_user;
+    IF tbl_owner IS DISTINCT FROM me THEN
+        IF (SELECT x.indkey[0] = 0 OR x.indpred IS NOT NULL FROM pg_index x WHERE x.indexrelid = "index") THEN
+            RAISE EXCEPTION 'proven_measure_recall: the first key of index % is an expression, or it has a predicate, which can call functions of the owner of table %; they would run as you, so only the owner may measure it', "index", tbl
+                USING ERRCODE = 'insufficient_privilege';
+        END IF;
+        IF rls AND NOT exempt THEN
+            RAISE EXCEPTION 'proven_measure_recall: table % has row security, whose policies can call functions of its owner; they would run as you, so only the owner may measure index %', tbl, "index"
+                USING ERRCODE = 'insufficient_privilege';
+        END IF;
+    END IF;
+    IF NOT valid THEN
+        RAISE EXCEPTION 'proven_measure_recall: index % is not valid (a CREATE INDEX CONCURRENTLY or REINDEX that did not finish)', "index"
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM unnest(queries) AS u(v) WHERE u.v IS NOT NULL) THEN
+        RAISE EXCEPTION 'proven_measure_recall: no queries given (or only NULLs)' USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+    -- (the index's first key, the type its distance operator takes on the right, that operator and
+    -- the predicate, as proven_calibrate finds them)
+    SELECT '(' || pg_get_indexdef(x.indexrelid, 1, true) || ')',
+           format_type(o2.amoprighttype, CASE WHEN att.atttypid = o2.amoprighttype THEN att.atttypmod END),
+           pg_get_expr(x.indpred, x.indrelid), format('%I.%s', s.nspname, o.oprname), quote_ident(c.relname), t.typcategory = 'A'
+      INTO col, typ, pred, op, name, sets
+      FROM pg_index x
+      JOIN pg_class c ON c.oid = x.indexrelid
+      JOIN pg_opclass oc ON oc.oid = x.indclass[0]
+      JOIN pg_type t ON t.oid = oc.opcintype
+      JOIN pg_amop o2 ON o2.amopfamily = oc.opcfamily AND o2.amoppurpose = 'o' AND o2.amoplefttype = oc.opcintype
+      JOIN pg_operator o ON o.oid = o2.amopopr
+      JOIN pg_namespace s ON s.oid = o.oprnamespace
+      LEFT JOIN pg_attribute att ON x.indkey[0] <> 0 AND att.attrelid = x.indrelid AND att.attnum = x.indkey[0]
+     WHERE x.indexrelid = "index";
+    IF col IS NULL THEN
+        RAISE EXCEPTION 'proven_measure_recall: % has no distance operator to order by', "index" USING ERRCODE = 'wrong_object_type';
+    END IF;
+    IF sets THEN
+        RAISE EXCEPTION 'proven_measure_recall: % indexes sets of vectors, which proven.recall searches whole: there is nothing to measure', "index"
+            USING ERRCODE = 'feature_not_supported';
+    END IF;
+    -- (ONLY: an index covers its own table's rows, not those of tables that inherit from it; both
+    -- aggregates read the rows in the same order)
+    query := format('SELECT array_agg(ctid), array_agg(d) FROM (SELECT ctid, (%s OPERATOR(%s) $1::%s)::float8 AS d FROM ONLY %s%s ORDER BY %s OPERATOR(%s) $1::%s LIMIT %s) s',
+                    col, op, typ, tbl, CASE WHEN pred IS NULL THEN '' ELSE ' WHERE ' || pred END, col, op, typ, k);
+    -- (another index could be planned for the same ORDER BY: then this would measure that one)
+    FOR plan IN EXECUTE 'EXPLAIN ' || query USING (SELECT u.v FROM unnest(queries) AS u(v) WHERE u.v IS NOT NULL LIMIT 1) LOOP
+        EXIT WHEN plan LIKE '%Index Scan using ' || name || ' on %';
+        plan := NULL;
+    END LOOP;
+    IF plan IS NULL THEN
+        RAISE EXCEPTION 'proven_measure_recall: the planner does not choose % for this query (another index on the column?)', "index"
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
+    FOR q IN SELECT u.v FROM unnest(queries) AS u(v) WHERE u.v IS NOT NULL LOOP
+        PERFORM set_config('proven.recall', '1', true);
+        t0 := clock_timestamp();
+        EXECUTE query INTO truth, dists USING q.v;
+        t_exact := t_exact + extract(epoch FROM clock_timestamp() - t0);
+        m := m + 1;
+        CONTINUE WHEN truth IS NULL;
+        PERFORM set_config('proven.recall', target::text, true);
+        t0 := clock_timestamp();
+        EXECUTE query INTO got, got_d USING q.v;
+        t_target := t_target + extract(epoch FROM clock_timestamp() - t0);
+        n := n + 1;
+        hit := least(cardinality(truth), (SELECT count(*) FROM unnest(got, got_d) AS r(id, d)
+                                           WHERE r.id = ANY (truth) OR r.d <= (SELECT max(x) FROM unnest(dists) AS x)));
+        share := hit::float8 / cardinality(truth);
+        s1 := s1 + share;
+        s2 := s2 + share * share;
+        s3 := s3 + share * share * share;
+        hits := hits + hit;
+        asked := asked + cardinality(truth);
+        least_share := least(least_share, share);
+        -- (as real, proven.recall's type: 8 of 10 is not below a target of 0.8)
+        IF hit::real / cardinality(truth)::real < target::real THEN
+            under := under + 1;
+        END IF;
+    END LOOP;
+    PERFORM set_config('proven.recall', '1', true);
+    IF n = 0 THEN
+        RAISE EXCEPTION 'proven_measure_recall: no query found a row' USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+    IF n < 100 THEN
+        RAISE NOTICE 'proven_measure_recall: % queries measured; with fewer than 100 the bound can fall short of 97.5%% confidence', n;
+    END IF;
+    -- (as proven_calibrate's margin: g is the shares' skewness, and 1.5 = (2 z^2 + 1) / 6 at z = 2)
+    mean := least(1, s1 / n);
+    v := s2 / n - (s1 / n) ^ 2;
+    g := CASE WHEN v > 1e-12 THEN (s3 / n - 3 * (s1 / n) * s2 / n + 2 * (s1 / n) ^ 3) / v ^ 1.5 ELSE 0 END;
+    p := least(1, hits / asked);
+    se := CASE WHEN n > 1 THEN sqrt(greatest(0, (s2 - s1 * s1 / n) / (n - 1)) / n) ELSE 0.5 END;
+    RETURN QUERY SELECT n, mean::real,
+        greatest(0, least(mean - (2 + 1.5 * greatest(0, -g) / sqrt(n::float8)) * se,
+                          (p + 2 / asked - 2 * sqrt(p * (1 - p) / asked + 1 / (asked * asked))) / (1 + 4 / asked)))::real,
+        least_share::real, under, (1000 * t_target / n)::real, (1000 * t_exact / m)::real;
+END
+$$;
+"#,
+    name = "proven_measure_recall",
+    requires = ["proven_calibrate"]
 );
 
 extension_sql!(
@@ -6896,8 +7090,11 @@ fn proven_index_info(index: pg_sys::Oid) -> TableIterator<'static, (name!(format
 /// where the name gives none), the kind (cache, mask, unfolded rows, temporary, lock, other), the
 /// bytes, whether the index still has that file (false for one the sweep will remove: its index
 /// dropped, REINDEXed or moved; a cache a fold replaced stays true until `proven.replaced_cache_keep`
-/// runs out), and the path: relative to the data directory, as `pg_relation_filepath` gives it, or
-/// absolute under `proven.cache_dir`. Only `pg_monitor` (and superusers) may run it: it shows paths.
+/// runs out; for a temporary file, whether the process writing it still runs), and the path:
+/// relative to the data directory, as `pg_relation_filepath` gives it, or absolute under
+/// `proven.cache_dir`. A directory it cannot read (other than one that does not exist) gets a warning. Also each
+/// file already removed that a process of the server still maps (kind `removed, still mapped`, the processes after its
+/// path: `store::removed_but_mapped`). Only `pg_monitor` (and superusers) may run it: it shows paths.
 #[pg_extern(volatile, parallel_safe)]
 fn proven_files() -> TableIterator<'static, (name!(index, Option<pg_sys::Oid>), name!(kind, String), name!(bytes, i64), name!(kept, bool), name!(path, String))> {
     // SAFETY: this backend's database, set before any query runs.

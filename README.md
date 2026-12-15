@@ -10,14 +10,20 @@ committed after the tests it touches pass, so a commit can be newer than the las
 It is much faster than a sequential scan on most queries, not all: under a filter on a column the
 index was not given, one that keeps almost no rows, or 1% to 3% of them under an index of its own,
 can be slower (see "A filter that keeps almost nothing" and "Not yet"). Earlier builds returned wrong rows in cases now fixed and
-tested: an array filter with `@>`, a crash between a fold's two writes, and a damaged cache file
-(open-search-bench JOURNAL P53, P71 and P80, and REPORT "It is not crash safe"). Earlier builds also
+tested: an array filter with `@>`, a crash between a fold's two writes, a damaged cache file, and,
+on Postgres 18 with `enable_seqscan` off, a count or a DELETE by a filter column alone, which left
+out the rows with a NULL or zero vector (open-search-bench JOURNAL P53, P71, P80 and P135, REPORT
+"It is not crash safe", and `tests/once.py` X42). Earlier builds also
 ended every session (a backend killed, then crash recovery) when a read under a cache file's map
 failed, as for a file cut short or a bad sector; that search now answers from the table (`tests/once.py`
 X22). (NULL
 vectors and, under cosine, zero vectors are not indexed, so a LIMIT larger than the indexed rows
 that pass the query's filters returns fewer; rows at equal distance may come back in another order.
-Under cosine, a vector longer than 1e15 or shorter than 1e-15 (but not zero) is refused: an insert
+A scan with no ORDER BY by distance and no `==>` query, which Postgres 18 runs through the index as a
+bitmap when `enable_seqscan` is off, hands the executor every page of the table, so it finds those
+rows too, at the cost of a sequential scan. An ordered scan whose query vector is NULL (a generic
+plan's `$1` bound to NULL; the planner folds a literal NULL away) returns no rows, where a
+sequential scan returns rows with a NULL distance, and so does pgvector's HNSW. Under cosine, a vector longer than 1e15 or shorter than 1e-15 (but not zero) is refused: an insert
 of one raises an error, and so does an ordered scan with one as its query, where a sequential scan
 answers. pgvector computes cosine distance from float4 sums of squares, which lose their accuracy
 near those lengths, and the index's bounds would not hold against them.) Measurements, and what it
@@ -67,6 +73,8 @@ cargo pgrx install --release --no-default-features --features pg17 --pg-config $
 On 17, EXPLAIN ANALYZE shows no "Index Searches" for a proven scan (Postgres 18 added that
 count), and a proven index path the planner should not take (no ORDER BY by distance and no `==>`
 query) is priced out rather than also marked disabled, as 17's planner has no disabled-node count.
+(On 18 the mark does not reach a bitmap heap scan, whose disabled count is `enable_bitmapscan`'s
+alone: with `enable_seqscan` off, 18 takes such a path, and its bitmap is every page of the table.)
 
 The kernel is a Git dependency pinned to a revision (`Cargo.toml`). How the kernel bounds a row is
 in its [README](https://github.com/devanshuDesai/proven#how-it-works).
@@ -357,6 +365,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   read whole again. Bytes that change under the file system without its knowing (bad media, a lost
   or misdirected write) keep the file's times: the read checks (below) find them as a search
   reads them, and `proven_verify` finds them anywhere in the file.
+  The notes live as long as the server: after a restart, or the reinitialisation after a backend
+  crashes, each backend that maps a file before one of them has noted it reads it whole too (they
+  do not wait for each other: 64 new connections at once can each read it, 1 to 2 s each at 10M rows
+  on one core; not measured). `proven.preload` reads each cache once at server start instead. That
+  read answers a cancel and `statement_timeout` every 32 MB (`tests/once.py` X43; before pg_proven's
+  fix for round 23, it ran to its end).
 
   `SELECT * FROM proven_verify('items_embedding_idx')` checks an index as amcheck checks a b-tree,
   without changing it, as its caller (who needs SELECT on the table). It returns a row for each of
@@ -613,7 +627,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   median and 0.8 ms at most, each query through GIN, the first of a new backend included (218 ms
   through the proven scan before the prior). At 1% of the rows (`{"cat": 3}`) the planner keeps
   the proven scan, 24 ms exact, where GIN and a sort take 12 ms; at 25% (`{"lang": "en"}`), 25 ms
-  exact and 2.2 ms at `proven.recall` 0.95, where a plan without the index takes 320 ms.
+  exact and 2.2 ms at `proven.recall` 0.95, where a plan without the index takes 320 ms. The
+  prior is fixed: where rows set fewer bits (one tag a row sets 2), it prices too many rows that
+  collide, so a new backend can take GIN and a sort for a filter that matches a few hundred to a
+  thousand rows of millions, where the proven scan would be faster; and it keeps doing so until a
+  scan or `proven.preload` maps the cache in that backend.
 - **Inserts.** A row added after the build is encoded with the segment's basis, filed under its
   nearest list and appended to a delta in the index's pages (generic WAL). The node lays out the
   rows not yet folded once, in files that every backend maps (see Memory for unfolded rows); a
@@ -869,9 +887,15 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   row, and not its cache, some 600 bytes a row at 768 dimensions. `SELECT * FROM proven_files()`
   lists every file pg_proven keeps for the current database's indexes, in each directory it may
   use: the index's oid, the kind (cache, mask, unfolded rows, temporary, lock, other), the bytes,
-  whether the index still has that file (false for one the next sweep removes), and the path,
-  relative to the data directory or absolute under `proven.cache_dir`. Only `pg_monitor` and
-  superusers may run it, as it shows paths on the server. For disk alerts:
+  whether the index still has that file (false for one the next sweep removes; for a temporary
+  file, whether the process writing it still runs), and the path, relative to the data directory
+  or absolute under `proven.cache_dir`. A directory it cannot read gets a warning. It also lists,
+  as kind `removed, still mapped`, each file already removed that a process of the server still
+  maps, with the processes after its path: the disk keeps such a file's blocks, and `du` does not
+  see them. A backend lets go of an index's replaced cache at its next search of that index, so an
+  idle connection in a pool keeps the cache of the fold it last searched (at 10M rows, 7 GB) until
+  it searches again or ends; a pooler's idle timeout or `idle_session_timeout` bounds that. Only
+  `pg_monitor` and superusers may run it, as it shows paths on the server. For disk alerts:
   `SELECT index::regclass, sum(bytes) FROM proven_files() GROUP BY 1`.
 - **A vacuum that skips the indexes.** When the dead rows are on under 2% of the table's pages,
   VACUUM does not vacuum the indexes, of any kind: it calls no `ambulkdelete`, and leaves those
@@ -1092,6 +1116,22 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   the sample, not for each part of it: after that build, the first half's queries found 0.948 at
   0.95. Those tables were measured before the Wilson bound, which lowers only counts with almost
   no spread.
+  To watch what a target finds as rows are added and queries drift,
+  `SELECT * FROM proven_measure_recall('idx', 0.95, (SELECT array_agg(q) FROM public.samples))`
+  searches each query at the target and exactly, and returns the mean share of the true 10 found
+  (`recall`), a lower bound for it at about 97.5% confidence (`recall_low`, as proven_calibrate's
+  margin), the worst query's share, how many queries fell below the target, and the mean time of
+  each search. It stores nothing, so any role that may read the table may call it; but only the
+  table's owner where the index's first key is an expression, the index has a predicate, or the
+  table's row security applies to the caller, since those can call the owner's functions, which
+  would run as the caller (a pg_cron job of a superuser, say). A row found at the target counts
+  if it is one of the true nearest or as near as the k-th of them (a tie, or a row written
+  between the two searches); run it in a `REPEATABLE READ` transaction so that both searches see
+  the same rows. It searches with the caller's `proven.tail`, `proven.hedge` and
+  `proven.half_basis`: set them as the application does. Each query costs one exact search
+  (about 40 ms at 1M rows of 768 dimensions). Run from pg_cron into a table, it gives a recall
+  objective a number to alert on: when `recall_low` falls below the objective, calibrate again
+  (`tests/once.py` X39 checks its mean against the test's own count, and its refusals).
   A list count finds a smaller share of the 100 nearest than of the 10 nearest, so the build
   also measures the share of the true 100 each count finds (from 1,000 rows; an index built
   before this table has none). Under a LIMIT above 10 that the plan knows, `proven.recall` reads
