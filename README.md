@@ -109,8 +109,13 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   backend's 4,338 queries in 6 s on a standby of about 25,000 rows all answered, the first at once
   (X31). A view is only made over a file this server has read whole since it started
   (a query does not read a 7 GB file for its checksum). The server keeps that note in a shared table
-  of 4,096 files; on a node with more cache and delta files than that, a note can give way to
-  another's, and queries then wait for the worker. Searches over a view are slower than over
+  of 65,536 files (4 MB), in groups of 8 that a file's inode chooses; a group that more than 8 of
+  the node's files choose loses notes (about one group in 1,000 at 20,000 files), and a backend reads
+  a file whose note gave way whole again at its first search of it, and a standby's queries wait for
+  the worker instead of searching a view. (Earlier builds held 4,096 notes and lost them at a few
+  thousand files: at 1,000 partitions of 5 files each, every new backend read about 414 of the
+  1,000 cache files whole; X34.)
+  Searches over a view are slower than over
   the folded cache by the work for the rows past it, as with any unfolded rows, and the node lays
   those rows out again at each fold that arrives meanwhile. Without a view (no older file of the
   index's own file name that this server has read: one copied by `ALTER INDEX ... SET TABLESPACE`
@@ -572,6 +577,24 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   the search then reads every list, and an approximate search costs about as much as an exact one. A JSONB array becomes a filter column through an expression, by an IMMUTABLE
   function that returns its elements as an array (`sql/check.sql` has one). `=` on an array, and
   `<@`, are left to the executor.
+  A `jsonb` column is a filter column too (operator class `jsonb_ops`), for `@>` (and `<@` with the
+  column on the right, and `@> ANY(array)`), as vecs and the `match_documents` function of
+  Supabase's guides filter metadata (`WHERE meta @> '{"cat": 3}'`; LangChain's PGVector store
+  filters with `jsonb_path_match` and `->>`, which the executor checks). It is
+  kept as a 64-bit signature in the same way: each scalar in the value (a key's value, an array's
+  element) sets two bits chosen by the hash of the keys on its path and its own value, as GIN's
+  `jsonb_path_ops` hashes them, so `7` and `7.0` set the same bits and `{"tags": [3, 4]}` holds
+  the bits of `{"tags": [3]}`. A value that contains the query has all of the query's bits, so
+  the index never leaves out a row that matches; rows whose bits only collide pass and the
+  executor's check drops them. The more scalars a row's value holds, the more rows pass falsely:
+  at 5 scalars a row, about one in 50 for a query of one scalar. `{}` and the other queries with
+  no scalar keep every non-NULL row, and the executor decides. `?`, `?|`, `?&`, `@?`, `@@` and
+  `->>` comparisons are left to the executor (give `(meta->>'k')::int` to the index as an
+  expression for those). In once.py X35, 27 filter shapes (nested keys, array elements, arrays of
+  objects, arrays in arrays, numbers written two ways, booleans, JSON null, `{}`, top-level arrays
+  and scalars, values stored out of line, `<@`, `@> ANY`) gave the sequential scan's rows, and
+  every row that matches when read to the end, before and after inserts and a fold, and under a
+  generic plan.
 - **Inserts.** A row added after the build is encoded with the segment's basis, filed under its
   nearest list and appended to a delta in the index's pages (generic WAL). The node lays out the
   rows not yet folded once, in files that every backend maps (see Memory for unfolded rows); a
@@ -797,6 +820,21 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   5.3 (open-search-bench JOURNAL P105). Vacuum's cleanup no longer folds unfolded rows fewer than half the
   fold line: the fold worker folds them when they reach it. The pages keep the dead records until
   the index is built again (see the rebuild above).
+- **Data at rest, and what a delete leaves.** The cache file, its masks and the files of unfolded
+  rows are plain files under `$PGDATA/pg_proven` (or `proven.cache_dir`), written outside
+  Postgres's storage manager. They hold each indexed row's codes (int8 coordinates in the index's
+  PCA basis, which the file also holds: enough to approximate each embedding) and its filter
+  columns' values or their hashes. Encryption that works inside the storage manager (Percona's
+  pg_tde, EDB's TDE) does not cover them: encrypt the file system under `$PGDATA` (LUKS, dm-crypt,
+  an encrypted cloud volume), or put `proven.cache_dir` on such a volume. A deleted row's codes
+  stay: in the cache file until a vacuum writes a whole cache (a mask only clears the row's bit;
+  see Deletes), in a replaced cache file for `proven.replaced_cache_keep` (an hour by default), in
+  the files of unfolded rows until the next fold, and in the index pages' delta records until the
+  index is built again, as Postgres's own pages keep dead tuples until vacuum and WAL keeps them
+  until it is recycled. Standbys and backups hold their own copies. To leave no trace of deleted
+  rows in the index, `REINDEX INDEX CONCURRENTLY` it: the old pages go with the old index, and its
+  files as the transaction commits (see Giving the disk back; a backend that still maps one lets
+  go of it at the end of its next transaction).
 - **A vacuum that skips the indexes.** When the dead rows are on under 2% of the table's pages,
   VACUUM does not vacuum the indexes, of any kind: it calls no `ambulkdelete`, and leaves those
   rows' line pointers dead (LP_DEAD) in the table. pg_proven's cleanup still folds the rows added
@@ -919,7 +957,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   with the cube of the dimension.
 - **Recall.** At build, up to 200 indexed rows are used as queries to measure what share of the
   true 10 nearest (and of the true 100: see below) 1, 2, 4, ... lists find; `proven.recall` searches the first count that reached
-  the target (`SELECT * FROM proven_recall('idx'::regclass)` shows the table). It is a
+  the target (`SELECT * FROM proven_recall('idx'::regclass)` shows the table). `proven.recall` is a
+  setting like any other: for a statement or a transaction (`SET LOCAL`), a role or a database
+  (`ALTER ROLE app SET proven.recall = 0.95`, `ALTER DATABASE app SET proven.recall = 0.95`), or
+  the server (`postgresql.conf`). Its default, 1, is the exact search. An application moved from
+  pgvector, whose HNSW and IVFFlat indexes search approximately by default, gets exact answers and
+  their cost (on Cohere 1M 15 to 45 ms a query, at 10M 175 to 241 ms) until it sets it. It is a
   measurement on the index's own rows, not a guarantee: queries unlike the rows, and rows added
   later, can do worse. Cohere's queries are such: at 10M rows (12,649 lists), 128 lists found
   0.900 of their true 10 where the table says 0.9405, and 256 found 0.955 where it says 0.969; at
@@ -1562,8 +1605,8 @@ output folder).
   proven scan against 16 ms with the GIN index (P94), with `random_page_cost` at 4 or 1.1. From
   4% up the exact proven scan is faster; a search of 128 lists took 9.8 ms at 1% (its recall was
   not measured).
-  Give the column to the index as a filter column where its type allows, or set
-  `enable_indexscan = off` for such a query.
+  Give the column to the index as a filter column where its type allows (a `jsonb` column for
+  `@>`, above), or set `enable_indexscan = off` for such a query.
 - With no statistics on a JSONB expression, Postgres takes `meta->>'lang' = 'ja'` to keep 0.5% of
   the rows (its default for an equality), and an approximate scan searches for that share. A
   filter that keeps 25% then reads about 50 times as many lists as it needs: on Cohere 1M at
