@@ -731,6 +731,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   CONCURRENTLY`, which builds the new index beside the old while inserts and queries go on, adds
   the rows inserted meanwhile, and swaps the two. A load from empty to N rows so ends with lists
   made from a quarter of N or more, and the builds on the way cost at most a third of the last.
+  The rebuild is DDL run by a worker, with a build's cost (at Cohere 10M, about 1,060 s and a 15.4
+  GB temporary file) and no cost limit, and each standby then makes the new cache from the table.
+  To keep rebuilds to a maintenance window instead, set `proven.reindex_growth = 0` and run
+  `REINDEX INDEX CONCURRENTLY` yourself when `proven_index_info` shows `built_rows` well below the
+  table's rows (the growth rule's factor 4, or the crowding rule below); until then queries read
+  longer lists and slow down, and exact answers stay exact.
   A table whose rows are replaced keeps its size, but its index pages grow: each inserted row adds
   a record (632 bytes at 768 d), and vacuum marks a removed row's record dead without freeing it.
   So the worker also rebuilds a format 5 index from which vacuum has removed, since its build, as
@@ -1274,7 +1280,10 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   live and dead rows (`pg_stat`), which other sessions change, and a fold or a VACUUM changes the
   index: the same approximate search in one snapshot can give another answer after one of these.
   An HNSW search is the same: it walks the graph through rows it cannot see, and VACUUM changes
-  the graph. An exact search does not depend on such rows. A serializable scan open while the
+  the graph. So to page through approximate results, fetch the pages needed in one query with a
+  LIMIT that covers them (`LIMIT 100` for five pages of 20), or use exact search; not a keyset across
+  queries (`WHERE distance > $last`), which can skip or repeat rows, nor a cursor with no LIMIT the
+  scan can see, whose approximate search finds fewer of the true rows (P96, K1). An exact search does not depend on such rows. A serializable scan open while the
   index is given a new segment (an index created empty gets its first from a fold; the automatic
   rebuild gives one) cannot tell the rows it read from the rest, and fails with 40001 at its next
   row; a retry succeeds (`tests/fuzz.py` met it: a cursor over an index created empty and then
