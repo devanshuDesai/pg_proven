@@ -203,6 +203,9 @@ fn crowd_of_added(fold: &proven::Fold) -> (f64, usize) {
 /// The fields a format 4 metapage holds (the rest read as zeros).
 const META4: usize = std::mem::offset_of!(Meta, model_bytes);
 
+/// Marks the fold of a view's metapage (`Meta::overlay`): no metapage counts that many folds.
+const OVERLAY_FOLD: u64 = 1 << 62;
+
 /// A metapage written before the fields from `seg_start` on existed is shorter: they read as zeros.
 /// (So do those of a later field in a metapage written before it: whatever the page holds is read.)
 const OLD_META: usize = std::mem::offset_of!(Meta, seg_start);
@@ -229,6 +232,25 @@ impl Meta {
     /// Notes the metapage's own fold in its history.
     fn note_fold(&mut self) {
         self.history[self.fold as usize % HISTORY] = [self.fold, self.fold_nonce, self.folded];
+    }
+    /// This metapage as a scan reads it over `id`, the cache file of an earlier fold of the build
+    /// with records folded since it (`id.folded < self.folded`), while a rebuild worker folds that
+    /// file forward (`once::overlay`): the unfolded records start at the file's own line, so a search
+    /// reads the records folded since as unfolded ones. Its fold (marked by `OVERLAY_FOLD`, past any
+    /// fold a metapage counts) and nonce name no cache file: they key this backend's delta (`LIVE`)
+    /// and name the files of its unfolded rows (`run_path`) apart from those of the fold's own
+    /// cache and of `id`'s, which start at other lines; and they change with each fold the pages
+    /// make, since a fold may mark rows removed (records past the line too).
+    pub(crate) fn overlay(&self, id: &CacheId) -> Meta {
+        let mut v = *self;
+        v.fold = OVERLAY_FOLD | self.fold;
+        v.fold_nonce = (self.fold_nonce ^ id.nonce.rotate_left(29) ^ id.fold.rotate_left(47) ^ 0x9e37_79b9_7f4a_7c15) | 1;
+        v.folded = id.folded;
+        v
+    }
+    /// Is this the metapage as a scan reads it over a view (`overlay`), not the pages' own?
+    pub(crate) fn is_view(&self) -> bool {
+        self.fold & OVERLAY_FOLD != 0
     }
     /// What the cache this metapage names is.
     pub(crate) fn cache_id(&self, rows: usize) -> CacheId {
@@ -793,6 +815,8 @@ impl Batch {
 /// dimensions: 12.5 MB for a query over 100 partitions); an index of 10,000 unfolded rows has at
 /// most 8 files.
 const RUN_ROWS: usize = 64;
+/// The most rows in a block of unfolded rows (`blocks`): `RUN_ROWS` times a power of two.
+const BLOCK_MAX: usize = 65_536;
 /// Starts a file of a block of delta records, laid out (`write_run`).
 const RUN_MAGIC: u64 = u64::from_le_bytes(*b"PGPRUN03");
 /// Ends one, after the checksum of all before it.
@@ -827,7 +851,7 @@ fn heads_sum(header: &[u8], heads: &[u8], order: &[u32]) -> u64 {
 /// waits or lays out (`live` runs before the metapage's lock is taken, or after it is let go).
 /// Waits answer a cancel and `statement_timeout`. None only if the lock file could not be opened
 /// or locked: the backend goes on without it.
-fn lock_run(path: &Path) -> Option<File> {
+pub(crate) fn lock_run(path: &Path) -> Option<File> {
     use std::os::fd::AsRawFd;
     let lock = path.with_file_name(format!("{}.lock", path.file_name()?.to_string_lossy()));
     fs::create_dir_all(lock.parent()?).ok()?;
@@ -854,11 +878,21 @@ fn lock_run(path: &Path) -> Option<File> {
 /// Every backend splits the same rows the same way, so they share the blocks' files. As rows are
 /// added, two blocks of one size give way to one of twice the size: a search reads at most about
 /// log2(rows / RUN_ROWS) + 2 batches, and the node lays out each row that many times, where each
-/// backend did before.
+/// backend did before. No block passes `BLOCK_MAX` rows (65,536): one backend lays out a block
+/// while the others wait for it, and a statement_timeout or a cancel ends its work. A block of
+/// 524,288 rows (at 10M rows' fold line, or a view over a cache a fold behind, `Meta::overlay`)
+/// took one scan seconds, and under a shorter timeout no scan finished it; each block of at most
+/// 65,536 is kept once laid out, so the work adds up across scans. Past it a search reads one
+/// batch more for each 65,536 rows.
 fn blocks(rows: usize) -> Vec<(usize, usize)> {
     let (full, mut at, mut out) = (rows / RUN_ROWS, 0, Vec::new());
-    for bit in (0..usize::BITS).rev() {
-        if full >> bit & 1 == 1 {
+    let most = BLOCK_MAX / RUN_ROWS;
+    while full - at >= most {
+        out.push((at * RUN_ROWS, (at + most) * RUN_ROWS));
+        at += most;
+    }
+    for bit in (0..most.trailing_zeros()).rev() {
+        if (full - at) >> bit & 1 == 1 {
             out.push((at * RUN_ROWS, (at + (1 << bit)) * RUN_ROWS));
             at += 1 << bit;
         }
@@ -1411,6 +1445,84 @@ unsafe fn read_run(index: pg_sys::Relation, first: pg_sys::BlockNumber, from: us
     lsn
 }
 
+/// The first word (`word(record, 0)`: the ctid, or `GONE`) of each record in the delta's first
+/// `to` bytes: what `once::delta` reads, less the rest of each record. Each page is read once and
+/// 8 bytes a record kept: the folded records of a large index are GBs, and a fold-forward or a mask
+/// needs only whether each is alive and its ctid. Answers a cancel between pages.
+pub(crate) unsafe fn record_words(index: pg_sys::Relation, meta: &Meta, to: u64) -> Vec<u64> {
+    let size = meta.record_len();
+    let (n, end) = (to as usize / size, to as usize / size * size);
+    let mut out = Vec::with_capacity(n);
+    let (mut next, mut have, mut word, mut pages) = (0usize, 0usize, [0u8; 8], 0u32);
+    while out.len() < n {
+        let p = (next + have) / CAPACITY;
+        // SAFETY: a page of the delta, read under a share lock.
+        let page = unsafe { Locked::read(index, meta.delta_start + p as u32, pg_sys::BUFFER_LOCK_SHARE) };
+        // SAFETY: the locked page's data.
+        let data = unsafe { page_data(page.page()) };
+        let (base, lim) = (p * CAPACITY, (end - p * CAPACITY).min(CAPACITY));
+        if data.len() < lim {
+            error!("proven: an index page holds fewer bytes than the metapage says (REINDEX it)");
+        }
+        // (the words that start on this page, and the rest of one begun on the page before)
+        while out.len() < n && next + have < base + lim {
+            let at = next + have - base;
+            let take = (8 - have).min(lim - at);
+            word[have..have + take].copy_from_slice(&data[at..at + take]);
+            have += take;
+            if have == 8 {
+                out.push(u64::from_le_bytes(word));
+                (have, next) = (0, next + size);
+            }
+        }
+        drop(page);
+        pages += 1;
+        if pages % 256 == 0 {
+            pgrx::check_for_interrupts();
+        }
+    }
+    out
+}
+
+/// Bits over `ids` (a cache file's ctids, in its order), set for those in `alive`. Both are
+/// sorted and walked once together: a binary search of `alive` for each id missed the processor's
+/// caches about ten times each, seconds at 10M rows. Answers a cancel between steps.
+pub(crate) fn keep_bits(ids: &[u64], mut alive: Vec<u64>) -> Vec<u64> {
+    alive.sort_unstable();
+    pgrx::check_for_interrupts();
+    let mut order: Vec<(u64, u32)> = ids.iter().enumerate().map(|(i, &id)| (id, i as u32)).collect();
+    order.sort_unstable();
+    pgrx::check_for_interrupts();
+    let mut keep = vec![0u64; ids.len().div_ceil(64)];
+    let mut a = 0;
+    for (n, &(id, i)) in order.iter().enumerate() {
+        while a < alive.len() && alive[a] < id {
+            a += 1;
+        }
+        if a < alive.len() && alive[a] == id {
+            keep[i as usize / 64] |= 1 << (i % 64);
+        }
+        if n % (1 << 20) == (1 << 20) - 1 {
+            pgrx::check_for_interrupts();
+        }
+    }
+    keep
+}
+
+/// Has this server read the cache file `path` (opened as `file`, `fstat`ed as `stat`) whole and
+/// found it sound (`verified`), so that `map_cache` maps it without reading it? A read of its last
+/// 16 bytes.
+pub(crate) fn held(path: &Path, file: &File, stat: &Metadata) -> bool {
+    use std::os::unix::fs::FileExt;
+    let mut tail = [0u8; 16];
+    let Some(at) = stat.len().checked_sub(16) else { return false };
+    if file.read_exact_at(&mut tail, at).is_err() {
+        return false;
+    }
+    let sum = u64::from_le_bytes(tail[..8].try_into().unwrap());
+    verified::holds(&Seen::of(stat, sum, path.file_name().unwrap_or_default().as_encoded_bytes()))
+}
+
 /// (database, file number): an index on this node.
 type Rel = (u32, u32);
 /// (generation, fold): which cache of it.
@@ -1426,6 +1538,35 @@ thread_local! {
     static MAPPED: RefCell<HashMap<Rel, (Key, Ident, Rc<Mapped>)>> = RefCell::new(HashMap::new());
     /// The delta past it as this backend last read it.
     static LIVE: RefCell<HashMap<Rel, (Key, Ident, Rc<Live>)>> = RefCell::new(HashMap::new());
+    /// The view of each index's cache this backend searches while a rebuild worker folds the cache
+    /// forward (`once::overlay`): the file of an earlier fold with its mask, and what that file is
+    /// (`Meta::overlay` gives the metapage as a search over it reads it), for the fold of the pages
+    /// (key and nonce) it was made at. Apart from `MAPPED`, so that nothing but a scan takes it for
+    /// the fold's own cache.
+    static OVERLAY: RefCell<HashMap<Rel, (Key, u64, Ident, Rc<Mapped>, CacheId)>> = RefCell::new(HashMap::new());
+}
+
+/// This backend's view of the index's cache for the fold `meta` names (`once::overlay`), if it
+/// made one at that fold and the file has not been found damaged since.
+pub(crate) fn overlay_of(index: pg_sys::Relation, meta: &Meta) -> Option<(Rc<Mapped>, Meta)> {
+    drop_maps_after_damage();
+    let rel = rel(index);
+    OVERLAY.with(|m| {
+        m.borrow().get(&rel).filter(|(k, nonce, ..)| *k == (meta.generation, meta.fold) && *nonce == meta.fold_nonce).map(|(.., m, id)| (m.clone(), meta.overlay(id)))
+    })
+}
+
+/// Keeps `view`, the cache file `id` with its mask, as this backend's view of the index's cache at
+/// `meta`'s fold.
+pub(crate) fn keep_overlay(index: pg_sys::Relation, meta: &Meta, view: Rc<Mapped>, id: CacheId) {
+    let rel = rel(index);
+    OVERLAY.with(|m| m.borrow_mut().insert(rel, ((meta.generation, meta.fold), meta.fold_nonce, ident(index), view, id)));
+}
+
+/// Lets go of this backend's view of the index's cache, if it has one (the fold's own cache is there).
+pub(crate) fn drop_overlay(index: pg_sys::Relation) {
+    let rel = rel(index);
+    OVERLAY.with(|m| m.try_borrow_mut().map(|mut m| m.remove(&rel)).ok());
 }
 
 thread_local! {
@@ -1446,6 +1587,7 @@ pub(crate) fn drop_maps_after_damage() {
     }
     let dropped = MAPPED.with(|m| m.try_borrow_mut().map(|mut m| std::mem::take(&mut *m).len()).ok());
     let live = LIVE.with(|m| m.try_borrow_mut().map(|mut m| m.clear()).ok());
+    OVERLAY.with(|m| m.try_borrow_mut().map(|mut m| m.clear()).ok());
     if let (Some(n), Some(())) = (dropped, live) {
         DAMAGE_SEEN.set(now);
         if n > 0 {
@@ -2346,7 +2488,7 @@ fn sweep(db: u32, own: Option<u32>) {
     }
     for entry in db_dirs(db).iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten()) {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let remove = match (name.rsplit_once("tmp."), name.strip_suffix(".seg").or_else(|| name.strip_suffix(".mask")).or_else(|| name.strip_suffix(".run")).or_else(|| name.strip_suffix(".run.lock")).map(ident_of)) {
+        let remove = match (name.rsplit_once("tmp."), name.strip_suffix(".seg").or_else(|| name.strip_suffix(".mask")).or_else(|| name.strip_suffix(".run")).or_else(|| name.strip_suffix(".run.lock")).or_else(|| name.strip_suffix(".mask.lock")).map(ident_of)) {
             (Some((_, pid)), _) => pid.parse().map_or(true, |pid| stale_temp(&entry, pid)),
             (None, Some(Some(id))) => own != Some(id.0) && !alive(id),
             (None, Some(None)) => true,
@@ -2396,7 +2538,9 @@ fn remove_older_masks(path: &Path) {
         let same = dir == path.parent().unwrap();
         for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
             let other = entry.file_name().to_string_lossy().into_owned();
-            if !other.starts_with(&build) || !other.ends_with(".mask") || (other == name && same) {
+            // (and the lock files of views' masks, `once::overlay`, left by a backend that ended
+            // while it made one)
+            if !other.starts_with(&build) || !(other.ends_with(".mask") || other.ends_with(".mask.lock")) || (other == name && same) {
                 continue;
             }
             if other == name || entry.metadata().ok().map(|m| named(&m)).is_some_and(|at| at < mine) {
@@ -2414,12 +2558,17 @@ fn remove_older_masks(path: &Path) {
 /// its bytes.)
 fn remove_other_runs(db: u32, build: &str, stem: &str) {
     let ours = format!("{stem}.t{}.", timeline());
-    // (the fold, in a name: the number after the build's prefix: `cache_path`)
-    let fold_of = |name: &str| name.strip_prefix(build).and_then(|r| r.split(['.', '-']).next()).and_then(|f| f.parse::<u64>().ok());
-    let Some(mine) = fold_of(stem) else { return };
+    // (the fold, in a name: the number after the build's prefix, `cache_path`; and whether the name
+    // is a view's, `Meta::overlay`, whose fold is the pages' fold with `OVERLAY_FOLD` set)
+    let fold_of = |name: &str| name.strip_prefix(build).and_then(|r| r.split(['.', '-']).next()).and_then(|f| f.parse::<u64>().ok()).map(|f| (f & !OVERLAY_FOLD, f & OVERLAY_FOLD != 0));
+    let Some((mine, mine_view)) = fold_of(stem) else { return };
+    // Those of earlier folds; of this fold, the views' (the fold's own cache replaces them) and,
+    // from the fold's own cache, those of its other names. A view keeps the fold's own runs: a
+    // backend that has the fold's cache uses them.
+    let earlier = |(f, view): (u64, bool)| f < mine || (f == mine && (view || !mine_view));
     for entry in db_dirs(db).iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten()) {
         let other = entry.file_name().to_string_lossy().into_owned();
-        if other.starts_with(build) && (other.ends_with(".run") || other.ends_with(".run.lock")) && !other.starts_with(&ours) && fold_of(&other).is_some_and(|f| f <= mine) {
+        if other.starts_with(build) && (other.ends_with(".run") || other.ends_with(".run.lock")) && !other.starts_with(&ours) && fold_of(&other).is_some_and(earlier) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -3708,6 +3857,7 @@ unsafe extern "C-unwind" fn relcache_changed(_arg: pg_sys::Datum, relid: pg_sys:
     let mut hit = Vec::new();
     MAPPED.with(|m| m.try_borrow().map(|m| hit.extend(m.values().map(|(_, id, _)| id.0).filter(|&o| relid == 0 || o == relid))).ok());
     LIVE.with(|m| m.try_borrow().map(|m| hit.extend(m.values().map(|(_, id, _)| id.0).filter(|&o| relid == 0 || o == relid))).ok());
+    OVERLAY.with(|m| m.try_borrow().map(|m| hit.extend(m.values().map(|(_, _, id, ..)| id.0).filter(|&o| relid == 0 || o == relid))).ok());
     if !hit.is_empty() {
         pending(|p| p.suspects.extend(hit));
     }
@@ -3718,6 +3868,7 @@ unsafe extern "C-unwind" fn relcache_changed(_arg: pg_sys::Datum, relid: pg_sys:
 fn forget(which: impl Fn(&Key, &Ident) -> bool) {
     MAPPED.with(|m| m.try_borrow_mut().map(|mut m| m.retain(|_, (key, id, _)| !which(key, id))).ok());
     LIVE.with(|m| m.try_borrow_mut().map(|mut m| m.retain(|_, (key, id, _)| !which(key, id))).ok());
+    OVERLAY.with(|m| m.try_borrow_mut().map(|mut m| m.retain(|_, (key, _, id, ..)| !which(key, id))).ok());
 }
 
 /// The generation a cache file's name (less `.seg`) says it is of.
@@ -3810,6 +3961,7 @@ fn at_commit() {
         // (the idents are read first: `alive` may take a lock, which reads invalidations)
         let mut held: Vec<Ident> = MAPPED.with(|m| m.borrow().values().map(|(_, id, _)| *id).collect());
         held.extend(LIVE.with(|m| m.borrow().values().map(|(_, id, _)| *id).collect::<Vec<_>>()));
+        held.extend(OVERLAY.with(|m| m.borrow().values().map(|(_, _, id, ..)| *id).collect::<Vec<_>>()));
         let gone: Vec<Ident> = held.into_iter().filter(|id| oids.contains(&id.0) && !alive(*id)).collect();
         forget(|key, id| gone.contains(id) || current.iter().any(|&(c, generation)| c == *id && key.0 != generation));
         db_dirs(db).iter().for_each(|dir| remove_dead(dir, &oids, &current, &built));

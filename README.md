@@ -3,9 +3,10 @@
 A Postgres index access method for pgvector columns on the [`proven`](https://github.com/devanshuDesai/proven)
 kernel, whose answers come with bounds. With the default settings an index scan is meant to
 return the rows `ORDER BY embedding <-> $1 LIMIT k` returns without an index, and with a sound
-cache file did on every query tested, on the builds tested (the full test suite and the benchmarks
-run on each build named in open-search-bench's JOURNAL; a commit newer than those is not yet
-tested); a setting trades some of them for speed.
+cache file did on every query tested, on the builds tested; a setting trades some of them for
+speed. Which tests ran on which build is in open-search-bench's JOURNAL: the full suites
+(tests/check.sql and every test of tests/once.py) did not run on every build, and a change is
+committed after the tests it touches pass, so a commit can be newer than the last full run.
 It is much faster than a sequential scan on most queries, not all: under a filter on a column the
 index was not given, one that keeps almost no rows, or 1% to 3% of them under an index of its own,
 can be slower (see "A filter that keeps almost nothing" and "Not yet"). Earlier builds returned wrong rows in cases now fixed and
@@ -92,15 +93,29 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   cache's rows whose ctids the pages still count alive, adds the rows inserted since, and writes
   the result, reading the pages' ctids, dead-row bits and delta but not the table (on a standby of
   100,000 rows, three folds later: 2.6 MB of index blocks for a 61 MB cache, 0.2 s). A query that
-  needs this has a rebuild worker do it and waits for the worker, so a `statement_timeout` shorter
-  than the fold forward cancels the wait and not the work: the next query maps the result. With no
-  worker process free (`max_worker_processes`), the query waits for one up to 10 s, then folds
-  forward itself. A worker whose fold forward fails (a full disk) makes the cache from the table
-  instead, and the query answers as on a node with no cache (see Rebuilds). On a standby, replay can
-  cancel the worker as it cancels queries (after `max_standby_streaming_delay`); the worker then
-  starts the fold forward again. A node with
-  no cache of the build at all (a standby after a REINDEX, a file that fails its checksum) makes
-  one from the table (see Rebuilds).
+  needs this has a rebuild worker do it, and searches a view meanwhile: the older cache file less
+  the rows removed since (a bit mask made from the pages' row ids, dead-row bits and the first word
+  of each folded record) and the rows past it as unfolded rows. The view returns the rows the folded
+  cache would. The worker makes the view's mask and writes it beside the caches before it folds
+  forward, and the node's queries read it, so a query waits only while the worker starts and
+  reads those words. Where a fold arrives while the worker folds forward to the one before, one
+  query of the node makes the new view's mask while the others wait for it, on an index of at most
+  2 million rows; on a larger one the queries wait for the worker. Under a 3 s fold forward and a
+  1 s `statement_timeout`, every query on a standby of about 25,000 rows answered, the first at once
+  (tests/once.py X31). A view is only made over a file this server has read whole since it started
+  (a query does not read a 7 GB file for its checksum). Searches over a view are slower than over
+  the folded cache by the work for the rows past it, as with any unfolded rows, and the node lays
+  those rows out again at each fold that arrives meanwhile. Without a view (no older file of the
+  index's own file name that this server has read: one copied by `ALTER INDEX ... SET TABLESPACE`
+  is folded forward to the new name first) the query waits for the worker, so a
+  `statement_timeout` shorter than the fold forward cancels the wait and not the work; with no
+  worker process free (`max_worker_processes`) it waits for one up to 10 s, then folds forward
+  itself. A worker whose fold forward fails (a full disk) makes the cache from the table instead;
+  queries search the view until that cache is there (without a view they answer as on a node with
+  no cache, see Rebuilds). While it folds forward the worker holds no snapshot and no lock on the
+  table, so cleanup or a truncation replayed on a standby does not cancel it as it cancels queries
+  after `max_standby_streaming_delay` (X31 (e) and (f)). A node with no cache of the build at all (a standby after a REINDEX, a file that fails its
+  checksum) makes one from the table (see Rebuilds).
 - **`WITH (codes_in_pages = true)`** keeps the codes in the pages too (format 4, as 0.2.0 wrote
   every index): twice the disk, a build or REINDEX writes as much WAL as the cache's size (176 MB
   on the 300,000 rows above), and a base backup holds the index twice; but a node with no cache
@@ -219,7 +234,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   took 1.9 to 2.1 s with the 7.1 GB cache on c2d7438, and 1.75 to 1.98 s with a 6.3 GB
   `four_bit_levels` cache on the build before; with `proven.preload` on c2d7438, 0.36 s), and on a
   standby it has a rebuild worker fold an older cache forward to the current fold, and does not
-  wait for it.
+  wait for it. When no worker can start (none free), the check folds forward itself, in its own
+  worker process; queries meanwhile search the view described above.
 - **`proven.verify_interval`** (a day by default; 0 never; read on reload): with `proven.preload`
   on, a database's check reads each cache file whole once an interval, as `proven_verify` does. A
   server otherwise reads a file whole only when it first maps it. A file that fails is counted as

@@ -172,7 +172,8 @@ static FAULT: GucSetting<Option<std::ffi::CString>> = GucSetting::<Option<std::f
 pub(crate) fn fault(point: &str) -> bool {
     static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !FAULT.get().is_some_and(|f| f.as_bytes() == point.as_bytes()) {
+    // (one point, or several separated by commas)
+    if !FAULT.get().is_some_and(|f| f.as_bytes().split(|&b| b == b',').any(|p| p.trim_ascii() == point.as_bytes())) {
         return false;
     }
     let allowed = *ALLOWED.get_or_init(|| std::env::var_os("PG_PROVEN_FAULTS").is_some_and(|v| v == "1"));
@@ -411,7 +412,7 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_string_guc(
         c"proven.inject_fault",
         c"For tests: makes a proven operation fail at the named point.",
-        c"fold_before_metapage: a fold that removes rows raises an ERROR after writing vacuum's verdict to the index's pages and before moving the metapage on, which leaves the pages as a crash there would. fold_before_flush: a fold PANICs after publishing its file and logging the metapage, before the WAL is flushed and the older files removed. fold_forward_before_cleanup: a fold-forward leaves the older files in place. fold_forward_slow: a fold-forward takes 3 s more. fold_forward_fail: a fold-forward fails, keeping the file it is from. no_worker_once: the backend's first start of a rebuild worker is refused. cache_write_eio: writing a new cache file out fails as a disk's EIO would. build_without_column_sums: a build writes its filter columns without their sums, as builds before them did. build_damaged_column_sums: a build writes its first filter column's sum one bit off, in its cache and its pages. It works only in a server started with PG_PROVEN_FAULTS=1 in its environment.",
+        c"fold_before_metapage: a fold that removes rows raises an ERROR after writing vacuum's verdict to the index's pages and before moving the metapage on, which leaves the pages as a crash there would. fold_before_flush: a fold PANICs after publishing its file and logging the metapage, before the WAL is flushed and the older files removed. fold_forward_before_cleanup: a fold-forward leaves the older files in place. fold_forward_slow: a fold-forward takes 3 s more. fold_forward_fail: a fold-forward fails, keeping the file it is from. no_worker_once: the backend's first start of a rebuild worker is refused. no_overlay: a standby's search makes no view of an older cache while the cache is folded forward, and waits for the worker as before. cache_write_eio: writing a new cache file out fails as a disk's EIO would. build_without_column_sums: a build writes its filter columns without their sums, as builds before them did. build_damaged_column_sums: a build writes its first filter column's sum one bit off, in its cache and its pages. Several points may be given, separated by commas. It works only in a server started with PG_PROVEN_FAULTS=1 in its environment.",
         &FAULT,
         GucContext::Suset,
         GucFlags::NO_SHOW_ALL,

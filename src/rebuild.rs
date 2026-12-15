@@ -243,8 +243,8 @@ pub(crate) unsafe fn cache_ready(index: pg_sys::Relation) -> bool {
 /// For a preload check: has a rebuild worker started (or is one under way) to fold `index`'s cache
 /// forward: a format 5 index whose cache of the current fold is not here while an older file of
 /// its build is? The check then goes on without mapping the cache, so that it holds its worker
-/// process for milliseconds, and a scan that comes meanwhile waits on the worker
-/// (`forward_for_scan`) rather than on the fold lock. False (the check maps the cache itself, as
+/// process for milliseconds, and a scan that comes meanwhile searches a view of the older file
+/// (`forward_for_scan`) rather than waiting on the fold lock. False (the check maps the cache itself, as
 /// before) when the cache is here, when there is no file to fold forward from, and when no worker
 /// could start.
 pub(crate) unsafe fn forward_in_worker(index: pg_sys::Relation, meta: &mut Meta) -> bool {
@@ -690,12 +690,22 @@ pub(crate) unsafe fn mapped_for_scan(index: pg_sys::Relation, meta: &mut Meta) -
 /// `mapped_for_scan` for format 5: the cache the metapage names (or its mask), mapped. A node whose
 /// cache is of an earlier fold of the build (a standby that served no query since a fold was
 /// replayed, a node restored from a backup, a promoted standby) has a rebuild worker fold it
-/// forward, and the scan waits for it (honouring cancellation and statement_timeout). A fold-forward
-/// writes the whole cache (7 GB at 10M rows): a scan that did it itself lost the work to its own
-/// timeout, and under a statement_timeout shorter than the fold-forward every scan did, as with
-/// format 4's cache made from the pages.
+/// forward. A fold-forward writes the whole cache (7 GB at 10M rows): a scan that did it itself
+/// lost the work to its own timeout, and under a statement_timeout shorter than the fold-forward
+/// every scan did, as with format 4's cache made from the pages.
 ///
-/// The scan waits while the worker starts and folds forward (`FORWARD`). A worker that found
+/// Meanwhile the scan searches a view (`once::overlay`): the older cache file, less the rows
+/// removed since, and the records past it as unfolded rows. It gives what the folded cache would,
+/// and `meta` becomes the view's metapage (`Meta::overlay`). The worker writes the view's mask
+/// before it folds forward, so a scan waits only while the worker starts and reads the pages (or,
+/// for a small index, while one backend of the node makes the mask). The backend keeps the view
+/// for the fold (`store::keep_overlay`) and drops it once the fold's own cache is there. Each scan
+/// that takes the view asks for the worker again (`request`: a worker that ended is started
+/// again once its backoff has passed), so the cache is folded forward whatever scans come.
+///
+/// Until there is a view (or with none: no file of the index's own name that this server has read
+/// whole, or the `no_overlay` fault), the scan waits while the worker starts and folds forward
+/// (`FORWARD`), honouring cancellation and statement_timeout. A worker that found
 /// nothing to fold forward from after all (the file failed its checksum, or the fold-forward
 /// failed, as on a full disk) reads the table: the scan then stops waiting for it and gives `None`,
 /// so that it waits as for any rebuild (`wait_for_cache`, at `proven.rebuild_wait`). A worker that
@@ -708,6 +718,7 @@ pub(crate) unsafe fn mapped_for_scan(index: pg_sys::Relation, meta: &mut Meta) -
 unsafe fn forward_for_scan(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>> {
     // SAFETY: an open index of ours (for each call below).
     if let Some(m) = unsafe { once::find(index, meta, once::Find::Named) } {
+        store::drop_overlay(index);
         return Some(m);
     }
     let Some(t) = shared() else {
@@ -715,6 +726,15 @@ unsafe fn forward_for_scan(index: pg_sys::Relation, meta: &mut Meta) -> Option<R
     };
     if !once::has_cache_file(index, meta) {
         return unsafe { store::mapped(index, meta) };
+    }
+    if let Some((m, view)) = store::overlay_of(index, meta) {
+        let _ = unsafe { request(index, meta) };
+        *meta = view;
+        return Some(m);
+    }
+    let _ = unsafe { request(index, meta) };
+    if let Some(m) = unsafe { view_for_scan(index, meta) } {
+        return Some(m);
     }
     let (db, oid) = (my_db(), oid_of(index));
     let (mut asked, mut since, mut worker_wait, mut restarts) = (false, None, None, 0u32);
@@ -735,6 +755,10 @@ unsafe fn forward_for_scan(index: pg_sys::Relation, meta: &mut Meta) -> Option<R
             return unsafe { store::mapped(index, meta) };
         };
         asked = true;
+        // (the view's mask, once the worker has written it: before it folds forward)
+        if let Some(m) = unsafe { view_for_scan(index, meta) } {
+            return Some(m);
+        }
         let s = &t.slots[i];
         let (state, phase) = locked(t, || (s.state.load(Relaxed), s.phase.load(Relaxed)));
         match state {
@@ -742,6 +766,8 @@ unsafe fn forward_for_scan(index: pg_sys::Relation, meta: &mut Meta) -> Option<R
             // (it reads the table: nothing to fold forward from after all)
             STARTING | RUNNING => return None,
             FAILED if waiting_for_worker(t, i, &mut worker_wait) => {}
+            // (done between `request` and this look: the loop's top takes its file, or starts it again)
+            DONE => continue,
             _ => return unsafe { store::mapped(index, meta) },
         }
         if worker_blocked(t, i, &mut since) {
@@ -762,6 +788,20 @@ unsafe fn forward_for_scan(index: pg_sys::Relation, meta: &mut Meta) -> Option<R
             return Some(m);
         }
     }
+}
+
+/// The view of the cache `meta` names that the scan searches while the cache is folded forward
+/// (`once::overlay`), kept for the fold (`store::keep_overlay`); `meta` becomes the view's
+/// metapage. Where the folds since the file only removed rows, the fold's own mask, and `meta`
+/// stays.
+unsafe fn view_for_scan(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>> {
+    // SAFETY: an open index of ours.
+    let (m, id, view) = unsafe { once::overlay(index, meta) }?;
+    if view.is_view() {
+        store::keep_overlay(index, meta, m.clone(), id);
+        *meta = view;
+    }
+    Some(m)
 }
 
 /// `wait_for_cache` at `proven.rebuild_wait` -1: the cache once it is there, or a table pass once
@@ -994,6 +1034,10 @@ pub extern "C-unwind" fn proven_rebuild_main(arg: pg_sys::Datum) {
     unsafe {
         pg_sys::BackgroundWorkerInitializeConnectionByOid(pg_sys::Oid::from(db), pg_sys::InvalidOid, 0);
         catalog_search_path();
+        // (each transaction's snapshot is let go of as it ends, or sooner while it folds forward:
+        // at REPEATABLE READ or SERIALIZABLE, the transaction's first snapshot stays registered,
+        // and with it an xmin that replayed cleanup cancels)
+        pg_sys::SetConfigOption(c"default_transaction_isolation".as_ptr(), c"read committed".as_ptr(), pg_sys::GucContext::PGC_SUSET, pg_sys::GucSource::PGC_S_OVERRIDE);
     }
     let t0 = std::time::Instant::now();
     // SAFETY: a connected worker, outside a transaction.
@@ -1285,13 +1329,29 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
     // SAFETY: in the worker's transactions.
     let plan = unsafe {
         retrying(|| {
-            let Some((heap, index)) = open(oid) else { return Err("the index is gone".to_owned()) };
+            let Some((mut heap, index)) = open(oid) else { return Err("the index is gone".to_owned()) };
             let mut meta = store::read_meta(index);
             let r = if !meta.v5() || meta.bytes == 0 || meta.generation != generation {
                 Err("the index was built again".to_owned())
             } else if {
                 set_phase(t, i, FORWARD, 0);
-                once::find(index, &mut meta, once::Find::Forward).is_some()
+                // With no snapshot while it folds forward: it reads only the index's pages and
+                // files, and a snapshot's xmin on a standby lets replayed cleanup on the table
+                // cancel the transaction (after max_standby_streaming_delay). A fold-forward longer
+                // than that, under steady vacuums on the primary, was cancelled each time it was
+                // tried. The transaction's snapshot, and the catalog's (taken by `open`), go; one is
+                // pushed again after, for `transaction` to pop. So does its lock on the table: a
+                // VACUUM on the primary that truncates the table replays an ACCESS EXCLUSIVE lock
+                // on it, which cancels the transactions holding one there (red team round 19, C2).
+                // The lock on the index stays: the index cannot go while it folds forward.
+                let heap_oid = (*heap).rd_id;
+                pg_sys::table_close(heap, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+                pg_sys::PopActiveSnapshot();
+                pg_sys::InvalidateCatalogSnapshot();
+                let found = once::find(index, &mut meta, once::Find::Forward).is_some();
+                pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot());
+                heap = pg_sys::table_open(heap_oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+                found
             } {
                 Ok(None)
             } else {

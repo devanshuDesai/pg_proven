@@ -7590,7 +7590,9 @@ def t_x30_standby_fold_forward_in_worker():
     (e) A fold replayed while the worker folds forward: the worker ends with the cache of the fold before, and the
         scan starts another, which folds forward from that file; before, the scan folded forward itself.
     (b) With proven.preload on, a standby that serves no queries folds its cache forward within about 30 s of a
-        replayed fold: its launcher checks a standby's databases every 30 s (every 5 minutes before)."""
+        replayed fold: its launcher checks a standby's databases every 30 s (every 5 minutes before).
+    (a), (c), (d) and (e) run with the view of X31 off (proven.inject_fault 'no_overlay'): they test the wait for the
+    worker, which a scan still takes when it can make no view."""
     p = Node("pri", 28976).init().start()
     extensions(p)
     load(p, n=20_000)
@@ -7603,7 +7605,7 @@ def t_x30_standby_fold_forward_in_worker():
     p.sql("SELECT proven_fold('items_ix'::regclass)")
     s.caught_up(p)
     fold = info(p, "items_ix")["fold"]
-    s.conf("proven.inject_fault = 'fold_forward_slow'")
+    s.conf("proven.inject_fault = 'fold_forward_slow,no_overlay'")
     s.sql("SELECT pg_reload_conf()")
     time.sleep(0.5)
     log0 = len(s.log())
@@ -7647,7 +7649,7 @@ def t_x30_standby_fold_forward_in_worker():
     with s.connect() as c:
         me = c.execute("SELECT pg_backend_pid()").fetchone()[0]
         c.execute("SET enable_seqscan = off")
-        c.execute("SET proven.inject_fault = 'no_worker_once'")
+        c.execute("SET proven.inject_fault = 'no_worker_once,no_overlay'")
         t0 = time.time()
         got = c.execute(sql, (qv,)).fetchall()
         took = time.time() - t0
@@ -7661,7 +7663,7 @@ def t_x30_standby_fold_forward_in_worker():
     p.sql("SELECT proven_fold('items_ix'::regclass)")
     s.caught_up(p)
     fold_d = info(p, "items_ix")["fold"]
-    s.conf("proven.inject_fault = 'fold_forward_fail'")
+    s.conf("proven.inject_fault = 'fold_forward_fail,no_overlay'")
     s.sql("SELECT pg_reload_conf()")
     time.sleep(0.5)
     s.flag("proven_pause_after_read")
@@ -7694,7 +7696,7 @@ def t_x30_standby_fold_forward_in_worker():
     fold_e1 = info(p, "items_ix")["fold"]
     more_rows(p, 1000, 24_000, 24_000)  # (unfolded on the primary, for the fold below)
     s.caught_up(p)
-    s.conf("proven.inject_fault = 'fold_forward_slow'")
+    s.conf("proven.inject_fault = 'fold_forward_slow,no_overlay'")
     s.sql("SELECT pg_reload_conf()")
     time.sleep(0.5)
     log0 = len(s.log())
@@ -7745,6 +7747,227 @@ def t_x30_standby_fold_forward_in_worker():
     bad, plans = exact(s, plan="index", nq=20)
     check("X30 (b): with proven.preload on, an idle standby folds its cache forward within 40 s of a replayed fold, then answers exactly",
           seen and took < 40 and bad == 0 and plans == {"index"}, f"fold {fold2}: logged after {took:.1f} s ({seen}); {bad} of 20 differ")
+    s.destroy()
+    p.destroy()
+
+
+def t_x31_standby_view_while_folding_forward():
+    """X31: objection B1 of the round-19 review, "a standby stalls after every fold". With X30's change a standby's
+    scan waits while a worker folds its cache forward: at Cohere 250k under 100 queries a second, each fold the
+    primary made stalled the standby's queries for the length of a fold-forward. Now a scan searches a view
+    meanwhile: an older cache file less the rows removed since (a mask from the pages), and the records past it
+    as unfolded rows (once::overlay). The worker writes the view's mask before it folds forward; a scan makes one
+    only where no backend of the node has.
+    (a) The view answers as a sequential scan does, unfiltered and under the index's filter column. Its file has
+        records folded in (the standby's own fold-forward), and rows near the queries are removed from the build,
+        from those folded records and from records past the file; VACUUMs free their ctids, and copies of the
+        query vectors take some of them (each copy is its query's nearest row, so an entry left for a freed ctid
+        would show); more rows stay unfolded on the primary. The worker is held meanwhile (its fold-forward
+        fails, and its rebuild from the table pauses).
+    (b) Three more backends search the view by index plans, exactly, without making its mask again.
+    (c) A fold replayed while the standby uses a view, the worker still held: the next scan makes a view at the
+        new fold, and answers as the sequential scan does.
+    (d) Under a 3 s fold-forward and a 1 s statement_timeout, every query answers, the first at once; a worker
+        folds the cache forward meanwhile, and the scans take its cache after; no file of a view is left.
+    (e) Cleanup replayed while the worker folds forward (a VACUUM on the primary, which does not truncate, of rows
+        deleted after the worker started, at max_standby_streaming_delay 1 s) cancels a standby session that holds
+        a snapshot, and not the worker: it holds none while it folds forward (red team round 19, C2).
+    (f) A VACUUM on the primary that truncates the indexed table while the worker folds forward: the replayed
+        ACCESS EXCLUSIVE lock on the table does not cancel the worker, which holds no lock on the table meanwhile
+        (review of C2)."""
+    p = Node("pri", 28976).init().start()
+    extensions(p)
+    load(p, n=20_000)
+    p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+    p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat)")
+    s = Node("sby", 28977).standby_of(p, cache=True).start()
+    s.caught_up(p)
+    qs = queries(20)
+
+    def near(where, k):
+        """The ids of the k rows nearest each query among those `where` keeps, by a sequential scan."""
+        ids = set()
+        with p.connect() as c:
+            c.execute("SET enable_indexscan = off")
+            c.execute("SET enable_bitmapscan = off")
+            for q in qs:
+                ids |= {r[0] for r in c.execute(f"SELECT id FROM items {where} ORDER BY embedding <=> %s LIMIT {k}", (HalfVector(q),)).fetchall()}
+        return sorted(ids)
+
+    def ctids(ids):
+        return {r[0] for r in p.sql("SELECT ctid::text FROM items WHERE id = ANY(%s)", ids)}
+
+    def views(after, fold=None):
+        at = f"at fold {fold}: " if fold is not None else ""
+        return [l for l in s.log()[after:].splitlines() if at + "searches read the cache of fold" in l]
+
+    # (the file the views are over: the standby's own fold-forward, with records folded in, read since by a scan)
+    more_rows(p, 1500, 20_000, 20_000)
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    s.caught_up(p)
+    fold_b = info(p, "items_ix")["fold"]
+    log_b = len(s.log())
+    bad_b, _ = exact(s, plan="index", nq=3)
+    based = s.wait_log(f"to fold {fold_b} ", timeout=30, after=log_b)
+    bad_b2, _ = exact(s, plan="index", nq=3)
+    built = near("WHERE id < 20000", 5)
+    recs = near("WHERE id >= 20000 AND id < 21500", 3)  # (records the file holds)
+    freed = ctids(built) | ctids(recs)
+    p.sql("DELETE FROM items WHERE id = ANY(%s)", built + recs)
+    more_rows(p, 1000, 21_500, 21_500)
+    p.sql("SELECT proven_fold('items_ix'::regclass)")  # (records past the file, folded on the primary)
+    recs2 = near("WHERE id >= 21500", 2)
+    freed |= ctids(recs2)
+    p.sql("DELETE FROM items WHERE id = ANY(%s)", recs2)
+    p.sql("VACUUM items")  # (dead bits, folded records marked gone, ctids freed)
+    with p.connect() as c:
+        for j, q in enumerate(qs):
+            c.execute("INSERT INTO items (id, embedding, cat) VALUES (%s, %s, %s)", (30_000 + j, HalfVector(q), j % 10))
+    copies = p.one("SELECT count(*) FROM items WHERE id >= 30000 AND ctid::text = ANY(%s)", sorted(freed))
+    more_rows(p, 1000, 22_500, 22_500)  # (rows that may take more of the freed ctids)
+    reused = p.one("SELECT count(*) FROM items WHERE id >= 22500 AND ctid::text = ANY(%s)", sorted(freed))
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    recs3 = near("WHERE id >= 22500 AND id < 30000", 2)
+    p.sql("DELETE FROM items WHERE id = ANY(%s)", recs3)
+    more_rows(p, 500, 23_500, 23_500)
+    p.sql("VACUUM items")  # (a fold with rows unfolded)
+    more_rows(p, 300, 24_000, 24_000)  # (unfolded on the primary)
+    s.caught_up(p)
+    fold_a = info(p, "items_ix")["fold"]
+    s.conf("proven.inject_fault = 'fold_forward_fail'")
+    s.sql("SELECT pg_reload_conf()")
+    time.sleep(0.5)
+    s.flag("proven_pause_after_read")
+    log0 = len(s.log())
+    bad, plans = exact(s, plan="index", nq=20)
+    bad_cat, plans_cat = exact(s, plan="index", nq=10, where="WHERE cat = 3")
+    made = views(log0, fold_a)
+    check("X31 (a): a standby's view of its own folded cache answers as the sequential scan, unfiltered and filtered, across removals, VACUUMs and reused ctids",
+          based and bad_b == 0 and bad_b2 == 0 and bad == 0 and bad_cat == 0 and plans == {"index"} and plans_cat == {"index"} and len(made) == 1 and copies > 0 and reused > 0,
+          f"file of fold {fold_b} made on the standby {based}; {bad} of 20 and {bad_cat} of 10 (cat = 3) differ, plans {plans} {plans_cat}; views made at fold {fold_a}: "
+          f"{len(made)} ({made[:1]}); {len(built)} built rows, {len(recs)} records in the file, {len(recs2)} + {len(recs3)} past it removed; "
+          f"{copies} of 20 query copies and {reused} other new rows took freed ctids")
+    # (b) the other backends read the view's mask
+    bad_bk = [exact(s, plan="index", nq=5) for _ in range(3)]
+    made_b = views(log0, fold_a)
+    check("X31 (b): three more backends search the view by index plans, exactly, without making its mask again",
+          all(b == 0 and pl == {"index"} for b, pl in bad_bk) and len(made_b) == 1, f"differing and plans {bad_bk}; views made at fold {fold_a}: {len(made_b)}")
+    # (c) a fold replayed while the standby uses a view
+    more_rows(p, 500, 24_300, 24_300)
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    s.caught_up(p)
+    fold_c = info(p, "items_ix")["fold"]
+    log1 = len(s.log())
+    bad_c, plans_c = exact(s, plan="index", nq=20)
+    made_c = views(log1, fold_c)
+    check("X31 (c): after a fold replayed, the next scan makes a view at the new fold and answers as the sequential scan",
+          bad_c == 0 and plans_c == {"index"} and len(made_c) == 1, f"{bad_c} of 20 differ, plans {plans_c}; views made at fold {fold_c}: {len(made_c)} ({made_c[:1]})")
+    s.flag("proven_pause_after_read", False)
+    s.conf("proven.inject_fault = ''")
+    s.sql("SELECT pg_reload_conf()")
+    rebuilt = s.wait_log("again from the table in", timeout=60, after=log0)
+    time.sleep(0.5)
+    # (d) a 3 s fold-forward under a 1 s statement_timeout
+    more_rows(p, 1000, 24_800, 24_800)
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    s.caught_up(p)
+    fold_d = info(p, "items_ix")["fold"]
+    s.conf("proven.inject_fault = 'fold_forward_slow'")
+    s.sql("SELECT pg_reload_conf()")
+    time.sleep(0.5)
+    log2 = len(s.log())
+    first, answered, timeouts, other = None, 0, 0, []
+    with s.connect() as c:
+        me = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET statement_timeout = '1s'")
+        t0 = time.time()
+        while time.time() - t0 < 6:
+            q0 = time.time()
+            try:
+                c.execute("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10", (HalfVector(qs[answered % 20]),)).fetchall()
+                answered += 1
+                first = first if first is not None else time.time() - q0
+            except psycopg.errors.QueryCanceled:
+                timeouts += 1
+            except psycopg.Error as e:
+                other.append(str(e).splitlines()[0][:120])
+                time.sleep(0.2)
+    forwarded = s.wait_log(f"to fold {fold_d} ", timeout=30, after=log2)
+    s.conf("proven.inject_fault = ''")
+    s.sql("SELECT pg_reload_conf()")
+    by = [int(m[1]) for l in s.log()[log2:].splitlines() if "forward from fold" in l and f"to fold {fold_d} " in l for m in [re.search(r"\[(\d+)\]", l)] if m]
+    log3 = len(s.log())
+    bad_d, plans_d = exact(s, plan="index", nq=20)
+    after = views(log3)
+    # (a view's files, named with its fold 2**62 + the pages' fold: gone once the fold's own cache is there)
+    left = sorted(f.name for f in (s.dir / "pg_proven").rglob("*") if f.is_file() and re.search(r"-46116860184\d{8}\.", f.name))
+    check("X31 (d): under a 3 s fold-forward and a 1 s timeout every query answers, the first at once; a worker folds forward, then scans take its cache",
+          rebuilt and timeouts == 0 and not other and first is not None and first < 1.0 and answered >= 20 and forwarded and by and me not in by
+          and bad_d == 0 and plans_d == {"index"} and not after and len(views(log2, fold_d)) == 1 and not left,
+          f"rebuilt from the table {rebuilt}; {answered} answered in 6 s, the first in {first if first is None else round(first, 3)} s; {timeouts} timeouts; "
+          f"other errors {other[:2]}; fold-forward to fold {fold_d} by {by} (the querying backend {me}); {bad_d} of 20 differ; views after it {len(after)}; "
+          f"view files left {left[:3]}")
+    # (e) a replayed cleanup while the worker folds forward
+    p.sql("CREATE TABLE side (i int) WITH (vacuum_truncate = false)")
+    p.sql("INSERT INTO side SELECT generate_series(1, 1000)")
+    more_rows(p, 500, 25_800, 25_800)
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    s.caught_up(p)
+    fold_e = info(p, "items_ix")["fold"]
+    s.conf("max_standby_streaming_delay = '1s'\nproven.inject_fault = 'fold_forward_slow'")
+    s.sql("SELECT pg_reload_conf()")
+    time.sleep(0.5)
+    log4 = len(s.log())
+    holder = s.connect(autocommit=False)
+    holder.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+    holder.execute("SELECT count(*) FROM side").fetchone()
+    with s.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        n_e = len(c.execute("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10", (HalfVector(qs[1]),)).fetchall())
+    time.sleep(0.7)  # (the worker started, and folding forward)
+    p.sql("DELETE FROM side")
+    p.sql("VACUUM side")
+    s.caught_up(p)
+    cancelled = None
+    try:
+        holder.execute("SELECT count(*) FROM side").fetchone()
+    except psycopg.Error as e:
+        cancelled = str(e).splitlines()[0][:100]
+    holder.close()
+    done_e = s.wait_log(f"to fold {fold_e} ", timeout=30, after=log4)
+    worker_cancelled = "a rebuild's chunk was cancelled" in s.log()[log4:]
+    n_fw = len([l for l in s.log()[log4:].splitlines() if "forward from fold" in l and f"to fold {fold_e} " in l])
+    bad_e, _ = exact(s, plan="index", nq=10)
+    check("X31 (e): replayed cleanup cancels a standby session holding a snapshot, and not the worker folding forward",
+          n_e == 10 and cancelled is not None and done_e and not worker_cancelled and n_fw == 1 and bad_e == 0,
+          f"scan rows {n_e}; the session holding a snapshot: {cancelled}; fold-forward to fold {fold_e} logged {n_fw} time(s); "
+          f"worker cancelled {worker_cancelled}; {bad_e} of 10 differ")
+    # (f) a replayed truncation of the indexed table while the worker folds forward (fold_forward_slow still on)
+    more_rows(p, 500, 26_300, 26_300)
+    p.sql("SELECT proven_fold('items_ix'::regclass)")
+    s.caught_up(p)
+    fold_f = info(p, "items_ix")["fold"]
+    pages = p.one("SELECT pg_relation_size('items') / 8192")
+    log5 = len(s.log())
+    with s.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        n_f = len(c.execute("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10", (HalfVector(qs[2]),)).fetchall())
+    time.sleep(0.5)  # (the worker started, and folding forward)
+    p.sql("DELETE FROM items WHERE ctid >= %s::tid", f"({pages - pages // 8},0)")  # (the table's last eighth: VACUUM truncates past a sixteenth)
+    p.sql("VACUUM items")
+    after = p.one("SELECT pg_relation_size('items') / 8192")
+    s.caught_up(p)
+    done_f = s.wait_log(f"to fold {fold_f} ", timeout=30, after=log5)
+    s.conf("proven.inject_fault = ''")
+    s.sql("SELECT pg_reload_conf()")
+    worker_cancelled_f = "a rebuild's chunk was cancelled" in s.log()[log5:]
+    n_ff = len([l for l in s.log()[log5:].splitlines() if "forward from fold" in l and f"to fold {fold_f} " in l])
+    bad_f, _ = exact(s, plan="index", nq=10)
+    check("X31 (f): a replayed truncation of the indexed table does not cancel the worker folding forward",
+          n_f == 10 and after < pages and done_f and not worker_cancelled_f and n_ff == 1 and bad_f == 0,
+          f"scan rows {n_f}; table pages {pages} -> {after}; fold-forward to fold {fold_f} logged {n_ff} time(s); worker cancelled {worker_cancelled_f}; "
+          f"{bad_f} of 10 differ")
     s.destroy()
     p.destroy()
 
