@@ -173,7 +173,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   left out. Then, under the index's fold lock, it reads the dead-row bits again (a row that vacuum
   marked meanwhile, whose ctid may since hold another row, is left out too) and the rows inserted
   since the build, and publishes the cache; with every built row and no fold since the build, it
-  is the build's file byte for byte. A row none of whose versions has the vector its hash names
+  is the build's file byte for byte. That holds across CPUs for one build of the library: the
+  kernel's arithmetic (a fused multiply-add or not) is fixed when the library is compiled, not by
+  the CPU it runs on, and its AVX-512, AVX2 and plain paths add in the same order, so a standby on
+  another x86 CPU makes the same bytes. A library compiled with other target features (say
+  `-C target-cpu=native`, which turns on FMA) can round some rows' codes differently; a node's
+  bounds come from the codes and error terms it stores, so they would still hold (not tested). A row none of whose versions has the vector its hash names
   (the table and the index disagree) is logged as a WARNING, and its visible version is indexed.
   On 100,000 Cohere rows (halfvec(768)) a rebuild took 2.7 s, on 50,000 `vector(1536)` rows kept
   in TOAST 3.5 s. On 1,000,000 Cohere rows with 4 cores it takes 11.2 to 12.5 s with the table in
