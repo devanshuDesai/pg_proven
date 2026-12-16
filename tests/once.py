@@ -6971,7 +6971,9 @@ def t_x17_share_test():
     p.sql("VACUUM FULL items")
     p.sql("CREATE INDEX items_part ON items USING proven (embedding halfvec_cosine_ops) WHERE id >= 0")
     p.sql("ANALYZE items")
-    sql = "SELECT id FROM items WHERE meta->>'t' = %s AND id >= 0 ORDER BY embedding <=> %s LIMIT 10"
+    # (`random() < 2`, always true, is volatile: it keeps the scan from reading the table in a pass, which a partial
+    # index now does too, round 23, A3; this test is of the searches through the lists)
+    sql = "SELECT id FROM items WHERE meta->>'t' = %s AND id >= 0 AND random() < 2 ORDER BY embedding <=> %s LIMIT 10"
     said = []
     def note(d):
         said.append(d.message_primary)
