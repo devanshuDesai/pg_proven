@@ -218,6 +218,8 @@ pub(crate) fn relopt_kind() -> pg_sys::relopt_kind::Type {
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
     sigbus::install();
+    #[cfg(feature = "pg18")]
+    am::explain::install();
     GucRegistry::define_int_guc(
         c"proven.probes",
         c"Lists a proven index scan searches, nearest first; 0 searches all of them.",
@@ -433,6 +435,26 @@ pub extern "C-unwind" fn _PG_init() {
         i32::MAX,
         GucContext::Sighup,
         GucFlags::UNIT_S,
+    );
+    GucRegistry::define_int_guc(
+        c"proven.max_check_workers",
+        c"How many preload checks may run at once, over all databases (red team round 27, A3).",
+        c"A check is a dynamic background worker that maps each proven index's cache in one database, and it shares max_worker_processes with parallel query, logical replication, folds and rebuilds. A database whose check would pass the cap is checked when a running check ends.",
+        &preload::MAX_CHECK_WORKERS,
+        1,
+        1024,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"proven.verify_io_limit",
+        c"How fast, in megabytes a second, the periodic verification reads cache files (0: as fast as it can).",
+        c"The verification that proven.verify_interval schedules reads every cache file whole. It reads at no more than this rate, and holds neither the index's lock nor a snapshot while it reads, so it neither delays DDL nor holds back VACUUM. At the default, a 7.1 GB file (10M rows of 768 dimensions) takes about two minutes. proven_verify, run by hand, reads at full speed.",
+        &preload::VERIFY_IO_LIMIT,
+        0,
+        1_000_000,
+        GucContext::Sighup,
+        GucFlags::UNIT_MB,
     );
     GucRegistry::define_bool_guc(
         c"proven.background_fold",

@@ -215,7 +215,10 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   partitions) one worker an index took every free slot (before pg_proven's fix for round 24). An
   index past the cap is read from the table, and its next scan asks again. Up to 64 rebuilds keep a
   slot (running, waiting or failed in their pause). `SELECT * FROM proven_rebuilds` shows each:
-  index, state, phase, rows done of the total, failures in a row, start. Meanwhile an index scan
+  index, state, phase, rows done of the total, failures in a row, start. The view is its owner's
+  unless granted; the function under it, `proven_rebuilds_info()`, which any role may call, shows
+  other databases' rows only to members of `pg_monitor`, as `proven_reindexes_info()` does
+  (`tests/once.py` X67). Meanwhile an index scan
   reads the table itself if fewer than `proven.rebuild_passes` scans of the index (default 1) do
   so on this node, and otherwise waits for the cache or for one of them to end (at
   `proven.rebuild_wait` -1, the default; at 0 or more it waits that long for the cache, then reads
@@ -263,17 +266,34 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   second it reads the modification time of each database's directories, under `base/` and under
   each tablespace's directory for this version (`pg_tblspc/`: a database made in or moved to
   another tablespace has its directory only there, and before round 27, A2, such a database was
-  never checked; `tests/once.py` X65), which a replayed build or REINDEX changes, as does any file
-  made or removed there, a temporary table's too. It checks a database whose directory changed
-  then and a few times over the next 30 s, and every database at startup and every five minutes
-  (every 30 s on a standby, so that its caches follow the folds it replays). A check is a worker
-  connected to the database that starts the rebuild of each proven index with no cache on this
-  node (template0 and template1 are not checked). It takes milliseconds once every cache is
-  noted; at startup it reads each cache file it has not noted whole, and at each
-  `proven.verify_interval` every file, holding that index's lock meanwhile: seconds at 10M rows
-  from the page cache, up to about a minute from disk. On a standby of 100,000
-  rows, the cache of an index REINDEXed on the primary was there 1.6 s after the REINDEX returned,
-  with no query; the rebuild itself took 1.6 s. A check also maps each cache the node has, as a
+  never checked; `tests/once.py` X65), and where that time changed, the names of the relations'
+  main files there. A replayed build or REINDEX makes a main file; a temporary table, a new
+  segment or fork, or `pg_internal.init` changes the time but not those names, and starts no check
+  (before round 27, A3, a database with steady temporary-table use was checked every second).
+  Other statements that make a main file still schedule checks: `TRUNCATE`, `CREATE TABLE AS`,
+  `VACUUM FULL`, `CLUSTER`, a plain `REFRESH MATERIALIZED VIEW` and any `CREATE INDEX`, six checks
+  each over 30 s (each check takes milliseconds once the caches are noted); and the launcher lists a
+  database's directory whenever its time changes, at a cost that grows with the files in it. It
+  checks a database whose main files changed then and a few times over the next 30 s, and every
+  database at startup and every five minutes (every 30 s on a standby, so that its caches follow
+  the folds it replays), each database at its own point in that interval, not all at once.
+  `proven.max_check_workers` (default 2; read on reload) checks run at once over all databases, as
+  `proven.max_fold_workers` caps folds: they share `max_worker_processes` with parallel query,
+  logical replication, folds and rebuilds. One check at a time verifies (below), so a long
+  verification leaves the other slots to short checks, and a check waits at most a second for an
+  index's lock: an index that DDL holds (a plain `REINDEX`, say) is passed over until the next
+  check, rather than holding a slot for the DDL's length. A check is a worker connected to the database that
+  starts the rebuild of each proven index with no cache on this node (template0 and template1 are
+  not checked, nor a database with `datallowconn = false`, which before failed its check with a
+  FATAL every 30 s on a standby; a database left invalid by an interrupted `DROP DATABASE` still
+  fails its connection so). It takes milliseconds once every cache is noted; at startup it reads
+  each cache file it has not noted whole, holding that index's lock and a snapshot meanwhile
+  (seconds at 10M rows from the page cache, up to about a minute from disk), and at each
+  `proven.verify_interval` every file (below). `tests/once.py` X66 runs four databases with
+  `proven.max_check_workers = 1` and checks that no two checks run at once, that 15 s of temporary
+  tables from two clients start no check, and that a new proven index starts one within 5 s. On a
+  standby of 100,000 rows, with a check slot free, the cache of an index REINDEXed on the primary
+  was there 1.6 s after the REINDEX returned, with no query; the rebuild itself took 1.6 s. A check also maps each cache the node has, as a
   query's first scan would: at server start it reads and notes the file, so a new connection's
   first query does not read it whole (at Cohere 10M, otherwise the first query after a restart
   took 1.9 to 2.1 s with the 7.1 GB cache on c2d7438, and 1.75 to 1.98 s with a 6.3 GB
@@ -291,8 +311,19 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   damaged, so every backend drops its map of it before its next search, and the check removes it
   and starts its rebuild from the table. In `tests/once.py` V2, with the interval at 2 s and no
   query, a damaged file was found 2 s after the damage and made again 1 s later, and a backend
-  that had it mapped then found the exact rows (0 of 40 queries differ). The check holds its database connection while it reads: 1 to 2 s for a 7.1 GB file
-  in memory.
+  that had it mapped then found the exact rows (0 of 40 queries differ). The check finds each
+  file under the index's lock, lets the lock go, pops its snapshot, and reads the file with no lock
+  and no snapshot held (a cache file is replaced only by rename, never rewritten, so the file read
+  is the one found), at no more than `proven.verify_io_limit` a second over the whole check (64 MB
+  by default, 0 for no limit): about two minutes for a 7.1 GB file. A reload changes the rate of
+  later checks; a check under way keeps the rate it started with. Each database's verification
+  comes due at its own point in the interval, one at a time. Before round 27, A3, it read at full speed while
+  holding the index's lock, so DDL on the index, and every query behind the DDL, waited for the
+  read (1 to 2 s for 7.1 GB in memory, up to about a minute from disk), and it held a snapshot,
+  which held back VACUUM. X66 checks, at 1 MB a second, that the read of a file of several MB
+  takes at least half its size over that rate, that a `DROP INDEX` of the index it reads (with a
+  2 s `lock_timeout`, rolled back) gets its lock, and that the check's `backend_xmin` is null. `proven_verify`, run by
+  hand, reads at full speed under the index's lock.
 - **When the cache is not all in memory.** The cache file is mapped, so the system keeps in memory
   the pages that searches read, and reads the others from disk when a search needs them. A search
   reads the sketches of the lists it probes in runs, and the system reads those ahead. Past the
@@ -458,7 +489,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   cache leaves the index with none, and queries read the table, until there is room (red team
   round 24, A4; not tested on two file systems).
   `proven.cache_dir` (set in
-  `postgresql.conf`) puts the cache files in another directory, under one of this cluster's own:
+  `postgresql.conf`; a new value takes effect at the next restart) puts the cache files in another
+  directory, under one of this cluster's own:
   on a RAM-backed file system (a directory the server's OS user owns, mode 0700, such as one
   that systemd makes with `RuntimeDirectory=postgresql-proven`, `RuntimeDirectoryMode=0700` and
   `RuntimeDirectoryPreserve=yes`, then `proven.cache_dir = '/run/postgresql-proven'`; without
@@ -492,6 +524,23 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   directory it no longer names are not removed, nor is the cluster's directory there once its
   name changes (it is named by the system identifier and the data directory's path: so after
   `pg_upgrade`, or once the data directory has moved).
+  A reload does not move the caches (red team round 27, A7): before, `ALTER SYSTEM SET
+  proven.cache_dir` and `pg_reload_conf()` made every index miss its cache and rebuild it from the
+  table, two at a time, with the planner pricing the indexes out meanwhile. Postgres allows a
+  postmaster-only setting only to a library in `shared_preload_libraries`, which pg_proven does not
+  require, so the first process to use the setting after the server starts writes the value it read
+  to a marker of that run in `$PGDATA/pg_proven` (named by the postmaster's pid and start time), and
+  every process takes the value from there; the server's log says, at most once a minute, that the
+  caches stay where they are until a restart (a crash restart of the server keeps the value too, as
+  the postmaster's start time does not change). X67 checks that after a reload the caches stay in
+  the old directory, with no rebuild and exact searches, and that they are made in the new one after
+  a restart. The refusal's WARNING comes at most once a minute on the node, not once a backend
+  (round 26, A12; X67 checks that 30 new backends log it at most twice). On Kubernetes, an `emptyDir` (also with `medium:
+  Memory`) is usually mode 0777 without the sticky bit, and a volume under `fsGroup` is
+  group-writable (2775): both are refused. Give the server a directory of its own inside it, for
+  example with an init container that runs `mkdir -p /cache/pg && chown postgres /cache/pg &&
+  chmod 0700 /cache/pg` as root and `chmod 1777 /cache` (or `chmod 0755 /cache`, owned by root),
+  then set `proven.cache_dir = '/cache/pg'`; every directory above must pass the same check.
   Each backend maps the cache file in 4 KiB pages, and the kernel keeps a page-table entry for
   each page a backend has touched, outside every Postgres memory setting (RSS does not show it):
   at Cohere 1M (a 608 MB cache), 1.6 MB a backend and 415 MB for 256 backends (open-search-bench
@@ -1806,6 +1855,15 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   cost a tenth of a row handed out, which is low for a qual that costs more than the read of the
   row; in a guessed search, rows nearer than the last row handed out stay out; and EXPLAIN's
   "Rows Removed by Filter" does not count the rows the read checks.
+- **EXPLAIN ANALYZE** (Postgres 18, by its `explain_per_node_hook`; red team round 26, A11). Under a
+  proven Index Scan it adds, summed over the node's loops: `Proven Searches` (searches of the
+  cache), `Proven Lists Read` and `Proven Lists` (the lists those searches read, every list counted
+  for a search of all of them, and the index's lists), `Proven Exact` (false if any search dropped
+  rows without proof: some lists, or `proven.tail` below 1), `Proven Table Searches` (searches
+  answered from passes over the table, as this node had no cache) and `Proven Table Passes` (the
+  passes over the table for the rows a post-filter keeps, above). It does not show a wait for the
+  cache or its first whole read, page faults, or which filter path a search took; a Bitmap Index
+  Scan and a parallel worker's scan add nothing; and Postgres 17 adds nothing. `tests/once.py` X68.
 
 - **Sets and `==>`.** A `vector[]` column is indexed member by member, each under its row's
   ctid. `column ==> vquery(text, ...)` asks which rows have which named vectors, a row having a

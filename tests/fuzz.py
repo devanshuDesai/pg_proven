@@ -234,8 +234,10 @@ def gen_params(rng, seed):
         opts["sketch_dims"] = rng.choice([16, 32, 64])
     if rng.random() < 0.1:
         opts["coded_dims"] = rng.randint(1, P["d"])
-    if rng.random() < 0.1:
-        opts["read_checks"] = "true"
+    # (read_checks: true is the default; false, the PROVEN08 layout with its own read path, was never
+    # built here before red team round 27's note)
+    if rng.random() < 0.15:
+        opts["read_checks"] = rng.choice(["true", "false"])
     if P["metric"] == "ip" and rng.random() < 0.3:
         opts["norm_headroom"] = rng.choice([1.5, 3])
     if rng.random() < 0.3:

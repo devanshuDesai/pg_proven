@@ -10867,6 +10867,245 @@ def t_x65_preload_other_tablespace():
            bool(in_ts) and bool(in_base) and bad == 0,
            f"database {ts} (tablespace own): noted {bool(in_ts)}; database {base} (base/): noted {bool(in_base)}; within {took:.1f} s; {bad} of 10 differ")
 
+
+def t_x66_preload_checks_governed():
+    """X66: round 27, A3, and its note on databases that allow no connections. The preload launcher started a check
+    of a database whenever its directory's modification time changed, which a temporary table's files change: a
+    check a second under steady temporary-table use. Nothing capped checks across databases, the periodic ones came
+    due all at once, and the daily verification read every cache file whole at full speed, holding the index's lock
+    (DDL waited, and the queries behind the DDL) and a snapshot. A database with datallowconn = false failed its
+    check with a FATAL each time. Now: a check is started by a change in the relations' main files only; at most
+    proven.max_check_workers run at once; the verification finds the files under the lock, lets it go, and reads them
+    at no more than proven.verify_io_limit a second with no lock and no snapshot; such a database is passed over.
+    Four databases with a proven index each, one of them with datallowconn = false, proven.max_check_workers = 1,
+    verification every 6 s at 1 MB a second: (a) never more than one check at a time; a verification of a file of
+    several MB lasts at least half its size over the limit; while it reads, a DROP INDEX of that index with a 2 s
+    lock_timeout (rolled back) gets its lock, and the check's backend_xmin is null; (b) no FATAL for the database
+    that allows no connections; (c) 15 s of temporary tables (two clients) start no check, and a new proven index
+    starts one within 5 s; searches exact."""
+    conf = ("proven.preload = on\nlog_min_messages = debug1\nproven.verify_interval = 6\nproven.verify_io_limit = 1\n"
+            "proven.max_check_workers = 1")
+    n = Node("pl66", 28966).init(conf=conf, preload=True).start()
+    try:
+        dbs = ["postgres", "d1", "d2", "nc"]
+        for db in dbs[1:]:
+            n.sql(f"CREATE DATABASE {db}")
+        for db in dbs:
+            extensions(n, db=db)
+            load(n, n=30_000, d=96, db=db)
+            n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)", db=db)
+        n.sql("ALTER DATABASE nc ALLOW_CONNECTIONS false")
+        size = sum(f.stat().st_size for f in n.cache_files("items_ix"))
+        pg_oid = n.one("SELECT oid FROM pg_database WHERE datname = 'postgres'")
+        n.stop()
+        at = len(n.log())
+        n.start()
+        t0 = time.time()
+        most, first, last, dropped, xmins = 0, {}, {}, None, set()
+        while time.time() - t0 < 45:
+            rows = n.sql("SELECT pid, datname, backend_xmin::text FROM pg_stat_activity WHERE backend_type = 'proven preload check'")
+            most = max(most, len(rows))
+            now = time.time()
+            for pid, db, xmin in rows:
+                first.setdefault(pid, now)
+                last[pid] = now
+                # (a check of postgres seen for more than a second is its verification reading)
+                if db == "postgres" and now - first[pid] > 1.0:
+                    xmins.add(xmin)
+                    if dropped is None:
+                        try:
+                            with n.connect() as c:
+                                c.execute("BEGIN")
+                                c.execute("SET LOCAL lock_timeout = '2s'")
+                                c.execute("DROP INDEX items_ix")
+                                c.execute("ROLLBACK")
+                            dropped = True
+                        except Exception as e:  # (lock_timeout: the check held the index's lock)
+                            dropped = f"{type(e).__name__}"
+            time.sleep(0.1)
+        longest = max((last[pid] - first[pid] for pid in first), default=0.0)
+        expect = size / (1 << 20)  # (seconds at 1 MB a second)
+        log_a = n.log()[at:]
+        fatal_nc = log_a.count('database "nc" is not currently accepting connections')
+        passed_over = "allows no connections: not checked" in log_a
+        # (c) temporary tables, with the verification off
+        n.sql("ALTER SYSTEM SET proven.verify_interval = 0")
+        n.sql("ALTER SYSTEM SET proven.max_check_workers = 4")
+        n.sql("SELECT pg_reload_conf()")
+        # (checks queued behind the verifications at the cap of 1, the startup's among them, run first: until
+        # 8 s go by with none started)
+        started = f'starting background worker process "proven preload check of database {pg_oid}"'
+        quiet0 = time.time()
+        while time.time() - quiet0 < 90:
+            seen = n.log().count(started)
+            time.sleep(8)
+            if n.log().count(started) == seen:
+                break
+        mark = len(n.log())
+        stop = time.time() + 15
+
+        def churn():
+            with n.connect() as c:
+                while time.time() < stop:
+                    c.execute("BEGIN")
+                    c.execute("CREATE TEMP TABLE x (i int) ON COMMIT DROP")
+                    c.execute("INSERT INTO x VALUES (1)")
+                    c.execute("COMMIT")
+                    time.sleep(0.05)
+
+        workers = [threading.Thread(target=churn) for _ in range(2)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+        during = n.log()[mark:].count(started)
+        mark2 = len(n.log())
+        n.sql("CREATE INDEX items_ix2 ON items USING proven (embedding halfvec_l2_ops)")
+        new_index = n.wait_log(started, timeout=5, after=mark2)
+        bad, plans = exact(n, d=96, nq=5, plan="index")
+    finally:
+        n.destroy()
+    record("X66: preload checks: one change of the main files starts a check, temporary tables do not; at most proven.max_check_workers at once; "
+           "the verification paced, without the index's lock or a snapshot while it reads; a database that allows no connections passed over (round 27, A3)",
+           most <= 1 and expect >= 2 and longest >= 0.5 * expect and dropped is True and xmins <= {None} and len(xmins) > 0
+           and fatal_nc == 0 and passed_over and during == 0 and new_index and bad == 0,
+           f"(a) checks at once at most {most}; a file of {size / 2**20:.1f} MB, the longest check {longest:.1f} s (at 1 MB/s: {expect:.1f} s); "
+           f"DROP INDEX during the verification: {dropped}; backend_xmin while it read {sorted(map(str, xmins))}; "
+           f"(b) FATAL for nc {fatal_nc}, passed over {passed_over}; (c) checks during 15 s of temporary tables {during}, after a new index {new_index}; "
+           f"{bad} of 5 differ {plans}")
+
+
+def t_x67_cache_dir_until_restart():
+    """X67: round 27, A7; round 26, A12; and round 27's note on proven_rebuilds. proven.cache_dir is a reloadable
+    setting, and a reload that moved it made every index miss its cache and rebuild it from the table, leaving the
+    old files behind. Postgres allows postmaster-only settings only to preloaded libraries, so the first process
+    to use the setting after a start writes the value to a marker of that run, and every process takes it from there.
+    (a) cache_dir A, an index; set to B and reloaded: new backends' searches are exact through the index, no
+    rebuild starts, the cache stays in A, and the log says the new value waits for a restart; after a restart, the
+    cache is made in B. (b) A cache_dir that is refused (mode 0777, another owner): 30 new backends that search log
+    the WARNING at most twice, not 30 times. (c) proven_rebuilds, read from another database: a role without
+    pg_monitor sees no row of this database's rebuilds through proven_rebuilds_info() (the function under the view,
+    which is PUBLIC's; the view itself is granted to no other role), nor proven_reindexes_info()'s rows of other
+    databases; a member of pg_monitor sees them."""
+    a_dir, b_dir, c_dir = ROOT / "once-cdir67-a", ROOT / "once-cdir67-b", ROOT / "once-cdir67-c"
+    for d in (a_dir, b_dir, c_dir):
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir()
+        os.chmod(d, 0o1777)
+    n = Node("cd67", 28965).init(conf=f"proven.cache_dir = '{a_dir}'").start()
+    extensions(n)
+    try:
+        load(n, n=10_000, d=32)
+        n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        in_a = any(a_dir.rglob("*.seg"))
+        rebuilds0 = len(rebuilds_logged(n))
+        at = len(n.log())
+        n.sql(f"ALTER SYSTEM SET proven.cache_dir = '{b_dir}'")
+        n.sql("SELECT pg_reload_conf()")
+        time.sleep(1)
+        bad_a, plans_a = exact(n, d=32, nq=5, plan="index")
+        time.sleep(2)
+        kept = in_a and any(a_dir.rglob("*.seg")) and not any(b_dir.rglob("*.seg")) and len(rebuilds_logged(n)) == rebuilds0
+        said = "after the server started; the caches stay in" in n.log()[at:]
+        n.stop()
+        n.start()
+        exact(n, d=32, nq=1)
+        t0 = time.time()
+        while time.time() - t0 < 60 and not any(b_dir.rglob("*.seg")):
+            time.sleep(0.5)
+        in_b = any(b_dir.rglob("*.seg"))
+        bad_b, _ = exact(n, d=32, nq=5, plan="index")
+        # (c) before the next restart: the rebuild into B is this run's row
+        n.sql("CREATE DATABASE other")
+        extensions(n, db="other")
+        n.sql("CREATE ROLE plain LOGIN")
+        n.sql("CREATE ROLE mon LOGIN IN ROLE pg_monitor")
+        pg_oid = n.one("SELECT oid FROM pg_database WHERE datname = 'postgres'")
+        # (the view is owned by the extension's owner and granted to no other role; the function under it is
+        # PUBLIC's, so it is the one to filter: round 28, A4)
+        plain_rows = n.one("SELECT count(*) FROM proven_rebuilds_info() WHERE database = %s", pg_oid, db="other", user="plain")
+        mon_rows = n.one("SELECT count(*) FROM proven_rebuilds_info() WHERE database = %s", pg_oid, db="other", user="mon")
+        own_rows = n.one("SELECT count(*) FROM proven_rebuilds_info() WHERE database = %s", pg_oid, user="plain")
+        plain_fn = n.one("SELECT count(*) FROM proven_reindexes_info() WHERE database <> (SELECT oid FROM pg_database WHERE datname = current_database())", db="other", user="plain")
+        # (b) a refused cache_dir: the warning at most once a minute
+        nobody = __import__("pwd").getpwnam("nobody")
+        os.chown(c_dir, nobody.pw_uid, nobody.pw_gid)
+        os.chmod(c_dir, 0o777)
+        n.sql(f"ALTER SYSTEM SET proven.cache_dir = '{c_dir}'")
+        n.stop()
+        at2 = len(n.log())
+        n.start()
+        for _ in range(30):
+            with n.connect() as c:
+                c.execute("SELECT id FROM items ORDER BY embedding <=> (SELECT embedding FROM items LIMIT 1) LIMIT 5").fetchall()
+        warned = n.log()[at2:].count("proven.cache_dir is not used")
+    finally:
+        n.destroy()
+        for d in (a_dir, b_dir, c_dir):
+            shutil.rmtree(d, ignore_errors=True)
+    record("X67: proven.cache_dir keeps its value until the server restarts; its refusal is logged at most once a minute; "
+           "proven_rebuilds shows other databases' rebuilds to pg_monitor only (round 27, A7; round 26, A12)",
+           kept and said and bad_a == 0 and plans_a == {"index"} and in_b and bad_b == 0 and 1 <= warned <= 2
+           and plain_rows == 0 and plain_fn == 0 and mon_rows >= 1 and own_rows >= 1,
+           f"(a) after the reload: cache kept in A, none in B, no rebuild {kept}; said so {said}; {bad_a} of 5 differ {plans_a}; "
+           f"after a restart, cache in B {in_b}, {bad_b} of 5 differ; (b) WARNINGs from 30 backends {warned}; "
+           f"(c) rows of this database's rebuilds seen from another database: plain {plain_rows}, pg_monitor {mon_rows}; in this one, plain {own_rows}; "
+           f"other databases' automatic REINDEX rows seen by plain {plain_fn}")
+
+
+
+def t_x68_explain_shows_the_scan():
+    """X68: round 26, A11. EXPLAIN ANALYZE showed the same lines for a proven scan that read every list and one that
+    read two, and for one that ended in a pass over the table. On Postgres 18 (explain_per_node_hook) a proven index
+    scan now adds its searches, the lists they read of the index's, whether every row they dropped was dropped with
+    proof, and its passes over the table: (a) an exact search reads every list and says Exact true; (b) with
+    proven.probes = 2, 2 lists a search and Exact false; (c) a post-filter that keeps almost nothing (as X15) shows a
+    pass over the table; (d) the JSON form carries the same keys; plain EXPLAIN adds nothing."""
+    p = Node("ex68", 28964).init(conf="autovacuum = off").start()
+    extensions(p)
+    try:
+        if int(p.one("SHOW server_version_num")) < 180000:
+            skip("X68", "explain_per_node_hook is Postgres 18's")
+            return
+        load(p, n=20_000, d=32)
+        p.sql("ALTER TABLE items ADD COLUMN meta jsonb")
+        p.sql("UPDATE items SET meta = jsonb_build_object('k', id % 1000)")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops) WITH (lists = 64)")
+        p.sql("VACUUM ANALYZE items")
+        q = HalfVector(queries(1, 32)[0]).to_text()
+        sel = f"SELECT id FROM items ORDER BY embedding <=> '{q}' LIMIT 10"
+
+        def explain(sql, fmt="TEXT", *, analyze=True, probes=None):
+            with p.connect() as c:
+                c.execute("SET enable_seqscan = off")
+                if probes is not None:
+                    c.execute(f"SET proven.probes = {probes}")
+                rows = c.execute(f"EXPLAIN ({'ANALYZE, ' if analyze else ''}FORMAT {fmt}) {sql}").fetchall()
+            return "\n".join(r[0] if isinstance(r[0], str) else json.dumps(r[0]) for r in rows)
+
+        def prop(text, key):
+            m = re.search(rf"{key}: (\S+)", text)
+            return m.group(1) if m else None
+
+        a = explain(sel)
+        b = explain(sel, probes=2)
+        c = explain(f"SELECT id FROM items WHERE meta->>'k' = '5000' ORDER BY embedding <=> '{q}' LIMIT 5")
+        j = explain(sel, "JSON")
+        plain = explain(sel, analyze=False)
+        ok_a = prop(a, "Proven Searches") not in (None, "0") and prop(a, "Proven Lists Read") == prop(a, "Proven Lists") == "64" and prop(a, "Proven Exact") == "true"
+        ok_b = prop(b, "Proven Exact") == "false" and prop(b, "Proven Lists Read") is not None and int(prop(b, "Proven Lists Read")) == 2 * int(prop(b, "Proven Searches"))
+        ok_c = prop(c, "Proven Table Passes") not in (None, "0")
+        ok_j = '"Proven Searches"' in j and '"Proven Exact": true' in j
+        ok_plain = "Proven" not in plain
+    finally:
+        p.destroy()
+    record("X68: EXPLAIN ANALYZE of a proven scan shows its searches, lists read of the index's, whether exact, and its passes over the table (Postgres 18; round 26, A11)",
+           ok_a and ok_b and ok_c and ok_j and ok_plain,
+           f"(a) exact: searches {prop(a, 'Proven Searches')}, lists {prop(a, 'Proven Lists Read')} of {prop(a, 'Proven Lists')}, exact {prop(a, 'Proven Exact')}; "
+           f"(b) probes 2: searches {prop(b, 'Proven Searches')}, lists {prop(b, 'Proven Lists Read')}, exact {prop(b, 'Proven Exact')}; "
+           f"(c) a post-filter that keeps nothing: passes {prop(c, 'Proven Table Passes')}; (d) JSON {ok_j}; plain EXPLAIN adds nothing {ok_plain}")
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":

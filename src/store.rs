@@ -1052,7 +1052,7 @@ fn timeline() -> u32 {
 /// The timeline keeps a node that came back on another (a promoted standby, a restore to a point
 /// in time, an old primary rewound) from mapping a file of records its timeline does not have.
 fn run_path(index: pg_sys::Relation, meta: &Meta, first: usize, end: usize) -> PathBuf {
-    let root = if crate::CACHE_DIR.get().is_some_and(|d| !d.as_bytes().is_empty()) { roots().swap_remove(0) } else { PathBuf::from(ROOT_NOT_BACKED_UP) };
+    let root = if active_cache_dir().is_some_and(|d| !d.is_empty()) { roots().swap_remove(0) } else { PathBuf::from(ROOT_NOT_BACKED_UP) };
     let path = meta_path(&root, index, meta);
     let stem = path.file_name().map_or(String::new(), |n| n.to_string_lossy().trim_end_matches(".seg").to_owned());
     let done = meta.folded as usize / meta.record_len();
@@ -1937,7 +1937,7 @@ fn keep_within_budget(current: Option<(Rel, &Live)>) {
 /// as good.)
 pub(crate) fn roots() -> Vec<PathBuf> {
     let mut roots = Vec::with_capacity(2);
-    if let Some(dir) = crate::CACHE_DIR.get().and_then(|d| d.to_str().ok().map(str::to_owned)).filter(|d| !d.is_empty()) {
+    if let Some(dir) = active_cache_dir().filter(|d| !d.is_empty()) {
         let root = Path::new(&dir).join(cluster_name());
         if cache_dir_safe(&dir, &root) {
             roots.push(root);
@@ -1947,6 +1947,77 @@ pub(crate) fn roots() -> Vec<PathBuf> {
     roots.push(PathBuf::from(first));
     roots.push(PathBuf::from(then));
     roots
+}
+
+/// The marker files of this run of the server in `$PGDATA/pg_proven`: named for the postmaster's pid
+/// and start time, so a marker of an earlier run (also one a backup or pg_rewind copied) is not
+/// taken for this run's.
+fn run_marker(kind: &str) -> PathBuf {
+    // SAFETY: set by the postmaster before any backend starts.
+    let (pid, start) = unsafe { (pg_sys::PostmasterPid, pg_sys::PgStartTime) };
+    Path::new(ROOT).join(format!("{kind}.{pid}.{start}"))
+}
+
+/// `proven.cache_dir` as this run of the server uses it: the value the first process to use it
+/// after the server started read (red team round 27, A7). The setting can be reloaded, and a reload
+/// that moved it made every index on the node miss its cache and rebuild it from the table, with
+/// the old files left behind. Postgres allows a postmaster-only setting only to a library in
+/// `shared_preload_libraries`, which pg_proven does not require; so the first process writes the
+/// value it read to a marker file of this run (`run_marker`), and every process takes the value
+/// from there, warning once where the setting now says otherwise: a new value takes effect at the
+/// next restart.
+fn active_cache_dir() -> Option<String> {
+    thread_local! {
+        static ACTIVE: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+    }
+    if let Some(active) = ACTIVE.with_borrow(|a| a.clone()) {
+        return active;
+    }
+    let now = crate::CACHE_DIR.get().and_then(|d| d.to_str().ok().map(str::to_owned)).unwrap_or_default();
+    let marker = run_marker("cache_dir");
+    let active = match fs::read_to_string(&marker) {
+        Ok(active) => Some(active),
+        Err(_) => {
+            // (written whole to a file of this process's, then linked to the marker's name, which
+            // fails if another process linked first: then its value is the one)
+            let _ = fs::create_dir_all(ROOT);
+            // SAFETY: the process's own pid.
+            let tmp = Path::new(ROOT).join(format!("cache_dir.tmp.{}", unsafe { libc::getpid() }));
+            let linked = fs::write(&tmp, &now).and_then(|()| fs::hard_link(&tmp, &marker));
+            let _ = fs::remove_file(&tmp);
+            match linked {
+                Ok(()) => {
+                    // (and the markers of earlier runs go)
+                    let mine = marker.file_name().map(|n| n.to_owned());
+                    for e in fs::read_dir(ROOT).into_iter().flatten().flatten() {
+                        let name = e.file_name();
+                        // (another process's temporary file too: removed before it links, that
+                        // process finds the marker this one linked)
+                        let stale = name.to_str().is_some_and(|n| n.starts_with("cache_dir.") || n.starts_with("cache_dir_warned.") || n.starts_with("cache_dir_changed."));
+                        if stale && Some(&name) != mine.as_ref() && run_marker("cache_dir_warned").file_name() != Some(&name) && run_marker("cache_dir_changed").file_name() != Some(&name) {
+                            let _ = fs::remove_file(e.path());
+                        }
+                    }
+                    Some(now.clone())
+                }
+                Err(_) => fs::read_to_string(&marker).ok(),
+            }
+        }
+    };
+    // (a marker that cannot be written or read: the setting as it is, as before)
+    let active = active.unwrap_or_else(|| now.clone());
+    if active != now {
+        // (in the server's log, once a minute on the node: not to every new backend's client)
+        let marker = run_marker("cache_dir_changed");
+        let recent = fs::metadata(&marker).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < std::time::Duration::from_secs(60));
+        if !recent {
+            let _ = fs::write(&marker, b"");
+            log!("proven: proven.cache_dir was changed to '{now}' after the server started; the caches stay in '{active}' until the server restarts");
+        }
+    }
+    let active = Some(active);
+    ACTIVE.with_borrow_mut(|a| *a = Some(active.clone()));
+    active
 }
 
 /// Whether this cluster's directory under `proven.cache_dir` is safe to keep caches in (red team round
@@ -1995,7 +2066,17 @@ fn cache_dir_safe(dir: &str, root: &Path) -> bool {
         Ok(_) => above(Path::new(dir)),
     };
     if let Some(why) = &why {
-        warning!("proven: proven.cache_dir is not used, as {why}: cache files go to the data directory's pg_proven");
+        // (once a minute on the node, not once a backend: a pooler that cycles backends logged it
+        // again and again, red team round 26, A12)
+        let marker = run_marker("cache_dir_warned");
+        let recent = fs::metadata(&marker).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < std::time::Duration::from_secs(60));
+        if recent {
+            debug1!("proven: proven.cache_dir is not used, as {why}: cache files go to the data directory's pg_proven");
+        } else {
+            let _ = fs::create_dir_all(ROOT);
+            let _ = fs::write(&marker, b"");
+            warning!("proven: proven.cache_dir is not used, as {why}: cache files go to the data directory's pg_proven (said at most once a minute)");
+        }
     }
     CHECKED.with_borrow_mut(|c| *c = Some((dir.to_owned(), why.is_none())));
     why.is_none()
@@ -3220,8 +3301,25 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
 /// as damaged (`verified::damaged`), so that every backend drops its map at its next search and,
 /// mapping the file again, reads it whole, removes it and has the cache made again.
 pub(crate) fn check_file(index: pg_sys::Relation, meta: &Meta) -> Option<(String, i64, bool)> {
+    check_planned(&check_plan(index, meta)?, &mut |_| {})
+}
+
+/// What `check_file` reads, found while the caller holds the index's lock: the cache file and the
+/// cache it must be, with the mask over it (its name, its bytes and the checksum it says the file
+/// has) where a VACUUM wrote one; or the verdict already, for a mask that fails. `check_planned`
+/// then reads the file without the lock (red team round 27, A3: the periodic verification of a
+/// 7 GB file held the index's lock, and DDL and the queries behind it waited): cache files are only
+/// ever replaced by rename, never rewritten, so the file read is the one found, whatever happens to
+/// the index meanwhile.
+pub(crate) enum CheckPlan {
+    File { path: PathBuf, want: CacheId, mask: Option<(String, i64, u64)> },
+    Done((String, i64, bool)),
+}
+
+/// `check_file`'s first step (see `CheckPlan`). `None` where no root holds the file.
+pub(crate) fn check_plan(index: pg_sys::Relation, meta: &Meta) -> Option<CheckPlan> {
     if let Some(path) = roots().iter().map(|root| meta_path(root, index, meta)).find(|p| p.is_file()) {
-        return check_path(&path, &meta.cache_id(0));
+        return Some(CheckPlan::File { path, want: meta.cache_id(0), mask: None });
     }
     // A cache that a VACUUM wrote as a mask (`Mask`): the mask, read whole and checked, then the
     // cache file it is over, checked as above. Its name and bytes are the two files'.
@@ -3231,19 +3329,31 @@ pub(crate) fn check_file(index: pg_sys::Relation, meta: &Meta) -> Option<(String
     let len = fs::metadata(&path).map_or(0, |m| m.len()) as i64;
     let mask = match read_mask(&path) {
         Some(m) if (m.generation, m.fold, m.nonce) == (meta.generation, meta.fold, meta.fold_nonce) && m.base.0 < m.fold => m,
-        _ => return Some((name, len, false)),
+        _ => return Some(CheckPlan::Done((name, len, false))),
     };
     // (the cache file it is over: in any root, as a search finds it)
     let want = CacheId { generation: meta.generation, fold: mask.base.0, nonce: mask.base.1, rows: mask.base.2, folded: meta.folded };
-    let Some(base) = roots.iter().map(|root| cache_path(root, index, meta.generation, mask.base.0, mask.base.1)).find(|p| p.is_file()) else {
-        // (no such file on this node: a search makes the cache again from the pages, as for a
-        // missing cache file; nothing here is damaged)
-        return None;
+    // (no such file on this node: a search makes the cache again from the pages, as for a missing
+    // cache file; nothing here is damaged)
+    let base = roots.iter().map(|root| cache_path(root, index, meta.generation, mask.base.0, mask.base.1)).find(|p| p.is_file())?;
+    Some(CheckPlan::File { path: base, want, mask: Some((name, len, mask.base_sum)) })
+}
+
+/// `check_file`'s second step: reads the file `plan` names whole, calling `pace` with the bytes read
+/// so far every 32 MB (the periodic verification sleeps there to keep to `proven.verify_io_limit`).
+pub(crate) fn check_planned(plan: &CheckPlan, pace: &mut dyn FnMut(u64)) -> Option<(String, i64, bool)> {
+    let (path, want, mask) = match plan {
+        CheckPlan::Done(verdict) => return Some(verdict.clone()),
+        CheckPlan::File { path, want, mask } => (path, want, mask),
     };
-    let (base_name, base_len, sound) = check_path(&base, &want).unwrap_or_else(|| (base.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()), 0, false));
+    let Some((mask_name, mask_len, mask_sum)) = mask else {
+        return check_path(path, want, pace);
+    };
+    // (a file gone since it was found, swept as its index moved on: not damage, round 28, A8)
+    let (base_name, base_len, sound) = check_path(path, want, pace)?;
     // (and the mask is the one made over this file: its checksum, as the mask says)
-    let sound = sound && base_sum(&base).is_some_and(|sum| sum == mask.base_sum);
-    Some((format!("{base_name} less {name}"), base_len + len, sound))
+    let sound = sound && base_sum(path).is_some_and(|sum| sum == *mask_sum);
+    Some((format!("{base_name} less {mask_name}"), base_len + mask_len, sound))
 }
 
 /// The checksum a cache file ends with (`Mapped::sum`), read from its trailer.
@@ -3259,8 +3369,9 @@ fn base_sum(path: &Path) -> Option<u64> {
     Some(u64::from_le_bytes(word))
 }
 
-/// `check_file` of the cache file at `path`, which must be the cache `want` names.
-fn check_path(path: &Path, want: &CacheId) -> Option<(String, i64, bool)> {
+/// `check_file` of the cache file at `path`, which must be the cache `want` names (`pace`: as for
+/// `check_planned`).
+fn check_path(path: &Path, want: &CacheId, pace: &mut dyn FnMut(u64)) -> Option<(String, i64, bool)> {
     let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
     let file = File::open(&path).ok()?;
     let stat = file.metadata().ok()?;
@@ -3289,7 +3400,16 @@ fn check_path(path: &Path, want: &CacheId) -> Option<(String, i64, bool)> {
         return damaged(name);
     }
     let body = map.len() - if id.is_some() { TRAILER5_LEN } else { TRAILER_LEN };
-    let sum = sealed_sum(checksum_ticked(&map[..body], || pgrx::check_for_interrupts()), id.as_ref());
+    let mut read = 0u64;
+    let sum = sealed_sum(
+        checksum_ticked(&map[..body], || {
+            pgrx::check_for_interrupts();
+            pace(read);
+            read += 32 << 20;
+        }),
+        id.as_ref(),
+    );
+    pace(len);
     if sum != word(end) || map.failed().is_some() {
         return damaged(name);
     }

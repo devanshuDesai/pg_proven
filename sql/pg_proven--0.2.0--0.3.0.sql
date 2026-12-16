@@ -38,11 +38,13 @@ CREATE FUNCTION proven_rebuilds_info() RETURNS TABLE (
     failures int, started timestamptz)
     STRICT VOLATILE PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_rebuilds_info_wrapper';
 -- The rebuilds of indexes' caches from the table that this node has under way, or did last (one
--- row per index; rows of other databases show the index's oid only).
+-- row per index). Rows of other databases are shown only to members of pg_monitor, and with the
+-- index's oid only.
 CREATE VIEW proven_rebuilds AS
 SELECT r.database, CASE WHEN r.database = d.oid THEN r.index::regclass END AS index, r.index AS index_oid, r.state, r.phase, r.pid,
        r.rows_done, r.rows_total, r.failures, r.started
-FROM proven_rebuilds_info() r, (SELECT oid FROM pg_database WHERE datname = current_database()) d;
+FROM proven_rebuilds_info() r, (SELECT oid FROM pg_database WHERE datname = current_database()) d
+WHERE r.database = d.oid OR pg_has_role('pg_monitor', 'USAGE');
 
 -- Filter columns of uuid and text (and varchar, which takes text's class), kept as a 64-bit hash
 -- of each value, by the type's own hash function under the column's collation: = only (with IN

@@ -43,7 +43,9 @@ pub(crate) static REBUILD_PASSES: GucSetting<i32> = GucSetting::<i32>::new(1);
 const SLOTS: usize = 64;
 const HAVE: usize = 1024;
 const PASSES: usize = 1024;
-const NAME: &std::ffi::CStr = c"pg_proven rebuilds 4";
+// (5: its times are on the monotonic clock since round 28; a library swapped in without a restart
+// makes its own segment rather than read the old one's wall-clock times)
+const NAME: &std::ffi::CStr = c"pg_proven rebuilds 5";
 
 // A slot's states.
 const FREE: u32 = 0;
@@ -150,9 +152,15 @@ fn locked<R>(t: &Shared, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Microseconds on the system's monotonic clock, the same in every process: the timers here (a
+/// starting slot gone stale, the retry pause, the wait for a free worker, a worker's escape from a
+/// lock wait) do not move when the wall clock is stepped (red team round 27; fold.rs and
+/// reindex.rs do the same).
 fn now() -> i64 {
-    // SAFETY: reads the clock.
-    unsafe { pg_sys::GetCurrentTimestamp() }
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: writes the struct given.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec * 1_000_000 + ts.tv_nsec / 1_000
 }
 
 fn my_db() -> u32 {
@@ -1054,14 +1062,20 @@ fn proven_rebuild(index: pg_sys::Oid, wait: default!(bool, true)) -> String {
 #[pg_extern(volatile, parallel_safe)]
 fn proven_rebuilds_info() -> TableIterator<'static, (name!(database, pg_sys::Oid), name!(index, pg_sys::Oid), name!(state, String), name!(phase, String), name!(pid, i32), name!(rows_done, i64), name!(rows_total, i64), name!(failures, i32), name!(started, Option<pgrx::datum::TimestampWithTimeZone>))> {
     let mut rows = Vec::new();
+    // (other databases' rows only to members of pg_monitor, here as in the view, so that a direct
+    // call shows no more: round 28, A4)
+    // SAFETY: the session's user, and the catalog's role membership.
+    let monitor = unsafe { pg_sys::has_privs_of_role(pg_sys::GetUserId(), pg_sys::Oid::from(pg_sys::ROLE_PG_MONITOR)) };
     if let Some(t) = shared() {
         for s in &t.slots {
             let r = locked(t, || (s.state.load(Relaxed), s.db.load(Relaxed), s.index.load(Relaxed), s.phase.load(Relaxed), s.pid.load(Relaxed), s.done.load(Relaxed), s.all.load(Relaxed), s.failures.load(Relaxed), s.started.load(Relaxed)));
-            if r.0 == FREE {
+            if r.0 == FREE || (r.1 != my_db() && !monitor) {
                 continue;
             }
             let state = ["free", "starting", "running", "done", "failed"][r.0 as usize % 5].to_owned();
-            let started = pgrx::datum::TimestampWithTimeZone::try_from(r.8).ok();
+            // (`started` is on the monotonic clock: shown as the wall clock's time that long ago)
+            // SAFETY: reads the clock.
+            let started = pgrx::datum::TimestampWithTimeZone::try_from(unsafe { pg_sys::GetCurrentTimestamp() } - (now() - r.8)).ok();
             rows.push((pg_sys::Oid::from(r.1), pg_sys::Oid::from(r.2), state, PHASES[r.3 as usize % PHASES.len()].to_owned(), r.4, r.5 as i64, r.6 as i64, r.7 as i32, started));
         }
     }
@@ -1071,12 +1085,13 @@ fn proven_rebuilds_info() -> TableIterator<'static, (name!(database, pg_sys::Oid
 extension_sql!(
     r#"
 -- The rebuilds of indexes' caches (from the table, or from the pages for a format 4 index) that
--- this node has under way, or did last (one row per index; rows of other databases show the
--- index's oid only).
+-- this node has under way, or did last (one row per index). Rows of other databases are shown only
+-- to members of pg_monitor, and with the index's oid only.
 CREATE VIEW proven_rebuilds AS
 SELECT r.database, CASE WHEN r.database = d.oid THEN r.index::regclass END AS index, r.index AS index_oid, r.state, r.phase, r.pid,
        r.rows_done, r.rows_total, r.failures, r.started
-FROM proven_rebuilds_info() r, (SELECT oid FROM pg_database WHERE datname = current_database()) d;
+FROM proven_rebuilds_info() r, (SELECT oid FROM pg_database WHERE datname = current_database()) d
+WHERE r.database = d.oid OR pg_has_role('pg_monitor', 'USAGE');
 "#,
     name = "proven_rebuilds_view",
     requires = [proven_rebuilds_info]

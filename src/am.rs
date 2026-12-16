@@ -4833,7 +4833,25 @@ enum Pass {
     Interrupted,
 }
 
+/// What a scan did, over all its rescans, for EXPLAIN ANALYZE (Postgres 18: `explain_node`; red
+/// team round 26, A11: the plan looked the same for a 0.4 ms query and a 2 s one).
+#[derive(Default, Clone, Copy)]
+struct Shown {
+    /// Searches of the cache, and the lists they read (each search of every list counts them all).
+    searches: u64,
+    lists_read: u64,
+    /// The index's lists (0: no cache searched).
+    lists: u64,
+    /// Did any search drop rows without proof (some lists, or a tail below 1)?
+    guessed: bool,
+    /// Searches answered from passes over the table, as this node had no cache of the index.
+    table_searches: u64,
+    /// Passes over the table for the rows a post-filter keeps (`drain`).
+    drains: u64,
+}
+
 struct ScanState {
+    shown: Shown,
     active: bool,
     probes: usize, // lists to search; 0 for all
     measured: bool, // were they chosen by proven.recall (so searched with the tail they were measured at)?
@@ -5096,6 +5114,7 @@ impl ScanState {
     /// (`ends_query`). After an interrupt that ends nothing (a barrier event, a request to log
     /// memory), the pass runs again, twice at most.
     unsafe fn drain(&mut self, scan: pg_sys::IndexScanDesc) -> bool {
+        self.shown.drains += 1;
         // SAFETY: the backend's own count of held-off interrupts.
         let held = unsafe { pg_sys::InterruptHoldoffCount };
         for _ in 0..3 {
@@ -5590,6 +5609,7 @@ impl ScanState {
             self.pass = None;
             (self.hits, self.at, self.k, self.done) = (hits, 0, k, k >= rows);
             self.searches += 1;
+            self.shown.table_searches += 1;
             return;
         }
         // Rows that pass an array qual's signature only by chance are dropped by the executor's
@@ -5631,6 +5651,10 @@ impl ScanState {
                 self.scratch.advise = ask.then_some(advise as fn(&[u8]));
                 let faults = if some { major_faults() } else { 0 }; // (`waited`: a search of some lists)
                 let hits = m.seg.search_also(&self.query, need, probes, self.tol, self.include.as_deref(), tail, &also, &mut self.scratch);
+                self.shown.searches += 1;
+                self.shown.lists = m.seg.lists() as u64;
+                self.shown.lists_read += if some { probes } else { m.seg.lists() } as u64;
+                self.shown.guessed |= tail.share < 1.0 || some;
                 self.scratch.advise = None; // (the scan's other searches, of every list, never ask)
                 // Bytes the search read do not match their checksum (bad media, a lost write, a
                 // fault below the file system, after the file was checked whole), or a read under
@@ -5833,6 +5857,7 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             through_before: 0.0,
             covers: usize::MAX,
             check_at: usize::MAX,
+            shown: Shown::default(),
         };
         (*scan).opaque = PgMemoryContexts::CurrentMemoryContext.leak_and_drop_on_delete(state).cast();
         if norderbys > 0 {
@@ -7681,5 +7706,61 @@ fn proven_fold(index: pg_sys::Oid) -> i64 {
         crate::reindex::after_fold(rel); // (with nothing to fold too: the index may have outgrown its lists)
         pg_sys::index_close(rel, pg_sys::RowExclusiveLock as pg_sys::LOCKMODE);
         unfolded
+    }
+}
+
+/// EXPLAIN ANALYZE's lines for a proven index scan (Postgres 18's `explain_per_node_hook`; red team
+/// round 26, A11): the searches of the cache and the lists they read of the index's, whether every
+/// row they dropped was dropped with proof, the searches answered from passes over the table (no
+/// cache on this node) and the passes over the table for a post-filter's rows. Summed over the
+/// node's loops. Other nodes, and EXPLAIN without ANALYZE, are left as they are.
+#[cfg(feature = "pg18")]
+pub(crate) mod explain {
+    use pgrx::prelude::*;
+
+    static mut PREV: pg_sys::explain_per_node_hook_type = None;
+
+    /// Sets the hook (in `_PG_init`), after the one already set, which is called first.
+    pub(crate) fn install() {
+        // SAFETY: _PG_init runs once per process, before any EXPLAIN.
+        unsafe {
+            PREV = pg_sys::explain_per_node_hook;
+            pg_sys::explain_per_node_hook = Some(hook);
+        }
+    }
+
+    #[pg_guard]
+    unsafe extern "C-unwind" fn hook(planstate: *mut pg_sys::PlanState, ancestors: *mut pg_sys::List, relationship: *const std::ffi::c_char, plan_name: *const std::ffi::c_char, es: *mut pg_sys::ExplainState) {
+        // SAFETY: the plan state and ExplainState EXPLAIN hands every hook; the scan's descriptor
+        // and its state, ours where the index is a proven index, live until ExecutorEnd, after the
+        // plan is printed.
+        unsafe {
+            if let Some(prev) = PREV {
+                prev(planstate, ancestors, relationship, plan_name, es);
+            }
+            if !(*es).analyze || planstate.is_null() || (*planstate).type_ != pg_sys::NodeTag::T_IndexScanState {
+                return;
+            }
+            let desc = (*planstate.cast::<pg_sys::IndexScanState>()).iss_ScanDesc;
+            if desc.is_null() || (*desc).opaque.is_null() || (*desc).indexRelation.is_null() {
+                return;
+            }
+            if (*(*(*desc).indexRelation).rd_rel).relam != pg_sys::get_index_am_oid(c"proven".as_ptr(), true) {
+                return;
+            }
+            let shown = (*(*desc).opaque.cast::<super::ScanState>()).shown;
+            if shown.searches > 0 {
+                pg_sys::ExplainPropertyInteger(c"Proven Searches".as_ptr(), std::ptr::null(), shown.searches as i64, es);
+                pg_sys::ExplainPropertyInteger(c"Proven Lists Read".as_ptr(), std::ptr::null(), shown.lists_read as i64, es);
+                pg_sys::ExplainPropertyInteger(c"Proven Lists".as_ptr(), std::ptr::null(), shown.lists as i64, es);
+                pg_sys::ExplainPropertyBool(c"Proven Exact".as_ptr(), !shown.guessed, es);
+            }
+            if shown.table_searches > 0 {
+                pg_sys::ExplainPropertyInteger(c"Proven Table Searches".as_ptr(), std::ptr::null(), shown.table_searches as i64, es);
+            }
+            if shown.drains > 0 {
+                pg_sys::ExplainPropertyInteger(c"Proven Table Passes".as_ptr(), std::ptr::null(), shown.drains as i64, es);
+            }
+        }
     }
 }

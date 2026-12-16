@@ -381,11 +381,17 @@ unsafe fn start(db: u32, oid: u32, owner: u32) {
 #[pg_extern(volatile, parallel_safe)]
 fn proven_reindexes_info() -> TableIterator<'static, (name!(database, pg_sys::Oid), name!(index, pg_sys::Oid), name!(state, String), name!(pid, i32), name!(since, Option<pgrx::datum::TimestampWithTimeZone>), name!(next_try, Option<pgrx::datum::TimestampWithTimeZone>))> {
     let mut rows = Vec::new();
+    // (other databases' rows only to members of pg_monitor: round 28, A4)
+    // SAFETY: the session's user, the catalog's role membership, and this backend's database.
+    let (monitor, mine) = unsafe { (pg_sys::has_privs_of_role(pg_sys::GetUserId(), pg_sys::Oid::from(pg_sys::ROLE_PG_MONITOR)), u32::from(pg_sys::MyDatabaseId)) };
     if let Some(t) = shared() {
         let (mono, wall) = (now(), unsafe { pg_sys::GetCurrentTimestamp() });
         let at = |x: i64| pgrx::datum::TimestampWithTimeZone::try_from(wall - (mono - x)).ok();
         for s in &t.slots {
             let r = locked(t, || (s.state.load(Relaxed), s.db.load(Relaxed), s.index.load(Relaxed), s.pid.load(Relaxed), s.since.load(Relaxed)));
+            if r.1 != mine && !monitor {
+                continue;
+            }
             let (state, next) = match r.0 {
                 QUEUED => ("queued", None),
                 STARTING if mono - r.4 < START_WAIT => ("starting", None),
