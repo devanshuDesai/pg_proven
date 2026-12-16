@@ -6735,6 +6735,11 @@ def t_x16_drain_edges():
         c.execute("SET enable_seqscan = off")
         c.execute("SET client_min_messages = debug1")
         c.add_notice_handler(note)
+        # a UNION ALL with no ORDER BY sets no order between its branches: Postgres 17 puts these forms under a
+        # Parallel Append, which can give the second branch's rows first. The forms run serial here; the parallel
+        # form is checked on its own after them
+        c.execute("SET max_parallel_workers_per_gather = 0")
+        ref.execute("SET max_parallel_workers_per_gather = 0")
         for name, (sql, refsql, _) in forms.items():
             want = [kept(ref.execute(refsql or sql, {"q": q}).fetchall()) for q in qs]
             notes.clear()
@@ -6744,6 +6749,31 @@ def t_x16_drain_edges():
             except psycopg.Error as e:
                 wrong[name], failed[name] = len(qs), str(e).splitlines()[0][:120]
             drained[name] = len(notes)
+        c.execute("RESET max_parallel_workers_per_gather")
+        # the UNION ALL under a Parallel Append: rows can come from either branch first, and a worker or the leader
+        # runs the index branch whole, so each branch keeps its own order. The index branch's rows are the first of a
+        # sequential scan's, in order; the others are the first pinned rows; 8 rows in all; no pass
+        # (with min_parallel_table_scan_size 0 too, the planner puts a Gather under the first branch instead)
+        for s in ("parallel_setup_cost = 0", "parallel_tuple_cost = 0"):
+            c.execute(f"SET {s}")
+        usql = forms["UNION ALL"][0]
+        uplan = "\n".join(r[0] for r in c.execute("EXPLAIN " + usql, {"q": qs[0]}))
+        pins = ref.execute(pinned).fetchall()
+        notes.clear()
+        bad = 0
+        try:
+            for q in qs:
+                rows = c.execute(usql, {"q": q}).fetchall()
+                near = kept(ref.execute(rare, {"q": q}).fetchall())
+                mine = [r for r in rows if r[1] != -1.0]
+                theirs = [r for r in rows if r[1] == -1.0]
+                bad += len(rows) != 8 or mine != near[:len(mine)] or theirs != pins[:len(theirs)]
+        except psycopg.Error as e:
+            bad, failed["UNION ALL, parallel"] = len(qs), str(e).splitlines()[0][:120]
+        wrong["UNION ALL, parallel"], drained["UNION ALL, parallel"] = bad, len(notes)
+        parallel_append = "Parallel Append" in uplan
+        for s in ("parallel_setup_cost", "parallel_tuple_cost"):
+            c.execute(f"RESET {s}")
         subplan = "SubPlan" in "\n".join(r[0] for r in c.execute("EXPLAIN " + forms["SubPlan"][0], {"q": qs[0]}))
         # a bad cast on the row farthest from the query, which the index path never reaches; the scan reads on
         early = len(errors)  # (the row with no vector: the pass skips it)
@@ -6844,17 +6874,19 @@ def t_x16_drain_edges():
         got = [c.execute(wide, {"q": q}).fetchall() for q in wq]
         wrong["TOAST"] = sum(g != kept(ref.execute(wide, {"q": q}).fetchall()) for g, q in zip(got, wq))
         drained["TOAST"] = len(notes)
-    check("X16: 10 searches in each form (OFFSET, WITH TIES, UNION ALL, a bound, L2, inner product, SubPlans, bad casts, "
+    check("X16: 10 searches in each form (OFFSET, WITH TIES, UNION ALL serial and under a Parallel Append, a bound, L2, inner product, SubPlans, bad casts, "
           "a cursor in parts, a parallel worker, a partial index, TOAST) give a sequential scan's rows, with no error",
           all(v == 0 for v in wrong.values()) and not failed and not late_warnings and hot > 0 and toast > 0,
           f"{wrong}; errors {failed}; warnings {late_warnings[:2]}; HOT-updated rows {hot}; TOAST bytes {toast}")
     drains = {name: d for name, (_, _, d) in forms.items()}
-    drains.update({"InitPlan, late": None, "InitPlan, first": True, "bad cast, farthest": None, "cursor in parts": True, "parallel": False, "guessed": None, "partial": False, "TOAST": True})
+    drains.update({"InitPlan, late": None, "InitPlan, first": True, "bad cast, farthest": None, "cursor in parts": True, "parallel": False, "guessed": None, "partial": False, "TOAST": True,
+                   "UNION ALL, parallel": False})
     check("X16: the pass runs where its quals keep almost nothing, and not for a 5% filter under LIMIT 100, a SubPlan, a "
           "parallel worker or a partial index; a bad cast on the farthest row rolls back each pass that the same search without it runs",
           all(drained[k] >= 1 if v else drained[k] == 0 for k, v in drains.items() if v is not None) and rolled == drained["bad cast, no vector"] >= 1 and early == 0
-          and drained["bad cast, farthest"] == 0 and subplan and order,
-          f"{drained}; rolled back {rolled} (and {early} before); SubPlan in the plan: {subplan}; InitPlan checked second: {order}")
+          and drained["bad cast, farthest"] == 0 and subplan and order and parallel_append,
+          f"{drained}; rolled back {rolled} (and {early} before); SubPlan in the plan: {subplan}; InitPlan checked second: {order}; "
+          f"Parallel Append in the UNION ALL plan: {parallel_append}")
     p.destroy()
 
 
