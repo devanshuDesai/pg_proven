@@ -80,8 +80,9 @@ pub(crate) static REINDEX_GROWTH: GucSetting<f64> = GucSetting::<f64>::new(4.0);
 /// milliseconds (0: no limit).
 pub(crate) static RECALIBRATE_TIMEOUT: GucSetting<i32> = GucSetting::<i32>::new(30 * 60 * 1000);
 
-const SLOTS: usize = 16;
-const NAME: &CStr = c"pg_proven reindexes 1";
+const SLOTS: usize = 64;
+// (a new name with the new size: a server that loaded the 16-slot library keeps its table)
+const NAME: &CStr = c"pg_proven reindexes 2";
 
 // A slot's states.
 const FREE: u32 = 0;
@@ -264,71 +265,43 @@ unsafe extern "C-unwind" fn at_end(event: pg_sys::XactEvent::Type, _arg: *mut st
     }
 }
 
-/// Starts the oldest queued rebuild (`QUEUED`), as a rebuild ends.
+/// Starts the oldest queued rebuild (`QUEUED`) in its own slot, unless a rebuild runs or starts:
+/// as a rebuild ends, normally or not (`on_exit`), and as a worker that found another running
+/// gives way. A worker that cannot be registered leaves its slot queued (the next rebuild to end,
+/// or the next one asked for, starts it). (No Postgres call here can raise an error.)
 unsafe fn start_next() {
     let Some(t) = shared() else { return };
+    let at = now();
     let next = locked(t, || {
-        (0..SLOTS)
-            .filter(|&i| t.slots[i].state.load(Relaxed) == QUEUED)
-            .min_by_key(|&i| t.slots[i].since.load(Relaxed))
-            .map(|i| (t.slots[i].db.load(Relaxed), t.slots[i].index.load(Relaxed), t.slots[i].owner.load(Relaxed)))
+        if busy(t, at) {
+            return None;
+        }
+        let i = (0..SLOTS).filter(|&i| t.slots[i].state.load(Relaxed) == QUEUED).min_by_key(|&i| t.slots[i].since.load(Relaxed))?;
+        let s = &t.slots[i];
+        s.state.store(STARTING, Relaxed);
+        s.pid.store(0, Relaxed);
+        s.since.store(at, Relaxed);
+        Some((i, s.index.load(Relaxed)))
     });
-    if let Some((db, oid, owner)) = next {
-        // SAFETY: as `start`'s callers: no Postgres call that can raise an error.
-        unsafe { start(db, oid, owner) };
+    if let Some((i, oid)) = next {
+        // SAFETY: a claimed slot; no Postgres call that can raise an error.
+        if !unsafe { register(i, oid) } {
+            locked(t, || t.slots[i].state.store(QUEUED, Relaxed));
+        }
     }
 }
 
-/// Starts a worker to rebuild index `oid` of database `db` as its `owner`, unless one runs already
-/// or the index's last try failed within its wait. (No Postgres call here can raise an error: a
-/// transaction that has committed must not.)
-unsafe fn start(db: u32, oid: u32, owner: u32) {
-    let Some(t) = shared() else { return };
-    let at = now();
-    let claimed = locked(t, || {
-        let busy = t.slots.iter().any(|s| match s.state.load(Relaxed) {
-            RUNNING => true,
-            STARTING => at - s.since.load(Relaxed) < START_WAIT,
-            _ => false,
-        });
-        let mine = |s: &Slot| s.db.load(Relaxed) == db && s.index.load(Relaxed) == oid;
-        let waiting = t.slots.iter().any(|s| mine(s) && s.state.load(Relaxed) == FAILED && at - s.since.load(Relaxed) < RETRY);
-        if waiting {
-            return None;
-        }
-        if busy {
-            // (round 25, A1: one rebuild runs at a time, and a request that found it running was
-            // dropped, with nothing to ask again where nothing more was written: partitions loaded
-            // in one statement each needed one, and most stayed unrebuilt. It is queued in a free
-            // slot, and the running worker starts the oldest as it ends.)
-            let queued = |s: &Slot| matches!(s.state.load(Relaxed), QUEUED | STARTING | RUNNING);
-            if !t.slots.iter().any(|s| mine(s) && queued(s)) {
-                if let Some(s) = t.slots.iter().find(|s| s.state.load(Relaxed) == FREE) {
-                    s.state.store(QUEUED, Relaxed);
-                    s.db.store(db, Relaxed);
-                    s.index.store(oid, Relaxed);
-                    s.owner.store(owner, Relaxed);
-                    s.pid.store(0, Relaxed);
-                    s.since.store(at, Relaxed);
-                }
-            }
-            return None;
-        }
-        // This index's slot, else a free one, else the oldest failure's.
-        let i = t.slots.iter().position(|s| mine(s) && s.state.load(Relaxed) != RUNNING).or_else(|| {
-            t.slots.iter().position(|s| s.state.load(Relaxed) == FREE || (s.state.load(Relaxed) == STARTING && at - s.since.load(Relaxed) >= START_WAIT))
-        });
-        let i = i.or_else(|| (0..SLOTS).filter(|&i| t.slots[i].state.load(Relaxed) == FAILED).min_by_key(|&i| t.slots[i].since.load(Relaxed)))?;
-        let s = &t.slots[i];
-        s.state.store(STARTING, Relaxed);
-        s.db.store(db, Relaxed);
-        s.index.store(oid, Relaxed);
-        s.owner.store(owner, Relaxed);
-        s.pid.store(0, Relaxed);
-        s.since.store(at, Relaxed);
-        Some(i)
-    });
-    let Some(i) = claimed else { return };
+/// Whether a rebuild runs, or was claimed less than `START_WAIT` ago and has not yet started.
+fn busy(t: &Shared, at: i64) -> bool {
+    t.slots.iter().any(|s| match s.state.load(Relaxed) {
+        RUNNING => true,
+        STARTING => at - s.since.load(Relaxed) < START_WAIT,
+        _ => false,
+    })
+}
+
+/// Registers the worker for slot `i` (index `oid`); false if none could be registered.
+unsafe fn register(i: usize, oid: u32) -> bool {
     fn put(to: &mut [std::ffi::c_char], s: &[u8]) {
         let n = s.len().min(to.len() - 1);
         for (d, &b) in to.iter_mut().zip(&s[..n]) {
@@ -347,8 +320,59 @@ unsafe fn start(db: u32, oid: u32, owner: u32) {
     w.bgw_restart_time = pg_sys::BGW_NEVER_RESTART;
     w.bgw_main_arg = pg_sys::Datum::from(i);
     // SAFETY: a complete description; no handle is asked for, so nothing is allocated.
-    if !unsafe { pg_sys::RegisterDynamicBackgroundWorker(&mut w, std::ptr::null_mut()) } {
-        locked(t, || t.slots[i].state.store(FREE, Relaxed));
+    unsafe { pg_sys::RegisterDynamicBackgroundWorker(&mut w, std::ptr::null_mut()) }
+}
+
+/// Starts a worker to rebuild index `oid` of database `db` as its `owner`, unless one runs already
+/// or the index's last try failed within its wait. (No Postgres call here can raise an error: a
+/// transaction that has committed must not.)
+unsafe fn start(db: u32, oid: u32, owner: u32) {
+    let Some(t) = shared() else { return };
+    let at = now();
+    let claimed = locked(t, || {
+        let mine = |s: &Slot| s.db.load(Relaxed) == db && s.index.load(Relaxed) == oid;
+        let waiting = t.slots.iter().any(|s| mine(s) && s.state.load(Relaxed) == FAILED && at - s.since.load(Relaxed) < RETRY);
+        if waiting {
+            return None;
+        }
+        // (round 25, A1: one rebuild runs at a time, and a request that found it running was
+        // dropped, with nothing to ask again where nothing more was written: partitions loaded in
+        // one statement each needed one, and most stayed unrebuilt. It is queued, and the running
+        // worker starts the oldest as it ends. One slot an index: its own if it has one.)
+        let live = |s: &Slot| match s.state.load(Relaxed) {
+            QUEUED | RUNNING => true,
+            STARTING => at - s.since.load(Relaxed) < START_WAIT,
+            _ => false,
+        };
+        if t.slots.iter().any(|s| mine(s) && live(s)) {
+            return None;
+        }
+        // This index's slot (free, or failed past its wait, or claimed but never started), else a
+        // free one, else one claimed but never started, else the oldest failure's past its wait.
+        let gone = |s: &Slot| match s.state.load(Relaxed) {
+            FREE => true,
+            STARTING => at - s.since.load(Relaxed) >= START_WAIT,
+            FAILED => at - s.since.load(Relaxed) >= RETRY,
+            _ => false,
+        };
+        let i = t.slots.iter().position(|s| mine(s) && gone(s)).or_else(|| t.slots.iter().position(|s| s.state.load(Relaxed) == FREE)).or_else(|| {
+            (0..SLOTS).filter(|&i| gone(&t.slots[i])).min_by_key(|&i| t.slots[i].since.load(Relaxed))
+        })?;
+        let s = &t.slots[i];
+        let queue = busy(t, at);
+        s.state.store(if queue { QUEUED } else { STARTING }, Relaxed);
+        s.db.store(db, Relaxed);
+        s.index.store(oid, Relaxed);
+        s.owner.store(owner, Relaxed);
+        s.pid.store(0, Relaxed);
+        s.since.store(at, Relaxed);
+        (!queue).then_some(i)
+    });
+    let Some(i) = claimed else { return };
+    // SAFETY: a claimed slot; no Postgres call that can raise an error.
+    if !unsafe { register(i, oid) } {
+        // (no worker slot free: queued, for the next rebuild that ends or is asked for)
+        locked(t, || t.slots[i].state.store(QUEUED, Relaxed));
     }
 }
 
@@ -364,7 +388,7 @@ fn proven_reindexes_info() -> TableIterator<'static, (name!(database, pg_sys::Oi
             let r = locked(t, || (s.state.load(Relaxed), s.db.load(Relaxed), s.index.load(Relaxed), s.pid.load(Relaxed), s.since.load(Relaxed)));
             let (state, next) = match r.0 {
                 QUEUED => ("queued", None),
-                STARTING => ("starting", None),
+                STARTING if mono - r.4 < START_WAIT => ("starting", None),
                 RUNNING => ("running", None),
                 FAILED if mono - r.4 < RETRY => ("failed", at(r.4 + RETRY)),
                 _ => continue,
@@ -414,9 +438,10 @@ pub extern "C-unwind" fn proven_reindex_main(arg: pg_sys::Datum) {
         if s.state.load(Relaxed) != STARTING {
             return None;
         }
-        // (one at a time: a worker that started late, beside one that runs, gives way)
+        // (one at a time: a worker that started late, beside one that runs, gives way, and its
+        // index waits in the queue)
         if t.slots.iter().any(|o| o.state.load(Relaxed) == RUNNING) {
-            s.state.store(FREE, Relaxed);
+            s.state.store(QUEUED, Relaxed);
             return None;
         }
         s.state.store(RUNNING, Relaxed);
@@ -542,14 +567,22 @@ unsafe extern "C-unwind" fn on_exit(_code: std::ffi::c_int, arg: pg_sys::Datum) 
     let Some(t) = shared() else { return };
     // SAFETY: our own process id.
     let me = unsafe { pg_sys::MyProcPid };
-    locked(t, || {
+    let ended = locked(t, || {
         let s = &t.slots[i];
-        if s.pid.load(Relaxed) == me && s.state.load(Relaxed) == RUNNING {
+        let mine = s.pid.load(Relaxed) == me && s.state.load(Relaxed) == RUNNING;
+        if mine {
             s.state.store(FAILED, Relaxed);
             s.since.store(now(), Relaxed);
             s.pid.store(0, Relaxed);
         }
+        mine
     });
+    // (a worker that ended abnormally, by an ERROR at its connection or a terminate, hands on to
+    // the queue as one that ends normally does)
+    if ended {
+        // SAFETY: the process's shared memory is still attached (before_shmem_exit).
+        unsafe { start_next() };
+    }
 }
 
 /// Marks this process as autovacuum's workers are marked: a backend that waits `deadlock_timeout`

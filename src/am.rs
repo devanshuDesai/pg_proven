@@ -2819,12 +2819,11 @@ unsafe extern "C-unwind" fn amcostestimate(
         let rel = pg_sys::index_open((*info).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
         let ready = crate::rebuild::cache_ready(rel) || crate::rebuild::scan_waits(rel);
         pg_sys::index_close(rel, pg_sys::NoLock as pg_sys::LOCKMODE);
-        if !ready {
-            // (round 25, A8: the queries of a node with no cache take other plans; `proven_table_reads` says so)
-            crate::tableread::note((*info).indexoid, crate::tableread::NO_CACHE);
-        }
         let price_out = move |startup: *mut pg_sys::Cost, total: *mut pg_sys::Cost| {
             if !ready {
+                // (round 25, A8: the queries of a node with no cache take other plans;
+                // `proven_table_reads` says so; not for paths priced out anyway)
+                crate::tableread::note((*info).indexoid, crate::tableread::NO_CACHE);
                 *startup += 1.0e10;
                 *total += 1.0e10;
                 #[cfg(feature = "pg18")]
@@ -2908,14 +2907,17 @@ unsafe extern "C-unwind" fn amcostestimate(
         *startup = rows * pg_sys::cpu_operator_cost * (0.002 + 0.02 * kept);
         *total = *startup + rows * kept * pg_sys::cpu_index_tuple_cost;
         // A filter the executor checks on the rows handed out that keeps so few of them that the
-        // scan would hand out a tenth of the table's rows to reach the LIMIT (or one with no LIMIT)
-        // ends in one pass over the table (`drain_now`): a sequential scan's price, paid before the
+        // scan would hand out a tenth of the table's rows to reach the LIMIT ends in one pass over
+        // the table (`drain_now`): a sequential scan's price, paid before the
         // first row. (Round 25, A3: an OR across two filter columns, kept by about 150 of Cohere
         // 1M's rows, was priced as 10 rows handed out, and took 120 ms against 1.5 ms for a
         // BitmapOr of a B-tree and a GIN index and a sort.)
-        if passes < 1.0 {
-            let limit = (*root).limit_tuples;
-            let need = if limit > 0.0 { limit / passes } else { f64::INFINITY };
+        // (Only under a LIMIT the planner knows: -1, for one it does not, or none, prices nothing.
+        // The scan hands out at most the rows the index's own quals keep, and drains only once
+        // those left are a tenth of the table.)
+        let limit = (*root).limit_tuples;
+        if passes < 1.0 && limit > 0.0 {
+            let need = (limit / passes).min(own);
             if need * 10.0 >= (*rel).tuples.max(1.0) {
                 let mut seq_page = 1.0;
                 pg_sys::get_tablespace_page_costs((*rel).reltablespace, std::ptr::null_mut(), &mut seq_page);
@@ -6735,7 +6737,11 @@ fn with_index_or_unbuilt<R>(index: pg_sys::Oid, f: impl FnOnce(pg_sys::Relation)
         if heap == pg_sys::InvalidOid {
             return Err(Unusable::Gone);
         }
-        let acl = pg_sys::pg_class_aclcheck(heap, pg_sys::GetUserId(), pg_sys::ACL_SELECT as pg_sys::AclMode);
+        let mut missing = false;
+        let acl = pg_sys::pg_class_aclcheck_ext(heap, pg_sys::GetUserId(), pg_sys::ACL_SELECT as pg_sys::AclMode, &mut missing);
+        if missing {
+            return Err(Unusable::Gone); // (its table dropped meanwhile)
+        }
         if acl != pg_sys::AclResult::ACLCHECK_OK {
             pg_sys::aclcheck_error(acl, pg_sys::ObjectType::OBJECT_TABLE, pg_sys::get_rel_name(heap));
         }

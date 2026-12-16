@@ -102,7 +102,7 @@ pub(crate) fn note(index: pg_sys::Oid, reason: u64) {
     }
     // A free slot (or the one another backend took for this index meanwhile), else the one noted
     // longest ago.
-    let mut oldest = h;
+    let (mut oldest, mut held) = (h, 0);
     for i in 0..PROBE {
         let j = (h + i) % SLOTS;
         let s = &t.slots[j];
@@ -112,15 +112,19 @@ pub(crate) fn note(index: pg_sys::Oid, reason: u64) {
                 return fill(s);
             }
             Err(was) if was == k => return again(s),
-            Err(_) => {}
-        }
-        if s.last.load(Relaxed) < t.slots[oldest].last.load(Relaxed) {
-            oldest = j;
+            Err(was) => {
+                if i == 0 || s.last.load(Relaxed) < t.slots[oldest].last.load(Relaxed) {
+                    (oldest, held) = (j, was);
+                }
+            }
         }
     }
+    // (only if it still holds the index it held: one freed meanwhile is left free, so that `used`
+    // counts the slots in use)
     let s = &t.slots[oldest];
-    s.key.store(k, Relaxed);
-    fill(s);
+    if s.key.compare_exchange(held, k, Relaxed, Relaxed).is_ok() {
+        fill(s);
+    }
 }
 
 /// Forgets `index`'s note, as one of its scans answers from the index.

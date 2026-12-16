@@ -10052,7 +10052,8 @@ def t_x55_cache_dir_owner():
     WARNING, and caches go to the data directory. A sticky parent (mode 1777): (a) the directory the server made is
     used (the cache file is there); (b) given to user nobody with mode 0777, it is not used: a new backend warns, the
     rebuilt cache is in pg_proven; (c) back with the server's user and mode 0700, but the parent made 0777 (not
-    sticky): not used either. Every search exact."""
+    sticky): not used either; (d) the parent sticky again but given to user nobody, who as its owner could rename
+    the cluster's directory: not used. Every search exact."""
     base = ROOT / "once-cdir55-shared"  # (not the node's data directory, ROOT / "once-cdir55")
     shutil.rmtree(base, ignore_errors=True)
     base.mkdir()
@@ -10092,12 +10093,16 @@ def t_x55_cache_dir_owner():
         os.chmod(cluster, 0o700)
         os.chmod(base, 0o777)
         c = again()
-        check("X55: proven.cache_dir is used only if this cluster's directory is the server's, not writable by others, under a "
-              "parent others cannot write or that is sticky; else a WARNING and caches in the data directory; exact",
-              used_a and bad_a == 0 and b["warned"] and not b["in_cdir"] and b["in_pgdata"] and b["bad"] == 0
-              and c["warned"] and not c["in_cdir"] and c["in_pgdata"] and c["bad"] == 0,
+        # (d) the parent sticky again, but another user's: its owner could rename the cluster's directory
+        os.chown(base, nobody.pw_uid, nobody.pw_gid)
+        os.chmod(base, 0o1777)
+        d = again()
+        check("X55: proven.cache_dir is used only if this cluster's directory is the server's, not writable by others, under "
+              "directories of the server's user or root that others cannot write or that are sticky; else a WARNING and "
+              "caches in the data directory; exact",
+              used_a and bad_a == 0 and all(o["warned"] and not o["in_cdir"] and o["in_pgdata"] and o["bad"] == 0 for o in (b, c, d)),
               f"(a) used {used_a} (directories made {[d.name for d in made]}), {bad_a} differ; (b) nobody's 0777 directory: {b}; "
-              f"(c) a parent of mode 0777: {c}")
+              f"(c) a parent of mode 0777: {c}; (d) a sticky parent of user nobody: {d}")
     finally:
         p.destroy()
         shutil.rmtree(base, ignore_errors=True)
@@ -10334,6 +10339,55 @@ def t_x59_or_filter_plan():
               ok_b and ok_c and bad == 0,
               f"(b) BitmapOr {'BitmapOr' in plans['b']}, proven {'items_ix' in plans['b']}; (c) proven scans {plans['c'].count('Index Scan using items_ix')}; "
               f"differing {bad} of 15")
+    finally:
+        p.destroy()
+
+
+def t_x60_queue_many_partitions():
+    """X60: the review of round 25's queue. A queue of 15 dropped requests past it, a worker that ended abnormally (a
+    terminate, a dropped database) did not start the next, and a queued index could be left in a second slot and
+    started again and again. Now the queue holds 63 and a worker that exits abnormally hands on to it. 20 partitions
+    of 48,000 rows of 32 dimensions, loaded with the index in one transaction (maintenance_work_mem = 1MB, so each is
+    too big to grow): the first rebuild worker is terminated as it runs; every other partition is rebuilt within
+    300 s, proven_reindexes shows queued rebuilds, no index is rebuilt twice, and searches on the parent are exact."""
+    p = Node("q60", 28979).init(conf="maintenance_work_mem = '1MB'\nautovacuum = off").start()
+    extensions(p)
+    try:
+        n = 20
+        with p.connect(autocommit=False) as c:
+            c.execute("CREATE TABLE pq (id int, part int, embedding vector(32)) PARTITION BY LIST (part)")
+            for i in range(n):
+                c.execute(f"CREATE TABLE pq{i} PARTITION OF pq FOR VALUES IN ({i})")
+            c.execute("CREATE INDEX pq_ix ON pq USING proven (embedding vector_l2_ops)")
+            c.execute(f"INSERT INTO pq SELECT i, i % {n}, (SELECT array_agg(sin(i * j + j))::vector(32) FROM generate_series(1, 32) j) "
+                      f"FROM generate_series(1, {48_000 * n}) i")
+            c.commit()
+        parts = [r[0] for r in p.sql("SELECT indexrelid::regclass::text FROM pg_index WHERE indisvalid AND indrelid IN "
+                                     "(SELECT inhrelid FROM pg_inherits WHERE inhparent = 'pq'::regclass) ORDER BY 1")]
+        unbuilt0 = sum(info(p, x)["built_rows"] == 0 for x in parts)
+        log0 = len(p.log())
+        killed, states, t0 = None, set(), time.time()
+        while time.time() - t0 < 300:
+            for (state,) in p.sql("SELECT state FROM proven_reindexes"):
+                states.add(state)
+            if killed is None:
+                r = p.sql("SELECT pid FROM pg_stat_activity WHERE backend_type = 'proven reindex'")
+                if r:
+                    killed = p.one("SELECT pg_terminate_backend(%s)", r[0][0])
+            built = [x for x in parts if info(p, x)["built_rows"] > 0]
+            if killed is not None and len(built) >= n - 1:
+                break
+            time.sleep(1)
+        took = time.time() - t0
+        built = [x for x in parts if info(p, x)["built_rows"] > 0]
+        log = p.log()[log0:]
+        twice = [x for x in parts if log.count(f'index "public.{x}" held') + log.count(f'index "{x}" held') > 1]
+        bad, plans = exact(p, table="pq", op="<->", typ="vector", d=32, nq=5, plan="index")
+        check("X60: 20 partitions loaded in one statement: every partition but the one whose worker was terminated is "
+              "rebuilt, the queue going on past the terminate, none twice; exact",
+              unbuilt0 == n and bool(killed) and len(built) >= n - 1 and "queued" in states and not twice and bad == 0 and plans == {"index"},
+              f"unbuilt after the load {unbuilt0} of {n}; worker terminated {killed}; rebuilt {len(built)} after {took:.0f} s; "
+              f"states seen {sorted(states)}; rebuilt twice {twice}; {bad} of 5 differ {plans}")
     finally:
         p.destroy()
 

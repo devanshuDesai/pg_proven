@@ -610,9 +610,6 @@ impl Column {
     }
 }
 
-/// What a backend maps of an index: its cache (the segment, then each filter column as one i64 a
-/// row with a bit a row saying the value is NULL, in the segment's row order: all the values, then
-/// all the bits; then, with read checks, their sums: `Column`).
 /// A filter column's rows grouped by value, in this backend's memory (red team round 25, A2). A
 /// scan's comparisons on filter columns become a bitmap of rows by a pass over each column, 8 bytes
 /// a row (0.6 ms at 1M rows, 6 ms at 10M); `Mapped::kept` keeps the bitmaps of the last 8 sets of
@@ -622,7 +619,7 @@ impl Column {
 /// times: a comparison other than `<>` that keeps at most one row in 8 then sets its rows' bits from
 /// their runs here, a binary search and a store a row, with no pass. Made from passes whose sums
 /// checked (before and after), so it is as sound as the bitmaps `kept` keeps; 4 bytes a row and 12
-/// a distinct value, within `ORDER_BYTES` a backend.
+/// a distinct value, within `proven.filter_order_memory` a backend (as `work_mem`, per backend).
 pub(crate) struct ColumnOrder {
     /// The column's distinct non-NULL values, ascending.
     pub(crate) keys: Vec<i64>,
@@ -634,8 +631,19 @@ pub(crate) struct ColumnOrder {
 
 /// The misses of `kept` for comparisons on a column after which a backend makes its order.
 pub(crate) const ORDER_AFTER: u32 = 4;
-/// The most bytes of column orders a backend holds.
-pub(crate) const ORDER_BYTES: usize = 256 << 20;
+/// The most distinct values an order holds (its two maps, while it is made, take some 64 bytes a
+/// value).
+const ORDER_KEYS: usize = 1 << 20;
+
+/// The most bytes of column orders a backend holds (`proven.filter_order_memory`).
+fn order_bytes() -> usize {
+    crate::FILTER_ORDER_MEMORY.get().max(0) as usize * 1024
+}
+
+/// The bytes an order of `n` rows can take at most (at one distinct value for 8 rows).
+fn order_most(n: usize) -> usize {
+    n * 4 + (n / 8 + 2) * 12
+}
 
 thread_local! {
     /// Bytes of column orders this backend holds.
@@ -650,15 +658,18 @@ impl ColumnOrder {
     /// The order of `col`'s first `n` rows; `None` where it has more than one distinct value for
     /// 8 rows (it would cost more than the pass it saves) or the backend holds `ORDER_BYTES`.
     fn of(col: &Column, n: usize) -> Result<Option<ColumnOrder>, ColumnDamage> {
-        let n = n.min(col.values.len());
-        if ORDER_HELD.get() + n * 4 > ORDER_BYTES {
+        let n = n.min(col.values.len()).min(u32::MAX as usize);
+        if ORDER_HELD.get() + order_most(n) > order_bytes() {
             return Ok(None);
         }
         col.check_whole()?;
         let null = |r: usize| col.nulls.get(r / 64).is_some_and(|w| w >> (r % 64) & 1 == 1);
-        let most = n / 8 + 1;
+        let most = (n / 8 + 1).min(ORDER_KEYS);
         let mut counts: HashMap<i64, u32> = HashMap::new();
         for r in (0..n).filter(|&r| !null(r)) {
+            if r % 65536 == 0 {
+                pgrx::check_for_interrupts();
+            }
             *counts.entry(col.values[r]).or_insert(0) += 1;
             if counts.len() > most {
                 return Ok(None);
@@ -675,9 +686,17 @@ impl ColumnOrder {
             at += counts[k];
         }
         starts.push(at);
-        let mut rows = vec![0u32; at as usize];
+        // (an allocation that fails leaves the column to its passes, rather than end the process)
+        let mut rows: Vec<u32> = Vec::new();
+        if rows.try_reserve_exact(at as usize).is_err() {
+            return Ok(None);
+        }
+        rows.resize(at as usize, 0);
         let damage = ColumnDamage { column: col.index, nulls: false };
         for r in (0..n).filter(|&r| !null(r)) {
+            if r % 65536 == 0 {
+                pgrx::check_for_interrupts();
+            }
             // (a value or a count that differs from the first pass: the bytes changed under the map)
             let slot = next.get_mut(&col.values[r]).ok_or(damage)?;
             *rows.get_mut(*slot as usize).ok_or(damage)? = r as u32;
@@ -707,6 +726,9 @@ pub(crate) enum OrderState {
     NotWorth,
 }
 
+/// What a backend maps of an index: its cache (the segment, then each filter column as one i64 a
+/// row with a bit a row saying the value is NULL, in the segment's row order: all the values, then
+/// all the bits; then, with read checks, their sums: `Column`).
 pub(crate) struct Mapped {
     // (fields drop in order: the views before the map they look into)
     pub(crate) seg: Segment<'static>,
@@ -1918,8 +1940,9 @@ pub(crate) fn roots() -> Vec<PathBuf> {
 }
 
 /// Whether this cluster's directory under `proven.cache_dir` is safe to keep caches in (red team round
-/// 25, A4): a directory of this server's OS user that no other user can write, under a parent where
-/// no other user can rename it (not writable by others, or sticky, as /dev/shm is). Postgres refuses
+/// 25, A4): a directory of this server's OS user that no other user can write, under directories,
+/// up to /, that belong to that user or to root and that no other user can write unless they are
+/// sticky (as /dev/shm and /tmp, root's, are): so no other user can rename it. Postgres refuses
 /// a data directory with another owner or a looser mode for the same reason: another login on the
 /// host that made the directory first (its name is predictable; /dev/shm is empty after each boot)
 /// could delete the cache files, put crafted ones in their place, or plant links where the server
@@ -1937,15 +1960,29 @@ fn cache_dir_safe(dir: &str, root: &Path) -> bool {
     // SAFETY: the process's own user.
     let me = unsafe { libc::geteuid() };
     let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(root);
-    let why = match (fs::symlink_metadata(root), fs::metadata(Path::new(dir))) {
-        (Err(e), _) | (_, Err(e)) => Some(format!("it cannot be read ({e})")),
-        (Ok(m), _) if !m.file_type().is_dir() => Some(format!("{} is not a directory", root.display())),
-        (Ok(m), _) if m.uid() != me => Some(format!("{} belongs to user {}, not to the server's ({me})", root.display(), m.uid())),
-        (Ok(m), _) if m.mode() & 0o022 != 0 => Some(format!("other users can write {} (mode {:o})", root.display(), m.mode() & 0o7777)),
-        (_, Ok(p)) if p.mode() & 0o002 != 0 && p.mode() & 0o1000 == 0 => {
-            Some(format!("every user can write {dir}, which is not sticky, so another can rename {}", root.display()))
-        }
-        _ => None,
+    // Each directory above it, from `dir` (its links resolved) up to /: another user who owns one,
+    // or who may write one that is not sticky, could rename what is in it, and so put a directory
+    // of theirs in this one's place (a sticky directory lets its owner rename what is in it too).
+    let above = |dir: &Path| -> Option<String> {
+        let real = match fs::canonicalize(dir) {
+            Ok(real) => real,
+            Err(e) => return Some(format!("{} cannot be read ({e})", dir.display())),
+        };
+        real.ancestors().find_map(|a| match fs::metadata(a) {
+            Err(e) => Some(format!("{} cannot be read ({e})", a.display())),
+            Ok(m) if m.uid() != me && m.uid() != 0 => Some(format!("{} belongs to user {}, who could rename what is in it", a.display(), m.uid())),
+            Ok(m) if m.mode() & 0o022 != 0 && m.mode() & 0o1000 == 0 => {
+                Some(format!("other users can write {} (mode {:o}), which is not sticky, so they could rename what is in it", a.display(), m.mode() & 0o7777))
+            }
+            Ok(_) => None,
+        })
+    };
+    let why = match fs::symlink_metadata(root) {
+        Err(e) => Some(format!("it cannot be read ({e})")),
+        Ok(m) if !m.file_type().is_dir() => Some(format!("{} is not a directory", root.display())),
+        Ok(m) if m.uid() != me => Some(format!("{} belongs to user {}, not to the server's ({me})", root.display(), m.uid())),
+        Ok(m) if m.mode() & 0o022 != 0 => Some(format!("other users can write {} (mode {:o})", root.display(), m.mode() & 0o7777)),
+        Ok(_) => above(Path::new(dir)),
     };
     if let Some(why) = &why {
         warning!("proven: proven.cache_dir is not used, as {why}: cache files go to the data directory's pg_proven");
@@ -3291,7 +3328,6 @@ fn advise_sections(sections: &[&[u8]], advice: libc::c_int) {
 }
 
 impl Mapped {
-    /// The rows a search may return, a bit a row in the file's order (`None`: every row).
     /// Column `column`'s order (`ColumnOrder`), counting a miss of `kept` for it: made at the
     /// `ORDER_AFTER`th; `None` before, and for a column with too many distinct values.
     pub(crate) fn order(&self, column: usize) -> Result<Option<Rc<ColumnOrder>>, ColumnDamage> {
@@ -3316,7 +3352,7 @@ impl Mapped {
                         Ok(Some(o))
                     }
                     // (over the backend's bytes: tried again at the next miss)
-                    None if ORDER_HELD.get() + self.seg.rows() * 4 > ORDER_BYTES => Ok(None),
+                    None if ORDER_HELD.get() + order_most(self.seg.rows()) > order_bytes() => Ok(None),
                     None => {
                         orders[column] = OrderState::NotWorth;
                         Ok(None)
@@ -3326,6 +3362,7 @@ impl Mapped {
         }
     }
 
+    /// The rows a search may return, a bit a row in the file's order (`None`: every row).
     pub(crate) fn alive(&self) -> Option<&Rc<[u64]>> {
         self.mask.get().map(|m| &m.alive)
     }

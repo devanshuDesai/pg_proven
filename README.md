@@ -454,10 +454,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   disk: 0.8 s for 1M rows of Cohere's 768 dimensions, 608 MB, against 1.3 s to disk; some 10 s at
   10M).
   The server uses the directory only if it is owned by the server's OS user and no other user
-  can write it, and its parent is not writable by other users or is sticky (as `/dev/shm` and
-  `/tmp` are); otherwise it warns and keeps the cache files in `$PGDATA/pg_proven`. A world-writable
-  `/dev/shm/pg_proven` made by another user is therefore not used: another user who could write
-  there could change the cache files a search trusts (`tests/once.py` X55).
+  can write it, and each directory above it, up to `/`, belongs to the server's user or to root and
+  is not writable by other users unless it is sticky (as `/dev/shm` and `/tmp` are); otherwise it
+  warns and keeps the cache files in `$PGDATA/pg_proven`. A world-writable `/dev/shm/pg_proven` made
+  by another user is therefore not used, nor one under a sticky directory another user owns: that
+  user could rename it and put files of theirs in its place, which a search would trust
+  (`tests/once.py` X55).
   The cache then holds memory that cannot be evicted (and that a container's memory limit
   counts), all of it, where a file on disk holds page cache only for what searches read (an exact
   search reads a quarter of it). A cache that does not
@@ -636,7 +638,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   0.92 ms (`lab/vec/tenantmix.py`; red team round 25, A2). So once a backend's scans of a cache
   have met 4 sets of values on a column it did not keep, and the column has at most one distinct
   value for 8 rows (tenants, categories, days), the backend groups the column's rows by value, 4
-  bytes a row and 12 a value, at most 256 MB a backend; a comparison other than `<>` that keeps at
+  bytes a row and 12 a value, within `proven.filter_order_memory` (64 MB by default, per backend as
+  `work_mem`; 0 turns it off); a comparison other than `<>` that keeps at
   most one row in 8 then takes its rows from there, with no pass (`tests/once.py` X58). Each new
   cache, after a fold, is grouped again when it has met 4 such sets.)
   (`NOT IN`, and a bare boolean column without `= true`, are left to the executor.) The executor
@@ -884,7 +887,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
 
   The worker starts when the transaction that folded commits, so it never waits for that
   transaction. One runs at a time on a server; a rebuild asked for while one runs waits in a queue
-  of up to 15 and starts as the running one ends (before pg_proven's fix for round 25, it was
+  of up to 63 and starts as the running one ends (or as a worker that ended abnormally exits; one
+  that could not be started, with no `max_worker_processes` slot free, stays queued) (before pg_proven's fix for round 25, it was
   dropped: a partitioned table loaded in one statement had one partition's index rebuilt, `tests/once.py`
   X54: 4 partitions of 45,000 rows rebuilt one after another within 12 s). `SELECT * FROM
   proven_reindexes` shows the current database's: queued, starting, running (with the worker's

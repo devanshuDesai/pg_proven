@@ -157,6 +157,8 @@ pub(crate) static VIEW_ROWS_MAX: GucSetting<i32> = GucSetting::<i32>::new(2_000_
 /// Kilobytes of its own memory a backend keeps for the unfolded rows of indexes it is not
 /// scanning (see `store::keep_within_budget`).
 pub(crate) static DELTA_MEMORY: GucSetting<i32> = GucSetting::<i32>::new(65536);
+/// Most kilobytes of filter column orders a backend keeps (`store::ColumnOrder`; 0: none).
+pub(crate) static FILTER_ORDER_MEMORY: GucSetting<i32> = GucSetting::<i32>::new(65536);
 /// Whether a search asks the system for the bytes of the lists it reads before reading them
 /// (`am::advise`): `auto` once a search in this backend waited on the disk, `on` always, `off` never.
 #[derive(PostgresGucEnum, Clone, Copy, PartialEq, Eq, Debug)]
@@ -350,6 +352,16 @@ pub extern "C-unwind" fn _PG_init() {
         c"How much of its own memory a backend keeps for the unfolded rows of indexes between their scans.",
         c"A backend keeps what it read of each index's unfolded rows (their vectors, in an index with no segment yet; the last rows past the shared files, in one with a segment) for its next search of the index. Past this much, it lets go of the indexes it searched least lately, and reads their rows again from the index's pages when it next searches them: a backend that searches many partitions, each with a small index created empty, then holds at most this much of their rows, between queries and within one: a scan of an index with no segment lets go of the vectors once it has measured them, so a query over many partitions at once, past this much, reads a partition's rows again at each rescan. The index it searched last is always kept.",
         &DELTA_MEMORY,
+        0,
+        i32::MAX,
+        GucContext::Userset,
+        GucFlags::UNIT_KB,
+    );
+    GucRegistry::define_int_guc(
+        c"proven.filter_order_memory",
+        c"How much of its own memory a backend keeps for the orders of filter columns (0: none).",
+        c"A scan's comparisons on filter columns become a set of rows by a pass over each column, 8 bytes a row, and a backend keeps the sets of the last 8 sets of values. Once its scans of an index's cache have met 4 other sets of values on a column with at most one distinct value for 8 rows, the backend groups that column's rows by value, 4 bytes a row and 12 a value, and takes the rows a comparison keeps (one other than <>, keeping at most one row in 8) from there, with no pass: a new tenant on each query, behind a pool, then costs a binary search, not a pass over the column. Past this much a backend makes no more orders. Per backend, as work_mem.",
+        &FILTER_ORDER_MEMORY,
         0,
         i32::MAX,
         GucContext::Userset,
