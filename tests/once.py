@@ -9326,6 +9326,42 @@ def t_x41_pitr_cache_dir():
             shutil.rmtree(d, ignore_errors=True)
 
 
+def t_x46_enum_filter():
+    """X46: round 23's A9 ("our filters are enums"). An enum filter column (operator class enum_ops: each value's 64-bit
+    hash by the enum's own hash function): =, IN and = ANY(array) are index conditions, and exact searches under them,
+    under a range of the enum (left to the executor) and under IS NULL equal a sequential scan's; rows updated after
+    the build, and a label added after it (ALTER TYPE ... ADD VALUE), are found."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("CREATE TYPE st AS ENUM ('draft', 'review', 'published', 'archived')")
+        p.sql("ALTER TABLE items ADD COLUMN status st")
+        p.sql("UPDATE items SET status = (ARRAY['draft', 'review', 'published', 'archived'])[1 + id % 4]::st WHERE id % 50 <> 0")
+        p.sql("VACUUM ANALYZE items")
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, status)")
+        p.sql("ALTER TYPE st ADD VALUE 'retracted'")
+        p.sql("UPDATE items SET status = 'retracted' WHERE id % 97 = 0")
+        p.sql("ANALYZE items")
+        wheres = ["WHERE status = 'published'", "WHERE status IN ('draft', 'retracted')",
+                  "WHERE status = ANY(ARRAY['review', 'retracted']::st[])", "WHERE status > 'review'", "WHERE status IS NULL"]
+        out = {}
+        for w in wheres:
+            bad, plans = exact(p, plan="index", nq=20, where=w)
+            with p.connect() as c:
+                c.execute("SET enable_seqscan = off")
+                v = HalfVector(queries(1)[0])
+                plan = "\n".join(r[0] for r in c.execute(f"EXPLAIN SELECT id FROM items {w} ORDER BY embedding <=> %s LIMIT 10", (v,)).fetchall())
+            out[w] = (bad, plans, "Index Cond" in plan and "status" in plan.split("Index Cond", 1)[-1].split("\n", 1)[0])
+        retracted = p.one("SELECT count(*) FROM items WHERE status = 'retracted'")
+        check("X46: enum filter columns: =, IN and = ANY are index conditions; those, a range and IS NULL exact through the index, after updates and a label added",
+              all(o[0] == 0 and o[1] == {"index"} for o in out.values()) and all(out[w][2] for w in wheres[:3]) and retracted > 0,
+              "; ".join(f"{w}: {o[0]} of 20 differ {o[1]}, index condition {o[2]}" for w, o in out.items()) + f"; {retracted} rows retracted")
+    finally:
+        p.destroy()
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":

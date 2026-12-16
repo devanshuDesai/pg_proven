@@ -208,6 +208,11 @@ CREATE OPERATOR CLASS uuid_ops DEFAULT FOR TYPE uuid USING proven AS
     OPERATOR 3 =;
 CREATE OPERATOR CLASS text_ops DEFAULT FOR TYPE text USING proven AS
     OPERATOR 3 =;
+-- Enums (status, type, region columns): kept as a 64-bit hash of each value, by the enum's own hash
+-- function (hashenumextended): = only, with IN lists and = ANY(array), as for uuid and text. An enum
+-- orders by its labels' sort order, which a hash does not keep, so ranges and <> stay with the executor.
+CREATE OPERATOR CLASS enum_ops DEFAULT FOR TYPE anyenum USING proven AS
+    OPERATOR 3 = (anyenum, anyenum);
 -- Arrays, of any element type with an extended hash function (integers, text, uuid, ...), are
 -- kept as a 64-bit signature: each non-NULL element sets two of its bits, chosen by the element
 -- type's own hash under the column's collation. @> and && are answered from the signatures: a row
@@ -673,6 +678,18 @@ impl Filters {
                     pg_sys::fmgr_info((*entry).hash_extended_proc, &mut function);
                     Filter::Hashed(function, *(*index).rd_indcollation.add(c))
                 }
+                pg_sys::ANYENUMOID => {
+                    // (the column's own enum type: the operator class is polymorphic; enums are not
+                    // collatable, and hashenumextended hashes the value's oid)
+                    let column = PgTupleDesc::from_pg_unchecked((*index).rd_att).get(c).map_or(pg_sys::InvalidOid, |a| a.atttypid);
+                    let entry = pg_sys::lookup_type_cache(column, pg_sys::TYPECACHE_HASH_EXTENDED_PROC as i32);
+                    if (*entry).hash_extended_proc == pg_sys::InvalidOid {
+                        error!("proven: type {} has no extended hash function", column.to_u32());
+                    }
+                    let mut function = std::mem::zeroed::<pg_sys::FmgrInfo>();
+                    pg_sys::fmgr_info((*entry).hash_extended_proc, &mut function);
+                    Filter::Hashed(function, *(*index).rd_indcollation.add(c))
+                }
                 pg_sys::ANYARRAYOID => {
                     // (the column's own type: the operator class is polymorphic)
                     let column = PgTupleDesc::from_pg_unchecked((*index).rd_att).get(c).map_or(pg_sys::InvalidOid, |a| a.atttypid);
@@ -743,7 +760,7 @@ impl Filters {
                 Filter::Hashed(..) => {
                     // (the operator classes give these columns no other comparison)
                     if key.sk_strategy != 3 {
-                        error!("proven: a uuid or text filter column answers only =, not comparison {}", key.sk_strategy);
+                        error!("proven: a uuid, text or enum filter column answers only =, not comparison {}", key.sk_strategy);
                     }
                     datums.into_iter().map(|d| self.value(c, d)).collect()
                 }
