@@ -2916,7 +2916,15 @@ unsafe extern "C-unwind" fn amcostestimate(
         // those left are a tenth of the table.)
         let limit = (*root).limit_tuples;
         if passes < 1.0 && limit > 0.0 {
-            let need = (limit / passes).min(own);
+            // A partition (or a branch of a UNION ALL flattened into the query) shares the LIMIT
+            // with the others under a MergeAppend, which takes a row of each, then the nearest:
+            // its share is about its rows' share of the parent's, and one row. (Priced for the
+            // whole LIMIT, each of 16 partitions under LIMIT 100 counted 16 times its fetches,
+            // and a parallel sequential scan 2.5 times slower won; red team round 25's review.)
+            let top = if (*rel).top_parent.is_null() { rel } else { (*rel).top_parent };
+            let above = if top == rel { (*path).path.rows } else { (*top).rows }.max(1.0);
+            let mine = if top == rel { limit } else { (limit * (*path).path.rows / above + 1.0).min(limit) };
+            let need = (mine / passes).min(own);
             let tuples = (*rel).tuples.max(1.0);
             let fetch = if need * 10.0 >= tuples {
                 let mut seq_page = 1.0;
@@ -2929,7 +2937,9 @@ unsafe extern "C-unwind" fn amcostestimate(
             } else {
                 need
             };
-            if (*path).path.param_info.is_null() {
+            // (Not under a join: the LIMIT counts the join's rows, which can be many for each of
+            // the scan's, or few; nor for a parameterized path, which the LIMIT does not bound.)
+            if (*path).path.param_info.is_null() && pg_sys::bms_equal((*root).all_query_rels, (*top).relids) {
                 // Each row the scan hands out, the executor fetches from the table, nearest
                 // first, so about one page a row. Postgres prices the table pages of all the rows
                 // the index's quals keep (`cost_index`: with effective_cache_size, about every page
@@ -2944,7 +2954,7 @@ unsafe extern "C-unwind" fn amcostestimate(
                 let mut random = 4.0;
                 pg_sys::get_tablespace_page_costs((*rel).reltablespace, &mut random, std::ptr::null_mut());
                 let all = (kept * (*rel).tuples).max(1.0);
-                let share = (limit / (*path).path.rows.max(1.0)).min(1.0);
+                let share = (limit / above).min(1.0);
                 let priced = share * pg_sys::index_pages_fetched(all, (*rel).pages, (*info).pages as f64, root);
                 let fetched = pg_sys::index_pages_fetched(fetch.max(1.0), (*rel).pages, (*info).pages as f64, root);
                 if fetched > priced {

@@ -10396,6 +10396,57 @@ def t_x60_queue_many_partitions():
     finally:
         p.destroy()
 
+
+def t_x61_partitions_share_the_limit():
+    """X61: the review of round 25's A3 price. Each partition's path was priced for the whole LIMIT, both the pass over
+    its table and the pages its scan fetches, though under a MergeAppend each partition gives only its share of the
+    LIMIT's rows. 16 hash partitions of 20,000 rows of 32 dimensions, each row with a 992-byte filler (7 rows a page,
+    as rows of 768 dimensions are), g = id % 60 (1.7% of rows) not in the index and with no index of its own, LIMIT
+    100, sequential scans allowed: the plan is a MergeAppend of the proven scans (on the library before, a sequential
+    scan of the 53,000 pages), and its rows are a sequential scan's. The test checks the price, not which plan is
+    faster: at this size the two take about the same time (85 and 79 ms, the sequential scan in parallel), and their
+    times are logged, not checked."""
+    p = Node("pl61", 28979).init(conf="autovacuum = off").start()
+    extensions(p)
+    try:
+        with p.connect(autocommit=False) as c:
+            c.execute("CREATE TABLE pl (id int, g int, filler text, embedding vector(32)) PARTITION BY HASH (id)")
+            for i in range(16):
+                c.execute(f"CREATE TABLE pl{i} PARTITION OF pl FOR VALUES WITH (MODULUS 16, REMAINDER {i})")
+            c.execute("INSERT INTO pl SELECT i, i % 60, repeat(md5(i::text), 31), "
+                      "(SELECT array_agg(sin(i * j + j))::vector(32) FROM generate_series(1, 32) j) FROM generate_series(1, 320000) i")
+            c.commit()
+        p.sql("VACUUM ANALYZE pl")
+        p.sql("CREATE INDEX pl_ix ON pl USING proven (embedding vector_l2_ops)")
+        pages = p.one("SELECT sum(relpages) FROM pg_class WHERE relname ~ '^pl[0-9]+$'")
+        sql = "SELECT id, embedding <-> %(q)s AS d FROM pl WHERE g = 3 ORDER BY embedding <-> %(q)s LIMIT 100"
+        qs = queries(5, 32)
+        bad, ms = 0, {"chosen": [], "other": []}
+        with p.connect(autocommit=False) as c:
+            plan = " ".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) " + sql, {"q": Vector(qs[0])}).fetchall())
+            c.execute("COMMIT")
+            for q in qs:
+                v = {"q": Vector(q)}
+                c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                t0 = time.time()
+                a = [r[1] for r in c.execute(sql, v).fetchall()]
+                ms["chosen"].append((time.time() - t0) * 1e3)
+                c.execute("SET LOCAL enable_indexscan = off")
+                t0 = time.time()
+                b = [r[1] for r in c.execute(sql, v).fetchall()]
+                ms["other"].append((time.time() - t0) * 1e3)
+                c.execute("COMMIT")
+                bad += a != b or len(a) != 100
+        merge = "Merge Append" in plan and "Index Scan using pl" in plan and "Seq Scan" not in plan
+        med = {k: sorted(v)[len(v) // 2] for k, v in ms.items()}
+        check("X61: on 16 partitions under LIMIT 100 and a filter the index does not hold, each partition is priced for its "
+              "share of the LIMIT: a MergeAppend of the proven scans, not a sequential scan; exact",
+              merge and bad == 0,
+              f"plan merge of proven scans {merge} ({'Seq Scan' in plan and 'sequential' or 'no sequential'}); table pages {pages}; "
+              f"differing {bad} of 5; median ms: chosen {med['chosen']:.1f}, with index scans off {med['other']:.1f}")
+    finally:
+        p.destroy()
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":
