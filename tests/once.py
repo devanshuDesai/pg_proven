@@ -10293,12 +10293,15 @@ def t_x58_filter_orders():
 
 def t_x59_or_filter_plan():
     """X59: round 25's A3. An OR across two filter columns is not handed to an index scan, so the executor checks it on
-    each row the scan returns; where it keeps almost no rows the scan ends in a pass over the table. That pass was not
-    priced: on Cohere 1M an OR kept by about 150 rows was planned through the proven index (120 ms) over a BitmapOr of a
-    B-tree and a GIN index and a sort (1.5 ms). Now the pass is priced. 50,000 rows of 32 dimensions, owner and team
-    (5,000 values each, 10 rows a value), B-trees on both, one proven index (embedding, owner, team): (a) owner = 3
-    (the planner takes the B-tree for its 10 rows, as before); (b) owner = 3 OR team = 9 plans a BitmapOr; (c) the
-    README's UNION ALL form searches the proven index in each branch; all three exact against a sequential scan."""
+    each row the scan returns, and the scan fetches from the table each row it hands out, about a page each; where the
+    OR keeps almost no rows the scan ends in a pass over the table. Neither was priced: on Cohere 1M an OR that 1,283
+    rows pass was planned through the proven index (133 ms, 6,000 rows fetched) over a BitmapOr of a B-tree and a GIN
+    index and a sort (1.6 ms). Now the pass is priced, and the pages short of what Postgres gives the LIMIT. 50,000
+    rows of 32 dimensions, owner and team (5,000 values each, 10 rows a value), B-trees on both, one proven index
+    (embedding, owner, team): (a) owner = 3 (the planner takes the B-tree for its 10 rows, as before); (b) owner = 3 OR
+    team = 9 (20 rows: a pass) plans a BitmapOr; (c) the README's UNION ALL form searches the proven index in each
+    branch; (d) owner < 10 OR team < 10 (about 200 rows: 2,500 fetched, no pass) plans a BitmapOr; all four exact
+    against a sequential scan."""
     p = Node("or59", 28979).init().start()
     extensions(p)
     try:
@@ -10314,7 +10317,8 @@ def t_x59_or_filter_plan():
                  "UNION ALL (SELECT id, embedding <=> %(q)s AS d FROM items WHERE team = 9 ORDER BY embedding <=> %(q)s LIMIT 10)) u ORDER BY d LIMIT 10")
         forms = {"a": "SELECT id, embedding <=> %(q)s AS d FROM items WHERE owner = 3 ORDER BY embedding <=> %(q)s LIMIT 10",
                  "b": "SELECT id, embedding <=> %(q)s AS d FROM items WHERE owner = 3 OR team = 9 ORDER BY embedding <=> %(q)s LIMIT 10",
-                 "c": union}
+                 "c": union,
+                 "d": "SELECT id, embedding <=> %(q)s AS d FROM items WHERE owner < 10 OR team < 10 ORDER BY embedding <=> %(q)s LIMIT 10"}
         truth = "SELECT id, embedding <=> %(q)s AS d FROM items WHERE owner = 3 OR team = 9 ORDER BY embedding <=> %(q)s LIMIT 10"
         truth_a = "SELECT id, embedding <=> %(q)s AS d FROM items WHERE owner = 3 ORDER BY embedding <=> %(q)s LIMIT 10"
         plans, bad = {}, 0
@@ -10329,16 +10333,17 @@ def t_x59_or_filter_plan():
                     a = [r[1] for r in c.execute(sql, v).fetchall()]
                     c.execute("SET LOCAL enable_indexscan = off")
                     c.execute("SET LOCAL enable_bitmapscan = off")
-                    b = [r[1] for r in c.execute(truth_a if name == "a" else truth, v).fetchall()]
+                    b = [r[1] for r in c.execute({"a": truth_a, "d": forms["d"]}.get(name, truth), v).fetchall()]
                     c.execute("COMMIT")
                     bad += a != b
         ok_b = "BitmapOr" in plans["b"] and "items_ix" not in plans["b"]
         ok_c = plans["c"].count("Index Scan using items_ix") == 2
-        check("X59: an OR across filter columns that keeps almost no rows plans a BitmapOr of the B-trees, not the proven scan "
-              "and its pass over the table; the UNION ALL form searches the proven index in each branch; exact",
-              ok_b and ok_c and bad == 0,
+        ok_d = "BitmapOr" in plans["d"] and "items_ix" not in plans["d"]
+        check("X59: an OR across filter columns that keeps few rows plans a BitmapOr of the B-trees, not the proven scan "
+              "and its fetches or its pass over the table; the UNION ALL form searches the proven index in each branch; exact",
+              ok_b and ok_c and ok_d and bad == 0,
               f"(b) BitmapOr {'BitmapOr' in plans['b']}, proven {'items_ix' in plans['b']}; (c) proven scans {plans['c'].count('Index Scan using items_ix')}; "
-              f"differing {bad} of 15")
+              f"(d) BitmapOr {'BitmapOr' in plans['d']}, proven {'items_ix' in plans['d']}; differing {bad} of 20")
     finally:
         p.destroy()
 

@@ -2909,21 +2909,48 @@ unsafe extern "C-unwind" fn amcostestimate(
         // A filter the executor checks on the rows handed out that keeps so few of them that the
         // scan would hand out a tenth of the table's rows to reach the LIMIT ends in one pass over
         // the table (`drain_now`): a sequential scan's price, paid before the
-        // first row. (Round 25, A3: an OR across two filter columns, kept by about 150 of Cohere
-        // 1M's rows, was priced as 10 rows handed out, and took 120 ms against 1.5 ms for a
-        // BitmapOr of a B-tree and a GIN index and a sort.)
+        // first row. (Round 25, A3: an OR across two filter columns that 20 of 50,000 rows pass
+        // was priced as 10 rows handed out; once.py X59.)
         // (Only under a LIMIT the planner knows: -1, for one it does not, or none, prices nothing.
         // The scan hands out at most the rows the index's own quals keep, and drains only once
         // those left are a tenth of the table.)
         let limit = (*root).limit_tuples;
         if passes < 1.0 && limit > 0.0 {
             let need = (limit / passes).min(own);
-            if need * 10.0 >= (*rel).tuples.max(1.0) {
+            let tuples = (*rel).tuples.max(1.0);
+            let fetch = if need * 10.0 >= tuples {
                 let mut seq_page = 1.0;
                 pg_sys::get_tablespace_page_costs((*rel).reltablespace, std::ptr::null_mut(), &mut seq_page);
                 let pass = (*rel).pages as f64 * seq_page + (*rel).tuples * (pg_sys::cpu_tuple_cost + 2.0 * pg_sys::cpu_operator_cost);
                 *startup += pass;
                 *total += pass;
+                // (the rows it hands out before the pass: `drain_threshold`)
+                need.min((tuples / 32.0).max(1000.0))
+            } else {
+                need
+            };
+            if (*path).path.param_info.is_null() {
+                // Each row the scan hands out, the executor fetches from the table, nearest
+                // first, so about one page a row. Postgres prices the table pages of all the rows
+                // the index's quals keep (`cost_index`: with effective_cache_size, about every page
+                // of the table once) and gives the LIMIT its share of them by rows. Where the
+                // executor's filter keeps few rows, that share is far fewer pages than the rows it
+                // reads: on Cohere 1M (200,000 pages) a filter that 1,525 rows were thought to pass
+                // (1,283 did) took the LIMIT 10 as 1,311 pages, where the 6,500 rows it takes are on
+                // about 6,450. So the pages short of that are added before the first row, at
+                // Postgres's price of a page read at random. (Round 25, A3: the OR across two
+                // filter columns, priced so, still took the proven scan, 133 ms, against 1.6 ms for
+                // the BitmapOr and a sort; once.py X59 (d).)
+                let mut random = 4.0;
+                pg_sys::get_tablespace_page_costs((*rel).reltablespace, &mut random, std::ptr::null_mut());
+                let all = (kept * (*rel).tuples).max(1.0);
+                let share = (limit / (*path).path.rows.max(1.0)).min(1.0);
+                let priced = share * pg_sys::index_pages_fetched(all, (*rel).pages, (*info).pages as f64, root);
+                let fetched = pg_sys::index_pages_fetched(fetch.max(1.0), (*rel).pages, (*info).pages as f64, root);
+                if fetched > priced {
+                    *startup += (fetched - priced) * random;
+                    *total += (fetched - priced) * random;
+                }
             }
         }
         // The rows a signature column's quals keep only by chance (`chance_priced`): each one the
