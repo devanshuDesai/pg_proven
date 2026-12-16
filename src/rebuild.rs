@@ -1549,6 +1549,14 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
         0 => (unsafe { pg_sys::max_parallel_maintenance_workers }) as usize + 1,
         k => k.max(1) as usize,
     };
+    // (Fewer threads where the room the system leaves this process holds the rebuild with fewer, an
+    // ERROR where it does not hold one: round 26, A1. Each thread holds a chunk of rows as floats,
+    // up to 32 MB, its matrix product's buffer, 32 MB, and its codes; the file being written is
+    // mapped.)
+    let threads = crate::am::fit_threads(threads, |t| {
+        let c = (64usize << 20) + t * (96 << 20) + 16 * d * d;
+        (c, c + total)
+    }, "the cache's rebuild");
     let pool = store::quiet(|| rayon::ThreadPoolBuilder::new().num_threads(threads).build()).unwrap_or_else(|e| error!("proven: could not start the rebuild's threads: {e}"));
     let per_chunk = 65_536usize.min(((32usize << 20) / (4 * d.max(1))).max(1024));
     let mut found = Found::default();

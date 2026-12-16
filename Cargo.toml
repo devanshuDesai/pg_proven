@@ -34,3 +34,8 @@ panic = "unwind"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
+
+# private-gemm-x86 0.1.22 (faer's x86 matrix product), with one change: its per-thread buffer is
+# capped (vendor/private-gemm-x86/src/cache.rs; see the comment there). MIT licensed, as upstream.
+[patch.crates-io]
+private-gemm-x86 = { path = "vendor/private-gemm-x86" }

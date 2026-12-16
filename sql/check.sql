@@ -1,6 +1,8 @@
 -- pg_proven against a sequential scan, through a row's whole life. Every line of output should
 -- say "0 of N queries differ". Run it with psql against a server that has vector and pg_proven:
 --   psql -X -v ON_ERROR_STOP=1 -f engine/pg/sql/check.sql
+-- Start that server with PG_PROVEN_FAULTS=1 in its environment: some steps inject a fault, and
+-- without it the fault is ignored (with a WARNING) and a later step fails on what it left.
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pg_proven;
 -- (Here a fold removes the cache file it replaced at once, so that the checks can count files;
@@ -24,12 +26,14 @@ BEGIN
   FOR q IN EXECUTE format('SELECT embedding::text FROM %I WHERE id %% 487 = 3 ORDER BY id LIMIT 40', tbl) LOOP
     FOREACH w IN ARRAY filters LOOP
       sql := format('SELECT id, embedding %s %L::%s AS d FROM %I %s ORDER BY embedding %s %L::%s LIMIT 10', op, q, typ, tbl, w, op, q, typ);
-      PERFORM set_config('enable_indexscan', 'on', true);
+      -- (no sequential scan: a post-filter Postgres guesses keeps few rows, as id % 2 = 0 at its
+      -- default 0.5%, makes a sequential scan and sort the planner's choice)
+      PERFORM set_config('enable_indexscan', 'on', true), set_config('enable_seqscan', 'off', true);
       EXECUTE 'EXPLAIN (FORMAT JSON) ' || sql INTO plan;
       IF plan NOT LIKE '%"Index Name": "' || tbl || '_%' THEN RAISE EXCEPTION 'the index was not used: %', plan; END IF;
       EXECUTE format('SELECT array_agg(id || '':'' || d) FROM (%s) s', sql) INTO a;
       -- (and no bitmap scan, which the index answers too)
-      PERFORM set_config('enable_indexscan', 'off', true);
+      PERFORM set_config('enable_indexscan', 'off', true), set_config('enable_seqscan', 'on', true);
       PERFORM set_config('enable_bitmapscan', 'off', true);
       EXECUTE format('SELECT array_agg(id || '':'' || d) FROM (%s) s', sql) INTO b;
       PERFORM set_config('enable_bitmapscan', 'on', true);
@@ -529,8 +533,10 @@ CREATE FUNCTION pg_temp.tag_filters() RETURNS text[] LANGUAGE sql AS $$ SELECT A
 CREATE FUNCTION pg_temp.jtag_filters() RETURNS text[] LANGUAGE sql AS $$ SELECT ARRAY[
   'WHERE proven_check_jtags(doc) @> ARRAY[''t7''] ', 'WHERE proven_check_jtags(doc) && ARRAY[''t3'', ''t16''] ',
   'WHERE proven_check_jtags(doc) @> ARRAY[''t7'', ''t7''] AND tags && ARRAY[1, 2, 3] '] $$;
--- The index condition of a filtered query's scan ('' if none).
-CREATE FUNCTION pg_temp.tag_cond(w text) RETURNS text LANGUAGE plpgsql AS $$
+-- The index condition of a filtered query's scan ('' if none). It checks the conditions the index
+-- takes, not the plan: a post-filter Postgres guesses keeps few rows (id % 2 = 0 at its default
+-- 0.5%; it keeps half) makes a sequential scan and sort the planner's choice, so the ordered scan is forced.
+CREATE FUNCTION pg_temp.tag_cond(w text) RETURNS text LANGUAGE plpgsql SET enable_seqscan = off SET enable_bitmapscan = off AS $$
 DECLARE plan text;
 BEGIN
   EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM proven_tags %s ORDER BY embedding <-> (SELECT embedding FROM proven_tags WHERE id = 3) LIMIT 10', w) INTO plan;

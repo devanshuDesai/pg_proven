@@ -670,15 +670,21 @@ impl ColumnOrder {
             if r % 65536 == 0 {
                 pgrx::check_for_interrupts();
             }
+            // (an allocation that fails leaves the column to its passes, rather than end the process)
+            if counts.len() == counts.capacity() && counts.try_reserve(counts.len().max(64)).is_err() {
+                return Ok(None);
+            }
             *counts.entry(col.values[r]).or_insert(0) += 1;
             if counts.len() > most {
                 return Ok(None);
             }
         }
-        let mut keys: Vec<i64> = counts.keys().copied().collect();
+        let (mut keys, mut starts, mut next): (Vec<i64>, Vec<u32>, HashMap<i64, u32>) = (Vec::new(), Vec::new(), HashMap::new());
+        if keys.try_reserve_exact(counts.len()).is_err() || starts.try_reserve_exact(counts.len() + 1).is_err() || next.try_reserve(counts.len()).is_err() {
+            return Ok(None);
+        }
+        keys.extend(counts.keys().copied());
         keys.sort_unstable();
-        let mut starts = Vec::with_capacity(keys.len() + 1);
-        let mut next: HashMap<i64, u32> = HashMap::with_capacity(keys.len());
         let mut at = 0u32;
         for k in &keys {
             starts.push(at);
@@ -1550,7 +1556,10 @@ pub(crate) unsafe fn append(index: pg_sys::Relation, record: &[u8], dim: usize, 
 /// LSN of the pages read.
 unsafe fn read_run(index: pg_sys::Relation, first: pg_sys::BlockNumber, from: usize, to: usize, out: &mut Vec<u8>) -> u64 {
     let (mut at, mut lsn) = (from, 0u64);
-    out.reserve(to.saturating_sub(from));
+    // (an allocation that fails is this session's ERROR, not the server's crash: round 26, A1)
+    if out.try_reserve(to.saturating_sub(from)).is_err() {
+        crate::am::out_of_memory("an index's records read from its pages", to.saturating_sub(from));
+    }
     while at < to {
         // SAFETY: a page of the run, read under a share lock.
         let page = unsafe { Locked::read(index, first + (at / CAPACITY) as u32, pg_sys::BUFFER_LOCK_SHARE) };

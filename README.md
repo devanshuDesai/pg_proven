@@ -268,7 +268,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   query's first scan would: at server start it reads and notes the file, so a new connection's
   first query does not read it whole (at Cohere 10M, otherwise the first query after a restart
   took 1.9 to 2.1 s with the 7.1 GB cache on c2d7438, and 1.75 to 1.98 s with a 6.3 GB
-  `four_bit_levels` cache on the build before; with `proven.preload` on c2d7438, 0.36 s), and on a
+  `four_bit_levels` cache on the build before; with `proven.preload` on c2d7438, 0.36 s; all with
+  the file in the page cache. After a host restart the file comes from the disk, about its size
+  over the disk's read rate, 28 to 57 s for 7.1 GB at 125 to 250 MB/s, not measured; queries on the
+  index wait for that read, with `proven.preload` too, which only starts it at server start: red
+  team round 26, A6), and on a
   standby it has a rebuild worker fold an older cache forward to the current fold, and does not
   wait for it. When no worker can start (none free), the check folds forward itself, in its own
   worker process; queries meanwhile search the view described above.
@@ -603,6 +607,9 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   `int2`, `int4`, `int8`, `bool`, `date`, `timestamp` and `timestamptz` are kept as an int8 that
   orders as the type does, and their comparisons in WHERE (`<`, `<=`, `=`, `>=`, `>`, `<>`, and
   `IN` lists or `= ANY(array)`; across int2, int4 and int8 too) are answered in the index.
+  Comparisons across `date`, `timestamp` and `timestamptz` are not: `ts > now() - interval '7
+  days'` on a `timestamp` column (`now()` is a `timestamptz`) goes to the executor. Write
+  `localtimestamp`, or cast the bound to the column's type (red team round 26, A10).
   `float4` and `float8` are kept as an int8 in the order Postgres compares them (-0 as 0; NaN,
   equal to itself, above Infinity), and all six comparisons are answered in the index, across
   the two types too. `numeric` is kept as the int8 of its nearest float8. Two values that differ
@@ -640,8 +647,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   0.92 ms (`lab/vec/tenantmix.py`; red team round 25, A2). So once a backend's scans of a cache
   have met 4 sets of values on a column it did not keep, and the column has at most one distinct
   value for 8 rows (tenants, categories, days), the backend groups the column's rows by value, 4
-  bytes a row and 12 a value, within `proven.filter_order_memory` (64 MB by default, per backend as
-  `work_mem`; 0 turns it off); a comparison other than `<>` that keeps at
+  bytes a row and 12 a value, within `proven.filter_order_memory` (64 MB by default; 0 turns it off). That is a budget for
+  the backend's whole life, not for one operation as `work_mem` is: the backend keeps its orders
+  until it ends or the cache changes (about 5.5 bytes a row a column at most: some 5 MB at 1M
+  rows, 40 to 55 MB at 10M), and an order larger than what is left of the budget is not made, so
+  with the default a column of more than about 12 million rows always takes the pass (red team
+  round 26, A2). A comparison other than `<>` that keeps at
   most one row in 8 then takes its rows from there, with no pass (`tests/once.py` X58). Each new
   cache, after a fold, is grouped again when it has met 4 such sets.)
   (`NOT IN`, and a bare boolean column without `= true`, are left to the executor.) The executor
@@ -1143,7 +1154,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   statement fails as it would anywhere else. On 20,000 rows of 1,024 dimensions, one thread, a
   timeout ended the build 10 to 60 ms after it fired (the build takes 7 s). The kernel's
   eigendecomposition is the one step it does not divide: some 0.1 s at 768 dimensions, growing
-  with the cube of the dimension.
+  with the cube of the dimension, so by that rule (not measured) about 15 s at 4,096 and about 15
+  minutes at 16,000, the widest it takes, with 7 d x d matrices of 8-byte floats in memory (1.3
+  GB at 4,096; 14 GB at 16,000) outside `maintenance_work_mem`. Meanwhile only SIGKILL, which
+  restarts every session, ends the backend. Any role that can create a temporary table can start
+  such a build (red team round 26, A8).
 - **Recall.** At build, up to 200 indexed rows are used as queries to measure what share of the
   true 10 nearest (and of the true 100: see below) 1, 2, 4, ... lists find; `proven.recall` searches the first count that reached
   the target (`SELECT * FROM proven_recall('idx'::regclass)` shows the table). `proven.recall` is a
@@ -1833,6 +1848,12 @@ output folder).
   `proven.recall` 0.95, 24 to 28 ms, against 3.1 to 5.4 ms for HNSW with iterative scans (P94).
   Statistics on the expression correct the estimate (Postgres 14 and later):
   `CREATE STATISTICS docs_lang ON (meta->>'lang') FROM docs; ANALYZE docs;` gave 3.0 to 4.0 ms.
+  The same guess can also turn the planner away from the index. An ordered scan under a filter
+  the index does not hold is priced for the table rows it fetches to find its LIMIT's rows, so a
+  filter taken to keep 0.5% makes a sequential scan and sort the cheaper plan. On 12,000 rows,
+  `tags && ARRAY[1, 2] AND id % 2 = 0` (1,142 rows pass; Postgres guesses 13) took 4.2 ms by a
+  sequential scan and sort, and 1.7 ms through the index once `CREATE STATISTICS ... ON (id % 2)`
+  gave the planner the true share (open-search-bench JOURNAL P138).
   Make one for each JSONB expression the application filters by, as the application writes it:
   `(meta->>'year')::integer` is another expression than `meta->>'year'`. A call such as
   `jsonb_path_match(meta, ...)` is not covered.
@@ -1886,6 +1907,28 @@ output folder).
   384 MiB. The build's own memory peaks at about 290 MB there, so 384 MiB is about the least it
   builds in; and under a limit the encoding writes its cache file several times over (6.9 GB for
   608 MB in 512 MiB).
+- **Out of memory is an ERROR, not a crash (red team round 26, A1).** Under strict overcommit
+  (`vm.overcommit_memory = 2`, as the Postgres manual advises for a dedicated server) or an
+  address-space limit, an allocation past the limit fails. In Postgres's own code, and pgvector's,
+  that is an ERROR in one session. In Rust, a failed allocation that the code cannot hand back
+  aborts the process, and Postgres then ends every session and runs crash recovery. Before this
+  fix a build gave each of its threads a buffer for its matrix products of twice the L3 the CPU
+  reports, allocated whole: 1 GB a thread on a cloud VM that reports a 504 MiB L3, so a build of
+  50,000 rows of `halfvec(768)` crashed the server under a 1,200 MB address-space limit, where
+  pgvector's HNSW build ran. Now that buffer is capped at 32 MB a thread (a patch to faer's
+  `private-gemm-x86`, in `vendor/`), and a build first estimates what it needs: about 400 MB, 64
+  MB for each thread past the first, 0.5 KB a row and 16 bytes for each filter column, and 7 d x d
+  matrices of 8-byte floats (1.3 GB at 4,096 dimensions); the address space adds the rows mapped
+  from its temporary file and the cache file it writes. Where the commit limit (CommitLimit less
+  Committed_AS) or the address-space limit (RLIMIT_AS less VmSize) leaves less, the build uses
+  fewer threads (a NOTICE), or stops before it starts with `ERROR: out of memory` (SQLSTATE
+  53200). The build's arrays, the column orders, and reads of an index's records from its pages
+  give the same ERROR where their allocation fails; the cache's rebuild worker makes the same
+  check. The estimate was fitted to the builds' peaks on Postgres 18.7 and is high by up to 15%
+  there, so a build that would just fit may be refused. Other allocations, smaller and not sized
+  by rows, can still end the backend if the limit is reached at one of them. `tests/once.py` X62
+  (it fails on the code before: three crash restarts). Under the default overcommit, and in
+  Kubernetes, memory exhaustion ends in the OOM killer whatever the index.
 - Concurrent inserts take turns on the metapage (eight clients: 10,000 to 15,000 rows a second
   on 100k rows). At 1M rows, three clients inserted 2,679 to 3,006 rows a second against
   VectorChord's 3,710 to 4,210 (two runs). The difference is CPU: an insert takes 0.41 ms to
@@ -1894,7 +1937,8 @@ output folder).
   took over 100 ms (VectorChord: 3 to 6). Each was waiting for the WAL's fsync: within a second
   of a fold, while its cache file went to the disk, or when the kernel wrote out what was dirtied
   30 s before, as VectorChord's and HNSW's slow inserts did.
-- A node that makes a folded cache again reads every folded record into memory at once.
+- A node that makes a folded cache again reads every folded record into memory at once (where that
+  allocation fails, an ERROR in the worker, which tries again later).
 - A fold worker is connected to its index's database, so `DROP DATABASE`, `ALTER DATABASE ...
   RENAME` and `CREATE DATABASE ... TEMPLATE` wait up to 5 s for it, as for any session, and fail
   if its fold takes longer (at 10M rows, a fold takes several seconds). `WITH (FORCE)` ends it.

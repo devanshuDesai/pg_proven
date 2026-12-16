@@ -1095,6 +1095,40 @@ impl proven::Rows for Kept<'_> {
     }
 }
 
+/// Room for one more item in `v`, or an ERROR "out of memory" in this session only (round 26,
+/// A1). A failed allocation that Rust cannot hand back (`push` past the capacity) aborts the
+/// process, and Postgres then ends every session and runs crash recovery; Postgres's own code, and
+/// pgvector's, fail the one statement. Under strict overcommit (vm.overcommit_memory = 2) or an
+/// address-space limit an allocation does fail, where the system would otherwise overcommit.
+#[inline]
+pub(crate) fn room_for<T>(v: &mut Vec<T>, what: &str) {
+    if v.len() == v.capacity() {
+        let more = v.len().max(1024);
+        if v.try_reserve(more).is_err() {
+            out_of_memory(what, more * std::mem::size_of::<T>());
+        }
+    }
+}
+
+/// A Vec of `n` copies of `x`, or an ERROR "out of memory" in this session only (`room_for`).
+pub(crate) fn filled<T: Clone>(n: usize, x: T, what: &str) -> Vec<T> {
+    let mut v = Vec::new();
+    if v.try_reserve_exact(n).is_err() {
+        out_of_memory(what, n * std::mem::size_of::<T>());
+    }
+    v.resize(n, x);
+    v
+}
+
+/// Postgres's report of a failed allocation (ERRCODE_OUT_OF_MEMORY), for this session only.
+#[cold]
+pub(crate) fn out_of_memory(what: &str, bytes: usize) -> ! {
+    pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_OUT_OF_MEMORY, "out of memory", pgrx::function_name!())
+        .set_detail(format!("proven: failed on request of size {bytes} for {what}."))
+        .report(PgLogLevel::ERROR);
+    unreachable!("an ERROR does not return")
+}
+
 struct BuildState {
     is_set: bool,
     kind: Kind,
@@ -1137,10 +1171,13 @@ unsafe extern "C-unwind" fn build_row(_index: pg_sys::Relation, tid: pg_sys::Ite
             s.longest = s.longest.max(v.iter().map(|&x| x as f64 * x as f64).sum());
             s.vectors.push(v);
             if let Some(key) = s.hash_key {
+                room_for(&mut s.hashes, "the build's row hashes");
                 s.hashes.push(store::once::vector_hash(key, v));
             }
+            room_for(&mut s.ids, "the build's row ids");
             s.ids.push(pack(*tid));
             for (c, column) in s.filters.iter_mut().enumerate() {
+                room_for(column, "the build's filter values");
                 column.push((!*isnull.add(c + 1)).then(|| s.kept_as.value(c, *values.add(c + 1))));
             }
         });
@@ -1494,7 +1531,88 @@ struct Made {
 ///
 /// `measuring` is told when the recall measurement starts (true) and ends (false): it reads the
 /// rows a row at a time, at random.
-fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], metric: Metric, filter_columns: usize, filter: &dyn Fn(usize, usize) -> Option<i64>, is_set: bool, progress: bool, measuring: &(dyn Fn(bool) + Sync)) -> Result<Made, NotMade> {
+/// What a build of `n` rows of `d` dimensions on `threads` threads allocates: (memory it commits,
+/// address space it maps). By measurement (round 26, A1: the build's VmPeak and VmHWM on Postgres
+/// 18.7 for 50,000 and 300,000 rows at 768 dimensions and 12,000 at 4,096, on 1 and 3 threads; up
+/// to 15% high there): about 400 MB the build holds whatever its size (its buffers, its threads'
+/// matrix buffers, k-means), 64 MB for each further thread, 512 bytes a row and 16 for each filter
+/// column, and 7 d x d matrices of f64 (the covariance, its eigenvectors and the
+/// eigendecomposition's work: 940 MB at 4,096 dimensions). The address space adds the rows mapped
+/// from the build's temporary file (`mapped`) and the cache file it writes (about 0.8 x d bytes a
+/// row); file-backed mappings are not committed memory.
+pub(crate) fn build_need(n: usize, d: usize, filter_columns: usize, mapped: usize, threads: usize) -> (usize, usize) {
+    let commit = (400usize << 20) + threads.saturating_sub(1) * (64 << 20) + n * (512 + 16 * filter_columns) + 56 * d * d;
+    (commit, commit + mapped + n * d * 4 / 5)
+}
+
+/// What this backend may still allocate, where the system limits it (round 26, A1). Under strict
+/// overcommit (vm.overcommit_memory = 2) an allocation past the system's CommitLimit fails, and
+/// under an address-space limit (RLIMIT_AS) one past the limit does. A failed allocation in the
+/// build's threads cannot be handed back as an error in stable Rust: the process aborts, and
+/// Postgres ends every session and runs crash recovery. Neither limit applies under the default
+/// overcommit, where allocations succeed and the OOM killer may end a process instead, whatever its
+/// code.
+pub(crate) struct Room {
+    /// CommitLimit less Committed_AS (/proc/meminfo), under strict overcommit.
+    pub(crate) commit: Option<usize>,
+    /// RLIMIT_AS less this process's VmSize, under an address-space limit.
+    pub(crate) space: Option<usize>,
+}
+
+pub(crate) fn memory_room() -> Room {
+    let kb = |text: &str, key: &str| text.lines().find_map(|l| l.strip_prefix(key)?.trim().strip_suffix("kB")?.trim().parse::<usize>().ok()).map(|k| k * 1024);
+    let strict = std::fs::read_to_string("/proc/sys/vm/overcommit_memory").is_ok_and(|s| s.trim() == "2");
+    let commit = strict
+        .then(|| std::fs::read_to_string("/proc/meminfo").ok())
+        .flatten()
+        .and_then(|m| Some(kb(&m, "CommitLimit:")?.saturating_sub(kb(&m, "Committed_AS:")?)))
+        // (proven.inject_fault = 'commit_room_small': as under strict overcommit with 450 MB left, for
+        // the test of the commit limit, which a test cannot set: it is the whole system's)
+        .or_else(|| crate::fault("commit_room_small").then_some(450 << 20));
+    let mut r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit into a local struct.
+    let limited = unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut r) } == 0 && r.rlim_cur != libc::RLIM_INFINITY;
+    let space = limited
+        .then(|| std::fs::read_to_string("/proc/self/status").ok())
+        .flatten()
+        .and_then(|s| Some((r.rlim_cur as usize).saturating_sub(kb(&s, "VmSize:")?)));
+    Room { commit, space }
+}
+
+/// The most threads, up to `wanted`, whose need (`need(threads)`: commit, address space) fits the
+/// room the system leaves this backend (`memory_room`); a NOTICE where that is fewer than wanted,
+/// and an ERROR, in this session only, where one thread does not fit (round 26, A1).
+pub(crate) fn fit_threads(wanted: usize, need: impl Fn(usize) -> (usize, usize), what: &str) -> usize {
+    let room = memory_room();
+    if room.commit.is_none() && room.space.is_none() {
+        return wanted;
+    }
+    let fits = |t: usize| {
+        let (c, s) = need(t);
+        room.commit.is_none_or(|r| c <= r) && room.space.is_none_or(|r| s <= r)
+    };
+    let mb = |b: usize| b >> 20;
+    let limits = match (room.commit, room.space) {
+        (Some(c), Some(s)) => format!("the system's commit limit (vm.overcommit_memory = 2) leaves {} MB and the address-space limit (RLIMIT_AS) {} MB", mb(c), mb(s)),
+        (Some(c), None) => format!("the system's commit limit (vm.overcommit_memory = 2) leaves {} MB", mb(c)),
+        (None, Some(s)) => format!("the address-space limit (RLIMIT_AS) leaves {} MB", mb(s)),
+        (None, None) => unreachable!(),
+    };
+    if let Some(t) = (1..=wanted.max(1)).rev().find(|&t| fits(t)) {
+        if t < wanted {
+            let (c, s) = need(wanted);
+            notice!("proven: {what} uses {t} of {wanted} threads: {limits}, and {wanted} would need about {} MB", mb(if room.space.is_some() { c.max(s) } else { c }));
+        }
+        return t;
+    }
+    let (c, s) = need(1);
+    pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_OUT_OF_MEMORY, format!("proven: {what} needs about {} MB of memory, and {limits}", mb(if room.space.is_some() { c.max(s) } else { c })), pgrx::function_name!())
+        .set_hint("Run it when more memory is free, or raise the limit. A failed allocation in its threads would end the server's every session, so it does not start.")
+        .report(PgLogLevel::ERROR);
+    unreachable!("an ERROR does not return")
+}
+
+fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize, ids: &[u64], metric: Metric, filter_columns: usize, filter: &dyn Fn(usize, usize) -> Option<i64>, is_set: bool, progress: bool, measuring: &(dyn Fn(bool) + Sync)) -> Result<Made, NotMade> {
     let n = ids.len();
     // (the metapage counts a segment's rows in 32 bits, and the build numbers them so)
     if n > u32::MAX as usize {
@@ -1561,8 +1679,9 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     // The kernel's build runs on a pool of the build's own size (its threads call nothing of
     // Postgres's: the closure that makes the file is plain I/O), while this thread services
     // interrupts: a cancel stops the build (see `wait_for`).
-    // SAFETY: an open index.
-    let threads = unsafe { build_threads(index) };
+    // SAFETY: an open index. (Fewer threads where the memory the system lets this backend allocate
+    // holds the build with fewer, and an ERROR where it does not hold it with one: round 26, A1.)
+    let threads = fit_threads(unsafe { build_threads(index) }, |t| build_need(n, rows.dim(), filter_columns, mapped, t), "the build");
     let pool = store::quiet(|| rayon::ThreadPoolBuilder::new().num_threads(threads).build()).unwrap_or_else(|e| error!("proven: could not start the build's threads: {e}"));
     let built = wait_for(&stop, || {
         pool.install(|| {
@@ -1619,7 +1738,10 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     // (a map is page-aligned, as reading the segment back needs)
     let (seg_part, columns) = map.split_at_mut(segment_bytes);
     let (at, rows_in) = proven::ids_at(&seg_part[..proven::HEAD_BYTES]).unwrap_or_else(|e| error!("proven: {e}"));
-    let mut order = Vec::with_capacity(rows_in);
+    let mut order = Vec::new();
+    if order.try_reserve_exact(rows_in).is_err() {
+        out_of_memory("the segment's row order", rows_in * 4);
+    }
     for p in 0..rows_in {
         let slot = &mut seg_part[at + 8 * p..][..8];
         let i = u64::from_ne_bytes(slot.try_into().unwrap()) as usize;
@@ -1777,7 +1899,7 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
                 let _ = m.advise(if on { memmap2::Advice::Random } else { memmap2::Advice::Normal });
             }
         };
-        let made = match (n > 0).then(|| make_segment(index, &rows, &state.ids, order.metric(), filter_columns, &|c, r| state.filters[c][r], state.is_set, true, &measuring)) {
+        let made = match (n > 0).then(|| make_segment(index, &rows, state.vectors.written, &state.ids, order.metric(), filter_columns, &|c, r| state.filters[c][r], state.is_set, true, &measuring)) {
             None => None,
             Some(Ok(made)) => Some(made),
             Some(Err(NotMade::Failed(e))) => error!("proven: {e}"),
@@ -3693,7 +3815,7 @@ unsafe fn grow_once(index: pg_sys::Relation, meta: &store::Meta) -> Result<bool,
         let rows = Kept { from: Source::Records(&live, 16 + 8 * f), d, m2: (order == Order::Ip).then_some(norm * norm) };
         let ids: Vec<u64> = live.iter().map(|r| store::word(r, 0)).collect();
         let filter = |c: usize, i: usize| (store::word(live[i], 1) >> c & 1 == 0).then(|| store::word(live[i], 2 + c) as i64);
-        let made = make_segment(index, &rows, &ids, order.metric(), f, &filter, set, false, &|_| ())?;
+        let made = make_segment(index, &rows, 0, &ids, order.metric(), f, &filter, set, false, &|_| ())?;
         let seg = Segment::from_bytes(&made.map[..made.segment_bytes]).unwrap_or_else(|e| error!("proven: {e}"));
         // A row appended after the rows were read, encoded by the new segment as an insert would.
         let mut lifted = Vec::new();
@@ -3983,7 +4105,12 @@ fn kept_by_order(quals: &[Qual], mapped: &store::Mapped, words: usize) -> Result
         if n * 8 > rows {
             return Ok(None);
         }
-        let mut b = vec![0u64; words];
+        // (an allocation that fails leaves the filter to the column's pass)
+        let mut b = Vec::new();
+        if b.try_reserve_exact(words).is_err() {
+            return Ok(None);
+        }
+        b.resize(words, 0u64);
         for (a, z) in runs {
             for &r in &o.rows[o.starts[a] as usize..o.starts[z] as usize] {
                 b[r as usize / 64] |= 1 << (r % 64);

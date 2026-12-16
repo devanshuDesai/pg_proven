@@ -108,12 +108,14 @@ class Node:
         with open(self.dir / "postgresql.conf", "a") as f:
             f.write(text + "\n")
 
-    def start(self):
+    def start(self, limit_mb=None):
         try:
             cores = ["-c"] if os.environ.get("ONCE_CORES") else []  # core files, kept with ONCE_KEEP_LOGS's logs
             # (a core takes a PANIC's backend a few tenths of a second to write: F3's reconnect can then race the
             # restart)
-            self.pg("pg_ctl", "-D", self.dir, "-l", self.dir / "server.log", *cores, "-w", "-t", "120", "start")
+            # (limit_mb: the server under an address-space limit, `prlimit --as`, which every backend inherits: X62)
+            pre = ["prlimit", f"--as={limit_mb << 20}"] if limit_mb else []
+            run([*pre, self.bin / "pg_ctl", "-D", self.dir, "-l", self.dir / "server.log", *cores, "-w", "-t", "120", "start"])
         except RuntimeError as e:
             raise RuntimeError(f"{self.dir.name} did not start: " + " | ".join(self.log().splitlines()[-6:])) from e
         return self
@@ -10446,6 +10448,131 @@ def t_x61_partitions_share_the_limit():
               f"differing {bad} of 5; median ms: chosen {med['chosen']:.1f}, with index scans off {med['other']:.1f}")
     finally:
         p.destroy()
+
+
+def t_x62_out_of_memory_is_an_error():
+    """X62: round 26, A1. A failed allocation in pg_proven must end its statement with an ERROR, as one in Postgres's own
+    code or pgvector's does, not abort the backend: Postgres then ends every session and runs crash recovery. Before
+    the fix a CREATE INDEX of 50,000 rows of halfvec(768) aborted under an address-space limit of 1,200 MB: the matrix
+    library gave each build thread a buffer of twice the L3 it read (1 GB on a VM that reports 504 MiB), allocated
+    whole. Now that buffer is capped (vendor/private-gemm-x86), a build first checks its need against what the system
+    leaves it (strict overcommit's commit limit, an address-space limit), with fewer threads where that holds it, an
+    ERROR where one thread does not, and the build's and the column orders' arrays are allocated so that a failure is
+    an ERROR. The node runs under `prlimit --as` (which fails allocations as strict overcommit does, past a limit
+    instead of past the system's commit): (a) a build of 20,000 rows of halfvec(768) that fits, exact; (b) under a
+    tighter limit, an ERROR (53200) and no crash; (c) a build of 3,000 rows of vector(4096) (7 d x d matrices of
+    floats: about 1.3 GB) an ERROR; (d) as under a commit limit with 450 MB left (fault commit_room_small): the
+    20,000-row build on one thread of the 3 asked, with a NOTICE, and the 4,096-dimension one an ERROR; (e) searches for
+    new tenants with column orders allowed 1 GB, exact. After each case a second session that held a transaction
+    open still answers, and the log shows no backend ended by a signal."""
+    n = Node("oom62", 28977).init(conf="shared_buffers = 32MB\nmax_connections = 10\nmax_parallel_maintenance_workers = 2").start()
+    extensions(n)
+    with n.connect() as c:
+        c.execute("CREATE TABLE a (id int PRIMARY KEY, tenant int, embedding halfvec(768))")
+        c.execute("INSERT INTO a SELECT i, i % 500, (SELECT array_agg(sin(i * j + j)::real) FROM generate_series(1, 768) j)::halfvec(768) "
+                  "FROM generate_series(1, 20000) i")
+        c.execute("CREATE TABLE w (id int PRIMARY KEY, embedding vector(4096))")
+        c.execute("INSERT INTO w SELECT i, (SELECT array_agg(cos(i * j + j)::real) FROM generate_series(1, 4096) j)::vector(4096) "
+                  "FROM generate_series(1, 3000) i")
+        c.execute("VACUUM ANALYZE")
+        base = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+        vm = int(next(l for l in Path(f"/proc/{base}/status").read_text().splitlines() if l.startswith("VmSize:")).split()[1]) // 1024
+    n.stop()
+    out, bad = [], []
+
+    def case(name, limit, sqls, want, fault=None):
+        if limit != case.limit:
+            n.stop()
+            n.start(limit_mb=limit)
+            case.limit = limit
+        other = n.connect(autocommit=False)
+        other.execute("SELECT txid_current()")
+        at = len(n.log())
+        got, notices = "ok", []
+        try:
+            with n.connect() as c:
+                c.add_notice_handler(lambda d: notices.append(d.message_primary))
+                if fault:
+                    c.execute(f"SET proven.inject_fault = '{fault}'")
+                for q in sqls:
+                    c.execute(q)
+        except psycopg.Error as e:
+            got = e.sqlstate or type(e).__name__
+        time.sleep(1)
+        tail = n.log()[at:]
+        crashed = "terminated by signal" in tail or "all server processes terminated" in tail
+        try:
+            other.execute("SELECT 1")
+            other.rollback()
+            alive = True
+        except psycopg.Error:
+            alive = False
+        other.close()
+        fewer = any("threads" in m for m in notices)
+        out.append(f"{name}: {got}{' (fewer threads)' if fewer else ''}")
+        if crashed or not alive or got not in want:
+            bad.append(f"{name}: got {got}, crash {crashed}, other session alive {alive}")
+        if crashed:
+            for _ in range(100):
+                try:
+                    n.connect().close()
+                    break
+                except psycopg.Error:
+                    time.sleep(0.3)
+        return got, fewer
+    case.limit = None
+
+    try:
+        roomy = vm + 900
+        got, _ = case("a, 20,000 x 768", roomy, ["CREATE INDEX a_ix ON a USING proven (embedding halfvec_cosine_ops)"], {"ok"})
+        if got == "ok":
+            q = queries(3, 768)
+            sql = "SELECT id FROM a ORDER BY embedding <=> %(q)s::halfvec(768) LIMIT 10"
+            with n.connect(autocommit=False) as c:
+                for v in q:
+                    x = [r[0] for r in c.execute(sql, {"q": Vector(v)}).fetchall()]
+                    c.execute("SET LOCAL enable_indexscan = off")
+                    y = [r[0] for r in c.execute(sql, {"q": Vector(v)}).fetchall()]
+                    c.execute("COMMIT")
+                    if x != y:
+                        bad.append("a: a search differs from the sequential scan")
+            n.sql("DROP INDEX a_ix")
+        case("b, tight", vm + 300, ["CREATE INDEX a_ix ON a USING proven (embedding halfvec_cosine_ops)"], {"53200"})
+        case("c, 3,000 x 4096", roomy, ["CREATE INDEX w_ix ON w USING proven (embedding vector_cosine_ops)"], {"53200"})
+        n.stop()
+        n.start()
+        case.limit = None
+        got, fewer = case("d, commit room 450 MB", None, ["CREATE INDEX a_ix ON a USING proven (embedding halfvec_cosine_ops)"], {"ok"}, fault="commit_room_small")
+        if got == "ok" and not fewer:
+            bad.append("d: no NOTICE of fewer threads")
+        n.sql("DROP INDEX IF EXISTS a_ix")
+        case("d, 4096 under it", None, ["CREATE INDEX w_ix ON w USING proven (embedding vector_cosine_ops)"], {"53200"}, fault="commit_room_small")
+        n.sql("CREATE INDEX a_fx ON a USING proven (embedding halfvec_cosine_ops, tenant)")
+        n.stop()
+        case.limit = None
+        q = queries(12, 768)
+        sql = "SELECT id FROM a WHERE tenant = %(t)s ORDER BY embedding <=> %(q)s::halfvec(768) LIMIT 10"
+        n.start(limit_mb=roomy)
+        case.limit = roomy
+        differ = 0
+        with n.connect(autocommit=False) as c:
+            c.execute("SET proven.filter_order_memory = '1GB'")
+            c.execute("COMMIT")
+            for i, v in enumerate(q):
+                x = [r[0] for r in c.execute(sql, {"q": Vector(v), "t": 7 + 31 * i}).fetchall()]
+                c.execute("SET LOCAL enable_indexscan = off")
+                c.execute("SET LOCAL enable_bitmapscan = off")
+                y = [r[0] for r in c.execute(sql, {"q": Vector(v), "t": 7 + 31 * i}).fetchall()]
+                c.execute("COMMIT")
+                differ += x != y
+        crashed = "terminated by signal" in n.log()
+        out.append(f"e, new tenants: {differ} of 12 differ")
+        if differ or crashed:
+            bad.append(f"e: {differ} differ, crash {crashed}")
+    finally:
+        n.destroy()
+    record("X62: a failed allocation in pg_proven is an ERROR in its session, never a crash of the server (round 26, A1)",
+           not bad, f"backend VmSize {vm} MB; " + "; ".join(out) + (" | " + "; ".join(bad) if bad else ""))
 
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
