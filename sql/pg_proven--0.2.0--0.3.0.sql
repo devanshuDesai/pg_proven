@@ -54,6 +54,12 @@ CREATE OPERATOR CLASS uuid_ops DEFAULT FOR TYPE uuid USING proven AS
 CREATE OPERATOR CLASS text_ops DEFAULT FOR TYPE text USING proven AS
     OPERATOR 3 =;
 
+-- Enums (status, type, region columns): kept as a 64-bit hash of each value, by the enum's own hash
+-- function (hashenumextended): = only, with IN lists and = ANY(array), as for uuid and text. An enum
+-- orders by its labels' sort order, which a hash does not keep, so ranges and <> stay with the executor.
+CREATE OPERATOR CLASS enum_ops DEFAULT FOR TYPE anyenum USING proven AS
+    OPERATOR 3 = (anyenum, anyenum);
+
 -- Arrays, of any element type with an extended hash function (integers, text, uuid, ...), are
 -- kept as a 64-bit signature: each non-NULL element sets two of its bits, chosen by the element
 -- type's own hash under the column's collation. @> and && are answered from the signatures: a row

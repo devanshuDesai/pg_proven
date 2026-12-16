@@ -562,7 +562,10 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   class's, as a hash index uses) under the column's collation, and `=`, `IN` lists and
   `= ANY(array)` on them are answered in the index (`WHERE tenant_id = $1` too). Values equal
   under the collation hash alike, under a nondeterministic one too: under a case-insensitive ICU
-  collation, `WHERE tag = 'ABC'` finds the rows stored as `'abc'`. The comparisons answered in
+  collation, `WHERE tag = 'ABC'` finds the rows stored as `'abc'`. Enums (status, type and region
+  columns) are kept the same way, by the enum's own hash function: `=`, `IN` and `= ANY(array)` in
+  the index; ranges and `<>` with the executor, as an enum orders by its labels' sort order, which a
+  hash does not keep (`tests/once.py` X46). The comparisons answered in
   the index become a bitmap of rows, and the search only considers those rows, so a filtered
   query is exact too and costs less the fewer rows pass.
   (A backend keeps the bitmaps of its last eight sets of filter values, so a filter it has seen
@@ -1796,9 +1799,9 @@ output folder).
   moment (64, plus 5 for each allowed backend; parallel queries take them), that statement fails
   with "too many dynamic shared memory segments" and rolls back. Later uses attach to the segment
   and take no slot.
-- Filter columns of other types (`char(n)`, `interval`, `money`: anything that orders neither as
-  an int8 nor as a float8 and is not uuid, text or an array), ranges or `<>` on uuid and text
-  filter columns, which a hash cannot answer, and `<>` on numeric. Arrays with many distinct elements a row (more than about 10) pass `@>` falsely
+- Filter columns of other types (`char(n)`, `interval`, `money`, ranges, PostGIS geometries:
+  anything that orders neither as an int8 nor as a float8 and is not uuid, text, an enum or an
+  array), ranges or `<>` on uuid, text and enum filter columns, which a hash cannot answer, and `<>` on numeric. Arrays with many distinct elements a row (more than about 10) pass `@>` falsely
   more often. That costs the executor's check of more heap rows, not exactness, and under
   `proven.recall` it makes the search read more lists. The estimate of the rows that only collide
   has a margin of a quarter; data whose elements are grouped more tightly than in the test (groups
