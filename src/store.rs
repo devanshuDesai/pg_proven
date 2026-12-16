@@ -2109,14 +2109,24 @@ fn checksum(bytes: &[u8]) -> u64 {
     checksum_ticked(bytes, || {})
 }
 
+/// The checksum's four lanes before its first chunk.
+const SUM_K: [u64; 4] = [0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9, 0xD6E8_FEB8_6659_FD93];
+
 /// `checksum`, calling `tick` every 32 MB (where a long read must answer a cancel).
 fn checksum_ticked(bytes: &[u8], mut tick: impl FnMut()) -> u64 {
-    const K: [u64; 4] = [0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9, 0xD6E8_FEB8_6659_FD93];
-    let mut h = K;
-    let mut chunks = bytes.chunks_exact(32);
+    checksum_from(bytes, (0, SUM_K), |_, _| tick())
+}
+
+/// `checksum` from `from`: the 32-byte chunks already read and the lanes after them (another
+/// read's, kept in `verified`), calling `tick` with the chunks read and the lanes every 32 MB.
+fn checksum_from(bytes: &[u8], from: (u64, [u64; 4]), mut tick: impl FnMut(u64, &[u64; 4])) -> u64 {
+    const K: [u64; 4] = SUM_K;
+    let (start, mut h) = if from.0 as usize <= bytes.len() / 32 { from } else { (0, K) };
+    let mut chunks = bytes[start as usize * 32..].chunks_exact(32);
     for (n, c) in (&mut chunks).enumerate() {
+        let n = start + n as u64;
         if n & ((1 << 20) - 1) == 0 {
-            tick();
+            tick(n, &h);
         }
         for (i, lane) in h.iter_mut().enumerate() {
             let w = u64::from_le_bytes(c[8 * i..8 * i + 8].try_into().unwrap());
@@ -2806,6 +2816,85 @@ fn remove_others(path: &Path) {
     }
 }
 
+/// One backend at a time reads a cache file whole (round 23, A2). After a restart, or the
+/// reinitialisation after a backend crashes, the notes of sound files are gone (`verified`), and a
+/// pool that reconnected 64 backends at once had each read the whole file before its first answer:
+/// 64 times the work, and the disk reads where the cache does not fit in memory. Now the first takes
+/// a lock on the file, an advisory lock of this database on its device and inode (pg_locks shows it
+/// as locktype advisory, objsubid 20566: the SQL advisory lock functions use 1 and 2 only), and the
+/// others wait for it, every 10 ms, answering a cancel and statement_timeout, until it notes the
+/// file (they map it without reading it) or lets go of the lock without (the file failed, or the
+/// reader was cancelled: the next takes the lock and goes on from where it stopped, `verified::
+/// progress`). The lock is let go of as the read ends, and by the transaction's end if an ERROR
+/// ended it. A backend waits as long as the read comes on (its progress, kept every 32 MB); one
+/// whose wait saw no progress for `FLIGHT_STALL` reads the file itself (the reader may hold the lock
+/// to the end of its transaction, if an ERROR it caught ended its read). One outside a transaction
+/// or in a parallel worker takes no lock (a parallel worker's lock would not stop its leader, nor the
+/// leader's it). (Round 24, A1: a fixed 10 s wait sent every waiter to read the file itself where
+/// the read took longer, as from a cold disk.)
+struct Flight(Option<pg_sys::LOCKTAG>);
+
+/// How long a backend waits for another's read of a file to come on before it reads the file
+/// itself: the read keeps its progress every 32 MB, which takes 0.3 s at 100 MB/s.
+const FLIGHT_STALL: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl Flight {
+    /// Takes the lock on the file `stat` (its device and inode), or waits until it is free or `seen`
+    /// is noted (then holds nothing): with the milliseconds it waited, `None` if it took no lock.
+    fn take(stat: &Metadata, seen: &Seen) -> (Flight, Option<f64>) {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: the backend's own state.
+        if !unsafe { pg_sys::IsTransactionState() } || parallel_worker() {
+            return (Flight(None), None);
+        }
+        let (dev, ino) = (stat.dev(), stat.ino());
+        let tag = pg_sys::LOCKTAG {
+            // SAFETY: set before any transaction of a process connected to a database.
+            locktag_field1: u32::from(unsafe { pg_sys::MyDatabaseId }),
+            locktag_field2: ino as u32,
+            locktag_field3: (ino >> 32) as u32 ^ dev as u32 ^ (dev >> 32) as u32,
+            locktag_field4: 0x5056,
+            locktag_type: pg_sys::LockTagType::LOCKTAG_ADVISORY as u8,
+            locktag_lockmethodid: pg_sys::USER_LOCKMETHOD as u8,
+        };
+        let t0 = std::time::Instant::now();
+        let ms = || t0.elapsed().as_secs_f64() * 1e3;
+        let read = || verified::progress(seen).map_or(0, |p| p.0);
+        let (mut last, mut since) = (read(), std::time::Instant::now());
+        loop {
+            // SAFETY: a lock of this transaction, taken without waiting.
+            if unsafe { pg_sys::LockAcquire(&tag, pg_sys::ExclusiveLock as pg_sys::LOCKMODE, false, true) } != pg_sys::LockAcquireResult::LOCKACQUIRE_NOT_AVAIL {
+                return (Flight(Some(tag)), Some(ms()));
+            }
+            if verified::holds(seen) {
+                return (Flight(None), Some(ms()));
+            }
+            let now = read();
+            if now != last {
+                (last, since) = (now, std::time::Instant::now());
+            } else if since.elapsed() >= FLIGHT_STALL {
+                return (Flight(None), Some(ms()));
+            }
+            // SAFETY: the backend's latch, as any wait.
+            unsafe {
+                pg_sys::WaitLatch(pg_sys::MyLatch, (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH) as i32, 10, pg_sys::PG_WAIT_EXTENSION);
+                pg_sys::ResetLatch(pg_sys::MyLatch);
+            }
+            pgrx::check_for_interrupts();
+        }
+    }
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        // (not while an ERROR unwinds: the transaction's abort lets go of the lock)
+        if let Some(tag) = self.0.take().filter(|_| !std::thread::panicking()) {
+            // SAFETY: the lock this transaction took in `take`.
+            unsafe { pg_sys::LockRelease(&tag, pg_sys::ExclusiveLock as pg_sys::LOCKMODE, false) };
+        }
+    }
+}
+
 /// How `map_cache` checks a file.
 enum Check {
     /// A cache file as found, `fstat`ed (before mapping) as this: its cache must have the checksum
@@ -2841,28 +2930,46 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
         let (name, mapped) = (path.file_name().unwrap_or_default().as_encoded_bytes(), ms(t0));
         let sum = word(end);
         let seen = Seen::of(&before, sum, name);
+        // (one backend at a time reads a file whole: the others wait for its note, `Flight`)
+        let (flight, waited) = if verified::holds(&seen) { (Flight(None), None) } else { Flight::take(&before, &seen) };
         if verified::holds(&seen) {
-            debug1!("proven: mapped {} ({} MB) in {mapped:.2} ms, without reading it: this server found it sound before", path.display(), len >> 20);
+            match waited {
+                None => debug1!("proven: mapped {} ({} MB) in {mapped:.2} ms, without reading it: this server found it sound before", path.display(), len >> 20),
+                Some(w) => debug1!("proven: mapped {} ({} MB) in {mapped:.2} ms, without reading it: another backend read it whole and found it sound while this one waited {w:.1} ms", path.display(), len >> 20),
+            }
         } else {
+            if let Some(w) = waited.filter(|_| flight.0.is_none()) {
+                debug1!("proven: waited {w:.0} ms for another backend's read of {}, which came on none for 10 s, and reads it whole itself", path.display());
+            }
             let t1 = std::time::Instant::now();
-            // (answering a cancel and statement_timeout every 32 MB: after a restart every backend that
-            // maps the file before one has noted it reads it whole, 1 to 2 s at 10M rows. For tests,
-            // `proven_pause_whole_read` in the data directory holds it at its first tick.)
-            let tick = || {
+            // (answering a cancel and statement_timeout every 32 MB, 1 to 2 s at 10M rows; and keeping
+            // how far it has come, from which the next read goes on if this one is cancelled (round
+            // 24, A1). For tests, `proven_pause_whole_read` in the data directory holds the read at
+            // its first tick, and `proven_pause_whole_read_more` at each later one, after it kept its
+            // progress.)
+            let from = verified::progress(&seen);
+            let tick = |n: u64, lanes: &[u64; 4]| {
+                if n > 0 && map.failed().is_none() && !from.is_some_and(|f| n <= f.0) {
+                    verified::keep_progress(&seen, n, *lanes);
+                }
                 pgrx::check_for_interrupts();
                 // SAFETY: a backend's or a worker's latch, as any wait.
-                unsafe { crate::rebuild::pause("whole_read") };
+                unsafe { crate::rebuild::pause(if n == 0 { "whole_read" } else { "whole_read_more" }) };
             };
-            if sealed_sum(checksum_ticked(&map[..len], tick), id.as_ref()) != sum || map.failed().is_some() {
+            let whole = checksum_from(&map[..len], from.unwrap_or((0, SUM_K)), tick);
+            verified::end_progress(&seen);
+            if sealed_sum(whole, id.as_ref()) != sum || map.failed().is_some() {
                 return None;
             }
-            debug1!("proven: mapped {} ({} MB) in {mapped:.2} ms, read it whole and found it sound in {:.1} ms", path.display(), len >> 20, ms(t1));
+            let resumed = from.map_or(String::new(), |f| format!(", going on from another read's {} MB", (f.0 * 32) >> 20));
+            debug1!("proven: mapped {} ({} MB) in {mapped:.2} ms, read it whole and found it sound in {:.1} ms{resumed}", path.display(), len >> 20, ms(t1));
             // (noted only if nothing changed the file while it was read: a change after the
             // first `fstat` shows in this one)
             if file.metadata().is_ok_and(|after| Seen::of(&after, sum, name) == seen) {
                 verified::note(&seen);
             }
         }
+        drop(flight);
     }
     // SAFETY: the views below borrow the map's bytes, which stay where they are for as long as the
     // map lives, and `Mapped` drops them before it.

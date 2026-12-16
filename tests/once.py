@@ -8,7 +8,7 @@ removed at the end. Data: Cohere 100k (768 d) and 1M (for the larger tests).
 
 Usage: .venv/bin/python -I tests/once.py [test ...]   (default: all)
 """
-import json, mmap, os, re, shutil, struct, subprocess, sys, threading, time
+import json, mmap, os, re, shutil, signal, struct, subprocess, sys, threading, time
 from pathlib import Path
 
 import numpy as np
@@ -6638,7 +6638,9 @@ def t_x15_drain():
     filter on a rare or absent value does (the planner guesses such a filter keeps many rows), reads the rest of its rows
     from one pass over the table. Rows equal a sequential scan's, but for the rows the index leaves out (a NULL vector, a
     zero one under cosine): with LIMITs, a LATERAL rescan per outer row, a generic plan, a cursor with no LIMIT, a filter
-    that keeps 2%, HOT-updated rows (each once), and a partial index. A volatile function in the quals keeps the old path."""
+    that keeps 2%, HOT-updated rows (each once), and a partial index, which drains too: the pass checks the index's
+    predicate on each row, as the plan's quals leave out what the predicate implies (round 23, A3; before, a partial
+    index never drained). A volatile function in the quals keeps the old path."""
     p = Node("drain", 28980).init(conf="autovacuum = off").start()
     extensions(p)
     load(p, n=20_000, d=32)
@@ -6696,7 +6698,7 @@ def t_x15_drain():
             want = kept(ref.execute(f"{sel} WHERE meta->>'k' = '7' ORDER BY embedding <=> %(q)s", {"q": q}).fetchall())
             bad += rows != want or len(rows) != 20
         wrong["cursor"], drained["cursor"] = bad, len(notes)
-        # a partial index: its scan's quals lack the predicate's, so it never drains
+        # a partial index: its scan's quals lack the predicate's, which the pass checks on each row
         p.sql("CREATE INDEX items_part ON items USING proven (embedding halfvec_cosine_ops) WHERE cat < 5")
         sql = f"{sel} WHERE cat < 5 AND meta->>'k' = '5000' ORDER BY embedding <=> %(q)s LIMIT 5"
         notes.clear()
@@ -6708,8 +6710,8 @@ def t_x15_drain():
     check("X15: 10 searches in each form (absent and rare values, a 2% filter, LATERAL, generic, a cursor, volatile, partial) give a sequential scan's rows",
           all(v == 0 for v in wrong.values()) and once_each, f"{wrong}; 20 rows each, once: {once_each}; HOT-updated rows {hot}")
     expect = {name: 10 if drains else 0 for name, (_, drains) in forms.items()}
-    expect.update({"LATERAL": 20, "generic": 10, "cursor": 10, "partial": 0})  # (LATERAL: 7 and 5000 for each query, maybe 8)
-    check("X15: the scan reads the rest from a pass over the table where its quals keep almost nothing, and not with a volatile function or a partial index",
+    expect.update({"LATERAL": 20, "generic": 10, "cursor": 10, "partial": 3})  # (LATERAL: 7 and 5000 for each query, maybe 8)
+    check("X15: the scan reads the rest from a pass over the table where its quals keep almost nothing (a partial index's scan too), and not with a volatile function",
           all((drained[k] >= 1 if v else drained[k] == 0) for k, v in expect.items()) and drained["absent"] == 10 and drained["LATERAL"] >= 20,
           f"{drained}")
     p.destroy()
@@ -6723,7 +6725,7 @@ def t_x16_drain_edges():
     100 reads on through the index; a SubPlan in the quals and a parallel worker never drain. A qual that fails on a row
     the index path never reaches (a bad cast on a row with no vector, or on the farthest row) fails no query: the pass
     skips the first and rolls back on the second, and the scan reads on through the index. A guessed search stays in
-    order. A partial index never drains."""
+    order. A partial index answers right (the pass, where it runs, checks the index's predicate on each row)."""
     p = Node("drain2", 28981).init(conf="autovacuum = off").start()
     extensions(p)
     load(p, n=20_000, d=32)
@@ -6901,7 +6903,7 @@ def t_x16_drain_edges():
             disorder += any(a[1] > b[1] for a, b in zip(rows, rows[1:])) or any(every.get(i) != d for i, d in rows)
         wrong["guessed"], drained["guessed"] = disorder, len(notes)
         c.execute("RESET proven.probes")
-        # a partial index, the only one for the ORDER BY: its scan's quals lack the predicate's, so it never drains
+        # a partial index, the only one for the ORDER BY: its scan's quals lack the predicate's (the pass checks it)
         c.execute("DROP INDEX items_ix")
         c.execute("CREATE INDEX items_part ON items USING proven (embedding halfvec_cosine_ops) WHERE cat < 5")
         part = f"{sel} WHERE cat < 5 AND meta->>'k' = '4' ORDER BY embedding <=> %(q)s LIMIT 5"
@@ -6935,10 +6937,10 @@ def t_x16_drain_edges():
           all(v == 0 for v in wrong.values()) and not failed and not late_warnings and hot > 0 and toast > 0,
           f"{wrong}; errors {failed}; warnings {late_warnings[:2]}; HOT-updated rows {hot}; TOAST bytes {toast}")
     drains = {name: d for name, (_, _, d) in forms.items()}
-    drains.update({"InitPlan, late": None, "InitPlan, first": True, "bad cast, farthest": None, "cursor in parts": True, "parallel": False, "guessed": None, "partial": False, "TOAST": True,
+    drains.update({"InitPlan, late": None, "InitPlan, first": True, "bad cast, farthest": None, "cursor in parts": True, "parallel": False, "guessed": None, "partial": None, "TOAST": True,
                    "UNION ALL, parallel": False})
-    check("X16: the pass runs where its quals keep almost nothing, and not for a 5% filter under LIMIT 100, a SubPlan, a "
-          "parallel worker or a partial index; a bad cast on the farthest row rolls back each pass that the same search without it runs",
+    check("X16: the pass runs where its quals keep almost nothing, and not for a 5% filter under LIMIT 100, a SubPlan or a "
+          "parallel worker; a bad cast on the farthest row rolls back each pass that the same search without it runs",
           all(drained[k] >= 1 if v else drained[k] == 0 for k, v in drains.items() if v is not None) and rolled == drained["bad cast, no vector"] >= 1 and early == 0
           and drained["bad cast, farthest"] == 0 and subplan and order and parallel_append,
           f"{drained}; rolled back {rolled} (and {early} before); SubPlan in the plan: {subplan}; InitPlan checked second: {order}; "
@@ -9452,6 +9454,493 @@ def t_x46_enum_filter():
         check("X46: enum filter columns: =, IN and = ANY are index conditions; those, a range and IS NULL exact through the index, after updates and a label added",
               all(o[0] == 0 and o[1] == {"index"} for o in out.values()) and all(out[w][2] for w in wheres[:3]) and retracted > 0,
               "; ".join(f"{w}: {o[0]} of 20 differ {o[1]}, index condition {o[2]}" for w, o in out.items()) + f"; {retracted} rows retracted")
+    finally:
+        p.destroy()
+
+
+def t_x47_first_read_single_flight():
+    """X47: round 23's A2. After a restart, and after the reinitialisation that a backend's crash causes, the server's
+    notes of sound cache files are gone. Before, every backend that mapped a file before one had noted it read the file
+    whole: a pool of 64 that reconnects at once made 64 reads before its first answers. Now one backend reads it and
+    the others wait for its note (an advisory lock on the file). With `proven_pause_whole_read` holding the reader at its
+    first tick: (a) 12 backends that search at once after a restart read the file whole once between them (the log),
+    one backend holds the lock (pg_locks: advisory, objsubid 20566), most of the others log that they waited, and every
+    search is exact through the index once the pause ends; (b) a waiter with statement_timeout 300 ms is cancelled
+    (57014) within 3 s; (c) the reader cancelled by pg_cancel_backend lets go of the lock: one waiter reads the file in
+    its place, the others wait for it, and they answer exactly; (d) as (a), with 8 backends, after a backend is killed
+    with SIGKILL and the server reinitialises."""
+    p = Node("pri", 28999).init(conf="log_min_messages = debug1").start()
+    extensions(p)
+    sql = "SELECT id, embedding <=> %s AS d FROM items ORDER BY embedding <=> %s LIMIT 10"
+    holders = "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 20566 AND granted"
+    try:
+        load(p, n=20_000)
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        files = len(p.cache_files("items_ix"))
+        qs = [HalfVector(q) for q in queries(12)]
+        with p.connect() as c:
+            c.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+            want = [[r[1] for r in c.execute(sql, (q, q)).fetchall()] for q in qs]
+
+        def one(i, out, timeout=None):
+            try:
+                with p.connect() as c:
+                    out[i] = {"pid": c.execute("SELECT pg_backend_pid()").fetchone()[0]}
+                    c.execute("SET enable_seqscan = off")
+                    if timeout:
+                        c.execute(f"SET statement_timeout = '{timeout}'")
+                    t0 = time.time()
+                    try:
+                        out[i]["rows"] = [r[1] for r in c.execute(sql, (qs[i], qs[i])).fetchall()]
+                    except psycopg.Error as e:
+                        out[i]["err"] = e.sqlstate
+                    out[i]["s"] = time.time() - t0
+            except psycopg.Error as e:
+                out[i] = {"err": f"connect {e.sqlstate}"}
+
+        def fire(n, out):
+            ths = [threading.Thread(target=one, args=(i, out)) for i in range(n)]
+            for t in ths:
+                t.start()
+            return ths
+
+        def herd(n):
+            """n backends search at once while the reader is held; (reads, waits, holders while held, wrong, errors)."""
+            p.flag("proven_pause_whole_read")
+            log0, out = len(p.log()), {}
+            ths = fire(n, out)
+            held = p.wait_log("pauses at whole_read", timeout=30, after=log0)
+            time.sleep(1.5)  # (the others reach their wait)
+            locked = [r[0] for r in p.sql(holders)]
+            p.flag("proven_pause_whole_read", on=False)
+            for t in ths:
+                t.join(timeout=60)
+            log = p.log()[log0:]
+            wrong = sum(out.get(i, {}).get("rows") != want[i] for i in range(n))
+            errors = [o["err"] for o in out.values() if "err" in o]
+            return dict(held=held, reads=log.count("read it whole and found it sound in "), waits=log.count("while this one waited"),
+                        pauses=log.count("pauses at whole_read"), locked=len(locked), wrong=wrong, errors=errors)
+
+        # (a) after a restart
+        p.stop()
+        p.start()
+        a = herd(12)
+        # (b) and (c): the reader held, a waiter with statement_timeout, then the reader cancelled
+        p.stop()
+        p.start()
+        p.flag("proven_pause_whole_read")
+        log0, first, rest = len(p.log()), {}, {}
+        reader = fire(1, first)
+        held = p.wait_log("pauses at whole_read", timeout=30, after=log0)
+        timed = {}
+        one(1, timed, timeout="300ms")
+        b = (timed.get(1, {}).get("err"), timed.get(1, {}).get("s", 99))
+        ths = [threading.Thread(target=one, args=(i, rest)) for i in range(2, 6)]
+        for t in ths:
+            t.start()
+        time.sleep(1.5)
+        locked0 = [r[0] for r in p.sql(holders)]
+        p.sql("SELECT pg_cancel_backend(%s)", first[0]["pid"])
+        reader[0].join(timeout=30)
+        t0 = time.time()
+        while p.log()[log0:].count("pauses at whole_read") < 2 and time.time() - t0 < 30:
+            time.sleep(0.2)
+        again = p.log()[log0:].count("pauses at whole_read") == 2
+        time.sleep(0.5)
+        locked1 = [r[0] for r in p.sql(holders)]
+        p.flag("proven_pause_whole_read", on=False)
+        for t in ths:
+            t.join(timeout=60)
+        log = p.log()[log0:]
+        c_ = dict(held=held, reader=first[0].get("err"), locked0=locked0 == [first[0]["pid"]],
+                  locked1=len(locked1) == 1 and locked1[0] in [o["pid"] for o in rest.values()],
+                  again=again, reads=log.count("read it whole and found it sound in "), waits=log.count("while this one waited"),
+                  wrong=sum(rest.get(i, {}).get("rows") != want[i] for i in range(2, 6)), errors=[o["err"] for o in rest.values() if "err" in o])
+        # (d) after a backend's crash
+        idle = p.connect()
+        os.kill(idle.execute("SELECT pg_backend_pid()").fetchone()[0], signal.SIGKILL)
+        time.sleep(1)
+        for _ in range(60):
+            try:
+                if p.one("SELECT 1") == 1:
+                    break
+            except psycopg.Error:
+                time.sleep(0.5)
+        try:
+            idle.close()
+        except psycopg.Error:
+            pass
+        reinit = "terminated by signal 9" in p.log()
+        d = herd(8)
+        bad, plans = exact(p, plan="index", nq=20)
+        check("X47: one backend reads a cache file whole after a restart or a crash; the others wait for it (cancel and "
+              "statement_timeout answered; a cancelled reader's place taken), and all answer exactly",
+              a["held"] and a["reads"] == files and a["locked"] == 1 and a["waits"] >= 9 and a["wrong"] == 0 and not a["errors"]
+              and b[0] == "57014" and b[1] < 3
+              and c_["held"] and c_["reader"] == "57014" and c_["locked0"] and c_["again"] and c_["locked1"] and c_["reads"] == files
+              and c_["waits"] >= 2 and c_["wrong"] == 0 and not c_["errors"]
+              and reinit and d["held"] and d["reads"] == files and d["locked"] == 1 and d["waits"] >= 5 and d["wrong"] == 0 and not d["errors"]
+              and bad == 0 and plans == {"index"},
+              f"files {files}; (a) {a}; (b) {b[0]} after {b[1]:.2f} s; (c) {c_}; (d) reinitialised {reinit}, {d}; then {bad} of 20 differ {plans}")
+    finally:
+        p.flag("proven_pause_whole_read", on=False)
+        p.destroy()
+
+
+def t_x48_standby_drain_conflict():
+    """X48: round 23's A7. On a hot standby with hot_standby_feedback off and max_standby_streaming_delay 0, a recovery
+    conflict cancels a query; but Postgres ends the whole session for a conflict met inside a subtransaction, and the
+    pass over the table (the drain) ran in one. For 40 s the primary updates 600 rows and runs VACUUM every 0.2 s,
+    while on the standby one session loops an exact search under a filter that keeps no row (each a pass over the
+    table: its DEBUG1 note) and another loops the same query by a sequential scan (the control). Each conflict must
+    cancel the query (40001) and leave the session up: no connection lost in either session, at least one conflict
+    met in each, at least 10 passes, and every search that ends answers no row. Before that (round 24, A5): a search
+    whose qual raises an error on the row farthest from the query, `meta->>'k' = '7' AND (meta->>'y')::int > 0` LIMIT
+    5, where that row's y is 'x' (6 other rows keep k = 7), gives the same 5 rows on the primary and on the standby,
+    with no error: on both the pass meets the error and rolls back, and the scan reads on through the index."""
+    p = Node("pri", 28999).init(conf="autovacuum = off").start()
+    extensions(p)
+    s = None
+    try:
+        load(p, n=60_000, d=32)
+        p.sql("ALTER TABLE items ADD COLUMN meta jsonb")
+        p.sql("UPDATE items SET meta = jsonb_build_object('k', id % 10000, 'y', '1')")
+        q = HalfVector(queries(1, 32)[0])
+        # (the row farthest from the query, among the 6 that k = 7 keeps: its y is no number)
+        p.sql("INSERT INTO items (id, embedding, cat, meta) VALUES (999999, %s, 0, '{\"k\": \"7\", \"y\": \"x\"}')", HalfVector(-queries(1, 32)[0]))
+        p.sql("VACUUM FULL items")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        p.sql("VACUUM ANALYZE items")
+        s = Node("sby", 28977).standby_of(p, conf="hot_standby_feedback = off\nmax_standby_streaming_delay = 0", cache=True).start()
+        s.caught_up(p)
+
+        def bad_cast(node):
+            msgs = []
+            with node.connect() as c:
+                c.execute("SET enable_seqscan = off; SET client_min_messages = debug1")
+                c.add_notice_handler(lambda d: msgs.append(d.message_primary))
+                try:
+                    rows = [r[0] for r in c.execute("SELECT id FROM items WHERE meta->>'k' = '7' AND (meta->>'y')::int > 0 ORDER BY embedding <=> %s LIMIT 5", (q,)).fetchall()]
+                except psycopg.Error as e:
+                    rows = e.sqlstate
+            return rows, any("met an error" in m for m in msgs)
+
+        on_primary, on_standby = bad_cast(p), bad_cast(s)
+        sql = "SELECT id FROM items WHERE meta->>'k' = 'none' ORDER BY embedding <=> %s LIMIT 10"
+        stop, end = threading.Event(), time.time() + 40
+
+        def writer():
+            i = 0
+            with p.connect() as c:
+                while not stop.is_set():
+                    c.execute("UPDATE items SET meta = meta || '{}' WHERE id %% 100 = %s", (i % 100,))
+                    c.execute("VACUUM items")
+                    i += 1
+                    time.sleep(0.2)
+
+        def reader(settings, out):
+            conn = None
+            while time.time() < end:
+                if conn is None:
+                    try:
+                        conn = s.connect()
+                        conn.add_notice_handler(lambda d: out.__setitem__("passes", out["passes"] + ("come from a pass over the table" in d.message_primary)))
+                        for x in settings:
+                            conn.execute(f"SET {x}")
+                    except psycopg.Error as e:
+                        out["connect errors"].append(e.sqlstate)
+                        conn = None
+                        time.sleep(0.2)
+                        continue
+                try:
+                    rows = conn.execute(sql, (q,)).fetchall()
+                    out["ok"] += 1
+                    out["rows"] += len(rows)
+                except psycopg.Error as e:
+                    if conn.broken or conn.closed:
+                        out["lost"] += 1
+                        out["lost codes"].append(e.sqlstate)
+                        conn = None
+                    elif e.sqlstate == "40001":
+                        out["cancelled"] += 1
+                    else:
+                        out["other"].append(e.sqlstate)
+            if conn is not None:
+                conn.close()
+
+        new = lambda: {"ok": 0, "rows": 0, "cancelled": 0, "lost": 0, "passes": 0, "lost codes": [], "other": [], "connect errors": []}
+        index, control = new(), new()
+        ths = [threading.Thread(target=writer),
+               threading.Thread(target=reader, args=(["enable_seqscan = off", "client_min_messages = debug1"], index)),
+               threading.Thread(target=reader, args=(["enable_indexscan = off", "enable_bitmapscan = off"], control))]
+        for t in ths:
+            t.start()
+        for t in ths[1:]:
+            t.join(timeout=120)
+        stop.set()
+        ths[0].join(timeout=60)
+        trim = lambda o: {k: (v[:3] if isinstance(v, list) else v) for k, v in o.items()}
+        check("X48: on a standby a recovery conflict cancels a search that reads the table in a pass (and a sequential scan), "
+              "and leaves its session up; a qual's error in the pass gives the primary's rows there",
+              isinstance(on_primary[0], list) and len(on_primary[0]) == 5 and on_primary[1] and on_standby == on_primary
+              and index["lost"] == 0 and control["lost"] == 0 and index["cancelled"] >= 1 and control["cancelled"] >= 1
+              and index["passes"] >= 10 and index["rows"] == 0 and control["rows"] == 0 and not index["other"] and not control["other"],
+              f"bad cast: primary {on_primary}, standby {on_standby}; the index's session {trim(index)}; the control's {trim(control)}")
+    finally:
+        if s:
+            s.destroy()
+        p.destroy()
+
+
+def t_x49_drain_expression_partial():
+    """X49: round 23's A3. The pass over the table (X15) for the index shapes pgvector's docs advise, which it skipped
+    before: an index on an expression, `((e::halfvec(32)) halfvec_cosine_ops)` over a vector(32) column, and a partial
+    index for one collection, `(e vector_cosine_ops) WHERE coll = 3`. 30,000 rows, 1 in 97 with no vector. Under a JSONB
+    filter that keeps no row and one that keeps 3 (and, for the partial index, 3 more of collection 4, which the plan's
+    quals do not exclude: the planner drops `coll = 3` as the predicate implies it), 10 exact searches each, ORDER BY the
+    index's own expression, LIMIT 10: each gives a sequential scan's rows (ids and distances), through its index, by a
+    pass (its DEBUG1 note); no row of collection 4 and no row with a NULL vector."""
+    p = Node("drain3", 28983).init(conf="autovacuum = off").start()
+    extensions(p)
+    try:
+        p.sql("CREATE TABLE docs (id int PRIMARY KEY, coll int, meta jsonb, e vector(32))")
+        p.sql("INSERT INTO docs SELECT i, i % 10, jsonb_build_object('k', i % 1000, 'r', i % 10000), "
+              "CASE WHEN i % 97 = 0 THEN NULL ELSE (SELECT array_agg(sin(i * j + j))::vector(32) FROM generate_series(1, 32) j) END "
+              "FROM generate_series(1, 30000) i")
+        p.sql("CREATE INDEX docs_ex ON docs USING proven ((e::halfvec(32)) halfvec_cosine_ops)")
+        p.sql("CREATE INDEX docs_c3 ON docs USING proven (e vector_cosine_ops) WHERE coll = 3")
+        p.sql("ANALYZE docs")
+        qs = ["[" + ",".join(f"{x:.6f}" for x in q) + "]" for q in queries(10, 32)]
+        filters = {"none": "meta->>'k' = 'none'", "three": "meta->>'r' IN ('3', '4')"}
+        forms = {"expression": ("docs_ex", "SELECT id, (e::halfvec(32)) <=> %(q)s::halfvec(32) AS d FROM docs WHERE {f} "
+                                           "ORDER BY (e::halfvec(32)) <=> %(q)s::halfvec(32) LIMIT 10"),
+                 "partial": ("docs_c3", "SELECT id, e <=> %(q)s::vector(32) AS d FROM docs WHERE coll = 3 AND {f} "
+                                        "ORDER BY e <=> %(q)s::vector(32) LIMIT 10")}
+        notes = []
+        out = {}
+        with p.connect() as ref, p.connect() as c:
+            ref.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+            c.execute("SET enable_seqscan = off; SET client_min_messages = debug1")
+            c.add_notice_handler(lambda d: notes.append(1) if "come from a pass over the table" in d.message_primary else None)
+            for form, (index, sql) in forms.items():
+                for fname, f in filters.items():
+                    q_ = sql.format(f=f)
+                    plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + q_, {"q": qs[0]}).fetchall())
+                    notes.clear()
+                    got = [c.execute(q_, {"q": q}).fetchall() for q in qs]
+                    want = [ref.execute(q_, {"q": q}).fetchall() for q in qs]
+                    out[(form, fname)] = dict(index=index in plan, wrong=sum(g != w for g, w in zip(got, want)), passes=len(notes),
+                                              rows=sorted({r[0] for g in got for r in g}))
+            alone = ref.execute(f"SELECT count(*) FROM docs WHERE {filters['three']}").fetchone()[0]
+        three = out[("partial", "three")]["rows"]
+        check("X49: the pass runs for an index on an expression and a partial index, and gives a sequential scan's rows "
+              "(the partial index's predicate checked: no row of another collection)",
+              all(o["index"] and o["wrong"] == 0 and o["passes"] == 10 for o in out.values())
+              and three == [3, 10003, 20003] and alone == 6 and out[("expression", "three")]["rows"] == [3, 4, 10003, 10004, 20003, 20004]
+              and not out[("expression", "none")]["rows"] and not out[("partial", "none")]["rows"],
+              f"{ {f'{k[0]}, {k[1]}': v for k, v in out.items()} }; the filter alone keeps {alone} rows")
+    finally:
+        p.destroy()
+
+
+def t_x50_whole_read_resumes():
+    """X50: round 24's A1. A whole read that a cancel or statement_timeout ends kept nothing: under a statement_timeout
+    shorter than the read (about 2 s at 10M rows), every query after a restart timed out and the file was never noted.
+    Now a read keeps how far it came every 32 MB, and the next read of the file goes on from there; and a backend
+    waits for another's read as long as that read comes on (before, 10 s at most, so a read from a cold disk sent every
+    waiter to read the file too). 100,000 rows of 768 dimensions, a cache file over 32 MB. After a restart, with
+    `proven_pause_whole_read_more` (which holds a read at each tick after its first, once it kept its progress):
+    (a) a search reads 32 MB and is held; another waits for it, still waiting 3 s later; the first cancelled (57014),
+    the second takes over and goes on from the first's 32 MB (its DEBUG1 note; its first tick is a later one) and
+    answers exactly; the file is read whole once.
+    (b) After another restart, a search held at 32 MB as in (a): another waits, sees no progress for 10 s and reads the
+    file itself, going on from the first's 32 MB; both answer exactly once the hold ends."""
+    p = Node("resume", 28984).init(conf="log_min_messages = debug1").start()
+    extensions(p)
+    sql = "SELECT id, embedding <=> %s AS d FROM items ORDER BY embedding <=> %s LIMIT 10"
+    try:
+        load(p, n=100_000)
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        size = max(f.stat().st_size for f in p.cache_files("items_ix"))
+        qs = [HalfVector(q) for q in queries(2)]
+        with p.connect() as c:
+            c.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+            want = [[r[1] for r in c.execute(sql, (q, q)).fetchall()] for q in qs]
+
+        def one(i, out):
+            try:
+                with p.connect() as c:
+                    out[i] = {"pid": c.execute("SELECT pg_backend_pid()").fetchone()[0]}
+                    c.execute("SET enable_seqscan = off")
+                    t0 = time.time()
+                    try:
+                        out[i]["right"] = [r[1] for r in c.execute(sql, (qs[i], qs[i])).fetchall()] == want[i]
+                    except psycopg.Error as e:
+                        out[i]["err"] = e.sqlstate
+                    out[i]["s"] = time.time() - t0
+            except psycopg.Error as e:
+                out[i] = {"err": f"connect {e.sqlstate}"}
+
+        def held_pair():
+            p.stop()
+            p.start()
+            p.flag("proven_pause_whole_read_more")
+            log0, out = len(p.log()), {}
+            first = threading.Thread(target=one, args=(0, out))
+            first.start()
+            held = p.wait_log("pauses at whole_read_more", timeout=60, after=log0)
+            second = threading.Thread(target=one, args=(1, out))
+            second.start()
+            return log0, out, first, second, held
+
+        # (a) the holder cancelled: the waiter goes on from its progress
+        log0, out, first, second, held = held_pair()
+        time.sleep(3)
+        waiting = second.is_alive()
+        p.sql("SELECT pg_cancel_backend(%s)", out[0]["pid"])
+        first.join(timeout=60)
+        # (the waiter takes the lock and goes on from 32 MB: its first tick is a later one, where the hold stops it)
+        t0 = time.time()
+        while p.log()[log0:].count("pauses at whole_read_more") < 2 and time.time() - t0 < 30:
+            time.sleep(0.2)
+        p.flag("proven_pause_whole_read_more", on=False)
+        second.join(timeout=120)
+        log = p.log()[log0:]
+        a = dict(held=held, waiting=waiting, first=out[0].get("err"), second=out[1].get("right"),
+                 reads=log.count("read it whole and found it sound"), resumed=log.count("going on from another read's 32 MB"))
+        # (b) the holder held: the waiter gives up after 10 s without progress and goes on from it
+        log0, out, first, second, held = held_pair()
+        t0 = time.time()
+        gave_up = p.wait_log("which came on none for 10 s", timeout=60, after=log0)
+        waited = time.time() - t0
+        time.sleep(1)
+        p.flag("proven_pause_whole_read_more", on=False)
+        first.join(timeout=120)
+        second.join(timeout=120)
+        log = p.log()[log0:]
+        b = dict(held=held, gave_up=gave_up, waited=round(waited, 1), first=out[0].get("right"), second=out[1].get("right"),
+                 resumed=log.count("going on from another read's 32 MB"))
+        bad, plans = exact(p, plan="index", nq=10)
+        check("X50: a cancelled whole read keeps its progress and the next goes on from it; a waiter waits while the read "
+              "comes on, and reads the file itself only after 10 s without progress",
+              size > 40 << 20 and a["held"] and a["waiting"] and a["first"] == "57014" and a["second"] is True and a["reads"] == 1
+              and a["resumed"] == 1 and b["held"] and b["gave_up"] and b["waited"] >= 9 and b["first"] is True and b["second"] is True
+              and b["resumed"] >= 1 and bad == 0 and plans == {"index"},
+              f"cache file {size >> 20} MB; (a) {a}; (b) {b}; then {bad} of 10 differ {plans}")
+    finally:
+        p.flag("proven_pause_whole_read_more", on=False)
+        p.destroy()
+
+
+def t_x51_one_transaction_load():
+    """X51: round 24's A2. A table, its proven index and a backfill of 60,000 rows of 384 dimensions in one transaction,
+    as migration tools run them: the index has no segment, and its delta holds every row (about 93 MB, past both
+    maintenance_work_mem, 64 MB, and the 62 MB of 4 x 10,000 rows), since no fold can run before the commit. Before,
+    the fold worker then held all the rows to make a segment from them, and each backend that searched the index read
+    them all. Now: (a) right after the commit, 10 exact searches from a new backend answer as a sequential scan, by
+    reading the table (its DEBUG1 note), its memory growing by under 40 MB; (b) the rebuild worker rebuilds the index
+    within 180 s: it has a segment of all the rows and an index file under a quarter of the size it had, and searches
+    answer exactly through it; (c) no segment was made from the delta (no "made a segment" line in the log). Then the
+    same with TRUNCATE and the load in one transaction, on the table whose index now has a segment."""
+    p = Node("loadtx", 28994).init(conf="log_min_messages = debug1").start()
+    extensions(p)
+    fill = ("INSERT INTO m SELECT i, (SELECT array_agg(sin(i * j + j))::vector(384) FROM generate_series(1, 384) j) "
+            "FROM generate_series(1, 60000) i")
+    try:
+        def load_and_check(first):
+            log0 = len(p.log())
+            with p.connect(autocommit=False) as c:
+                if first:
+                    c.execute("CREATE TABLE m (id int PRIMARY KEY, embedding vector(384))")
+                    c.execute("CREATE INDEX m_ix ON m USING proven (embedding vector_l2_ops)")
+                else:
+                    c.execute("TRUNCATE m")
+                c.execute(fill)
+                c.commit()
+            i0 = info(p, "m_ix")
+            size0 = p.one("SELECT pg_relation_size('m_ix')")
+            notes = []
+            with p.connect() as c:
+                c.add_notice_handler(lambda d: notes.append(d.message_primary))
+                pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+                before = rss_anon(pid)
+                c.execute("SET client_min_messages = debug1")
+                bad, plans = exact(p, table="m", op="<->", typ="vector", d=384, nq=10, plan="index", conn=c)
+                grew = rss_anon(pid) - before
+            table_read = any("keeps too many rows as vectors" in n for n in notes)
+            t0 = time.time()
+            while time.time() - t0 < 180 and info(p, "m_ix")["built_rows"] == 0:
+                time.sleep(1)
+            i1 = info(p, "m_ix")
+            size1 = p.one("SELECT pg_relation_size('m_ix')")
+            bad1, plans1 = exact(p, table="m", op="<->", typ="vector", d=384, nq=10, plan="index")
+            log = p.log()[log0:]
+            return dict(delta_mb=i0["delta_bytes"] >> 20, built_before=i0["built_rows"], bad=bad, plans=sorted(plans), table_read=table_read,
+                        grew_mb=round(grew, 1), rebuilt_s=round(time.time() - t0, 1), built_after=i1["built_rows"], size_mb=(size0 >> 20, size1 >> 20),
+                        bad_after=bad1, plans_after=sorted(plans1), grown_from_delta="made a segment" in log)
+
+        a = load_and_check(True)
+        b = load_and_check(False)
+        ok = lambda o: (o["built_before"] == 0 and o["delta_mb"] > 64 and o["bad"] == 0 and o["plans"] == ["index"] and o["table_read"]
+                        and o["grew_mb"] < 40 and o["built_after"] == 60000 and o["size_mb"][1] * 4 < o["size_mb"][0]
+                        and o["bad_after"] == 0 and o["plans_after"] == ["index"] and not o["grown_from_delta"])
+        check("X51: an index loaded in the transaction that created (or truncated) it is searched by reading the table, "
+              "then rebuilt by the rebuild worker; no segment made from its delta in memory",
+              ok(a) and ok(b), f"created: {a}; truncated: {b}")
+    finally:
+        p.destroy()
+
+
+def t_x52_rebuild_workers_capped():
+    """X52: round 24's A6. After an event that removes many caches (pg_upgrade, a restore, a lost cache directory),
+    each index's first scan started a rebuild worker, and they took every free max_worker_processes slot, which
+    parallel query and logical replication share. Now at most proven.max_rebuild_workers (2) start or run at once.
+    6 tables of 20,000 rows of 32 dimensions, each with a proven index; the caches removed while the server is down;
+    then searches on each table, in a loop, until each index has its cache again: pg_stat_activity, sampled every
+    50 ms, never shows more than 2 'proven rebuild' workers; every index has its cache within 180 s; every search
+    answers exactly."""
+    p = Node("cap", 28995).init(conf="autovacuum = off").start()
+    extensions(p)
+    names = [f"t{i}" for i in range(6)]
+    try:
+        for t in names:
+            load(p, table=t, n=20_000, d=32)
+            p.sql(f"CREATE INDEX {t}_ix ON {t} USING proven (embedding halfvec_cosine_ops)")
+        for t in names:
+            assert p.cache_files(f"{t}_ix")
+        p.stop()
+        for t in names:
+            for f in p.cache_files_offline(f"{t}_ix"):
+                f.unlink()
+        p.start()
+        most, stop = [0], threading.Event()
+
+        def watch():
+            with p.connect() as c:
+                while not stop.is_set():
+                    most[0] = max(most[0], c.execute("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'proven rebuild'").fetchone()[0])
+                    time.sleep(0.05)
+
+        w = threading.Thread(target=watch)
+        w.start()
+        bad, t0 = 0, time.time()
+        try:
+            while time.time() - t0 < 180:
+                for t in names:
+                    bad += exact(p, table=t, d=32, nq=1)[0]
+                if all(p.cache_files(f"{t}_ix") for t in names):
+                    break
+                time.sleep(0.5)
+        finally:
+            stop.set()
+            w.join(timeout=10)
+        took = time.time() - t0
+        have = sum(bool(p.cache_files(f"{t}_ix")) for t in names)
+        bad += sum(exact(p, table=t, d=32, nq=5, plan="index")[0] for t in names)
+        check("X52: at most proven.max_rebuild_workers (2) rebuild workers run at once after 6 caches are lost; every cache "
+              "comes back and every search answers exactly",
+              most[0] <= 2 and most[0] >= 1 and have == 6 and bad == 0,
+              f"most rebuild workers at once {most[0]}; caches back {have} of 6 in {took:.1f} s; differing searches {bad}")
     finally:
         p.destroy()
 

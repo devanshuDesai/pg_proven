@@ -2257,9 +2257,13 @@ unsafe fn file(index: pg_sys::Relation, mut taken: Filing) {
             // more, should the segment not be made then) has a background worker make it a segment
             // from them (`grow`), so no insert waits for the build: seconds at 1,536 dimensions,
             // longer the wider the rows. If no worker can (see `fold::request`), the insert makes it
-            // itself, up to INSERT_GROW_DIM dimensions; a wider index waits for vacuum.
+            // itself, up to INSERT_GROW_DIM dimensions; a wider index waits for vacuum. One too big
+            // to grow (`too_big_to_grow`) is rebuilt by the rebuild worker once this transaction
+            // commits (`reindex::after_fold`).
             let n = now.unfolded();
-            if n >= GROW_ROWS
+            if n >= GROW_ROWS && (n - GROW_ROWS) % 1024 < appended && too_big_to_grow(&now) {
+                crate::reindex::after_fold(index);
+            } else if n >= GROW_ROWS
                 && (n - GROW_ROWS) % 1024 < appended
                 && !crate::fold::request(index, Some(n))
                 && now.dim as usize <= INSERT_GROW_DIM
@@ -3465,6 +3469,21 @@ fn room_to_fold(index: pg_sys::Relation, meta: &store::Meta) -> bool {
 /// Rows (not removed by vacuum) at which an index built empty, or truncated, is given a segment.
 const GROW_ROWS: usize = 10_000;
 
+/// Whether an index with no segment holds too many vectors to make its segment from them in memory,
+/// or for a scan to read them all into its backend: more than maintenance_work_mem, and more than
+/// 4 x GROW_ROWS rows (123 MB at 768 dimensions). Round 24, A2: rows loaded in the transaction
+/// that created or truncated the index fill its delta past GROW_ROWS, since no fold can run before
+/// that transaction ends; a load of 5M rows of 768 dimensions had the fold worker hold all of them
+/// (15.5 GB) to make the segment, and each backend that searched the index read them too. Such an
+/// index is rebuilt instead, at the loading transaction's commit, by the rebuild worker (REINDEX
+/// CONCURRENTLY, which spools the rows as CREATE INDEX does: about 170 bytes a row); its scans read
+/// the table meanwhile.
+pub(crate) fn too_big_to_grow(meta: &store::Meta) -> bool {
+    // SAFETY: a plain read of a setting.
+    let work = unsafe { pg_sys::maintenance_work_mem }.max(0) as usize * 1024;
+    meta.levels == 0 && meta.delta_bytes as usize > (4 * GROW_ROWS * meta.record_len()).max(work)
+}
+
 /// The widest rows whose segment an insert makes itself (`grow`) when no background worker can:
 /// the build's time grows faster than the width (20 s for 10,000 rows of 4,096 dimensions), so a
 /// wider index waits for vacuum's cleanup, `proven_fold` or REINDEX instead.
@@ -3506,6 +3525,16 @@ pub(crate) unsafe fn grow(index: pg_sys::Relation) -> Option<bool> {
         for _ in 0..3 {
             let meta = store::read_meta(index);
             if meta.levels > 0 || meta.bytes > 0 || meta.dim == 0 || meta.unfolded() < GROW_ROWS.max(2 * tried) {
+                return (!first).then_some(false);
+            }
+            if too_big_to_grow(&meta) {
+                // (rebuilt instead, as its transaction commits, by the rebuild worker)
+                crate::reindex::after_fold(index);
+                if !crate::reindex::automatic() && GROW_FAILED.with(|f| f.borrow().get(&number).is_none_or(|&r| 2 * r <= meta.unfolded())) {
+                    log!("proven: index \"{}\" keeps its {} rows as vectors, too many to make its segment from them in memory, and proven.reindex_growth = 0: REINDEX it",
+                         std::ffi::CStr::from_ptr(pg_sys::get_rel_name((*index).rd_id)).to_string_lossy(), meta.unfolded());
+                    GROW_FAILED.with(|f| f.borrow_mut().insert(number, meta.unfolded()));
+                }
                 return (!first).then_some(false);
             }
             first = false;
@@ -4474,6 +4503,17 @@ fn spare_scratch() -> Scratch {
     s
 }
 
+/// What a pass over the table (`ScanState::pass`) came to.
+enum Pass {
+    /// The rows that pass and were not handed out yet, nearest first.
+    Rows(Vec<(f64, u64)>),
+    /// A row that passes has no root to be found, or there was no memory for the rows: the scan reads
+    /// on through the index.
+    Rootless,
+    /// An interrupt came: the pass stopped, for `drain` to take it outside the subtransaction.
+    Interrupted,
+}
+
 struct ScanState {
     active: bool,
     probes: usize, // lists to search; 0 for all
@@ -4724,56 +4764,74 @@ impl ScanState {
     /// that passes has no root to be found, or if a qual raised an error on a row (a cast of a value
     /// that is not a number, an exception a function raises): the index's path may end before it
     /// reaches that row, and then returned rows where the pass would fail the query. The pass runs
-    /// in a subtransaction, which such an error rolls back, as PL/pgSQL's exception blocks do. A
-    /// cancel or a statement timeout, a shutdown, a lock timeout and a failed ASSERT end the query,
-    /// as they would have (`ends_query`). On a standby, a recovery conflict that the pass meets ends
-    /// the session (Postgres raises it as FATAL inside a subtransaction) where it would have
-    /// cancelled the query.
+    /// in a subtransaction, which such an error rolls back, as PL/pgSQL's exception blocks do. It
+    /// holds interrupts off, and looks every 1,024 rows for one that came (a cancel, a statement
+    /// timeout, a shutdown, a standby's recovery conflict): then it leaves the subtransaction, and
+    /// the interrupt is taken outside it, as it would have been without the pass. Round 23, A7:
+    /// Postgres ends the session, not the query, for a recovery conflict taken inside a
+    /// subtransaction (an ERROR there could be caught and the conflict left standing), so a pass that
+    /// took interrupts inside its subtransaction turned a replica's cancelled query into a dropped
+    /// connection. (Round 24, A5: running the pass on a standby without the subtransaction instead
+    /// made a qual's error end the query there, where the primary reads on through the index.) A
+    /// lock timeout and a failed ASSERT raised inside end the query, as they would have
+    /// (`ends_query`). After an interrupt that ends nothing (a barrier event, a request to log
+    /// memory), the pass runs again, twice at most.
     unsafe fn drain(&mut self, scan: pg_sys::IndexScanDesc) -> bool {
-        // SAFETY: the usual subtransaction pattern (as PL/pgSQL's exception blocks): the memory
-        // context and resource owner restored after it, whichever way it ends. Not in parallel mode
-        // (`drain_threshold`).
-        let rows = unsafe {
-            let (cx, owner) = (pg_sys::CurrentMemoryContext, pg_sys::CurrentResourceOwner);
-            pg_sys::BeginInternalSubTransaction(std::ptr::null());
-            pg_sys::MemoryContextSwitchTo(cx);
-            let r = pg_sys::PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
-                let r = self.pass(scan);
-                pg_sys::ReleaseCurrentSubTransaction();
-                Ok(r)
-            }))
-            .catch_others(|e| {
+        // SAFETY: the backend's own count of held-off interrupts.
+        let held = unsafe { pg_sys::InterruptHoldoffCount };
+        for _ in 0..3 {
+            // SAFETY: the usual subtransaction pattern (as PL/pgSQL's exception blocks): the memory
+            // context and resource owner restored after it, whichever way it ends. Not in parallel mode
+            // (`drain_threshold`). Interrupts held off inside it (HOLD_INTERRUPTS).
+            let rows = unsafe {
+                let (cx, owner) = (pg_sys::CurrentMemoryContext, pg_sys::CurrentResourceOwner);
+                pg_sys::InterruptHoldoffCount = held + 1;
+                pg_sys::BeginInternalSubTransaction(std::ptr::null());
                 pg_sys::MemoryContextSwitchTo(cx);
-                pg_sys::RollbackAndReleaseCurrentSubTransaction();
+                let r = pg_sys::PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
+                    let r = self.pass(scan);
+                    pg_sys::ReleaseCurrentSubTransaction();
+                    Ok(r)
+                }))
+                .catch_others(|e| {
+                    pg_sys::MemoryContextSwitchTo(cx);
+                    pg_sys::RollbackAndReleaseCurrentSubTransaction();
+                    pg_sys::MemoryContextSwitchTo(cx);
+                    pg_sys::CurrentResourceOwner = owner;
+                    match &e {
+                        pg_sys::panic::CaughtError::PostgresError(r) | pg_sys::panic::CaughtError::ErrorReport(r)
+                            if !ends_query(r.sql_error_code() as i32) =>
+                        {
+                            Err(r.message().to_owned())
+                        }
+                        _ => e.rethrow(),
+                    }
+                })
+                .execute();
                 pg_sys::MemoryContextSwitchTo(cx);
                 pg_sys::CurrentResourceOwner = owner;
-                match &e {
-                    pg_sys::panic::CaughtError::PostgresError(r) | pg_sys::panic::CaughtError::ErrorReport(r)
-                        if !ends_query(r.sql_error_code() as i32) =>
-                    {
-                        Err(r.message().to_owned())
+                r
+            };
+            // (RESUME_INTERRUPTS; an ERROR caught above has set the count to 0, as errfinish does)
+            // SAFETY: as above.
+            unsafe { pg_sys::InterruptHoldoffCount = held };
+            match rows {
+                Ok(Pass::Rows(rows)) => {
+                    (self.drained, self.drain_pos) = (Some(rows), 0);
+                    return true;
+                }
+                Ok(Pass::Rootless) => return false,
+                // (taken here, outside the subtransaction: a cancel or a recovery conflict raises its ERROR)
+                Ok(Pass::Interrupted) => pgrx::check_for_interrupts(),
+                Err(message) => {
+                    if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) {
+                        debug1!("proven: the pass over the table met an error ({message}): the scan reads on through the index");
                     }
-                    _ => e.rethrow(),
+                    return false;
                 }
-            })
-            .execute();
-            pg_sys::MemoryContextSwitchTo(cx);
-            pg_sys::CurrentResourceOwner = owner;
-            r
-        };
-        match rows {
-            Ok(Some(rows)) => {
-                (self.drained, self.drain_pos) = (Some(rows), 0);
-                true
-            }
-            Ok(None) => false,
-            Err(message) => {
-                if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) {
-                    debug1!("proven: the pass over the table met an error ({message}): the scan reads on through the index");
-                }
-                false
             }
         }
+        false
     }
 
     /// The distance the executor will compute for the row at `id`, read from the table under the
@@ -4850,7 +4908,7 @@ impl ScanState {
 
     /// `drain`'s pass, in its subtransaction: the rows that pass, nearest first, or None if one had
     /// no root.
-    unsafe fn pass(&mut self, scan: pg_sys::IndexScanDesc) -> Option<Vec<(f64, u64)>> {
+    unsafe fn pass(&mut self, scan: pg_sys::IndexScanDesc) -> Pass {
         // SAFETY: the scan and its plan state node (checked by `drain_threshold`); the table AM's
         // functions and the expressions' are called through pointers, under pgrx's guard.
         unsafe {
@@ -4860,6 +4918,22 @@ impl ScanState {
             let quals = [(*node).indexqualorig, (*node).ss.ps.qual];
             let key = (*scan).orderByData;
             let column = (*(*self.index).rd_index).indkey.values.as_slice(1)[0] as std::ffi::c_int;
+            // (round 23, A3: an index on an expression, such as `(embedding::halfvec(768))`, takes its
+            // value from the row as the index does, by its expression; a partial index keeps only the
+            // rows its predicate passes, and the plan's quals leave out what the predicate implies, so
+            // each row is checked against the predicate too. Both prepared in the query's memory.)
+            let estate = (*node).ss.ps.state;
+            let expression = if column <= 0 {
+                let exprs = pgrx::PgList::<pg_sys::Expr>::from_pg(pg_sys::RelationGetIndexExpressions(self.index));
+                match exprs.get_ptr(0) {
+                    Some(e) => pg_sys::ExecPrepareExpr(e, estate),
+                    None => return Pass::Rootless,
+                }
+            } else {
+                std::ptr::null_mut()
+            };
+            let predicate = pg_sys::RelationGetIndexPredicate(self.index);
+            let predicate = if predicate.is_null() { std::ptr::null_mut() } else { pg_sys::ExecPrepareQual(predicate, estate) };
             let memory = PgMemoryContexts::new("proven pass for a scan's quals");
             let slot = pg_sys::table_slot_create(heap, std::ptr::null_mut());
             // (restored however the pass ends: its rows are checked in the node's own context)
@@ -4887,24 +4961,39 @@ impl ScanState {
             // (a sequential scan under SERIALIZABLE locks the whole table, as this pass reads it)
             let table_scan = pg_sys::ffi::pg_guard_ffi_boundary(|| (*am).scan_begin.expect("table AM has scan_begin")(heap, snapshot, 0, std::ptr::null_mut(), std::ptr::null_mut(), flags));
             let next = (*am).scan_getnextslot.expect("table AM has scan_getnextslot");
-            let (mut rows, mut read, mut rootless) = (Vec::new(), 0usize, false);
+            let (mut rows, mut read, mut rootless, mut interrupted) = (Vec::new(), 0usize, false, false);
             let mut roots = Roots { block: pg_sys::InvalidBlockNumber, root: [0; 2048] };
-            let at = column as usize - 1;
+            // The indexed value of the row in the slot (in the row's memory), None if it is NULL.
+            let indexed = || -> Option<pg_sys::Datum> {
+                if expression.is_null() {
+                    if ((*slot).tts_nvalid as std::ffi::c_int) < column {
+                        pg_sys::slot_getsomeattrs_int(slot, column);
+                    }
+                    let at = column as usize - 1;
+                    return (!*(*slot).tts_isnull.add(at)).then(|| *(*slot).tts_values.add(at));
+                }
+                let mut isnull = false;
+                let old = pg_sys::MemoryContextSwitchTo((*econtext).ecxt_per_tuple_memory);
+                let value = pg_sys::ffi::pg_guard_ffi_boundary(|| (*expression).evalfunc.expect("an expression has its function")(expression, econtext, &mut isnull));
+                pg_sys::MemoryContextSwitchTo(old);
+                (!isnull).then_some(value)
+            };
             while pg_sys::ffi::pg_guard_ffi_boundary(|| next(table_scan, pg_sys::ScanDirection::ForwardScanDirection, slot)) {
                 read += 1;
-                if read % 1024 == 0 {
-                    pgrx::check_for_interrupts();
+                // (interrupts are held off: one that came is taken by `drain`, outside the subtransaction)
+                if read % 1024 == 0 && std::ptr::read_volatile(&raw const pg_sys::InterruptPending) != 0 {
+                    interrupted = true;
+                    break;
                 }
-                // (a row with no vector, which the index leaves out, is not checked: a qual that
-                // fails on it would fail where the index never reads it)
-                if ((*slot).tts_nvalid as std::ffi::c_int) < column {
-                    pg_sys::slot_getsomeattrs_int(slot, column);
-                }
-                if !*(*slot).tts_isnull.add(at) && quals.iter().all(|&q| passes(q)) {
+                // (a row the index does not hold, outside its predicate or with no vector, is not
+                // checked against the quals: a qual that fails on it would fail where the index
+                // never reads it)
+                let value = if passes(predicate) { indexed() } else { None };
+                if let Some(value) = value.filter(|_| quals.iter().all(|&q| passes(q))) {
                     // (in the row's memory: the operator may copy a vector out of TOAST, and leave
                     // the copy to its caller)
                     let old = pg_sys::MemoryContextSwitchTo(memory.value());
-                    let value = pg_sys::FunctionCall2Coll(&raw mut (*key).sk_func, (*key).sk_collation, *(*slot).tts_values.add(at), (*key).sk_argument);
+                    let value = pg_sys::FunctionCall2Coll(&raw mut (*key).sk_func, (*key).sk_collation, value, (*key).sk_argument);
                     pg_sys::MemoryContextSwitchTo(old);
                     let distance = f64::from_bits(value.value() as u64);
                     if !distance.is_nan() && !(self.guessed && distance < self.last) {
@@ -4934,14 +5023,17 @@ impl ScanState {
             pg_sys::ExecDropSingleTupleTableSlot(slot);
             drop(_restore);
             drop(memory);
+            if interrupted {
+                return Pass::Interrupted;
+            }
             if rootless {
-                return None;
+                return Pass::Rootless;
             }
             rows.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
             if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) {
                 debug1!("proven: {} rows handed out left the plan short: the rest come from a pass over the table, {} of its {read} rows kept", self.given, rows.len());
             }
-            Some(rows)
+            Pass::Rows(rows)
         }
     }
 
@@ -5693,6 +5785,24 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         if let Some(reads) = st.reads.as_mut() {
             reads.reading(&meta);
         }
+        // An index with no segment too big to grow (`too_big_to_grow`): the scan reads the table,
+        // as one with no cache does, rather than read every vector into this backend (round 24,
+        // A2). (Not under a snapshot that is not MVCC: it reads them, as before.)
+        if mapped.is_none() && too_big_to_grow(&meta) {
+            let snapshot = (*scan).xs_snapshot;
+            if !snapshot.is_null() && (*snapshot).snapshot_type == pg_sys::SnapshotType::SNAPSHOT_MVCC {
+                if let Some(reads) = st.reads.as_mut() {
+                    reads.lock_whole();
+                }
+                debug1!("proven: index {} keeps too many rows as vectors to read them here: the scan reads the table", (*index).rd_id.to_u32());
+                st.table = Some((index, snapshot));
+                (st.active, st.done) = (true, false);
+                if !ordered {
+                    st.matching = Some(st.rows_that_may_match(dim));
+                }
+                return;
+            }
+        }
         // (the heads are read by quals on filter columns, and by an unordered scan for the ids)
         let live = store::live(index, &meta, mapped.as_deref(), !ordered || !st.quals.is_empty());
         st.size = meta.record_len();
@@ -5789,7 +5899,9 @@ unsafe fn drain_threshold(scan: pg_sys::IndexScanDesc, node: *mut pg_sys::IndexS
         if (*snapshot).snapshot_type != pg_sys::SnapshotType::SNAPSHOT_MVCC || (*heap).rd_tableam != pg_sys::GetHeapamTableAmRoutine() {
             return 0;
         }
-        if (*(*index).rd_index).indkey.values.as_slice(1)[0] <= 0 || is_set(index) || !pg_sys::RelationGetIndexPredicate(index).is_null() {
+        // (an index on an expression and a partial index drain too: `pass` makes the indexed value
+        // and checks the predicate; not an index of sets, whose rows the pass cannot measure)
+        if is_set(index) {
             return 0;
         }
         // (a volatile function in the quals, such as random(), would run once more for the rows the

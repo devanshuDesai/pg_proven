@@ -189,9 +189,15 @@ fn crowded(meta: &store::Meta, g: f64, named: bool) -> bool {
     meta.build_crowd > 0.0 && meta.fold_crowd as f64 >= g * grown * meta.build_crowd as f64 && 8 * (now - built) >= built
 }
 
+/// Whether automatic rebuilds are on (`proven.reindex_growth` not 0).
+pub(crate) fn automatic() -> bool {
+    growth() > 0.0
+}
+
 /// Whether `index`, whose metapage is `meta`, has outgrown its lists (unless the user named them), or
 /// vacuum has removed as many rows from it as its build had, or rows unlike the build's crowd a few
-/// of its lists (`crowded`), and may be rebuilt here.
+/// of its lists (`crowded`), or it has no segment and too many rows to make one from them in memory
+/// (`am::too_big_to_grow`: round 24, A2), and may be rebuilt here.
 unsafe fn outgrown(index: pg_sys::Relation, meta: &store::Meta) -> bool {
     let g = growth();
     let (now, built) = rows_of(meta);
@@ -199,9 +205,8 @@ unsafe fn outgrown(index: pg_sys::Relation, meta: &store::Meta) -> bool {
     unsafe {
         let named = crate::am::lists_option(index) != 0;
         g > 0.0
-            && meta.levels > 0
-            && built > 0
-            && ((now as f64 >= g * built as f64 && !named) || meta.removed_rows() >= built || crowded(meta, g, named))
+            && ((meta.levels > 0 && built > 0 && ((now as f64 >= g * built as f64 && !named) || meta.removed_rows() >= built || crowded(meta, g, named)))
+                || crate::am::too_big_to_grow(meta))
             && !pg_sys::IsBinaryUpgrade
             && !pg_sys::RecoveryInProgress()
             && (*(*index).rd_rel).relpersistence != pg_sys::RELPERSISTENCE_TEMP as std::ffi::c_char

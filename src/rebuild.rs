@@ -29,6 +29,8 @@ use pgrx::prelude::*;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 
+/// `proven.max_rebuild_workers`: rebuilds that start or run in workers at once (`request`).
+pub(crate) static MAX_REBUILD_WORKERS: GucSetting<i32> = GucSetting::<i32>::new(2);
 /// Threads that encode a rebuild's rows; 0 takes max_parallel_maintenance_workers + 1.
 pub(crate) static REBUILD_THREADS: GucSetting<i32> = GucSetting::<i32>::new(0);
 /// How long an index scan that finds no cache waits for its rebuild, in milliseconds; -1 (the
@@ -327,6 +329,7 @@ fn progress(t: &Shared, i: usize) -> (u32, u32, u64, u64, u32) {
 /// Returns its slot; `None` if every slot is taken by rebuilds under way.
 pub(crate) unsafe fn request(index: pg_sys::Relation, meta: &Meta) -> Option<usize> {
     let t = shared()?;
+    let state_of = |s: &Slot| s.state.load(Relaxed);
     let (db, oid, generation, at) = (my_db(), oid_of(index), meta.generation, now());
     let claimed = locked(t, || {
         let mine = |s: &Slot| s.db.load(Relaxed) == db && s.index.load(Relaxed) == oid;
@@ -340,6 +343,16 @@ pub(crate) unsafe fn request(index: pg_sys::Relation, meta: &Meta) -> Option<usi
                 FAILED if s.generation.load(Relaxed) == generation && at < s.retry_at.load(Relaxed) => return Some((i, false)),
                 _ => {}
             }
+        }
+        // (round 24, A6: at most proven.max_rebuild_workers rebuilds start or run at once, as for
+        // folds: they share max_worker_processes with parallel query, logical replication and other
+        // extensions, and after an event that removes many caches (pg_upgrade, a restore past
+        // REINDEXes, a node of many partitions that lost its cache directory) one worker an index
+        // took every free slot. An index past the cap is read from the table, and its next scan asks
+        // again.)
+        let busy = t.slots.iter().filter(|s| (state_of(s) == STARTING && !stale(s)) || state_of(s) == RUNNING).count();
+        if busy >= MAX_REBUILD_WORKERS.get().max(1) as usize {
+            return None;
         }
         // Another index's slot: a free one first, then a done one, then one whose start went stale
         // or whose failure's backoff has passed. Never a failure still in its backoff: taking it

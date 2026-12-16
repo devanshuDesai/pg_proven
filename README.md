@@ -52,9 +52,12 @@ SELECT id FROM photos ORDER BY faces <=> $1 LIMIT 10;                          -
 
 ## Install
 
-Postgres 18 with pgvector (0.8.x; every test ran 0.8.7), and cargo-pgrx 0.20.1. It builds for
-Postgres 17 too (`--features pg17`), but the current version was last tested on 17 at 56e6926
-(2026-12-09):
+Postgres 18 with pgvector (0.8.x; every test ran 0.8.7), and cargo-pgrx 0.20.1. It builds and runs
+on Postgres 17 too (`--features pg17`). At ffeab06 (2026-12-16) the whole `tests/once.py` passed on
+17.12: 260 checks, 0 failed. P3/P4 was skipped, as its 0.2.0 library is built for Postgres 18 only.
+On 17 the planner never takes a scan with only filter-column quals (Postgres 18 counts disabled
+plan nodes before cost; 17 does not), so the tests that read the cache through one check only the
+answers there:
 
 ```bash
 cargo install --locked cargo-pgrx --version 0.20.1
@@ -200,9 +203,13 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   no file, and the next scan that needs it starts another once a pause has passed that doubles
   with each failure in a row, from 2 s to 5 minutes. A rebuild that finds no free
   `max_worker_processes` slot is tried again a second later; that is not counted as a failure, and
-  each backend logs it at most once a minute (with the misses since). Up to 64 rebuilds wait or run
-  at once on a server; an index that needs one beyond them waits for a slot, and a rebuild in its
-  pause keeps its slot. `SELECT * FROM proven_rebuilds` shows each:
+  each backend logs it at most once a minute (with the misses since). At most
+  `proven.max_rebuild_workers` rebuilds (default 2) start or run at once on a server, as for folds:
+  rebuild workers share `max_worker_processes` with parallel query, logical replication and other
+  extensions, and after an event that removes many caches (pg_upgrade, a restore, a node of many
+  partitions) one worker an index took every free slot (before pg_proven's fix for round 24). An
+  index past the cap is read from the table, and its next scan asks again. Up to 64 rebuilds keep a
+  slot (running, waiting or failed in their pause). `SELECT * FROM proven_rebuilds` shows each:
   index, state, phase, rows done of the total, failures in a row, start. Meanwhile an index scan
   reads the table itself if fewer than `proven.rebuild_passes` scans of the index (default 1) do
   so on this node, and otherwise waits for the cache or for one of them to end (at
@@ -366,17 +373,26 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   or misdirected write) keep the file's times: the read checks (below) find them as a search
   reads them, and `proven_verify` finds them anywhere in the file.
   The notes live as long as the server: after a restart, or the reinitialisation after a backend
-  crashes, each backend that maps a file before one of them has noted it reads it whole too (they
-  do not wait for each other: 64 new connections at once can each read it, 1 to 2 s each at 10M rows
-  on one core; not measured). `proven.preload` reads each cache once at server start instead. That
-  read answers a cancel and `statement_timeout` every 32 MB (`tests/once.py` X43; before pg_proven's
-  fix for round 23, it ran to its end).
+  crashes, the first backend that maps a file reads it whole again. One backend reads a file at a
+  time: it holds an advisory lock on the file while it reads (in `pg_locks`: locktype advisory,
+  objsubid 20566). Other backends that map the file meanwhile wait for its note, checking every
+  10 ms, and then map the file without reading it. A waiter answers a cancel and `statement_timeout`
+  (`tests/once.py` X47; before pg_proven's fix for round 23, 64 new connections at once could each
+  read the file, 1 to 2 s each at 10M rows). The read answers a cancel and `statement_timeout` every
+  32 MB (X43), and keeps how far it has come in shared memory at the same points. If the reader
+  fails or is cancelled, the next waiter takes the lock and goes on from there. So under a
+  `statement_timeout` shorter than the whole read, each query reads on where the last one stopped,
+  and the file is noted after a few queries (X50; before pg_proven's fix for round 24, a cancelled
+  read kept nothing, and every query timed out). A waiter waits as long as the read comes on; after
+  10 s with no progress it reads the file itself. `proven.preload` reads each cache once at server
+  start instead.
 
   `SELECT * FROM proven_verify('items_embedding_idx')` checks an index as amcheck checks a b-tree,
   without changing it, as its caller (who needs SELECT on the table). It returns a row for each of
   two checks; `ok` is NULL for a check it could not make, and `detail` says why. 'cache file' reads
-  from disk the whole cache file the metapage names on this node, and checks it against the
-  checksum it ends with and the cache its trailer names; it makes and removes no file, but a file
+  the whole cache file the metapage names on this node through the page cache (pages already in
+  memory are not read again from the device), and checks it against the checksum it ends with and
+  the cache its trailer names; it makes and removes no file, but a file
   that fails is counted as damaged in shared memory, and every backend checks that count before
   each search. 'exact
   answers' takes `queries` rows of the table at random (100 by default) and uses each row's vector
@@ -419,6 +435,13 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   REINDEX CONCURRENTLY, at 20,000 rows: every cycle recovered, with no committed change lost, the
   same exact answers as a sequential scan, and `proven_verify` sound. The layer takes an fsync as
   durable at once, so a disk that loses a flushed write is not modelled.
+  The cache files do not follow the index's tablespace: they go to `$PGDATA/pg_proven` or
+  `proven.cache_dir`, one place for the whole server, and the tablespace holds only the index's
+  pages (about 16 bytes a built row, against some 600 in the cache at 768 dimensions). So
+  `pg_tablespace_size` counts about 3% of a proven index, and `ALTER INDEX ... SET TABLESPACE`
+  writes the new cache beside the old one in the same directory: a volume too full for a second
+  cache leaves the index with none, and queries read the table, until there is room (red team
+  round 24, A4; not tested on two file systems).
   `proven.cache_dir` (set in
   `postgresql.conf`) puts the cache files in another directory, under one of this cluster's own:
   on a RAM-backed file system (`proven.cache_dir = '/dev/shm/pg_proven'`) the index takes no disk
@@ -435,6 +458,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   directory it no longer names are not removed, nor is the cluster's directory there once its
   name changes (it is named by the system identifier and the data directory's path: so after
   `pg_upgrade`, or once the data directory has moved).
+  Each backend maps the cache file in 4 KiB pages, and the kernel keeps a page-table entry for
+  each page a backend has touched, outside every Postgres memory setting (RSS does not show it):
+  at Cohere 1M (a 608 MB cache), 1.6 MB a backend and 415 MB for 256 backends (open-search-bench
+  JOURNAL P70). That grows with the cache: about 14 to 19 MB a backend at 10M (scaled, not
+  measured), where HNSW in shared buffers with huge pages needs some 40 KB. A pool of fewer,
+  longer-lived connections keeps it down (red team round 24, A7).
 - **Read checks.** The cache keeps a checksum for each unit a search reads: each row's codes at
   each level, each list's sketch blocks and offsets, the centres, the model, the ids, and each
   filter column's values and NULL bits. A search checks each unit as it reads it, before the
@@ -724,8 +753,14 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   name does. DROP INDEX removes the index's. The backend that
   writes a block holds its layout in memory meanwhile, once: about 2 KB a row for the largest
   block (about 1 GB at 10M rows' line). Before the first segment, an index keeps its rows as
-  vectors, and each backend reads its own copy of them: about 3 KB a row at 768 dimensions, up to
-  about 30 MB an index below the fold line. A backend keeps each index's rows between queries.
+  vectors, and each backend reads its own copy of them: about 3 KB a row at 768 dimensions, about
+  30 MB while the index holds 10,000 rows. A load made in the transaction that created or truncated
+  the index keeps every row as a vector until it commits, since no worker can open the index
+  before then. Past maintenance_work_mem and 4 x 10,000 rows (123 MB at 768 dimensions), scans read
+  the table instead of the vectors, and the rebuild worker rebuilds the index at the commit, as
+  CREATE INDEX builds it (`tests/once.py` X51; before pg_proven's fix for round 24, the fold worker
+  made the segment from all the vectors in memory, 15.5 GB at 5M rows of 768 dimensions, and each
+  backend read them all). A backend keeps each index's rows between queries.
   `proven.delta_memory` (default 64 MB) limits what one backend keeps of the indexes it is not
   searching: past the limit, it lets go of those it searched least lately and reads them again at
   their next search. The index searched last stays. A scan of an index with no segment measures
@@ -1631,9 +1666,16 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   (`tests/once.py` X19: rows of 50 groups out of 50,000, queries of 200 groups). Under a LIMIT, it first
   estimates the rows still to read at the rate seen, and reads on through the index while that is
   under a tenth of the table. It does not read the table when a qual calls a volatile function
-  or holds a correlated subquery, the index has a predicate, holds sets or indexes an expression
-  (`(embedding::halfvec(768))`), the table is not a heap table, or the query runs in parallel mode
-  (a plan with parallel workers anywhere in it). It waits while a qual reads an uncorrelated
+  or holds a subquery that the executor runs as a SubPlan (a correlated subquery, or an
+  `IN (SELECT ...)` under `OR`), the scan has no quals of its own, the index holds sets, the table
+  is not a heap table, or the query runs in parallel mode (a plan with parallel workers anywhere in
+  it). A filter applied above the scan (a join, or a semi-join made of `IN` or `EXISTS`) is not the
+  scan's, so the read never runs for it: where such a filter keeps fewer rows than the LIMIT, the
+  scan hands out every row. An index on an
+  expression (`(embedding::halfvec(768))`) and a partial index read the table too: the read makes
+  each row's indexed value by the index's expression, and checks each row against the index's
+  predicate, which the plan's quals leave out where they imply it (`tests/once.py` X49; before
+  pg_proven's fix for round 23, neither read the table). It waits while a qual reads an uncorrelated
   subquery that has not run yet. On Cohere 1M the same queries took 1.8 to 2.2 s
   (open-search-bench JOURNAL P94). The pass alone took about 1.5 s, against 1.27 s for a
   sequential scan in one process and 0.48 s for Postgres's parallel plan with two workers. With
@@ -1650,9 +1692,14 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   back and the scan goes on through the index. A cancel or statement timeout, a shutdown, a lock
   timeout and a failed ASSERT end the query. As with PL/pgSQL's `EXCEPTION WHEN OTHERS`, every other
   error rolls back the read, including too little memory, an I/O error or a damaged page on a row the
-  index scan would not have read, and an error code Postgres does not know (`tests/once.py` X19). On
-  a standby, a recovery conflict during the read ends the session, not the query (Postgres raises
-  it as FATAL inside a subtransaction). Limits: the rows that pass are
+  index scan would not have read, and an error code Postgres does not know (`tests/once.py` X19). The
+  read holds interrupts off and looks for one every 1,024 rows. When one has come (a cancel, a
+  statement timeout, a shutdown, a standby's recovery conflict), the read leaves its subtransaction
+  and the interrupt is taken outside it. Postgres ends the whole session, not the query, for a
+  recovery conflict taken inside a subtransaction, so before pg_proven's fix for round 23 a
+  replica's cancelled query became a dropped connection. Now a recovery conflict cancels only the
+  query, and a qual's error gives the same result on the primary and on a standby (X48). Limits:
+  the rows that pass are
   sorted in memory (16 bytes each, outside `work_mem`); the estimate takes a row of the read to
   cost a tenth of a row handed out, which is low for a qual that costs more than the read of the
   row; in a guessed search, rows nearer than the last row handed out stay out; and EXPLAIN's

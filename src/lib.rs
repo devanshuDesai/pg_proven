@@ -403,6 +403,16 @@ pub extern "C-unwind" fn _PG_init() {
         GucFlags::default(),
     );
     GucRegistry::define_int_guc(
+        c"proven.max_rebuild_workers",
+        c"How many cache rebuilds may start or run in background workers at once, over every proven index of the server.",
+        c"A node with no cache of an index's build makes it in a background worker. Rebuild workers share max_worker_processes with parallel query, logical replication and other extensions: after an event that removes many caches (pg_upgrade, a restore, a standby's replay of REINDEXes), an index whose rebuild would pass this many reads the table, and its next scan asks again.",
+        &rebuild::MAX_REBUILD_WORKERS,
+        1,
+        64,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
         c"proven.max_fold_workers",
         c"How many folds may run in background workers at once, over every proven index of the server.",
         c"Fold workers share max_worker_processes with parallel query, logical replication and cache rebuilds. An index whose unfolded rows reach the fold line while this many folds run waits for the next insert past the line to ask again; at four times the line, the insert folds itself.",

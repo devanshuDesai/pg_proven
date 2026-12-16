@@ -13,7 +13,7 @@
 //! The note is in shared memory (a segment of the DSM registry, made by the first backend that
 //! asks for it; so `shared_preload_libraries` is not needed), which lives as long as the server:
 //! a restart, and the reinitialisation after a backend crashes, start from nothing, and each file
-//! is read whole once more. So:
+//! is read whole once more, by one backend at a time (`store::Flight`). So:
 //!
 //! - a file changed through the file system since (written, truncated, `touch`ed, copied or
 //!   renamed over) has another change time or inode: read whole again. So is one changed while a
@@ -224,4 +224,101 @@ fn forget(dev: u64, ino: u64) {
             break;
         }
     }
+}
+
+/// How far whole reads of cache files have come (round 24, A1). A read that a cancel or
+/// statement_timeout ended kept nothing: under a statement_timeout shorter than the whole read
+/// (about 2 s at 10M rows), every query after a restart timed out and the file was never noted. Now
+/// a read keeps, every 32 MB, how many 32-byte chunks it has read and the checksum's four lanes
+/// after them, under the file's `Seen`; the next read of the same file goes on from there. The lanes
+/// after n chunks are a function of the file's first n chunks alone, so a state any backend kept is
+/// right for every backend that has the same file. A slot for each of `PSLOTS` hashes of the device
+/// and inode, under a sequence number as the notes are (a writer that finds it being written gives
+/// up; a reader that finds it written meanwhile does not trust it). The table is shared memory, gone
+/// with a restart as the notes are.
+const PROGRESS: &std::ffi::CStr = c"pg_proven read progress 1";
+const PSLOTS: usize = 4_096;
+
+/// A slot: its sequence number, then the file's `Seen` (7 words), the chunks read and the lanes.
+#[repr(C)]
+struct Progress {
+    seq: AtomicU64,
+    words: [AtomicU64; 12],
+}
+
+/// Zeroes the table as the registry makes it.
+#[pg_guard]
+unsafe extern "C-unwind" fn init_progress(ptr: *mut std::ffi::c_void) {
+    // SAFETY: a new segment of the size asked for, not yet seen by any other backend.
+    unsafe { std::ptr::write_bytes(ptr.cast::<u8>(), 0, PSLOTS * size_of::<Progress>()) };
+}
+
+/// The progress table, attached once in each backend; `None` outside a server's backends.
+fn progress_table() -> Option<&'static [Progress]> {
+    thread_local! {
+        static TABLE: std::cell::Cell<Option<&'static [Progress]>> = const { std::cell::Cell::new(None) };
+    }
+    if let Some(t) = TABLE.get() {
+        return Some(t);
+    }
+    // SAFETY: set before any backend runs.
+    if !unsafe { pg_sys::IsUnderPostmaster } {
+        return None;
+    }
+    let mut found = false;
+    // SAFETY: as in `table`.
+    let t = unsafe {
+        let p = pg_sys::GetNamedDSMSegment(PROGRESS.as_ptr(), PSLOTS * size_of::<Progress>(), Some(init_progress), &mut found);
+        std::slice::from_raw_parts(p.cast::<Progress>(), PSLOTS)
+    };
+    TABLE.set(Some(t));
+    Some(t)
+}
+
+fn progress_slot(seen: &Seen) -> Option<&'static Progress> {
+    progress_table().map(|t| &t[seen.group() / WAYS % PSLOTS])
+}
+
+/// How far a read of the file `seen` describes has come: the 32-byte chunks read and the
+/// checksum's lanes after them.
+pub(crate) fn progress(seen: &Seen) -> Option<(u64, [u64; 4])> {
+    let slot = progress_slot(seen)?;
+    let before = slot.seq.load(Ordering::Acquire);
+    if before == 0 || before & 1 == 1 {
+        return None;
+    }
+    let words: [u64; 12] = std::array::from_fn(|i| slot.words[i].load(Ordering::Relaxed));
+    fence(Ordering::Acquire);
+    (slot.seq.load(Ordering::Relaxed) == before && words[..7] == seen.0).then(|| (words[7], [words[8], words[9], words[10], words[11]]))
+}
+
+/// Keeps how far a read of the file `seen` describes has come (best effort).
+pub(crate) fn keep_progress(seen: &Seen, chunks: u64, lanes: [u64; 4]) {
+    let Some(slot) = progress_slot(seen) else { return };
+    let seq = slot.seq.load(Ordering::Relaxed);
+    if seq & 1 == 1 || slot.seq.compare_exchange(seq, seq + 1, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return; // another backend is writing it
+    }
+    fence(Ordering::Release);
+    for (w, x) in slot.words.iter().zip(seen.0.iter().copied().chain([chunks]).chain(lanes)) {
+        w.store(x, Ordering::Relaxed);
+    }
+    slot.seq.store(seq + 2, Ordering::Release);
+}
+
+/// Forgets the progress of a read of the file `seen` describes, as the read ends (best effort).
+pub(crate) fn end_progress(seen: &Seen) {
+    let Some(slot) = progress_slot(seen) else { return };
+    let seq = slot.seq.load(Ordering::Acquire);
+    if seq & 1 == 1 || (0..7).any(|i| slot.words[i].load(Ordering::Relaxed) != seen.0[i]) {
+        return;
+    }
+    if slot.seq.compare_exchange(seq, seq + 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        return;
+    }
+    fence(Ordering::Release);
+    for w in &slot.words {
+        w.store(0, Ordering::Relaxed);
+    }
+    slot.seq.store(seq + 2, Ordering::Release);
 }
