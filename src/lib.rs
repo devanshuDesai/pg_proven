@@ -21,6 +21,7 @@ mod reindex;
 mod serial;
 mod sigbus;
 mod store;
+mod tableread;
 mod verified;
 mod vquery;
 

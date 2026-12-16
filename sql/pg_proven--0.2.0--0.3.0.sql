@@ -599,3 +599,21 @@ ALTER OPERATOR FAMILY float_ops USING proven ADD
 -- those. <> is left to the executor.
 CREATE OPERATOR CLASS numeric_ops DEFAULT FOR TYPE numeric USING proven AS
     OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >;
+
+-- The current database's proven indexes that do not answer from themselves on this node (no cache
+-- yet, or too many rows kept as vectors): why, since when, when last, and how often a plan or scan
+-- met it.
+CREATE FUNCTION proven_table_reads_info() RETURNS TABLE (
+    index oid, reason text, since timestamptz, last timestamptz, times bigint)
+    STRICT VOLATILE PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_table_reads_info_wrapper';
+CREATE VIEW proven_table_reads AS
+SELECT r.index::regclass AS index, r.reason, r.since, r.last, r.times FROM proven_table_reads_info() r;
+-- The automatic REINDEXes of the current database's proven indexes: queued, starting, running, or
+-- failed (next_try: when the index may be tried again).
+CREATE FUNCTION proven_reindexes_info() RETURNS TABLE (
+    database oid, index oid, state text, pid int, since timestamptz, next_try timestamptz)
+    STRICT VOLATILE PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_reindexes_info_wrapper';
+CREATE VIEW proven_reindexes AS
+SELECT r.index::regclass AS index, r.index AS index_oid, r.state, r.pid, r.since, r.next_try
+FROM proven_reindexes_info() r, (SELECT oid FROM pg_database WHERE datname = current_database()) d
+WHERE r.database = d.oid;

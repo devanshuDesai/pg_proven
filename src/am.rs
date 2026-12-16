@@ -1692,8 +1692,37 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, ids: &[u64], m
     Ok(Made { map, tmp, path, generation, segment_bytes, shape, recall, filtered, recall100, order, crowd })
 }
 
+/// The pgvector series pg_proven's tests ran (every test since round 3: 0.8.7).
+const PGVECTOR_TESTED: &[&str] = &["0.8."];
+
+/// Warns, once a backend, when the database's pgvector is of a series the tests never ran (red team
+/// round 22, C2). An exact search is exact because its bounds hold the distance pgvector's own
+/// functions compute, in float, from the vectors as stored (halfvec widened to float): a release that
+/// computed otherwise (another order of sums, double accumulation, another layout) would need the
+/// tests again. Not refused, so that pgvector can be upgraded on its own; `proven_verify` compares an
+/// index's exact answers with a sequential scan's under the installed pgvector.
+fn check_pgvector_version(index: pg_sys::Relation) {
+    thread_local! {
+        static CHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if CHECKED.replace(true) {
+        return;
+    }
+    if let Ok(Some(version)) = Spi::get_one::<String>("SELECT extversion::text FROM pg_extension WHERE extname = 'vector'") {
+        if !PGVECTOR_TESTED.iter().any(|p| version.starts_with(p)) {
+            // SAFETY: the index being built, open for us.
+            let name = unsafe { std::ffi::CStr::from_ptr(pg_sys::get_rel_name((*index).rd_id)) }.to_string_lossy().into_owned();
+            warning!(
+                "pg_proven: pgvector {version} is installed, and pg_proven's tests ran pgvector {} only: exact answers rest on pgvector's distance functions computing as those releases do; check this index with SELECT * FROM proven_verify('{name}')",
+                PGVECTOR_TESTED.iter().map(|p| format!("{p}x")).collect::<Vec<_>>().join(", ")
+            );
+        }
+    }
+}
+
 #[pg_guard]
 unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relation, info: *mut pg_sys::IndexInfo) -> *mut pg_sys::IndexBuildResult {
+    check_pgvector_version(index);
     // SAFETY: the index being built, open for us; the result is palloc0'd for the caller.
     unsafe {
         // ponytail: the engine's working set (about 200 bytes a row: the rows' leading coordinates
@@ -1730,7 +1759,16 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
         let n = state.ids.len();
         // Under inner product the kernel indexes each row lifted by one coordinate: lifted as the
         // kernel reads it, not spooled again.
-        let norm = if order == Order::Ip && n > 0 { norm_bound(state.longest.sqrt(), options(index).norm_headroom) } else { 0.0 };
+        let norm = if order == Order::Ip && n > 0 {
+            let headroom = options(index).norm_headroom;
+            match REBUILD_NORM.get() {
+                Some(old) if old > 0.0 => norm_bound(state.longest.sqrt(), headroom).max(old),
+                Some(_) => norm_bound(state.longest.sqrt(), headroom.max(GROWN_HEADROOM)),
+                None => norm_bound(state.longest.sqrt(), headroom),
+            }
+        } else {
+            0.0
+        };
         let rows = Kept { from: state.vectors.rows(&map), d: state.d, m2: (order == Order::Ip).then_some(norm * norm) };
         // The measurement reads the spooled rows it compares hits with a row at a time: a page
         // each, not a read-ahead window that would push the new cache's pages out of memory.
@@ -2781,6 +2819,10 @@ unsafe extern "C-unwind" fn amcostestimate(
         let rel = pg_sys::index_open((*info).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
         let ready = crate::rebuild::cache_ready(rel) || crate::rebuild::scan_waits(rel);
         pg_sys::index_close(rel, pg_sys::NoLock as pg_sys::LOCKMODE);
+        if !ready {
+            // (round 25, A8: the queries of a node with no cache take other plans; `proven_table_reads` says so)
+            crate::tableread::note((*info).indexoid, crate::tableread::NO_CACHE);
+        }
         let price_out = move |startup: *mut pg_sys::Cost, total: *mut pg_sys::Cost| {
             if !ready {
                 *startup += 1.0e10;
@@ -3492,6 +3534,17 @@ const INSERT_GROW_DIM: usize = 2048;
 /// The least norm_headroom of an inner-product index given its segment by `grow`: M is set from its
 /// first rows, which may well be shorter than the rows that come after them.
 const GROWN_HEADROOM: f64 = 2.0;
+
+thread_local! {
+    /// Set by the rebuild worker (`reindex::rebuild`) around its REINDEX CONCURRENTLY, whose build
+    /// runs in the worker: the old index's M (0 for one with no segment, or not under inner
+    /// product). The new index's M is then at least the old one, so that no row the old index
+    /// admitted is refused by the rebuilt one (a refused row would stop a logical replication
+    /// subscriber; red team round 25, A5); an old index with no segment admitted rows of any length,
+    /// and the build then uses the room `grow` would, the larger of norm_headroom and
+    /// GROWN_HEADROOM. A REINDEX by hand, or CREATE INDEX, sets M from its rows alone.
+    pub(crate) static REBUILD_NORM: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
 
 thread_local! {
     /// Indexes (by file number) this backend could not give a segment, with their rows then: it tries
@@ -5774,6 +5827,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
                 }
                 st.waited = true;
                 debug1!("proven: index {} has no cache on this node yet: the scan reads the table", (*index).rd_id.to_u32());
+                crate::tableread::note((*index).rd_id, crate::tableread::NO_CACHE);
                 st.table = Some((index, snapshot));
                 (st.active, st.done) = (true, false);
                 if !ordered {
@@ -5794,7 +5848,18 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
                 if let Some(reads) = st.reads.as_mut() {
                     reads.lock_whole();
                 }
-                debug1!("proven: index {} keeps too many rows as vectors to read them here: the scan reads the table", (*index).rd_id.to_u32());
+                // (round 25, A1 and A8: asks for the rebuild as this transaction ends, where a
+                // request dropped or lost to a PREPARE TRANSACTION would leave the index so; and says
+                // so in the server log, once a backend and index, as EXPLAIN still shows the index)
+                crate::reindex::after_fold(index);
+                thread_local! {
+                    static TOLD: std::cell::RefCell<std::collections::HashSet<u32>> = std::cell::RefCell::new(std::collections::HashSet::new());
+                }
+                if TOLD.with_borrow_mut(|t| t.insert((*index).rd_id.to_u32())) {
+                    log!("proven: index \"{}\" keeps {} rows as vectors, too many to search them in a backend: its scans read the table until the rebuild worker rebuilds it",
+                         std::ffi::CStr::from_ptr(pg_sys::get_rel_name((*index).rd_id)).to_string_lossy(), meta.unfolded());
+                }
+                crate::tableread::note((*index).rd_id, crate::tableread::TOO_BIG);
                 st.table = Some((index, snapshot));
                 (st.active, st.done) = (true, false);
                 if !ordered {
@@ -5803,6 +5868,8 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
                 return;
             }
         }
+        // (the scan answers from the index: `proven_table_reads` no longer lists it)
+        crate::tableread::clear((*index).rd_id);
         // (the heads are read by quals on filter columns, and by an unordered scan for the ids)
         let live = store::live(index, &meta, mapped.as_deref(), !ordered || !st.quals.is_empty());
         st.size = meta.record_len();
@@ -6557,25 +6624,69 @@ unsafe extern "C-unwind" fn amendscan(scan: pg_sys::IndexScanDesc) {
     }
 }
 
-/// Runs `f` on an open proven index named by oid; an error for anything else, and for a caller
-/// who may not SELECT from the index's table.
+/// Runs `f` on an open proven index named by oid; an error for anything else, for a caller who
+/// may not SELECT from the index's table, and for an index not built yet (`with_index_or_unbuilt`).
 fn with_index<R>(index: pg_sys::Oid, f: impl FnOnce(pg_sys::Relation) -> R) -> R {
-    // SAFETY: index_open errors for an oid that is not an index; the lock is released at close.
+    match with_index_or_unbuilt(index, f) {
+        Ok(out) => out,
+        Err(Unusable::Gone) => {
+            ereport!(ERROR, PgSqlErrorCode::ERRCODE_UNDEFINED_OBJECT, format!("proven: there is no index of oid {}", index.to_u32()));
+            unreachable!()
+        }
+        Err(Unusable::Unbuilt(name)) => {
+            pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, format!("proven: index \"{name}\" is not built yet"), pgrx::function_name!())
+                .set_detail("CREATE INDEX CONCURRENTLY or REINDEX CONCURRENTLY (the rebuild worker's too) makes the index in the catalog first and builds it in a later transaction; pg_index.indisvalid is false until then.")
+                .report(PgLogLevel::ERROR);
+            unreachable!()
+        }
+    }
+}
+
+/// Why `with_index_or_unbuilt` did not run its function.
+enum Unusable {
+    /// The index has no pages yet; its name.
+    Unbuilt(String),
+    /// No index has the oid (any more).
+    Gone,
+}
+
+/// `with_index`, but `Unusable`, not an error, for an index with no pages yet (one that CREATE
+/// INDEX CONCURRENTLY or REINDEX CONCURRENTLY, the rebuild worker's too, has made in the catalog
+/// and not yet built, whose metapage would be read past the file's end; or a partitioned table's
+/// index, which has no storage) and for an oid with no index (one dropped since the caller read the
+/// catalog: a REINDEX CONCURRENTLY drops the old index). A query over every proven index of the
+/// catalog finds both whenever a rebuild runs (once.py X54).
+fn with_index_or_unbuilt<R>(index: pg_sys::Oid, f: impl FnOnce(pg_sys::Relation) -> R) -> Result<R, Unusable> {
+    // SAFETY: an oid with no index is `Gone`, also once the index's lock is taken (try_index_open);
+    // the lock is released at close.
     unsafe {
-        let heap = pg_sys::IndexGetRelation(index, false);
+        let heap = pg_sys::IndexGetRelation(index, true);
+        if heap == pg_sys::InvalidOid {
+            return Err(Unusable::Gone);
+        }
         let acl = pg_sys::pg_class_aclcheck(heap, pg_sys::GetUserId(), pg_sys::ACL_SELECT as pg_sys::AclMode);
         if acl != pg_sys::AclResult::ACLCHECK_OK {
             pg_sys::aclcheck_error(acl, pg_sys::ObjectType::OBJECT_TABLE, pg_sys::get_rel_name(heap));
         }
-        let rel = pg_sys::index_open(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        let rel = pg_sys::try_index_open(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        if rel.is_null() {
+            return Err(Unusable::Gone);
+        }
         if (*(*rel).rd_rel).relam != pg_sys::get_index_am_oid(c"proven".as_ptr(), false) {
             let name = std::ffi::CStr::from_ptr((*(*rel).rd_rel).relname.data.as_ptr()).to_string_lossy().into_owned();
             ereport!(ERROR, PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE, format!("\"{name}\" is not a proven index"));
         }
+        if (*(*rel).rd_rel).relkind == pg_sys::RELKIND_PARTITIONED_INDEX as std::ffi::c_char
+            || pg_sys::RelationGetNumberOfBlocksInFork(rel, pg_sys::ForkNumber::MAIN_FORKNUM) == 0
+        {
+            let name = std::ffi::CStr::from_ptr((*(*rel).rd_rel).relname.data.as_ptr()).to_string_lossy().into_owned();
+            pg_sys::index_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+            return Err(Unusable::Unbuilt(name));
+        }
         file_waiting(rel);
         let out = f(rel);
         pg_sys::index_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
-        out
+        Ok(out)
     }
 }
 
@@ -7205,15 +7316,21 @@ $$;
 /// file alone), its build and fold, the rows built, the bytes written at build (and of them the
 /// model's), the delta's bytes and how many are folded, the name of the cache file it names, and
 /// how long the lists are that the build's rows and the last measured fold's rows are in
-/// (`store::Meta::build_crowd`, `fold_crowd`: 0 where not measured).
+/// (`store::Meta::build_crowd`, `fold_crowd`: 0 where not measured). An index not built yet (see
+/// `with_index_or_unbuilt`) gives format 0 and zeros, and an oid with no index (one dropped since
+/// the caller read the catalog) no row, not an error.
 #[pg_extern(stable, parallel_safe)]
 fn proven_index_info(index: pg_sys::Oid) -> TableIterator<'static, (name!(format, i32), name!(generation, String), name!(fold, i64), name!(nonce, String), name!(built_rows, i64), name!(built_bytes, i64), name!(model_bytes, i64), name!(delta_bytes, i64), name!(folded, i64), name!(cache_file, String), name!(build_crowd, f32), name!(fold_crowd, f32))> {
     // SAFETY: one of our indexes, open.
-    let row = with_index(index, |rel| unsafe {
+    let row = match with_index_or_unbuilt(index, |rel| unsafe {
         let m = store::read_meta(rel);
         (if m.v5() { 5 } else { 4 }, format!("{:016x}", m.generation), m.fold() as i64, format!("{:016x}", m.fold_nonce()), m.rows() as i64, m.bytes as i64, m.model_bytes as i64, m.delta_bytes as i64, m.folded as i64, store::cache_name(rel, &m), m.build_crowd, m.fold_crowd)
-    });
-    TableIterator::new(vec![row])
+    }) {
+        Ok(row) => Some(row),
+        Err(Unusable::Unbuilt(_)) => Some((0, format!("{:016x}", 0), 0, format!("{:016x}", 0), 0, 0, 0, 0, 0, String::new(), 0.0, 0.0)),
+        Err(Unusable::Gone) => None,
+    };
+    TableIterator::new(row.into_iter().collect::<Vec<_>>())
 }
 
 /// The files this node keeps for the proven indexes of the current database, in every directory

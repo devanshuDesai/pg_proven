@@ -1810,12 +1810,52 @@ fn keep_within_budget(current: Option<(Rel, &Live)>) {
 pub(crate) fn roots() -> Vec<PathBuf> {
     let mut roots = Vec::with_capacity(2);
     if let Some(dir) = crate::CACHE_DIR.get().and_then(|d| d.to_str().ok().map(str::to_owned)).filter(|d| !d.is_empty()) {
-        roots.push(Path::new(&dir).join(cluster_name()));
+        let root = Path::new(&dir).join(cluster_name());
+        if cache_dir_safe(&dir, &root) {
+            roots.push(root);
+        }
     }
     let (first, then) = if crate::CACHE_IN_BACKUPS.get() { (ROOT, ROOT_NOT_BACKED_UP) } else { (ROOT_NOT_BACKED_UP, ROOT) };
     roots.push(PathBuf::from(first));
     roots.push(PathBuf::from(then));
     roots
+}
+
+/// Whether this cluster's directory under `proven.cache_dir` is safe to keep caches in (red team round
+/// 25, A4): a directory of this server's OS user that no other user can write, under a parent where
+/// no other user can rename it (not writable by others, or sticky, as /dev/shm is). Postgres refuses
+/// a data directory with another owner or a looser mode for the same reason: another login on the
+/// host that made the directory first (its name is predictable; /dev/shm is empty after each boot)
+/// could delete the cache files, put crafted ones in their place, or plant links where the server
+/// writes. The directory is made here, for the server's user only, if it is missing. Checked once a
+/// backend for each setting; a directory that fails is not used (a WARNING says why) and caches go to
+/// `$PGDATA/pg_proven`.
+fn cache_dir_safe(dir: &str, root: &Path) -> bool {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    thread_local! {
+        static CHECKED: RefCell<Option<(String, bool)>> = const { RefCell::new(None) };
+    }
+    if let Some(safe) = CHECKED.with_borrow(|c| c.as_ref().filter(|(d, _)| d == dir).map(|(_, safe)| *safe)) {
+        return safe;
+    }
+    // SAFETY: the process's own user.
+    let me = unsafe { libc::geteuid() };
+    let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(root);
+    let why = match (fs::symlink_metadata(root), fs::metadata(Path::new(dir))) {
+        (Err(e), _) | (_, Err(e)) => Some(format!("it cannot be read ({e})")),
+        (Ok(m), _) if !m.file_type().is_dir() => Some(format!("{} is not a directory", root.display())),
+        (Ok(m), _) if m.uid() != me => Some(format!("{} belongs to user {}, not to the server's ({me})", root.display(), m.uid())),
+        (Ok(m), _) if m.mode() & 0o022 != 0 => Some(format!("other users can write {} (mode {:o})", root.display(), m.mode() & 0o7777)),
+        (_, Ok(p)) if p.mode() & 0o002 != 0 && p.mode() & 0o1000 == 0 => {
+            Some(format!("every user can write {dir}, which is not sticky, so another can rename {}", root.display()))
+        }
+        _ => None,
+    };
+    if let Some(why) = &why {
+        warning!("proven: proven.cache_dir is not used, as {why}: cache files go to the data directory's pg_proven");
+    }
+    CHECKED.with_borrow_mut(|c| *c = Some((dir.to_owned(), why.is_none())));
+    why.is_none()
 }
 
 /// What a REINDEX of an index needs from the disk, and what the disk has free (`build_room`).

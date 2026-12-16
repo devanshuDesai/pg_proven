@@ -366,6 +366,13 @@ def t_p3_p4():
     fresh = n.one(opclasses, db="fresh")
     check("P3: after ALTER EXTENSION UPDATE the operator classes, their defaults and operators are those of a fresh CREATE EXTENSION (jsonb_ops among them)",
           updated == fresh and "jsonb_ops:jsonb:true:7=@>(jsonb,jsonb)" in fresh, f"same: {updated == fresh}; fresh {fresh}")
+    members = ("SELECT pg_describe_object(d.classid, d.objid, 0) FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid "
+               "WHERE e.extname = 'pg_proven' AND d.deptype = 'e' AND d.classid IN ('pg_proc'::regclass, 'pg_class'::regclass) ORDER BY 1")
+    m_updated = {r[0] for r in n.sql(members)}
+    m_fresh = {r[0] for r in n.sql(members, db="fresh")}
+    check("P3: after ALTER EXTENSION UPDATE the extension's functions and views are those of a fresh CREATE EXTENSION (proven_table_reads and proven_reindexes among them)",
+          m_updated == m_fresh and "view proven_table_reads" in m_fresh and "view proven_reindexes" in m_fresh,
+          f"{len(m_fresh)} in a fresh one; missing after the update {sorted(m_fresh - m_updated)}; extra {sorted(m_updated - m_fresh)}")
     n.sql("CREATE INDEX items_v5 ON items USING proven (embedding halfvec_cosine_ops)")
     n.sql("DROP INDEX items_ix")
     n.stop()
@@ -9869,21 +9876,25 @@ def t_x51_one_transaction_load():
                 c.execute("SET client_min_messages = debug1")
                 bad, plans = exact(p, table="m", op="<->", typ="vector", d=384, nq=10, plan="index", conn=c)
                 grew = rss_anon(pid) - before
-            table_read = any("keeps too many rows as vectors" in n for n in notes)
+            table_read = any("rows as vectors, too many to search them" in n for n in notes)
+            listed = p.sql("SELECT reason, times FROM proven_table_reads WHERE index = 'm_ix'::regclass")
             t0 = time.time()
             while time.time() - t0 < 180 and info(p, "m_ix")["built_rows"] == 0:
                 time.sleep(1)
             i1 = info(p, "m_ix")
             size1 = p.one("SELECT pg_relation_size('m_ix')")
             bad1, plans1 = exact(p, table="m", op="<->", typ="vector", d=384, nq=10, plan="index")
+            listed_after = p.sql("SELECT index::text FROM proven_table_reads")
             log = p.log()[log0:]
             return dict(delta_mb=i0["delta_bytes"] >> 20, built_before=i0["built_rows"], bad=bad, plans=sorted(plans), table_read=table_read,
+                        listed=[(r[0][:30], r[1]) for r in listed], listed_after=listed_after,
                         grew_mb=round(grew, 1), rebuilt_s=round(time.time() - t0, 1), built_after=i1["built_rows"], size_mb=(size0 >> 20, size1 >> 20),
                         bad_after=bad1, plans_after=sorted(plans1), grown_from_delta="made a segment" in log)
 
         a = load_and_check(True)
         b = load_and_check(False)
         ok = lambda o: (o["built_before"] == 0 and o["delta_mb"] > 64 and o["bad"] == 0 and o["plans"] == ["index"] and o["table_read"]
+                        and len(o["listed"]) == 1 and o["listed"][0][0].startswith("too many rows") and o["listed"][0][1] >= 10 and o["listed_after"] == []
                         and o["grew_mb"] < 40 and o["built_after"] == 60000 and o["size_mb"][1] * 4 < o["size_mb"][0]
                         and o["bad_after"] == 0 and o["plans_after"] == ["index"] and not o["grown_from_delta"])
         check("X51: an index loaded in the transaction that created (or truncated) it is searched by reading the table, "
@@ -9946,6 +9957,278 @@ def t_x52_rebuild_workers_capped():
     finally:
         p.destroy()
 
+
+def t_x53_pgvector_version():
+    """X53: round 22's C2. Exact answers rest on pgvector's distance functions computing as the tested release does
+    (0.8.7). CREATE INDEX under the tested pgvector gives no warning; with the catalog saying pgvector 0.9.0 (set by
+    hand), CREATE INDEX in a new backend warns, naming the version, the tested series and proven_verify; the index
+    still builds and answers exactly."""
+    p = Node("pgv", 28996).init().start()
+    extensions(p)
+    try:
+        load(p, n=5_000, d=32)
+
+        def build(name):
+            said = []
+            with p.connect() as c:
+                c.add_notice_handler(lambda d: said.append((d.severity, d.message_primary)))
+                c.execute(f"CREATE INDEX {name} ON items USING proven (embedding halfvec_cosine_ops)")
+            return [m for s, m in said if s == "WARNING" and "pgvector" in m]
+
+        real = p.one("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
+        quiet = build("items_a")
+        p.sql("UPDATE pg_extension SET extversion = '0.9.0' WHERE extname = 'vector'")
+        warned = build("items_b")
+        p.sql("UPDATE pg_extension SET extversion = %s WHERE extname = 'vector'", real)
+        p.sql("DROP INDEX items_a")
+        bad, plans = exact(p, d=32, nq=10, plan="index")
+        check("X53: CREATE INDEX warns when pgvector is of an untested series (0.9.0 set by hand), not under the tested one",
+              not quiet and len(warned) == 1 and "0.9.0" in warned[0] and "0.8.x" in warned[0] and "proven_verify" in warned[0]
+              and bad == 0 and plans == {"index"},
+              f"pgvector {real}: warnings {quiet}; as 0.9.0: {warned}; then {bad} of 10 differ {plans}")
+    finally:
+        p.destroy()
+
+
+def t_x54_partitions_one_statement():
+    """X54: round 25's A1. A partitioned table loaded in one statement, its proven index created first: each partition's
+    index has no segment and too many rows to make one in memory (X51), so each asks for a rebuild at the commit. One
+    rebuild runs at a time on the server, and a request that found it running was dropped: one partition was rebuilt
+    and the rest read their table at every search until something asked again. Now a request is queued and the
+    running worker starts the next as it ends. 4 partitions of 45,000 rows of 384 dimensions (70 MB of vectors each),
+    the tables, the index and one INSERT in one transaction, as a migration runs them, nothing written after: every partition's index is rebuilt within 240 s, the server log names the
+    indexes whose scans read the table, and searches on the parent answer exactly through the indexes."""
+    p = Node("parts", 28997).init(conf="autovacuum = off").start()
+    extensions(p)
+    try:
+        log0 = len(p.log())
+        # (as a migration runs it: the tables, the index and the load in one transaction)
+        with p.connect(autocommit=False) as c:
+            c.execute("CREATE TABLE pm (id int, part int, embedding vector(384)) PARTITION BY LIST (part)")
+            for i in range(4):
+                c.execute(f"CREATE TABLE pm{i} PARTITION OF pm FOR VALUES IN ({i})")
+            c.execute("CREATE INDEX pm_ix ON pm USING proven (embedding vector_l2_ops)")
+            c.execute("INSERT INTO pm SELECT i, i % 4, (SELECT array_agg(sin(i * j + j))::vector(384) FROM generate_series(1, 384) j) "
+                      "FROM generate_series(1, 180000) i")
+            c.commit()
+        # (valid ones: a rebuild worker's REINDEX CONCURRENTLY adds a _ccnew index, built later; proven_index_info
+        # gives it format 0, which the loop below checks while the rebuilds run)
+        parts = [r[0] for r in p.sql("SELECT indexrelid::regclass::text FROM pg_index WHERE indisvalid AND indrelid IN "
+                                     "(SELECT inhrelid FROM pg_inherits WHERE inhparent = 'pm'::regclass) ORDER BY 1")]
+        delta = [info(p, x)["delta_bytes"] >> 20 for x in parts]
+        bad0, _ = exact(p, table="pm", op="<->", typ="vector", d=384, nq=3, plan="index")
+        t0 = time.time()
+        unbuilt = set()  # (every proven index in the catalog, as a monitoring query reads them, the rebuilds' new ones too)
+        states = set()  # (the rebuilds' states as proven_reindexes shows them)
+        while time.time() - t0 < 240 and not all(info(p, x)["built_rows"] for x in parts):
+            for name, fmt in p.sql("SELECT c.oid::regclass::text, (proven_index_info(c.oid)).format FROM pg_class c "
+                                   "JOIN pg_am a ON a.oid = c.relam WHERE a.amname = 'proven'"):
+                if fmt == 0:
+                    unbuilt.add(name)
+            for (state,) in p.sql("SELECT state FROM proven_reindexes"):
+                states.add(state)
+            time.sleep(0.5)
+        took = time.time() - t0
+        built = [info(p, x)["built_rows"] for x in parts]
+        bad, plans = exact(p, table="pm", op="<->", typ="vector", d=384, nq=10, plan="index")
+        log = p.log()[log0:]
+        told = sum(f'index "{x}" keeps' in log for x in parts)
+        check("X54: a partitioned table loaded in one statement has every partition's index rebuilt, one after another, "
+              "with nothing written after; searches exact",
+              all(d > 64 for d in delta) and all(b == 45000 for b in built) and bad0 == 0 and bad == 0 and plans == {"index"} and told >= 1
+              and "queued" in states,
+              f"vectors per partition (MB) {delta}; rebuilt rows {built} after {took:.1f} s; indexes named in the log {told} of 4; "
+              f"exact before the rebuilds: {bad0} of 3 differ; after: {bad} of 10 differ {plans}; "
+              f"indexes seen not built yet (format 0, no error) {sorted(unbuilt)}; proven_reindexes states seen {sorted(states)}")
+    finally:
+        p.destroy()
+
+
+def t_x55_cache_dir_owner():
+    """X55: round 25's A4. proven.cache_dir under a directory other logins can write (the README's /dev/shm): a user
+    who makes this cluster's directory there first (its name is predictable) could delete the caches, put crafted
+    ones in their place or plant links where the server writes. The server now uses that directory only if it is the
+    server's user's, not writable by others, under a parent that is not writable by others or is sticky; else a
+    WARNING, and caches go to the data directory. A sticky parent (mode 1777): (a) the directory the server made is
+    used (the cache file is there); (b) given to user nobody with mode 0777, it is not used: a new backend warns, the
+    rebuilt cache is in pg_proven; (c) back with the server's user and mode 0700, but the parent made 0777 (not
+    sticky): not used either. Every search exact."""
+    base = ROOT / "once-cdir55-shared"  # (not the node's data directory, ROOT / "once-cdir55")
+    shutil.rmtree(base, ignore_errors=True)
+    base.mkdir()
+    os.chmod(base, 0o1777)
+    p = Node("cdir55", 28992).init(conf=f"proven.cache_dir = '{base}'").start()
+    extensions(p)
+    try:
+        load(p, n=10_000, d=32)
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        made = sorted(d for d in base.iterdir() if d.is_dir())
+        cluster = next((d for d in made if any(d.rglob("*.seg"))), made[0] if made else base / "none")
+        used_a = any(cluster.rglob("*.seg")) and len(made) == 1
+        bad_a, _ = exact(p, d=32, nq=5, plan="index")
+
+        def again():
+            p.stop()
+            for f in [*cluster.rglob("*.seg"), *(p.dir / "pg_proven").rglob("*.seg")]:
+                f.unlink()
+            p.start()
+            log0 = len(p.log())
+            bad, plans = exact(p, d=32, nq=5, plan="index")
+            for _ in range(60):  # (the cache is made again from the table, by a worker)
+                if any((p.dir / "pg_proven").rglob("*.seg")) or any(cluster.rglob("*.seg")):
+                    break
+                time.sleep(0.5)
+            bad2, plans2 = exact(p, d=32, nq=5, plan="index")
+            return dict(warned="proven.cache_dir is not used" in p.log()[log0:], in_cdir=any(cluster.rglob("*.seg")),
+                        in_pgdata=any((p.dir / "pg_proven").rglob("*.seg")), bad=bad + bad2, plans=sorted(plans2))
+
+        nobody = __import__("pwd").getpwnam("nobody")
+        os.chown(cluster, nobody.pw_uid, nobody.pw_gid)
+        os.chmod(cluster, 0o777)
+        b = again()
+        server = __import__("pwd").getpwnam("vecbench") if AS else None
+        if server:
+            os.chown(cluster, server.pw_uid, server.pw_gid)
+        os.chmod(cluster, 0o700)
+        os.chmod(base, 0o777)
+        c = again()
+        check("X55: proven.cache_dir is used only if this cluster's directory is the server's, not writable by others, under a "
+              "parent others cannot write or that is sticky; else a WARNING and caches in the data directory; exact",
+              used_a and bad_a == 0 and b["warned"] and not b["in_cdir"] and b["in_pgdata"] and b["bad"] == 0
+              and c["warned"] and not c["in_cdir"] and c["in_pgdata"] and c["bad"] == 0,
+              f"(a) used {used_a} (directories made {[d.name for d in made]}), {bad_a} differ; (b) nobody's 0777 directory: {b}; "
+              f"(c) a parent of mode 0777: {c}")
+    finally:
+        p.destroy()
+        shutil.rmtree(base, ignore_errors=True)
+
+
+
+def t_x56_rebuild_keeps_norm_room():
+    """X56: round 25's A5. Under inner product an index admits rows up to M long, and an insert of a longer row is
+    refused (a refused row stops a logical replication subscriber). The rebuild worker's REINDEX set M from the rows
+    then, 1.1 times the longest, so a row the old index admitted could be refused after it. Now the worker's build
+    keeps at least the old M, and an index with no segment (which admitted rows of any length) gets the room a grown
+    one gets, twice the longest. (a) 60,000 rows of 384 dimensions loaded in the transaction that created the index
+    (X51), rebuilt by the worker: a row 1.5 times the longest is admitted, one 2.5 times is refused; (b) an index
+    built on 4,000 rows of 32 dimensions, 200 of them 2.5 times as long as the rest (M = 11): the long rows deleted,
+    4,000 short rows added, and the worker's REINDEX at proven.reindex_growth = 2: a row of length 10.5, admitted
+    before, is admitted after (M from the short rows alone would be 4.4). Exact by the index after each."""
+    p = Node("normroom", 28991).init(conf="autovacuum = off").start()
+    extensions(p)
+    scaled = lambda table, f: (f"INSERT INTO {table} SELECT -id, (SELECT array_agg(x * {f})::vector FROM unnest(embedding::real[]) x) "
+                               f"FROM {table} ORDER BY vector_norm(embedding) DESC LIMIT 1")
+
+    def admits(table, f):
+        try:
+            p.sql(scaled(table, f))
+            return True
+        except psycopg.Error:
+            return False
+
+    try:
+        with p.connect(autocommit=False) as c:
+            c.execute("CREATE TABLE m (id int, embedding vector(384))")
+            c.execute("CREATE INDEX m_ix ON m USING proven (embedding vector_ip_ops)")
+            c.execute("INSERT INTO m SELECT i, (SELECT array_agg(sin(i * j + j))::vector(384) FROM generate_series(1, 384) j) "
+                      "FROM generate_series(1, 60000) i")
+            c.commit()
+        t0 = time.time()
+        while time.time() - t0 < 180 and info(p, "m_ix")["built_rows"] == 0:
+            time.sleep(1)
+        built_a = info(p, "m_ix")["built_rows"]
+        refused_a = not admits("m", 2.5)
+        admitted_a = admits("m", 1.5)
+        bad_a, plans_a = exact(p, table="m", op="<#>", typ="vector", d=384, nq=5, plan="index")
+
+        rng = np.random.default_rng(56)
+        rows = rng.standard_normal((8000, 32))
+        rows /= np.linalg.norm(rows, axis=1, keepdims=True)
+        rows *= 4.0
+        rows[:200] *= 2.5  # (the long ones, length 10)
+        p.sql("CREATE TABLE f (id int, embedding vector(32))")
+        with p.connect() as c:
+            with c.cursor().copy("COPY f (id, embedding) FROM STDIN") as cp:
+                for i, r in enumerate(rows[:4000]):
+                    cp.write_row((i + 1, "[" + ",".join(f"{x:.6f}" for x in r) + "]"))
+        p.sql("CREATE INDEX f_ix ON f USING proven (embedding vector_ip_ops)")
+        g0 = info(p, "f_ix")["generation"]
+        before = admits("f", 1.05)  # (length 10.5, under M = 11)
+        p.sql("DELETE FROM f WHERE id <= 200 OR id < 0")
+        with p.connect() as c:
+            with c.cursor().copy("COPY f (id, embedding) FROM STDIN") as cp:
+                for i, r in enumerate(rows[4000:]):
+                    cp.write_row((4001 + i, "[" + ",".join(f"{x:.6f}" for x in r) + "]"))
+        p.sql("ALTER SYSTEM SET proven.reindex_growth = 2")
+        p.sql("SELECT pg_reload_conf()")
+        time.sleep(1)
+        log0 = len(p.log())
+        p.sql("SELECT proven_fold('f_ix'::regclass)")
+        t1 = time.time()
+        while time.time() - t1 < 120 and not re.search(r'index "(public\.)?f_ix" held .*rebuilt it', p.log()[log0:]):
+            time.sleep(1)
+        rebuilt = re.search(r'index "(public\.)?f_ix" held .*rebuilt it', p.log()[log0:])
+        g1 = info(p, "f_ix")["generation"]
+        p.sql("INSERT INTO f SELECT 9000, (SELECT array_agg(x * 2.625)::vector FROM unnest(embedding::real[]) x) FROM f WHERE id = 300")
+        after_b = True
+        try:
+            p.sql("INSERT INTO f SELECT 9001, (SELECT array_agg(x * 2.6)::vector FROM unnest(embedding::real[]) x) FROM f WHERE id = 301")
+        except Exception as e:
+            after_b = False
+            err_b = str(e)[:200]
+        bad_b, plans_b = exact(p, table="f", op="<#>", typ="vector", d=32, nq=5, plan="index")
+        check("X56: the rebuild worker keeps an inner-product index's room for long rows: no row the old index admitted is "
+              "refused after its REINDEX; exact",
+              built_a == 60000 and refused_a and admitted_a and bad_a == 0 and plans_a == {"index"}
+              and before and bool(rebuilt) and g1 != g0 and after_b and bad_b == 0 and plans_b == {"index"},
+              f"(a) rebuilt rows {built_a}; 2.5 times the longest refused {refused_a}, 1.5 times admitted {admitted_a}; "
+              f"{bad_a} of 5 differ {plans_a}; (b) length 10.5 admitted before {before}; rebuilt {bool(rebuilt)} "
+              f"(generation {g0} to {g1}); lengths 10.5 and 10.4 admitted after {after_b}"
+              + ("" if after_b else f" ({err_b})") + f"; {bad_b} of 5 differ {plans_b}")
+    finally:
+        p.destroy()
+
+
+def t_x57_table_reads_view():
+    """X57: round 25's A8. An index that does not answer from itself: with no cache on this node the planner prices it
+    out and queries take other plans (a scan planned before reads the table), and with too many rows kept as vectors
+    its scans read the table while EXPLAIN shows an Index Scan (X51 checks that one). Before, nothing at the default
+    log level said so. The view proven_table_reads lists each such index of the database, the reason, since when, when
+    last and how often; a scan that answers from the index takes it off. Here: none listed after the build; the cache
+    file removed with the server down and its rebuild held (a pause file), then 5 exact searches: sequential scans,
+    the index listed, reason "no cache on this node", met 5 or more times; the rebuild let go: the next searches use
+    the index, which takes it off the list. Exact throughout."""
+    p = Node("reads57", 28996).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000, d=32)
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        bad0, _ = exact(p, d=32, nq=3, plan="index")
+        before = p.sql("SELECT index::text FROM proven_table_reads")
+        p.stop()
+        for f in (p.dir / "pg_proven").rglob("*.seg"):
+            f.unlink()
+        pause = p.dir / "proven_pause_after_read"  # (holds the cache's rebuild, which takes 0.04 s here, while the scans run)
+        pause.touch()
+        p.start()
+        bad1, plans1 = exact(p, d=32, nq=5, plan="index")
+        listed = p.sql("SELECT index::text, reason, times, since <= last AND last > now() - interval '1 minute' FROM proven_table_reads")
+        pause.unlink()
+        for _ in range(120):
+            if any((p.dir / "pg_proven").rglob("*.seg")):
+                break
+            time.sleep(0.5)
+        time.sleep(1)
+        bad2, plans2 = exact(p, d=32, nq=3, plan="index")
+        after = p.sql("SELECT index::text FROM proven_table_reads")
+        ok = (before == [] and len(listed) == 1 and listed[0][0] == "items_ix" and listed[0][1].startswith("no cache on this node")
+              and listed[0][2] >= 5 and listed[0][3] and after == [] and bad0 == bad1 == bad2 == 0 and plans1 == {"seq"} and plans2 == {"index"})
+        check("X57: proven_table_reads lists an index with no cache on this node (queries plan around it), with the reason, "
+              "times and count, until a scan answers from the index; exact",
+              ok, f"after the build {before}; without its cache {listed} (plans {plans1}); with it again {after} (plans {plans2}); "
+                  f"differing {bad0}, {bad1}, {bad2}")
+    finally:
+        p.destroy()
 
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 

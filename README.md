@@ -52,7 +52,9 @@ SELECT id FROM photos ORDER BY faces <=> $1 LIMIT 10;                          -
 
 ## Install
 
-Postgres 18 with pgvector (0.8.x; every test ran 0.8.7), and cargo-pgrx 0.20.1. It builds and runs
+Postgres 18 with pgvector (0.8.x; every test ran 0.8.7: `CREATE INDEX` warns under another series,
+as exact answers rest on pgvector's distance functions; `proven_verify` checks an index under it), and
+cargo-pgrx 0.20.1. It builds and runs
 on Postgres 17 too (`--features pg17`). At ffeab06 (2026-12-16) the whole `tests/once.py` passed on
 17.12: 260 checks, 0 failed. P3/P4 was skipped, as its 0.2.0 library is built for Postgres 18 only.
 On 17 the planner never takes a scan with only filter-column quals (Postgres 18 counts disabled
@@ -444,17 +446,32 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   round 24, A4; not tested on two file systems).
   `proven.cache_dir` (set in
   `postgresql.conf`) puts the cache files in another directory, under one of this cluster's own:
-  on a RAM-backed file system (`proven.cache_dir = '/dev/shm/pg_proven'`) the index takes no disk
+  on a RAM-backed file system (a directory the server's OS user owns, mode 0700, such as one
+  that systemd makes with `RuntimeDirectory=postgresql-proven` and `RuntimeDirectoryMode=0700`,
+  then `proven.cache_dir = '/run/postgresql-proven'`) the index takes no disk
   beyond its pages, and its cache is made again after a reboot: from the table (format 5, see
   Rebuilds), or from the pages by the first search (format 4, whose pages then hold it once on
   disk: 0.8 s for 1M rows of Cohere's 768 dimensions, 608 MB, against 1.3 s to disk; some 10 s at
   10M).
+  The server uses the directory only if it is owned by the server's OS user and no other user
+  can write it, and its parent is not writable by other users or is sticky (as `/dev/shm` and
+  `/tmp` are); otherwise it warns and keeps the cache files in `$PGDATA/pg_proven`. A world-writable
+  `/dev/shm/pg_proven` made by another user is therefore not used: another user who could write
+  there could change the cache files a search trusts (`tests/once.py` X55).
   The cache then holds memory that cannot be evicted (and that a container's memory limit
   counts), all of it, where a file on disk holds page cache only for what searches read (an exact
   search reads a quarter of it). A cache that does not
   fit there, or that the server cannot write there, goes to `$PGDATA/pg_proven` (the server makes
   the directory if it is missing, for its own OS user only: clusters run by other users need
-  directories of their own), and a cache in either place is used. Files under a
+  directories of their own), and a cache in either place is used. The server uses its directory
+  under `proven.cache_dir` only if that directory belongs to the server's OS user, no other user
+  can write it, and its parent is not writable by others or is sticky (as /dev/shm is): another
+  login on the host that made the directory first (its name is predictable, and /dev/shm is empty
+  after each boot) could delete the cache files, put crafted ones in their place, or plant links
+  where the server writes. Else a backend logs a WARNING and the caches go to `$PGDATA/pg_proven`
+  (`tests/once.py` X55; red team round 25, A4). Any role that can create a temporary table can give
+  it a proven index: that index's cache goes to the same directories, not to `temp_tablespaces`,
+  and `temp_file_limit` does not count it (not changed). Files under a
   directory it no longer names are not removed, nor is the cluster's directory there once its
   name changes (it is named by the system identifier and the data directory's path: so after
   `pg_upgrade`, or once the data directory has moved).
@@ -568,7 +585,14 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   or `REINDEX`, the longest row then in the table times `norm_headroom` (an index option, default
   1.1; `WITH (norm_headroom = 2)`); by the insert or vacuum that gives an index built empty its
   segment (see Inserts), the longest of its rows then times the larger of `norm_headroom` and 2,
-  since its first rows say less about the rows to come. An insert is refused, with an error, exactly
+  since its first rows say less about the rows to come. The rebuild worker's REINDEX (see Rebuilds)
+  keeps at least the old index's M, so no row the old index admitted is refused after it; after a
+  load in one transaction (an index with no segment, which admitted rows of any length) it sets M
+  as an insert that gives the index its segment does, the longest row times the larger of
+  `norm_headroom` and 2 (`tests/once.py` X56; red team round 25, A5). A `REINDEX` by hand sets M
+  from the rows alone, and a refused row stops a logical replication subscriber until the row is
+  changed or the index is rebuilt with more room: on a subscriber, set `norm_headroom`. An insert
+  is refused, with an error, exactly
   when the index has a segment and the row is longer than M; an index with no segment yet admits
   rows of any length. More room costs speed: the query lies about M from the rows along the added
   coordinate, which widens every bound. On 20,000 Cohere rows scaled by 0.5 to 2, an exact scan
@@ -596,7 +620,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   the index; ranges and `<>` with the executor, as an enum orders by its labels' sort order, which a
   hash does not keep (`tests/once.py` X46). The comparisons answered in
   the index become a bitmap of rows, and the search only considers those rows, so a filtered
-  query is exact too and costs less the fewer rows pass.
+  query is exact too and costs less the fewer rows pass. Only comparisons joined by `AND` are
+  answered in the index: `OR`, `IS NULL`, and expressions over the columns go to the executor
+  (EXPLAIN shows them as a Filter, not an Index Cond), which checks them on each row the search
+  returns, so a rare `OR` filter makes the search read on through rows it then drops. Write such a
+  query as a `UNION ALL` of one `ORDER BY ... LIMIT k` search a branch, with an outer
+  `ORDER BY ... LIMIT k` (red team round 25, A3 and B3).
   (A backend keeps the bitmaps of its last eight sets of filter values, so a filter it has seen
   does not read the columns, 8 bytes a row each, again.)
   (`NOT IN`, and a bare boolean column without `= true`, are left to the executor.) The executor
@@ -843,7 +872,16 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   hand, had one query of 0.5 to 0.7 s at the swap.
 
   The worker starts when the transaction that folded commits, so it never waits for that
-  transaction. One runs at a time on a server, connected as the table's owner (a role that cannot
+  transaction. One runs at a time on a server; a rebuild asked for while one runs waits in a queue
+  of up to 15 and starts as the running one ends (before pg_proven's fix for round 25, it was
+  dropped: a partitioned table loaded in one statement had one partition's index rebuilt, `tests/once.py`
+  X54: 4 partitions of 45,000 rows rebuilt one after another within 12 s). `SELECT * FROM
+  proven_reindexes` shows the current database's: queued, starting, running (with the worker's
+  pid), or failed (after its fourth try; `next_try` says when the index may be tried again). A scan
+  that reads the table because its index has no segment and too many rows asks for the rebuild
+  again, says so in the server log once a backend and index, and is listed in
+  `proven_table_reads` (see Monitoring). The worker connects as
+  the table's owner (a role that cannot
   log in too), as if the owner ran the `REINDEX`: event triggers run as the owner, and the owner
   or a member of `pg_signal_backend` can cancel or end it. It takes `ShareUpdateExclusiveLock` on
   the table and on each index it rebuilds or drops, as any `REINDEX CONCURRENTLY` does, but only
@@ -955,6 +993,20 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   it searches again or ends; a pooler's idle timeout or `idle_session_timeout` bounds that. Only
   `pg_monitor` and superusers may run it, as it shows paths on the server. For disk alerts:
   `SELECT index::regclass, sum(bytes) FROM proven_files() GROUP BY 1`.
+- **Monitoring: indexes that do not answer from themselves.** While this node has no cache of an
+  index (after a restore, a lost cache directory or a damaged file, until a worker makes it), the
+  planner prices the index out and queries take other plans, often a sequential scan, and a scan
+  planned before reads the table. While the index keeps too many rows as vectors to search them in
+  a backend (after a load in one transaction, until the rebuild worker rebuilds it), its scans read
+  the table, as a sequential scan under their snapshot, and EXPLAIN still shows an Index Scan.
+  `SELECT * FROM proven_table_reads` lists the current database's indexes in either state on this
+  node: the index, the reason, `since` (first met since the index last answered from itself),
+  `last`, and `times` (how often a plan or scan met it). A scan that answers from the index takes
+  it off. To alert: `SELECT index, reason, since FROM proven_table_reads WHERE last > now() -
+  interval '5 minutes'` (`tests/once.py` X57 and X51; red team round 25, A8). The list is in shared
+  memory, empty after a restart, and best effort: it holds 1,024 indexes, and two backends may
+  count apart. `proven_rebuilds` shows the cache rebuilds, and `proven_reindexes` the automatic
+  REINDEXes.
 - **A vacuum that skips the indexes.** When the dead rows are on under 2% of the table's pages,
   VACUUM does not vacuum the indexes, of any kind: it calls no `ambulkdelete`, and leaves those
   rows' line pointers dead (LP_DEAD) in the table. pg_proven's cleanup still folds the rows added

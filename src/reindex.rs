@@ -88,6 +88,7 @@ const FREE: u32 = 0;
 const STARTING: u32 = 1; // claimed by a backend, the worker not yet running
 const RUNNING: u32 = 2;
 const FAILED: u32 = 3; // the index's last worker failed: not again until `since` + RETRY
+const QUEUED: u32 = 4; // asked for while another rebuild ran: started as one ends (`start_next`)
 
 /// A worker claimed but not running after this long (it could not start) is given up.
 const START_WAIT: i64 = 30_000_000;
@@ -263,6 +264,21 @@ unsafe extern "C-unwind" fn at_end(event: pg_sys::XactEvent::Type, _arg: *mut st
     }
 }
 
+/// Starts the oldest queued rebuild (`QUEUED`), as a rebuild ends.
+unsafe fn start_next() {
+    let Some(t) = shared() else { return };
+    let next = locked(t, || {
+        (0..SLOTS)
+            .filter(|&i| t.slots[i].state.load(Relaxed) == QUEUED)
+            .min_by_key(|&i| t.slots[i].since.load(Relaxed))
+            .map(|i| (t.slots[i].db.load(Relaxed), t.slots[i].index.load(Relaxed), t.slots[i].owner.load(Relaxed)))
+    });
+    if let Some((db, oid, owner)) = next {
+        // SAFETY: as `start`'s callers: no Postgres call that can raise an error.
+        unsafe { start(db, oid, owner) };
+    }
+}
+
 /// Starts a worker to rebuild index `oid` of database `db` as its `owner`, unless one runs already
 /// or the index's last try failed within its wait. (No Postgres call here can raise an error: a
 /// transaction that has committed must not.)
@@ -277,7 +293,25 @@ unsafe fn start(db: u32, oid: u32, owner: u32) {
         });
         let mine = |s: &Slot| s.db.load(Relaxed) == db && s.index.load(Relaxed) == oid;
         let waiting = t.slots.iter().any(|s| mine(s) && s.state.load(Relaxed) == FAILED && at - s.since.load(Relaxed) < RETRY);
-        if busy || waiting {
+        if waiting {
+            return None;
+        }
+        if busy {
+            // (round 25, A1: one rebuild runs at a time, and a request that found it running was
+            // dropped, with nothing to ask again where nothing more was written: partitions loaded
+            // in one statement each needed one, and most stayed unrebuilt. It is queued in a free
+            // slot, and the running worker starts the oldest as it ends.)
+            let queued = |s: &Slot| matches!(s.state.load(Relaxed), QUEUED | STARTING | RUNNING);
+            if !t.slots.iter().any(|s| mine(s) && queued(s)) {
+                if let Some(s) = t.slots.iter().find(|s| s.state.load(Relaxed) == FREE) {
+                    s.state.store(QUEUED, Relaxed);
+                    s.db.store(db, Relaxed);
+                    s.index.store(oid, Relaxed);
+                    s.owner.store(owner, Relaxed);
+                    s.pid.store(0, Relaxed);
+                    s.since.store(at, Relaxed);
+                }
+            }
             return None;
         }
         // This index's slot, else a free one, else the oldest failure's.
@@ -317,6 +351,42 @@ unsafe fn start(db: u32, oid: u32, owner: u32) {
         locked(t, || t.slots[i].state.store(FREE, Relaxed));
     }
 }
+
+/// The automatic REINDEXes of this server's indexes: queued, starting, running, or failed and
+/// waiting (round 25, A8); `proven_reindexes` shows the current database's.
+#[pg_extern(volatile, parallel_safe)]
+fn proven_reindexes_info() -> TableIterator<'static, (name!(database, pg_sys::Oid), name!(index, pg_sys::Oid), name!(state, String), name!(pid, i32), name!(since, Option<pgrx::datum::TimestampWithTimeZone>), name!(next_try, Option<pgrx::datum::TimestampWithTimeZone>))> {
+    let mut rows = Vec::new();
+    if let Some(t) = shared() {
+        let (mono, wall) = (now(), unsafe { pg_sys::GetCurrentTimestamp() });
+        let at = |x: i64| pgrx::datum::TimestampWithTimeZone::try_from(wall - (mono - x)).ok();
+        for s in &t.slots {
+            let r = locked(t, || (s.state.load(Relaxed), s.db.load(Relaxed), s.index.load(Relaxed), s.pid.load(Relaxed), s.since.load(Relaxed)));
+            let (state, next) = match r.0 {
+                QUEUED => ("queued", None),
+                STARTING => ("starting", None),
+                RUNNING => ("running", None),
+                FAILED if mono - r.4 < RETRY => ("failed", at(r.4 + RETRY)),
+                _ => continue,
+            };
+            rows.push((pg_sys::Oid::from(r.1), pg_sys::Oid::from(r.2), state.to_owned(), r.3, at(r.4), next));
+        }
+    }
+    TableIterator::new(rows)
+}
+
+extension_sql!(
+    r#"
+-- The automatic REINDEXes of the current database's proven indexes: queued (one runs at a time on
+-- the server), starting, running, or failed (four tries, then the index waits an hour: next_try).
+CREATE VIEW proven_reindexes AS
+SELECT r.index::regclass AS index, r.index AS index_oid, r.state, r.pid, r.since, r.next_try
+FROM proven_reindexes_info() r, (SELECT oid FROM pg_database WHERE datname = current_database()) d
+WHERE r.database = d.oid;
+"#,
+    name = "proven_reindexes_view",
+    requires = [proven_reindexes_info]
+);
 
 thread_local! {
     /// The worker's timeout that repeats its deadlock check while it waits on a lock, and its
@@ -397,6 +467,8 @@ pub extern "C-unwind" fn proven_reindex_main(arg: pg_sys::Datum) {
             s.pid.store(0, Relaxed);
         }
     });
+    // SAFETY: a worker of the server, its slot let go of.
+    unsafe { start_next() };
     // (with the slot free, so that no other index's rebuild waits for the measurement)
     if let Some((target, calibrated)) = measure {
         // SAFETY: a connected worker, outside a transaction.
@@ -627,9 +699,11 @@ unsafe fn rebuild(target: &Target, oid: pg_sys::Oid) -> (bool, u32) {
             let meta = store::read_meta(rel);
             pg_sys::index_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
             calibrated.set(if meta.calibrated[0].0 > 0 { meta.calibrated_queries } else { 0 });
+            crate::am::REBUILD_NORM.set(Some(meta.norm_bound));
             run(&command_on(c"REINDEX INDEX CONCURRENTLY ", &target.schema, &target.name));
         })
     };
+    crate::am::REBUILD_NORM.set(None);
     if done {
         log!(
             "proven: index \"{}\" held {}: rebuilt it with REINDEX CONCURRENTLY in {:.1} s",
