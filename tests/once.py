@@ -24,6 +24,7 @@ AS = ["runuser", "-u", "vecbench", "--"] if os.geteuid() == 0 else []
 # (proven.inject_fault works only in a server started with this in its environment; runuser keeps it)
 os.environ["PG_PROVEN_FAULTS"] = "1"
 results = []
+skipped = []
 
 
 def run(args, check=True, **kw):
@@ -174,6 +175,12 @@ def record(test, ok, detail=""):
     print(f"{'PASS' if ok else 'FAIL'}  {test}  {detail}", flush=True)
 
 
+def skip(test, why):
+    """A test this run cannot make: neither a pass nor a failure, and named in the summary."""
+    skipped.append((test, why))
+    print(f"SKIP  {test}  {why}", flush=True)
+
+
 def check(test, ok, detail=""):
     record(test, bool(ok), detail)
     return bool(ok)
@@ -317,7 +324,12 @@ def t_p1_p2():
 
 
 def t_p3_p4():
-    """P3: an index built by the 0.2.0 binary is read by the new one, with the same answers, exact and approximate. P4: a format 5 index under 0.2.0: an ERROR naming REINDEX, no crash."""
+    """P3: an index built by the 0.2.0 binary is read by the new one, with the same answers, exact and approximate. P4: a format 5 index under 0.2.0: an ERROR naming REINDEX, no crash.
+    (Skipped when the 0.2.0 binary at ONCE_OLD is for another Postgres major version than ONCE_BIN.)"""
+    major = lambda b: run([b / "pg_config", "--version"]).stdout.split()[1].split(".")[0]
+    if major(OLD) != major(BIN):
+        skip("P3, P4", f"the 0.2.0 binary at {OLD} is for Postgres {major(OLD)}, this run's for {major(BIN)}")
+        return
     n = Node("old", 28973, bin=OLD).init().start()
     extensions(n)
     load(n, n=30_000)
@@ -9456,9 +9468,10 @@ if __name__ == "__main__":
             record(name, False, f"raised {type(e).__name__}: {str(e)[:300]}")
             for node in list(Node.made):  # and its clusters go, so that the next test can use their ports
                 node.destroy()
+            _big.clear()  # (the shared node among them: the next test that needs it makes it again)
         print(f"      ({name}: {time.time() - t0:.0f} s)", flush=True)
     for node in list(Node.made):
         node.destroy()
     failed = [r for r in results if not r[1]]
-    print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed")
+    print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed" + (f", {len(skipped)} skipped" if skipped else ""))
     sys.exit(1 if failed else 0)
