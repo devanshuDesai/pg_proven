@@ -1585,7 +1585,7 @@ unsafe fn read_run(index: pg_sys::Relation, first: pg_sys::BlockNumber, from: us
 pub(crate) unsafe fn record_words(index: pg_sys::Relation, meta: &Meta, to: u64) -> Vec<u64> {
     let size = meta.record_len();
     let (n, end) = (to as usize / size, to as usize / size * size);
-    let mut out = Vec::with_capacity(n);
+    let mut out = crate::am::with_room(n, "the first words of an index's folded records");
     let (mut next, mut have, mut word, mut pages) = (0usize, 0usize, [0u8; 8], 0u32);
     while out.len() < n {
         let p = (next + have) / CAPACITY;
@@ -1623,10 +1623,11 @@ pub(crate) unsafe fn record_words(index: pg_sys::Relation, meta: &Meta, to: u64)
 pub(crate) fn keep_bits(ids: &[u64], mut alive: Vec<u64>) -> Vec<u64> {
     alive.sort_unstable();
     pgrx::check_for_interrupts();
-    let mut order: Vec<(u64, u32)> = ids.iter().enumerate().map(|(i, &id)| (id, i as u32)).collect();
+    let mut order: Vec<(u64, u32)> = crate::am::with_room(ids.len(), "the order of a cache's rows");
+    order.extend(ids.iter().enumerate().map(|(i, &id)| (id, i as u32)));
     order.sort_unstable();
     pgrx::check_for_interrupts();
-    let mut keep = vec![0u64; ids.len().div_ceil(64)];
+    let mut keep = crate::am::filled(ids.len().div_ceil(64), 0u64, "a cache's mask");
     let mut a = 0;
     for (n, &(id, i)) in order.iter().enumerate() {
         while a < alive.len() && alive[a] < id {

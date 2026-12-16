@@ -159,9 +159,12 @@ pub(crate) unsafe fn built_rows(index: pg_sys::Relation, meta: &Meta) -> (Vec<u6
     let mut bytes = Vec::new();
     // SAFETY: the built bytes, as the metapage counts them.
     unsafe { read_run(index, meta.seg_start(), at, at + 16 * n, &mut bytes) };
-    let words: Vec<u64> = bytes.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
-    let (ids, hashes) = words.split_at(n);
-    (ids.to_vec(), hashes.to_vec())
+    // (an ERROR where memory runs out, not an abort of the process: round 27, A1)
+    let (mut ids, mut hashes) = (crate::am::with_room(n, "the built rows' ids"), crate::am::with_room(n, "the built rows' hashes"));
+    let mut words = bytes.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+    ids.extend(words.by_ref().take(n));
+    hashes.extend(words.take(n));
+    (ids, hashes)
 }
 
 /// The built rows' ctids alone (the first half of what `built_rows` reads).
@@ -170,7 +173,9 @@ pub(crate) unsafe fn built_ids(index: pg_sys::Relation, meta: &Meta) -> Vec<u64>
     let mut bytes = Vec::new();
     // SAFETY: the built bytes, as the metapage counts them.
     unsafe { read_run(index, meta.seg_start(), at, at + 8 * n, &mut bytes) };
-    bytes.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect()
+    let mut ids = crate::am::with_room(n, "the built rows' ids");
+    ids.extend(bytes.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())));
+    ids
 }
 
 /// Before the build's other cache files go: on a primary, the WAL that moved the metapage to the
@@ -234,10 +239,12 @@ unsafe fn alive_of(index: pg_sys::Relation, meta: &Meta, from: &Mapped, id: &Cac
     let through = from.read_through();
     // SAFETY: the pages as the metapage counts them, read under their share locks.
     let (ids, dead) = unsafe { (built_ids(index, meta), dead_bits(index, meta)) };
-    let mut alive: Vec<u64> = ids.iter().enumerate().filter(|&(p, _)| dead[p / 8] >> (p % 8) & 1 == 0).map(|(_, &id)| id).collect();
-    drop(ids);
     // SAFETY: as above.
-    alive.extend(unsafe { record_words(index, meta, id.folded) }.into_iter().filter(|&c| c != GONE));
+    let records = unsafe { record_words(index, meta, id.folded) };
+    let mut alive: Vec<u64> = crate::am::with_room(ids.len() + records.len(), "the rows alive in an index's cache");
+    alive.extend(ids.iter().enumerate().filter(|&(p, _)| dead[p / 8] >> (p % 8) & 1 == 0).map(|(_, &id)| id));
+    drop(ids);
+    alive.extend(records.into_iter().filter(|&c| c != GONE));
     let keep = keep_bits(from.seg.ids(), alive);
     let rows = keep.iter().map(|w| w.count_ones() as usize).sum();
     if from.seg.checked() {

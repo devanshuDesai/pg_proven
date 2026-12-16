@@ -1120,6 +1120,17 @@ pub(crate) fn filled<T: Clone>(n: usize, x: T, what: &str) -> Vec<T> {
     v
 }
 
+/// An empty Vec with room for `n` items, or an ERROR "out of memory" in this session only
+/// (`room_for`).
+pub(crate) fn with_room<T>(n: usize, what: &str) -> Vec<T> {
+    let mut v = Vec::new();
+    // (proven.inject_fault = 'row_arrays_fail': as where memory has run out)
+    if crate::fault("row_arrays_fail") || v.try_reserve_exact(n).is_err() {
+        out_of_memory(what, n.saturating_mul(std::mem::size_of::<T>()));
+    }
+    v
+}
+
 /// Postgres's report of a failed allocation (ERRCODE_OUT_OF_MEMORY), for this session only.
 #[cold]
 pub(crate) fn out_of_memory(what: &str, bytes: usize) -> ! {
@@ -1485,6 +1496,19 @@ fn wait_for<T: Send>(stop: &std::sync::Arc<std::sync::atomic::AtomicBool>, work:
             };
             if cancel {
                 stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                // A termination (pg_terminate_backend, a fast shutdown) does not wait for a step of
+                // the kernel that reads no stop flag, as its eigendecomposition (about 15 s at 4,096
+                // dimensions, minutes past 8,000): after a second it is raised here, and the backend
+                // exits, its threads with it (`stop_build` gives them a while to return first). A
+                // cancel waits for `work`, which may borrow from this stack.
+                let asked = std::time::Instant::now();
+                while !worker.is_finished() && asked.elapsed() < std::time::Duration::from_secs(1) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                // SAFETY: this backend's own interrupt state, read on its own thread.
+                if !worker.is_finished() && unsafe { std::ptr::read_volatile(&raw const pg_sys::ProcDiePending) } != 0 {
+                    pgrx::check_for_interrupts();
+                }
                 break;
             }
             pgrx::check_for_interrupts();
@@ -1683,8 +1707,14 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
     // holds the build with fewer, and an ERROR where it does not hold it with one: round 26, A1.)
     let threads = fit_threads(unsafe { build_threads(index) }, |t| build_need(n, rows.dim(), filter_columns, mapped, t), "the build");
     let pool = store::quiet(|| rayon::ThreadPoolBuilder::new().num_threads(threads).build()).unwrap_or_else(|e| error!("proven: could not start the build's threads: {e}"));
+    // (proven.inject_fault = 'build_step_slow': the build's thread first spends 20 s in a step that
+    // reads no stop flag, as the kernel's eigendecomposition does at many dimensions)
+    let slow = crate::fault("build_step_slow");
     let built = wait_for(&stop, || {
         pool.install(|| {
+            if slow {
+                std::thread::sleep(std::time::Duration::from_secs(20));
+            }
             if let Some(why) = kernel_refuses(rows, metric) {
                 return Err(NotMade::Refused(why));
             }
@@ -3610,7 +3640,7 @@ unsafe fn build_threads(index: pg_sys::Relation) -> usize {
     // SAFETY: an open index; a GUC read in the backend's own thread.
     let (asked, workers) = unsafe { (options(index).build_threads, pg_sys::max_parallel_maintenance_workers) };
     let wanted = if asked > 0 { asked as usize } else { workers.max(0) as usize + 1 };
-    wanted.min(std::thread::available_parallelism().map_or(1, |n| n.get()))
+    crate::capped_threads(wanted)
 }
 
 /// ambuild's phases, as pg_stat_progress_create_index shows them.

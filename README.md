@@ -52,8 +52,11 @@ SELECT id FROM photos ORDER BY faces <=> $1 LIMIT 10;                          -
 
 ## Install
 
-Postgres 18 with pgvector (0.8.x; every test ran 0.8.7: `CREATE INDEX` warns under another series,
-as exact answers rest on pgvector's distance functions; `proven_verify` checks an index under it), and
+Postgres 18 with pgvector (0.8.x; every test ran 0.8.7: `CREATE INDEX` warns when the installed
+pgvector's SQL version, `pg_extension.extversion`, is of another series, as exact answers rest on
+pgvector's distance functions; a library upgraded without `ALTER EXTENSION vector UPDATE`, and
+indexes built before an upgrade, are not checked, so run `proven_verify` on each index after
+upgrading pgvector), and
 cargo-pgrx 0.20.1. It builds and runs
 on Postgres 17 too (`--features pg17`). At ffeab06 (2026-12-16) the whole `tests/once.py` passed on
 17.12: 260 checks, 0 failed. P3/P4 was skipped, as its 0.2.0 library is built for Postgres 18 only.
@@ -257,12 +260,18 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
 - **`proven.preload`** (off by default; on is recommended for standbys; needs pg_proven in
   `shared_preload_libraries`, and takes effect at server start) starts a launcher that has missing
   caches made before a query needs them. Replay runs no extension code, so it watches: once a
-  second it reads the modification time of each database's directory under `base/` (which a
-  replayed build or REINDEX changes), and checks a database whose directory changed then and a
-  few times over the next 30 s, and every database at startup and every five minutes (every 30 s
-  on a standby, so that its caches follow the folds it replays). A check is a
-  worker connected to the database for milliseconds that starts the rebuild of each proven index
-  with no cache on this node (template0 and template1 are not checked). On a standby of 100,000
+  second it reads the modification time of each database's directories, under `base/` and under
+  each tablespace's directory for this version (`pg_tblspc/`: a database made in or moved to
+  another tablespace has its directory only there, and before round 27, A2, such a database was
+  never checked; `tests/once.py` X65), which a replayed build or REINDEX changes, as does any file
+  made or removed there, a temporary table's too. It checks a database whose directory changed
+  then and a few times over the next 30 s, and every database at startup and every five minutes
+  (every 30 s on a standby, so that its caches follow the folds it replays). A check is a worker
+  connected to the database that starts the rebuild of each proven index with no cache on this
+  node (template0 and template1 are not checked). It takes milliseconds once every cache is
+  noted; at startup it reads each cache file it has not noted whole, and at each
+  `proven.verify_interval` every file, holding that index's lock meanwhile: seconds at 10M rows
+  from the page cache, up to about a minute from disk. On a standby of 100,000
   rows, the cache of an index REINDEXed on the primary was there 1.6 s after the REINDEX returned,
   with no query; the rebuild itself took 1.6 s. A check also maps each cache the node has, as a
   query's first scan would: at server start it reads and notes the file, so a new connection's
@@ -451,8 +460,10 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   `proven.cache_dir` (set in
   `postgresql.conf`) puts the cache files in another directory, under one of this cluster's own:
   on a RAM-backed file system (a directory the server's OS user owns, mode 0700, such as one
-  that systemd makes with `RuntimeDirectory=postgresql-proven` and `RuntimeDirectoryMode=0700`,
-  then `proven.cache_dir = '/run/postgresql-proven'`) the index takes no disk
+  that systemd makes with `RuntimeDirectory=postgresql-proven`, `RuntimeDirectoryMode=0700` and
+  `RuntimeDirectoryPreserve=yes`, then `proven.cache_dir = '/run/postgresql-proven'`; without
+  the last, systemd removes the directory at every stop of the service, so every restart, not
+  only a reboot, makes each cache again) the index takes no disk
   beyond its pages, and its cache is made again after a reboot: from the table (format 5, see
   Rebuilds), or from the pages by the first search (format 4, whose pages then hold it once on
   disk: 0.8 s for 1M rows of Cohere's 768 dimensions, 608 MB, against 1.3 s to disk; some 10 s at
@@ -1143,7 +1154,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   basis, so exact results do not change. It needs x86 with AVX-512 or F16C; elsewhere it does
   nothing.
 - **Build.** The segment is built by `max_parallel_maintenance_workers + 1` threads (as many as
-  a parallel `CREATE INDEX` of Postgres's would use), or `WITH (build_threads = n)`. `WITH (lists = n)`
+  a parallel `CREATE INDEX` of Postgres's would use), or `WITH (build_threads = n)`, and never by
+  more than `max_parallel_workers + 1` or `proven.max_build_threads` (which only the server's
+  configuration sets; 0, the default, leaves the machine's cores), so that a session cannot take
+  every core whatever the server's settings (red team round 26, A8; before, only the machine's
+  cores held it; a cache's rebuild is held the same way). `WITH (lists = n)`
   sets the segment's list count (default: one list per 64 rows); fewer, larger lists rank fewer
   centres per query and build faster, which matters past a few million rows. The table scan
   and the recall measurement run in the backend itself. `pg_stat_progress_create_index` shows the
@@ -1153,12 +1168,15 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   between blocks of rows and steps of its partition, the build stops, its file is removed, and the
   statement fails as it would anywhere else. On 20,000 rows of 1,024 dimensions, one thread, a
   timeout ended the build 10 to 60 ms after it fired (the build takes 7 s). The kernel's
-  eigendecomposition is the one step it does not divide: some 0.1 s at 768 dimensions, growing
-  with the cube of the dimension, so by that rule (not measured) about 15 s at 4,096 and about 15
-  minutes at 16,000, the widest it takes, with 7 d x d matrices of 8-byte floats in memory (1.3
-  GB at 4,096; 14 GB at 16,000) outside `maintenance_work_mem`. Meanwhile only SIGKILL, which
-  restarts every session, ends the backend. Any role that can create a temporary table can start
-  such a build (red team round 26, A8).
+  eigendecomposition is the one step that reads no stop flag: about 2.5 s at 4,096 dimensions on
+  4 threads here, growing with the cube of the dimension, so by that rule about 2.5 minutes at
+  16,000, the widest it takes, with 7 d x d matrices of 8-byte floats in memory (1.3 GB at 4,096;
+  14 GB at 16,000) outside `maintenance_work_mem` (the build's memory check counts them). A cancel
+  or `statement_timeout` waits for that step. `pg_terminate_backend` (or a fast shutdown) does not:
+  a second after it comes the backend exits, giving the step's threads up to 5 s to return first
+  (`tests/once.py` X63, under a fault that holds a build 20 s in such a step: gone in 6.0 s; before
+  this, the backend waited for the step). Any role that can create a temporary table can start such
+  a build (red team round 26, A8).
 - **Recall.** At build, up to 200 indexed rows are used as queries to measure what share of the
   true 10 nearest (and of the true 100: see below) 1, 2, 4, ... lists find; `proven.recall` searches the first count that reached
   the target (`SELECT * FROM proven_recall('idx'::regclass)` shows the table). `proven.recall` is a
@@ -1892,7 +1910,7 @@ output folder).
     X12).
 - Cancelling `CREATE INDEX` waits for the step of the kernel's build under way: a block of 4,096
   rows (well under a second at 1,024 dimensions on one thread; four times as long at twice the
-  dimension), or the eigendecomposition. Writing the index's pages at the end does not look for
+  dimension), or the eigendecomposition (`pg_terminate_backend` waits at most about 6 s). Writing the index's pages at the end does not look for
   interrupts.
 - Building within `maintenance_work_mem`: the vectors (a Postgres temporary file, in
   `temp_tablespaces` when it is set, as a sort's) and the index
@@ -1907,7 +1925,7 @@ output folder).
   384 MiB. The build's own memory peaks at about 290 MB there, so 384 MiB is about the least it
   builds in; and under a limit the encoding writes its cache file several times over (6.9 GB for
   608 MB in 512 MiB).
-- **Out of memory is an ERROR, not a crash (red team round 26, A1).** Under strict overcommit
+- **Out of memory: an ERROR where an allocation is sized by rows (red team rounds 26 and 27, A1).** Under strict overcommit
   (`vm.overcommit_memory = 2`, as the Postgres manual advises for a dedicated server) or an
   address-space limit, an allocation past the limit fails. In Postgres's own code, and pgvector's,
   that is an ERROR in one session. In Rust, a failed allocation that the code cannot hand back
@@ -1922,12 +1940,18 @@ output folder).
   from its temporary file and the cache file it writes. Where the commit limit (CommitLimit less
   Committed_AS) or the address-space limit (RLIMIT_AS less VmSize) leaves less, the build uses
   fewer threads (a NOTICE), or stops before it starts with `ERROR: out of memory` (SQLSTATE
-  53200). The build's arrays, the column orders, and reads of an index's records from its pages
+  53200). The build's arrays, the column orders, reads of an index's records from its pages, and
+  the arrays of 8 to 16 bytes a row that a node makes for a cache's mask, view or fold-forward
+  from the pages (on a standby, after each VACUUM on the primary that removes rows; round 27, A1)
   give the same ERROR where their allocation fails; the cache's rebuild worker makes the same
   check. The estimate was fitted to the builds' peaks on Postgres 18.7 and is high by up to 15%
-  there, so a build that would just fit may be refused. Other allocations, smaller and not sized
-  by rows, can still end the backend if the limit is reached at one of them. `tests/once.py` X62
-  (it fails on the code before: three crash restarts). Under the default overcommit, and in
+  there, so a build that would just fit may be refused. The check reserves nothing: two builds
+  or rebuilds that start together (two rebuild workers after a restart with `proven.preload`, or
+  `pg_restore -j`) each see the whole room, and past it the second's arrays fail with the ERROR
+  but its threads' buffers end the backend. Other allocations, smaller and not sized by rows, can
+  still end the backend if the limit is reached at one of them. `tests/once.py` X62 (it fails on
+  the code before: three crash restarts) and X64 (a mask made from the pages under a fault that
+  fails its arrays). Under the default overcommit, and in
   Kubernetes, memory exhaustion ends in the OOM killer whatever the index.
 - Concurrent inserts take turns on the metapage (eight clients: 10,000 to 15,000 rows a second
   on 100k rows). At 1M rows, three clients inserted 2,679 to 3,006 rows a second against
@@ -1981,7 +2005,9 @@ output folder).
 
 `ALTER EXTENSION pg_proven UPDATE` takes an install of 0.1.0 to 0.2.0 and 0.2.0 to 0.3.0
 (`sql/pg_proven--*--*.sql`, installed by `cargo pgrx install` beside the generated
-`pg_proven--0.3.0.sql`), and leaves the catalog as a fresh `CREATE EXTENSION` makes it.
+`pg_proven--0.3.0.sql`); `tests/once.py` P3 checks that each operator class's operators and the
+names of the extension's functions and views then match a fresh `CREATE EXTENSION` (not their
+bodies, volatility or privileges).
 Indexes built by 0.1.0 and 0.2.0 (format 4) go on answering, and the 0.3.0 library reads them
 before the update too; REINDEX (or `REINDEX INDEX CONCURRENTLY`, without downtime) makes them
 format 5 unless they have `codes_in_pages = true`. A format 5 index under the 0.2.0 library fails

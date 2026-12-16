@@ -52,19 +52,25 @@ pub(crate) fn register() {
         .load();
 }
 
-/// The databases' directories under `base/` and their modification times (but template0's and
-/// template1's: a connection there makes `CREATE DATABASE` wait).
+/// The databases' directories, under `base/` and under each tablespace's directory for this
+/// version (`pg_tblspc/<oid>/PG_<major>_<catalog version>/`: a database made in another tablespace,
+/// or moved to one, has its directory only there; round 27, A2), and each database's latest
+/// modification time among them (but template0's and template1's: a connection there makes
+/// `CREATE DATABASE` wait).
 fn databases() -> Vec<(u32, SystemTime)> {
-    std::fs::read_dir("base")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let db: u32 = e.file_name().to_str()?.parse().ok()?;
-            let mtime = e.metadata().ok()?.modified().ok()?;
-            (db != 1 && db != 4).then_some((db, mtime))
-        })
-        .collect()
+    let version = format!("PG_{}_{}", pg_sys::PG_MAJORVERSION.to_str().unwrap_or_default(), pg_sys::CATALOG_VERSION_NO);
+    let tablespaces = std::fs::read_dir("pg_tblspc").into_iter().flatten().flatten().map(|e| e.path().join(&version));
+    let mut found = HashMap::<u32, SystemTime>::new();
+    for dir in std::iter::once(std::path::PathBuf::from("base")).chain(tablespaces) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let (Some(db), Some(mtime)) = (e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()), e.metadata().ok().and_then(|m| m.modified().ok())) else { continue };
+            if db != 1 && db != 4 {
+                let at = found.entry(db).or_insert(mtime);
+                *at = (*at).max(mtime);
+            }
+        }
+    }
+    found.into_iter().collect()
 }
 
 /// Starts a check of database `db` (`verify`: one that reads every cache file whole first).

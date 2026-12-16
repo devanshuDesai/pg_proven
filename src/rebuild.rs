@@ -1544,11 +1544,11 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
     }
     let Some((tmp, mut map, root)) = made else { error!("proven: could not write a rebuild's file in any cache directory") };
     map[seg_len..].copy_from_slice(&columns);
-    let threads = match REBUILD_THREADS.get() {
+    let threads = crate::capped_threads(match REBUILD_THREADS.get() {
         // SAFETY: a setting's value.
-        0 => (unsafe { pg_sys::max_parallel_maintenance_workers }) as usize + 1,
+        0 => (unsafe { pg_sys::max_parallel_maintenance_workers }).max(0) as usize + 1,
         k => k.max(1) as usize,
-    };
+    });
     // (Fewer threads where the room the system leaves this process holds the rebuild with fewer, an
     // ERROR where it does not hold one: round 26, A1. Each thread holds a chunk of rows as floats,
     // up to 32 MB, its matrix product's buffer, 32 MB, and its codes; the file being written is
@@ -1734,9 +1734,11 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
 /// process's, as a new one's are not until each is first written.
 #[allow(clippy::too_many_arguments)]
 unsafe fn read_chunk(oid: pg_sys::Oid, ids: &[u64], hashes: &[u64], group: &[u32], reader: &RowReader, d: usize, meta: &Meta, found: &mut Found, mut floats: Vec<f32>) -> Option<(Vec<u32>, Vec<f32>)> {
-    let mut places = Vec::with_capacity(group.len());
+    let mut places = crate::am::with_room(group.len(), "a rebuild's chunk of rows");
     floats.clear();
-    floats.reserve(group.len() * d);
+    if floats.try_reserve(group.len() * d).is_err() {
+        crate::am::out_of_memory("a rebuild's chunk of rows", group.len() * d * 4);
+    }
     // SAFETY: the table and index opened and closed here; each block pinned by the read stream
     // (in this transaction's resource owner, never a subtransaction's), locked for one row at a
     // time and unlocked before the row's vectors are read, and released when the rows move past

@@ -250,7 +250,10 @@ def exact(node, table="items", op="<=>", typ="halfvec", d=768, k=10, nq=20, wher
 
 
 def info(node, index, db="postgres"):
-    r = node.sql("SELECT * FROM proven_index_info(%s::regclass)", index, db=db)[0]
+    rows = node.sql("SELECT * FROM proven_index_info(%s::regclass)", index, db=db)
+    if not rows:
+        raise LookupError(f"proven_index_info({index}) gave no row: the index was dropped after its name was looked up")
+    r = rows[0]
     return dict(zip(["format", "generation", "fold", "nonce", "built_rows", "built_bytes", "model_bytes", "delta_bytes", "folded", "cache_file",
                      "build_crowd", "fold_crowd"], r))
 
@@ -8991,13 +8994,16 @@ def t_x37_jsonb_plan_choice():
         c.execute("COMMIT")
         return ids
 
-    def ms(c, f, runs=20):
-        out = []
-        for _ in range(runs):
-            t0 = time.perf_counter()
-            c.execute(sql, (f, q)).fetchall()
-            out.append((time.perf_counter() - t0) * 1000)
-        return float(np.median(out))
+    def ms_in_turn(c, c_forced, f, pairs=40):
+        # the chosen plan and the forced proven scan in turn, each on its own connection, so drift in the machine
+        # between two passes does not count against one of them
+        out, out_forced = [], []
+        for _ in range(pairs):
+            for conn, o in ((c, out), (c_forced, out_forced)):
+                t0 = time.perf_counter()
+                conn.execute(sql, (f, q)).fetchall()
+                o.append((time.perf_counter() - t0) * 1000)
+        return float(np.median(out)), float(np.median(out_forced))
 
     with n.connect() as c:
         first = plan(c, rare)
@@ -9006,19 +9012,21 @@ def t_x37_jsonb_plan_choice():
         p_rare, p_common = plan(c, rare), plan(c, common)
         got_rare, got_common = [r[0] for r in c.execute(sql, (rare, q)).fetchall()], [r[0] for r in c.execute(sql, (common, q)).fetchall()]
         want_rare, want_common = truth(c, rare), truth(c, common)
-        chosen = ms(c, rare)
-        c.execute("SET enable_bitmapscan = off; SET enable_seqscan = off")
-        forced_plan = plan(c, rare)
-        forced = ms(c, rare)
-        c.execute("RESET enable_bitmapscan; RESET enable_seqscan")
+        with n.connect() as c2:
+            c2.execute("SELECT id FROM g ORDER BY embedding <-> %s LIMIT 1", (q,)).fetchall()  # (maps the cache)
+            c2.execute("SET enable_bitmapscan = off; SET enable_seqscan = off")
+            forced_plan = plan(c2, rare)
+            chosen, forced = ms_in_turn(c, c2, rare)
     check("X37 (a): beside a GIN index, a filter 10 of 50,000 rows match is not planned as the proven scan, in a new backend's first plan nor once the backend has mapped its cache, and answers as the sequential scan",
           "g_proven" not in p_rare and "g_proven" not in first and got_rare == want_rare and len(want_rare) == 10,
           f"plan uses g_proven: {'g_proven' in p_rare} (Bitmap: {'Bitmap' in p_rare}); {len(got_rare)} rows, same as the sequential scan: {got_rare == want_rare}; "
           f"a new backend's first plan uses g_proven: {'g_proven' in first}")
     check("X37 (b): a filter a quarter of the rows match is planned as the proven scan, and answers as the sequential scan",
           "g_proven" in p_common and got_common == want_common, f"plan uses g_proven: {'g_proven' in p_common}; same: {got_common == want_common}")
-    check("X37 (c): the plan chosen for the rare filter is not slower than the proven scan forced (median of 20)",
-          chosen <= forced * 1.1 and "g_proven" in forced_plan, f"chosen {chosen:.2f} ms; proven forced {forced:.2f} ms (plan uses g_proven: {'g_proven' in forced_plan})")
+    check("X37 (c): the plan chosen for the rare filter is not slower than the proven scan forced (medians of 40, in turn; 25% margin)",
+          # (a margin of 25%: at about 1 ms the two plans are equal within this machine's noise, the chosen plan's time
+          # 0.65 to 1.12 of the forced scan's in 8 runs timed in turn; the fault this guards against was 400 times, 218 ms)
+          chosen <= forced * 1.25 and "g_proven" in forced_plan, f"chosen {chosen:.2f} ms; proven forced {forced:.2f} ms (plan uses g_proven: {'g_proven' in forced_plan})")
     n.destroy()
 
 
@@ -10371,7 +10379,13 @@ def t_x60_queue_many_partitions():
             c.commit()
         parts = [r[0] for r in p.sql("SELECT indexrelid::regclass::text FROM pg_index WHERE indisvalid AND indrelid IN "
                                      "(SELECT inhrelid FROM pg_inherits WHERE inhparent = 'pq'::regclass) ORDER BY 1")]
-        unbuilt0 = sum(info(p, x)["built_rows"] == 0 for x in parts)
+        def built_parts():
+            # (by partition, from the oids of one catalog snapshot: an index a REINDEX CONCURRENTLY dropped meanwhile
+            # gives no row, as proven_index_info documents, where a name looked up again could name it)
+            return {r[0] for r in p.sql("SELECT i.indrelid::regclass::text FROM pg_index i, LATERAL proven_index_info(i.indexrelid) f "
+                                        "WHERE i.indisvalid AND f.built_rows > 0 AND i.indrelid IN "
+                                        "(SELECT inhrelid FROM pg_inherits WHERE inhparent = 'pq'::regclass)")}
+        unbuilt0 = n - len(built_parts())
         log0 = len(p.log())
         killed, states, t0 = None, set(), time.time()
         while time.time() - t0 < 300:
@@ -10381,12 +10395,12 @@ def t_x60_queue_many_partitions():
                 r = p.sql("SELECT pid FROM pg_stat_activity WHERE backend_type = 'proven reindex'")
                 if r:
                     killed = p.one("SELECT pg_terminate_backend(%s)", r[0][0])
-            built = [x for x in parts if info(p, x)["built_rows"] > 0]
+            built = built_parts()
             if killed is not None and len(built) >= n - 1:
                 break
             time.sleep(1)
         took = time.time() - t0
-        built = [x for x in parts if info(p, x)["built_rows"] > 0]
+        built = built_parts()
         log = p.log()[log0:]
         twice = [x for x in parts if log.count(f'index "public.{x}" held') + log.count(f'index "{x}" held') > 1]
         bad, plans = exact(p, table="pq", op="<->", typ="vector", d=32, nq=5, plan="index")
@@ -10573,6 +10587,285 @@ def t_x62_out_of_memory_is_an_error():
         n.destroy()
     record("X62: a failed allocation in pg_proven is an ERROR in its session, never a crash of the server (round 26, A1)",
            not bad, f"backend VmSize {vm} MB; " + "; ".join(out) + (" | " + "; ".join(bad) if bad else ""))
+
+
+def t_x63_build_threads_and_terminate():
+    """X63: round 26, A8. A build's threads were its index's build_threads, else max_parallel_maintenance_workers + 1,
+    held only to the machine's cores: a session could take every core whatever the server's settings, and a build
+    could not be ended while the kernel ran a step that reads no stop flag (its eigendecomposition: about 15 s at
+    4,096 dimensions), not even by pg_terminate_backend. Now a build (and a cache's rebuild) takes no more than
+    max_parallel_workers + 1 and proven.max_build_threads (a setting only the server's configuration sets), and a
+    termination is raised a second after it comes, the backend exiting with its threads. The threads of a build are
+    measured as the cores the backend used (its CPU time over the statement's): (a) build_threads = 64 under
+    max_parallel_maintenance_workers 3: at least 2 of 4 cores; (b) with proven.max_build_threads = 1 in the server's
+    configuration: at most 1.4, and a session's SET of it is refused; (c) with a session's max_parallel_workers = 0:
+    at most 1.4; (d) pg_terminate_backend a second into the segment's build of 3,000 rows of vector(4096), held by
+    fault build_step_slow in a 20 s step that reads no stop flag (as the eigendecomposition): the backend is gone
+    within 8 s (before, it waited for the step), no crash, no temporary file left; (e) a cancel at the same point
+    ends the statement with 57014 (it still waits for the step: its time is reported, not checked); then a whole
+    build works and is exact."""
+    n = Node("thr63", 28976).init(conf="max_parallel_maintenance_workers = 2").start()
+    extensions(n)
+    with n.connect() as c:
+        c.execute("CREATE TABLE a (id int PRIMARY KEY, embedding halfvec(768))")
+        c.execute("INSERT INTO a SELECT i, (SELECT array_agg(sin(i * j + j)::real) FROM generate_series(1, 768) j)::halfvec(768) "
+                  "FROM generate_series(1, 30000) i")
+        c.execute("CREATE TABLE w (id int PRIMARY KEY, embedding vector(4096))")
+        c.execute("INSERT INTO w SELECT i, (SELECT array_agg(cos(i * j + j)::real) FROM generate_series(1, 4096) j)::vector(4096) "
+                  "FROM generate_series(1, 3000) i")
+        c.execute("VACUUM ANALYZE")
+    cores = os.cpu_count() or 1
+    out, bad = [], []
+
+    def threads_of(pid):
+        try:
+            return int(next(l for l in Path(f"/proc/{pid}/status").read_text().splitlines() if l.startswith("Threads:")).split()[1])
+        except (OSError, StopIteration):
+            return 0
+
+    def cpu_of(pid):
+        f = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
+
+    def most_threads(sets, sql):
+        """The cores the backend used while it ran `sql` after `sets` (its CPU time over the statement's), the most
+        threads it had meanwhile, and its error (or 'ok'). Threads are not the measure: a pool rayon starts for the
+        recall measurement stays idle beside the build's own."""
+        with n.connect() as c:
+            pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+            for q in sets:
+                c.execute(q)
+            most, done = [0], threading.Event()
+            cpu0, t0 = cpu_of(pid), time.time()
+
+            def watch():
+                while not done.is_set():
+                    most[0] = max(most[0], threads_of(pid))
+                    time.sleep(0.01)
+            t = threading.Thread(target=watch)
+            t.start()
+            got = "ok"
+            try:
+                c.execute(sql)
+            except psycopg.Error as e:
+                got = e.sqlstate or type(e).__name__
+            cores = (cpu_of(pid) - cpu0) / max(time.time() - t0, 1e-3)
+            done.set()
+            t.join()
+            c.execute("DROP INDEX IF EXISTS a_ix")
+        return cores, most[0], got
+
+    try:
+        build = "CREATE INDEX a_ix ON a USING proven (embedding halfvec_cosine_ops) WITH (build_threads = 64)"
+        u_a, t_a, got = most_threads(["SET max_parallel_maintenance_workers = 3"], build)
+        out.append(f"a: {u_a:.2f} cores, {t_a} threads at most ({got})")
+        if got != "ok" or (cores >= 3 and u_a < 2.0):
+            bad.append(f"a: {u_a:.2f} cores, {got}")
+        n.sql("ALTER SYSTEM SET proven.max_build_threads = 1")
+        n.sql("SELECT pg_reload_conf()")
+        time.sleep(0.5)
+        u_b, t_b, got = most_threads(["SET max_parallel_maintenance_workers = 3"], build)
+        try:
+            with n.connect() as c:
+                c.execute("LOAD 'pg_proven'")  # (before the library is loaded, a SET makes a placeholder, which the load drops)
+                c.execute("SET proven.max_build_threads = 4")
+            refused = "no"
+        except psycopg.Error as e:
+            refused = e.sqlstate
+        out.append(f"b: {u_b:.2f} cores, {t_b} threads at most ({got}), a session's SET {refused}")
+        if got != "ok" or u_b > 1.4 or refused != "55P02":
+            bad.append(f"b: {u_b:.2f} cores, {got}, SET {refused}")
+        n.sql("ALTER SYSTEM RESET proven.max_build_threads")
+        n.sql("SELECT pg_reload_conf()")
+        time.sleep(0.5)
+        u_c, t_c, got = most_threads(["SET max_parallel_maintenance_workers = 3", "SET max_parallel_workers = 0"], build)
+        out.append(f"c: {u_c:.2f} cores, {t_c} threads at most ({got})")
+        if got != "ok" or u_c > 1.4:
+            bad.append(f"c: {u_c:.2f} cores, {got}")
+
+        tmp = n.dir / "pg_proven" / "pgsql_tmp"
+
+        def tmp_files():
+            return sorted(str(f.relative_to(tmp)) for f in tmp.rglob("*") if f.is_file()) if tmp.exists() else []
+
+        def stopped_build(how):
+            """A build of w ended by `how` (terminate or cancel) a second into its segment's build: seconds to the
+            backend's exit or the statement's end, its error, and whether the log shows a crash."""
+            before, at = tmp_files(), len(n.log())
+            c = n.connect()
+            pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+            c.execute("SET proven.inject_fault = 'build_step_slow'")
+            got, ended = [None], [None]
+
+            def run_build():
+                try:
+                    c.execute("CREATE INDEX w_ix ON w USING proven (embedding vector_cosine_ops)")
+                    got[0] = "ok"
+                except psycopg.Error as e:
+                    got[0] = e.sqlstate or type(e).__name__
+                ended[0] = time.time()
+            t = threading.Thread(target=run_build)
+            t.start()
+            mon = n.connect()
+            t0 = time.time()
+            while time.time() - t0 < 120:
+                row = mon.execute("SELECT phase FROM pg_stat_progress_create_index WHERE pid = %s", (pid,)).fetchone()
+                if row and "building segment" in (row[0] or ""):
+                    break
+                time.sleep(0.02)
+            time.sleep(1)
+            sent = time.time()
+            mon.execute(f"SELECT pg_{how}_backend(%s)", (pid,))
+            if how == "terminate":
+                while time.time() - sent < 60 and Path(f"/proc/{pid}").exists():
+                    time.sleep(0.02)
+                took = time.time() - sent
+            t.join(120)
+            if how == "cancel":
+                took = (ended[0] or time.time()) - sent
+            mon.close()
+            try:
+                c.close()
+            except psycopg.Error:
+                pass
+            time.sleep(0.5)
+            tail = n.log()[at:]
+            crashed = "terminated by signal" in tail or "all server processes terminated" in tail
+            return took, got[0], crashed, [f for f in tmp_files() if f not in before]
+
+        took, got, crashed, left = stopped_build("terminate")
+        out.append(f"d: terminated in a 20 s step that reads no stop flag, gone in {took:.1f} s, client {got}, crash {crashed}, files left {left}")
+        if took >= 8 or crashed or left:
+            bad.append(f"d: gone in {took:.1f} s, crash {crashed}, files {left}")
+        took_c, got_c, crashed_c, left_c = stopped_build("cancel")
+        out.append(f"e: cancelled in that step, statement ended in {took_c:.1f} s with {got_c}")
+        if got_c != "57014" or crashed_c or left_c:
+            bad.append(f"e: {got_c}, crash {crashed_c}, files {left_c}")
+        t0 = time.time()
+        n.sql("CREATE INDEX w_ix ON w USING proven (embedding vector_cosine_ops)")
+        out.append(f"then a whole build in {time.time() - t0:.1f} s")
+        q = [np.tile(v, 6)[:4096] for v in queries(3, 768)]  # (queries() widens to 1,536 at most)
+        with n.connect(autocommit=False) as c:
+            for v in q:
+                sql = "SELECT id FROM w ORDER BY embedding <=> %(q)s::vector(4096) LIMIT 10"
+                x = [r[0] for r in c.execute(sql, {"q": Vector(v)}).fetchall()]
+                c.execute("SET LOCAL enable_indexscan = off")
+                y = [r[0] for r in c.execute(sql, {"q": Vector(v)}).fetchall()]
+                c.execute("COMMIT")
+                if x != y:
+                    bad.append("the build after: a search differs from the sequential scan")
+    finally:
+        n.destroy()
+    record("X63: build threads held to the server's settings; pg_terminate_backend ends a build within seconds (round 26, A8)",
+           not bad, f"{cores} cores; " + "; ".join(out) + (" | " + "; ".join(bad) if bad else ""))
+
+
+def t_x64_mask_out_of_memory_is_an_error():
+    """X64: round 27, A1. Round 26's fix made the build's arrays fail with an ERROR where memory runs out, but a node
+    that has a cache file and not its mask (a standby after each VACUUM on the primary, or a node that lost the
+    mask) makes the mask from the index's pages, and that read's arrays of 8 to 16 bytes a row aborted the process
+    where an allocation failed: a crash restart of every session. So did a standby's view and fold-forward, which
+    read the same way, and a rebuild's chunk of rows. Now those arrays are allocated so that a failure is an ERROR.
+    Fault row_arrays_fail (set for the whole server, as the mask is made by the rebuild worker a scan asks, or by
+    the scan) makes them fail: a node without its mask, a search: the log shows the ERROR "out of memory" for the
+    mask's arrays, no crash, and a second session's open transaction still answers; then without the fault the
+    mask is made again and searches are exact."""
+    n = Node("mask64", 28970).init().start()
+    extensions(n)
+    out, bad = [], []
+    try:
+        load(n, n=20_000)
+        n.sql("ALTER TABLE items SET (autovacuum_enabled = false)")
+        n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        n.sql("DELETE FROM items WHERE mod(id, 5) = 0")
+        n.sql("VACUUM (INDEX_CLEANUP ON) items")
+        masks = [f for f in n.cache_files("items_ix") if f.suffix == ".mask"]
+        n.stop()
+        for f in n.cache_files_offline("items_ix"):
+            if f.suffix == ".mask":
+                f.unlink()
+        n.start()
+        n.sql("ALTER SYSTEM SET proven.inject_fault = 'row_arrays_fail'")
+        n.sql("SELECT pg_reload_conf()")
+        time.sleep(0.5)
+        at = len(n.log())
+        other = n.connect(autocommit=False)
+        other.execute("SELECT txid_current()")
+        q = [float(x) for x in n.sql("SELECT embedding::text FROM items WHERE id = 7")[0][0].strip("[]").split(",")]
+        errors = []
+        for _ in range(3):
+            try:
+                with n.connect() as c:
+                    c.execute("SET enable_seqscan = off")
+                    c.execute("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10", (HalfVector(q),)).fetchall()
+            except psycopg.Error as e:
+                errors.append(e.sqlstate)
+            time.sleep(1)
+        failed = n.wait_log("proven: failed on request of size", timeout=20, after=at)
+        tail = n.log()[at:]
+        crashed = "terminated by signal" in tail or "all server processes terminated" in tail
+        try:
+            other.execute("SELECT 1")
+            other.rollback()
+            alive = True
+        except psycopg.Error:
+            alive = False
+        other.close()
+        what = re.findall(r"failed on request of size \d+ for ([^.]+)\.", tail)[:2]
+        out.append(f"masks before {len(masks)}; with the fault: the ERROR logged {failed} ({what}), client errors {errors}, crash {crashed}, other session alive {alive}")
+        if not failed or crashed or not alive:
+            bad.append(f"with the fault: logged {failed}, crash {crashed}, alive {alive}")
+        n.sql("ALTER SYSTEM RESET proven.inject_fault")
+        n.sql("SELECT pg_reload_conf()")
+        time.sleep(0.5)
+        t0 = time.time()
+        masks2 = []
+        while time.time() - t0 < 60:
+            exact(n, plan="index", nq=1)
+            masks2 = [f for f in n.cache_files("items_ix") if f.suffix == ".mask"]
+            if masks2:
+                break
+            time.sleep(1)
+        differ, _ = exact(n, plan="index", nq=20)
+        out.append(f"then: masks {len(masks2)} after {time.time() - t0:.1f} s, {differ} of 20 differ")
+        if differ or len(masks2) != 1:
+            bad.append(f"then: {differ} differ, masks {len(masks2)}")
+    finally:
+        n.destroy()
+    record("X64: a failed allocation while a node makes a cache's mask from the pages is an ERROR, not a crash (round 27, A1)",
+           not bad, "; ".join(out) + (" | " + "; ".join(bad) if bad else ""))
+
+def t_x65_preload_other_tablespace():
+    """X65: round 27, A2. The preload launcher found the databases by their directories under base/. A database made
+    in another tablespace (CREATE DATABASE ... TABLESPACE) has its directory only under that tablespace's, so no
+    check ever ran in it: no caches made ahead on a standby, no fold-forward, no daily verification, and nothing said
+    so. Now the launcher also reads each tablespace's directory for this version. A database in an in-place
+    tablespace with a proven index: after a restart, the check of that database reads and notes its cache, as one
+    of a database under base/ does; and the index's searches are exact."""
+    n = Node("ts65", 28969).init(conf="allow_in_place_tablespaces = on\nproven.preload = on", preload=True).start()
+    try:
+        n.sql("CREATE TABLESPACE own LOCATION ''")
+        n.sql("CREATE DATABASE tsdb TABLESPACE own")
+        extensions(n, db="tsdb")
+        extensions(n)
+        load(n, n=5_000, d=32, db="tsdb")
+        load(n, n=5_000, d=32)
+        n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)", db="tsdb")
+        n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        ts, base = n.one("SELECT oid FROM pg_database WHERE datname = 'tsdb'"), n.one("SELECT oid FROM pg_database WHERE datname = 'postgres'")
+        n.stop()
+        at = len(n.log())
+        n.start()
+        t0 = time.time()
+        in_ts = n.wait_log(f"index(es) of database {ts} are read and noted", timeout=40, after=at)
+        in_base = n.wait_log(f"index(es) of database {base} are read and noted", timeout=10, after=at)
+        took = time.time() - t0
+        bad, _ = exact(n, d=32, nq=10, db="tsdb", plan="index")
+    finally:
+        n.destroy()
+    record("X65: the preload launcher checks a database made in another tablespace, as one under base/ (round 27, A2)",
+           bool(in_ts) and bool(in_base) and bad == 0,
+           f"database {ts} (tablespace own): noted {bool(in_ts)}; database {base} (base/): noted {bool(in_base)}; within {took:.1f} s; {bad} of 10 differ")
 
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 

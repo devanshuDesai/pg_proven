@@ -159,6 +159,23 @@ pub(crate) static VIEW_ROWS_MAX: GucSetting<i32> = GucSetting::<i32>::new(2_000_
 pub(crate) static DELTA_MEMORY: GucSetting<i32> = GucSetting::<i32>::new(65536);
 /// Most kilobytes of filter column orders a backend keeps (`store::ColumnOrder`; 0: none).
 pub(crate) static FILTER_ORDER_MEMORY: GucSetting<i32> = GucSetting::<i32>::new(65536);
+/// Most threads a build or a cache's rebuild takes on this server (0: as many as the machine has
+/// cores), whatever an index's `build_threads` or a session's settings ask (round 26, A8).
+pub(crate) static MAX_BUILD_THREADS: GucSetting<i32> = GucSetting::<i32>::new(0);
+
+/// Threads for a build or a cache's rebuild that asked for `wanted`: no more than
+/// `max_parallel_workers` + 1 (as Postgres's own parallel builds take their workers from that
+/// pool), `proven.max_build_threads` (the server's cap, a setting a session cannot change) and the
+/// machine's cores; at least 1.
+pub(crate) fn capped_threads(wanted: usize) -> usize {
+    // SAFETY: a setting's value, read in the backend's own thread.
+    let pool = unsafe { pg_sys::max_parallel_workers }.max(0) as usize + 1;
+    let cap = match MAX_BUILD_THREADS.get() {
+        0 => usize::MAX,
+        k => k.max(1) as usize,
+    };
+    wanted.min(pool).min(cap).min(std::thread::available_parallelism().map_or(1, |n| n.get())).max(1)
+}
 /// Whether a search asks the system for the bytes of the lists it reads before reading them
 /// (`am::advise`): `auto` once a search in this backend waited on the disk, `on` always, `off` never.
 #[derive(PostgresGucEnum, Clone, Copy, PartialEq, Eq, Debug)]
@@ -368,6 +385,16 @@ pub extern "C-unwind" fn _PG_init() {
         GucFlags::UNIT_KB,
     );
     GucRegistry::define_int_guc(
+        c"proven.max_build_threads",
+        c"Most threads a proven build or a cache's rebuild takes on this server (0: the machine's cores).",
+        c"A build takes its index's build_threads, else max_parallel_maintenance_workers + 1, and a cache's rebuild proven.rebuild_threads; either is held to max_parallel_workers + 1 and to this, which only the server's configuration sets, so that a session cannot take every core.",
+        &MAX_BUILD_THREADS,
+        0,
+        1024,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
         c"proven.rebuild_threads",
         c"Threads that encode a format 5 index's rows when its cache is made again from the table; 0 takes max_parallel_maintenance_workers + 1.",
         c"A node with no cache of an index's current build (and no older one to fold forward from) has a background worker read the table and encode its rows again; this many threads encode while the worker reads on.",
@@ -458,7 +485,7 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_string_guc(
         c"proven.inject_fault",
         c"For tests: makes a proven operation fail at the named point.",
-        c"fold_before_metapage: a fold that removes rows raises an ERROR after writing vacuum's verdict to the index's pages and before moving the metapage on, which leaves the pages as a crash there would. fold_before_flush: a fold PANICs after publishing its file and logging the metapage, before the WAL is flushed and the older files removed. fold_forward_before_cleanup: a fold-forward leaves the older files in place. fold_forward_slow: a fold-forward takes 3 s more. fold_forward_fail: a fold-forward fails, keeping the file it is from. no_worker_once: the backend's first start of a rebuild worker is refused. no_overlay: a standby's search makes no view of an older cache while the cache is folded forward, and waits for the worker as before. cache_write_eio: writing a new cache file out fails as a disk's EIO would. build_without_column_sums: a build writes its filter columns without their sums, as builds before them did. build_damaged_column_sums: a build writes its first filter column's sum one bit off, in its cache and its pages. commit_room_small: the build's memory check sees 450 MB left under a commit limit, as under vm.overcommit_memory = 2. Several points may be given, separated by commas. It works only in a server started with PG_PROVEN_FAULTS=1 in its environment.",
+        c"fold_before_metapage: a fold that removes rows raises an ERROR after writing vacuum's verdict to the index's pages and before moving the metapage on, which leaves the pages as a crash there would. fold_before_flush: a fold PANICs after publishing its file and logging the metapage, before the WAL is flushed and the older files removed. fold_forward_before_cleanup: a fold-forward leaves the older files in place. fold_forward_slow: a fold-forward takes 3 s more. fold_forward_fail: a fold-forward fails, keeping the file it is from. no_worker_once: the backend's first start of a rebuild worker is refused. no_overlay: a standby's search makes no view of an older cache while the cache is folded forward, and waits for the worker as before. cache_write_eio: writing a new cache file out fails as a disk's EIO would. build_without_column_sums: a build writes its filter columns without their sums, as builds before them did. build_damaged_column_sums: a build writes its first filter column's sum one bit off, in its cache and its pages. commit_room_small: the build's memory check sees 450 MB left under a commit limit, as under vm.overcommit_memory = 2. build_step_slow: a build first spends 20 s in a step that reads no stop flag, as the kernel's eigendecomposition does at many dimensions. row_arrays_fail: the arrays sized by rows that a node makes for a cache's mask, view or fold-forward, or a rebuild's chunk, fail as where memory has run out. Several points may be given, separated by commas. It works only in a server started with PG_PROVEN_FAULTS=1 in its environment.",
         &FAULT,
         GucContext::Suset,
         GucFlags::NO_SHOW_ALL,
