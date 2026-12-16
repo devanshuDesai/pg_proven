@@ -621,13 +621,24 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   hash does not keep (`tests/once.py` X46). The comparisons answered in
   the index become a bitmap of rows, and the search only considers those rows, so a filtered
   query is exact too and costs less the fewer rows pass. Only comparisons joined by `AND` are
-  answered in the index: `OR`, `IS NULL`, and expressions over the columns go to the executor
-  (EXPLAIN shows them as a Filter, not an Index Cond), which checks them on each row the search
-  returns, so a rare `OR` filter makes the search read on through rows it then drops. Write such a
-  query as a `UNION ALL` of one `ORDER BY ... LIMIT k` search a branch, with an outer
-  `ORDER BY ... LIMIT k` (red team round 25, A3 and B3).
+  answered in the index: `OR` across columns, `IS NULL`, and expressions over the columns go to
+  the executor (EXPLAIN shows them as a Filter, not an Index Cond; Postgres 18 makes an `OR` of
+  values of one column `= ANY`, which the index answers), which checks them on each row the search
+  returns, so a rare `OR` filter makes the search read on through rows it then drops, and one that
+  keeps almost no rows ends in a pass over the table (120 ms at Cohere 1M for an OR kept by about
+  150 rows). The planner prices that pass, so where B-trees or GIN indexes serve the terms it takes
+  their BitmapOr and a sort (1.5 ms there; `tests/once.py` X59). Or write such a query as a `UNION
+  ALL` of one `ORDER BY ... LIMIT k` search a branch, with an outer `ORDER BY ... LIMIT k`: each
+  branch searches the index (1.7 ms there; red team round 25, A3 and B3).
   (A backend keeps the bitmaps of its last eight sets of filter values, so a filter it has seen
-  does not read the columns, 8 bytes a row each, again.)
+  does not read the columns, 8 bytes a row each, again. A value it has not seen costs that pass:
+  0.59 ms at Cohere 1M, where the same tenant on every query took 0.34 ms and a new one on each
+  0.92 ms (`lab/vec/tenantmix.py`; red team round 25, A2). So once a backend's scans of a cache
+  have met 4 sets of values on a column it did not keep, and the column has at most one distinct
+  value for 8 rows (tenants, categories, days), the backend groups the column's rows by value, 4
+  bytes a row and 12 a value, at most 256 MB a backend; a comparison other than `<>` that keeps at
+  most one row in 8 then takes its rows from there, with no pass (`tests/once.py` X58). Each new
+  cache, after a fold, is grouped again when it has met 4 such sets.)
   (`NOT IN`, and a bare boolean column without `= true`, are left to the executor.) The executor
   checks them again on each heap row it fetches (a comparison a row), as a safety net, and for
   uuid and text as part of the answer: two different values can hash alike (among a million

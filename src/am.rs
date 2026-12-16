@@ -2907,6 +2907,23 @@ unsafe extern "C-unwind" fn amcostestimate(
         // per row than a sort would, so only a LIMIT wins.
         *startup = rows * pg_sys::cpu_operator_cost * (0.002 + 0.02 * kept);
         *total = *startup + rows * kept * pg_sys::cpu_index_tuple_cost;
+        // A filter the executor checks on the rows handed out that keeps so few of them that the
+        // scan would hand out a tenth of the table's rows to reach the LIMIT (or one with no LIMIT)
+        // ends in one pass over the table (`drain_now`): a sequential scan's price, paid before the
+        // first row. (Round 25, A3: an OR across two filter columns, kept by about 150 of Cohere
+        // 1M's rows, was priced as 10 rows handed out, and took 120 ms against 1.5 ms for a
+        // BitmapOr of a B-tree and a GIN index and a sort.)
+        if passes < 1.0 {
+            let limit = (*root).limit_tuples;
+            let need = if limit > 0.0 { limit / passes } else { f64::INFINITY };
+            if need * 10.0 >= (*rel).tuples.max(1.0) {
+                let mut seq_page = 1.0;
+                pg_sys::get_tablespace_page_costs((*rel).reltablespace, std::ptr::null_mut(), &mut seq_page);
+                let pass = (*rel).pages as f64 * seq_page + (*rel).tuples * (pg_sys::cpu_tuple_cost + 2.0 * pg_sys::cpu_operator_cost);
+                *startup += pass;
+                *total += pass;
+            }
+        }
         // The rows a signature column's quals keep only by chance (`chance_priced`): each one the
         // executor reads from the table (pages as an index scan reads them), checks and drops. The
         // LIMIT takes the share of them that its share of the matching rows needs: where few rows
@@ -3863,16 +3880,22 @@ fn kept(quals: &[Qual], mapped: &store::Mapped) -> Result<(std::rc::Rc<[u64]>, f
     }
     let words = mapped.seg.rows().div_ceil(64);
     let sums = mapped.columns.iter().any(|c| c.sums.is_some());
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: the machine has AVX2 (checked).
-    let bits = match (is_x86_feature_detected!("avx2"), sums) {
-        (true, true) => unsafe { kept_bits_avx2::<true>(quals, &mapped.columns, words) },
-        (true, false) => unsafe { kept_bits_avx2::<false>(quals, &mapped.columns, words) },
-        (false, true) => kept_bits::<true>(quals, &mapped.columns, words),
-        (false, false) => kept_bits::<false>(quals, &mapped.columns, words),
-    }?;
-    #[cfg(not(target_arch = "x86_64"))]
-    let bits = if sums { kept_bits::<true>(quals, &mapped.columns, words) } else { kept_bits::<false>(quals, &mapped.columns, words) }?;
+    let bits = match kept_by_order(quals, mapped, words)? {
+        Some(bits) => bits,
+        None => {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: the machine has AVX2 (checked).
+            let bits = match (is_x86_feature_detected!("avx2"), sums) {
+                (true, true) => unsafe { kept_bits_avx2::<true>(quals, &mapped.columns, words) },
+                (true, false) => unsafe { kept_bits_avx2::<false>(quals, &mapped.columns, words) },
+                (false, true) => kept_bits::<true>(quals, &mapped.columns, words),
+                (false, false) => kept_bits::<false>(quals, &mapped.columns, words),
+            }?;
+            #[cfg(not(target_arch = "x86_64"))]
+            let bits = if sums { kept_bits::<true>(quals, &mapped.columns, words) } else { kept_bits::<false>(quals, &mapped.columns, words) }?;
+            bits
+        }
+    };
     // (nor any row vacuum removed that the file holds still: `store::Mask`)
     let bits: std::rc::Rc<[u64]> = match mapped.alive() {
         Some(alive) => bits.iter().zip(alive.iter()).map(|(b, a)| b & a).collect(),
@@ -3889,6 +3912,53 @@ fn kept(quals: &[Qual], mapped: &store::Mapped) -> Result<(std::rc::Rc<[u64]>, f
     let keep = keep.count().max(1);
     cache.truncate(keep);
     Ok((bits, share, count))
+}
+
+/// The rows `quals` keep, a bit a row, from the columns' orders (`store::ColumnOrder`): where each
+/// qual is a comparison other than `<>` on a column that has its order, and keeps at most one row
+/// in 8; else `None` (and `kept` makes a pass over the columns). Each call counts a miss for the
+/// quals' columns (`store::Mapped::order`), so the backend makes their orders at the
+/// `store::ORDER_AFTER`th set of values not in `kept`'s cache. The same bits as `kept_bits`: the
+/// non-NULL rows whose value passes each qual.
+fn kept_by_order(quals: &[Qual], mapped: &store::Mapped, words: usize) -> Result<Option<Vec<u64>>, store::ColumnDamage> {
+    if quals.is_empty() || quals.iter().any(|q| !(1..=5).contains(&q.strategy)) {
+        return Ok(None);
+    }
+    let mut orders = Vec::with_capacity(quals.len());
+    for q in quals {
+        orders.push(mapped.order(q.column)?);
+    }
+    let rows = mapped.seg.rows();
+    let mut bits: Option<Vec<u64>> = None;
+    for (q, o) in quals.iter().zip(orders) {
+        let Some(o) = o else { return Ok(None) };
+        let x = q.values[0];
+        let runs: Vec<(usize, usize)> = match q.strategy {
+            3 => q.values.iter().filter_map(|v| o.keys.binary_search(v).ok()).map(|i| (i, i + 1)).collect(),
+            1 => vec![(0, o.keys.partition_point(|&k| k < x))],
+            2 => vec![(0, o.keys.partition_point(|&k| k <= x))],
+            4 => vec![(o.keys.partition_point(|&k| k < x), o.keys.len())],
+            _ => vec![(o.keys.partition_point(|&k| k <= x), o.keys.len())],
+        };
+        let n: usize = runs.iter().map(|&(a, z)| (o.starts[z] - o.starts[a]) as usize).sum();
+        if n * 8 > rows {
+            return Ok(None);
+        }
+        let mut b = vec![0u64; words];
+        for (a, z) in runs {
+            for &r in &o.rows[o.starts[a] as usize..o.starts[z] as usize] {
+                b[r as usize / 64] |= 1 << (r % 64);
+            }
+        }
+        bits = Some(match bits.take() {
+            None => b,
+            Some(mut acc) => {
+                acc.iter_mut().zip(&b).for_each(|(w, v)| *w &= v);
+                acc
+            }
+        });
+    }
+    Ok(bits)
 }
 
 /// Of the segment rows `quals` keep (`kept` of them), the share that truly pass them, as
@@ -6630,7 +6700,8 @@ fn with_index<R>(index: pg_sys::Oid, f: impl FnOnce(pg_sys::Relation) -> R) -> R
     match with_index_or_unbuilt(index, f) {
         Ok(out) => out,
         Err(Unusable::Gone) => {
-            ereport!(ERROR, PgSqlErrorCode::ERRCODE_UNDEFINED_OBJECT, format!("proven: there is no index of oid {}", index.to_u32()));
+            pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_UNDEFINED_OBJECT, format!("proven: there is no index of oid {}", index.to_u32()), pgrx::function_name!())
+                .report(PgLogLevel::ERROR);
             unreachable!()
         }
         Err(Unusable::Unbuilt(name)) => {

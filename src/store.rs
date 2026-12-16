@@ -613,6 +613,100 @@ impl Column {
 /// What a backend maps of an index: its cache (the segment, then each filter column as one i64 a
 /// row with a bit a row saying the value is NULL, in the segment's row order: all the values, then
 /// all the bits; then, with read checks, their sums: `Column`).
+/// A filter column's rows grouped by value, in this backend's memory (red team round 25, A2). A
+/// scan's comparisons on filter columns become a bitmap of rows by a pass over each column, 8 bytes
+/// a row (0.6 ms at 1M rows, 6 ms at 10M); `Mapped::kept` keeps the bitmaps of the last 8 sets of
+/// values, so a backend that serves a new tenant on each query (behind a pool) made a pass for
+/// each. A column with at most one distinct value for 8 rows (tenants, categories, days) gets this
+/// order once the backend's scans of the map have missed `kept` for comparisons on it `ORDER_AFTER`
+/// times: a comparison other than `<>` that keeps at most one row in 8 then sets its rows' bits from
+/// their runs here, a binary search and a store a row, with no pass. Made from passes whose sums
+/// checked (before and after), so it is as sound as the bitmaps `kept` keeps; 4 bytes a row and 12
+/// a distinct value, within `ORDER_BYTES` a backend.
+pub(crate) struct ColumnOrder {
+    /// The column's distinct non-NULL values, ascending.
+    pub(crate) keys: Vec<i64>,
+    /// Where each value's rows start in `rows` (and, last, the rows' count).
+    pub(crate) starts: Vec<u32>,
+    /// The non-NULL rows, by value, ascending within a value.
+    pub(crate) rows: Vec<u32>,
+}
+
+/// The misses of `kept` for comparisons on a column after which a backend makes its order.
+pub(crate) const ORDER_AFTER: u32 = 4;
+/// The most bytes of column orders a backend holds.
+pub(crate) const ORDER_BYTES: usize = 256 << 20;
+
+thread_local! {
+    /// Bytes of column orders this backend holds.
+    static ORDER_HELD: Cell<usize> = const { Cell::new(0) };
+}
+
+impl ColumnOrder {
+    fn bytes(&self) -> usize {
+        self.keys.len() * 8 + self.starts.len() * 4 + self.rows.len() * 4
+    }
+
+    /// The order of `col`'s first `n` rows; `None` where it has more than one distinct value for
+    /// 8 rows (it would cost more than the pass it saves) or the backend holds `ORDER_BYTES`.
+    fn of(col: &Column, n: usize) -> Result<Option<ColumnOrder>, ColumnDamage> {
+        let n = n.min(col.values.len());
+        if ORDER_HELD.get() + n * 4 > ORDER_BYTES {
+            return Ok(None);
+        }
+        col.check_whole()?;
+        let null = |r: usize| col.nulls.get(r / 64).is_some_and(|w| w >> (r % 64) & 1 == 1);
+        let most = n / 8 + 1;
+        let mut counts: HashMap<i64, u32> = HashMap::new();
+        for r in (0..n).filter(|&r| !null(r)) {
+            *counts.entry(col.values[r]).or_insert(0) += 1;
+            if counts.len() > most {
+                return Ok(None);
+            }
+        }
+        let mut keys: Vec<i64> = counts.keys().copied().collect();
+        keys.sort_unstable();
+        let mut starts = Vec::with_capacity(keys.len() + 1);
+        let mut next: HashMap<i64, u32> = HashMap::with_capacity(keys.len());
+        let mut at = 0u32;
+        for k in &keys {
+            starts.push(at);
+            next.insert(*k, at);
+            at += counts[k];
+        }
+        starts.push(at);
+        let mut rows = vec![0u32; at as usize];
+        let damage = ColumnDamage { column: col.index, nulls: false };
+        for r in (0..n).filter(|&r| !null(r)) {
+            // (a value or a count that differs from the first pass: the bytes changed under the map)
+            let slot = next.get_mut(&col.values[r]).ok_or(damage)?;
+            *rows.get_mut(*slot as usize).ok_or(damage)? = r as u32;
+            *slot += 1;
+        }
+        if keys.iter().enumerate().any(|(i, k)| next[k] != starts[i + 1]) {
+            return Err(damage);
+        }
+        col.check_whole()?;
+        let order = ColumnOrder { keys, starts, rows };
+        ORDER_HELD.set(ORDER_HELD.get() + order.bytes());
+        Ok(Some(order))
+    }
+}
+
+impl Drop for ColumnOrder {
+    fn drop(&mut self) {
+        ORDER_HELD.set(ORDER_HELD.get().saturating_sub(self.bytes()));
+    }
+}
+
+/// A column's order in one map: how many times `kept` missed for it, the order, or that it has
+/// too many distinct values.
+pub(crate) enum OrderState {
+    Missed(u32),
+    Made(Rc<ColumnOrder>),
+    NotWorth,
+}
+
 pub(crate) struct Mapped {
     // (fields drop in order: the views before the map they look into)
     pub(crate) seg: Segment<'static>,
@@ -628,6 +722,8 @@ pub(crate) struct Mapped {
     pub(crate) kept: RefCell<Vec<(QualsKey, Rc<[u64]>, f64, usize)>>,
     /// For each array filter column a scan's quals have read, its `Signatures` (made once a map).
     pub(crate) signatures: RefCell<Vec<(usize, Rc<Signatures>)>>,
+    /// For each filter column, its `ColumnOrder` once made (`Mapped::order`).
+    pub(crate) orders: RefCell<Vec<OrderState>>,
     /// What the cache is, as its file's trailer says (format 5; `None` for format 4).
     pub(crate) id: Option<CacheId>,
     /// Set where this map gives a later fold's cache than its file's: the file's rows less those
@@ -3065,7 +3161,7 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
         return None;
     }
     let (sum, file) = (word(end), (path.to_path_buf(), stat));
-    Some(Rc::new(Mapped { seg, columns, bytes, private, kept: RefCell::new(Vec::new()), signatures: RefCell::new(Vec::new()), id, mask: std::cell::OnceCell::new(), sum, file, through: Cell::new(0), advising: Cell::new(0), first_by_row: Cell::new(false), _map: map }))
+    Some(Rc::new(Mapped { seg, columns, bytes, private, kept: RefCell::new(Vec::new()), signatures: RefCell::new(Vec::new()), orders: RefCell::new(Vec::new()), id, mask: std::cell::OnceCell::new(), sum, file, through: Cell::new(0), advising: Cell::new(0), first_by_row: Cell::new(false), _map: map }))
 }
 
 /// The cache file `meta` names on this node, read whole from the file system now, and whether it is
@@ -3196,6 +3292,40 @@ fn advise_sections(sections: &[&[u8]], advice: libc::c_int) {
 
 impl Mapped {
     /// The rows a search may return, a bit a row in the file's order (`None`: every row).
+    /// Column `column`'s order (`ColumnOrder`), counting a miss of `kept` for it: made at the
+    /// `ORDER_AFTER`th; `None` before, and for a column with too many distinct values.
+    pub(crate) fn order(&self, column: usize) -> Result<Option<Rc<ColumnOrder>>, ColumnDamage> {
+        let mut orders = self.orders.borrow_mut();
+        if orders.len() < self.columns.len() {
+            orders.resize_with(self.columns.len(), || OrderState::Missed(0));
+        }
+        match &mut orders[column] {
+            OrderState::Made(o) => Ok(Some(o.clone())),
+            OrderState::NotWorth => Ok(None),
+            OrderState::Missed(n) => {
+                *n += 1;
+                if *n < ORDER_AFTER {
+                    return Ok(None);
+                }
+                let t0 = std::time::Instant::now();
+                match ColumnOrder::of(&self.columns[column], self.seg.rows())? {
+                    Some(o) => {
+                        debug1!("proven: made the order of the index's column {} ({} values, {} rows, {} bytes) in {:.1} ms", column + 2, o.keys.len(), o.rows.len(), o.bytes(), t0.elapsed().as_secs_f64() * 1e3);
+                        let o = Rc::new(o);
+                        orders[column] = OrderState::Made(o.clone());
+                        Ok(Some(o))
+                    }
+                    // (over the backend's bytes: tried again at the next miss)
+                    None if ORDER_HELD.get() + self.seg.rows() * 4 > ORDER_BYTES => Ok(None),
+                    None => {
+                        orders[column] = OrderState::NotWorth;
+                        Ok(None)
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn alive(&self) -> Option<&Rc<[u64]>> {
         self.mask.get().map(|m| &m.alive)
     }

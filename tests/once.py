@@ -10230,6 +10230,113 @@ def t_x57_table_reads_view():
     finally:
         p.destroy()
 
+
+def t_x58_filter_orders():
+    """X58: round 25's A2. A backend made the rows a filter keeps by a pass over the filter column, 8 bytes a row, and
+    kept the last 8 sets of values: behind a pool, where each query brings a tenant the backend has not seen, each
+    query made a pass (0.6 ms at 1M rows). Now after 4 sets of values not kept, a column with at most one distinct value
+    for 8 rows gets its rows grouped by value in the backend, and a comparison that keeps at most one row in 8 takes its
+    rows from there. 30,000 rows of 64 dimensions, tenant int (600 values, 1 row in 97 NULL) and day int (100 values);
+    one index (embedding, tenant, day); half of tenant 5's rows deleted and vacuumed (a mask). From one connection, each
+    against a sequential scan in the same snapshot: 40 new tenants, 10 IN lists of 3, tenant 5, tenant = t AND
+    day >= 50, day >= 95, day < 3, day <> 7 and day >= 20 (these two keep too many rows for the order): all exact,
+    and the log names the orders of both columns."""
+    p = Node("orders58", 28979).init(conf="log_min_messages = debug1").start()
+    extensions(p)
+    try:
+        load(p, n=30_000, d=64)
+        p.sql("ALTER TABLE items ADD COLUMN tenant int, ADD COLUMN day int")
+        p.sql("UPDATE items SET tenant = CASE WHEN id % 97 = 0 THEN NULL ELSE (id * 7919) % 600 END, day = id % 100")
+        p.sql("VACUUM items")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, tenant, day)")
+        p.sql("DELETE FROM items WHERE tenant = 5 AND id % 2 = 0")
+        p.sql("VACUUM items")
+        log0 = len(p.log())
+        rng = np.random.default_rng(58)
+        qs = queries(80, 64)
+        forms = ([("tenant = %s", (int(t),)) for t in rng.choice(np.arange(6, 600), 40, replace=False)]
+                 + [("tenant IN (%s, %s, %s)", tuple(int(x) for x in rng.choice(np.arange(6, 600), 3, replace=False))) for _ in range(10)]
+                 + [("tenant = 5", ()), ("tenant = %s AND day >= 50", (int(rng.integers(6, 600)),)), ("day >= 95", ()),
+                    ("day < 3", ()), ("day <> 7", ()), ("day >= 20", ())])
+        bad, short, plans = [], 0, set()
+        with p.connect(autocommit=False) as c:
+            for i, (where, args) in enumerate(forms):
+                v = HalfVector(qs[i])
+                sql = f"SELECT id, embedding <=> %s AS d FROM items WHERE {where} ORDER BY embedding <=> %s LIMIT 10"
+                c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                c.execute("SET LOCAL enable_seqscan = off")
+                plan = " ".join(r[0] for r in c.execute("EXPLAIN " + sql, (v, *args, v)).fetchall())
+                plans.add("index" if "Index Scan" in plan else "other")
+                a = c.execute(sql, (v, *args, v)).fetchall()
+                c.execute("SET LOCAL enable_indexscan = off")
+                c.execute("SET LOCAL enable_bitmapscan = off")
+                c.execute("SET LOCAL enable_seqscan = on")
+                b = c.execute(sql, (v, *args, v)).fetchall()
+                c.execute("COMMIT")
+                if [r[1] for r in a] != [r[1] for r in b]:
+                    bad.append((where, args))
+                short += len(b) < 10
+        log = p.log()[log0:]
+        made = sorted(set(re.findall(r"made the order of the index's column (\d+) \((\d+) values", log)))
+        check("X58: filter values a backend has not seen take their rows from the column's order once it is made; every "
+              "form exact (NULLs, IN lists, ranges, two columns, a mask), and forms that keep many rows still pass the column",
+              not bad and plans == {"index"} and {m[0] for m in made} == {"2", "3"},
+              f"{len(forms)} forms, differing {bad[:3]}; with fewer than 10 rows {short}; plans {plans}; orders made {made}")
+    finally:
+        p.destroy()
+
+
+def t_x59_or_filter_plan():
+    """X59: round 25's A3. An OR across two filter columns is not handed to an index scan, so the executor checks it on
+    each row the scan returns; where it keeps almost no rows the scan ends in a pass over the table. That pass was not
+    priced: on Cohere 1M an OR kept by about 150 rows was planned through the proven index (120 ms) over a BitmapOr of a
+    B-tree and a GIN index and a sort (1.5 ms). Now the pass is priced. 50,000 rows of 32 dimensions, owner and team
+    (5,000 values each, 10 rows a value), B-trees on both, one proven index (embedding, owner, team): (a) owner = 3
+    (the planner takes the B-tree for its 10 rows, as before); (b) owner = 3 OR team = 9 plans a BitmapOr; (c) the
+    README's UNION ALL form searches the proven index in each branch; all three exact against a sequential scan."""
+    p = Node("or59", 28979).init().start()
+    extensions(p)
+    try:
+        load(p, n=50_000, d=32)
+        p.sql("ALTER TABLE items ADD COLUMN owner int, ADD COLUMN team int")
+        p.sql("UPDATE items SET owner = id % 5000, team = (id * 7) % 5000")
+        p.sql("VACUUM ANALYZE items")
+        p.sql("CREATE INDEX items_owner ON items (owner)")
+        p.sql("CREATE INDEX items_team ON items (team)")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, owner, team)")
+        qs = queries(5, 32)
+        union = ("SELECT id, d FROM ((SELECT id, embedding <=> %(q)s AS d FROM items WHERE owner = 3 ORDER BY embedding <=> %(q)s LIMIT 10) "
+                 "UNION ALL (SELECT id, embedding <=> %(q)s AS d FROM items WHERE team = 9 ORDER BY embedding <=> %(q)s LIMIT 10)) u ORDER BY d LIMIT 10")
+        forms = {"a": "SELECT id, embedding <=> %(q)s AS d FROM items WHERE owner = 3 ORDER BY embedding <=> %(q)s LIMIT 10",
+                 "b": "SELECT id, embedding <=> %(q)s AS d FROM items WHERE owner = 3 OR team = 9 ORDER BY embedding <=> %(q)s LIMIT 10",
+                 "c": union}
+        truth = "SELECT id, embedding <=> %(q)s AS d FROM items WHERE owner = 3 OR team = 9 ORDER BY embedding <=> %(q)s LIMIT 10"
+        truth_a = "SELECT id, embedding <=> %(q)s AS d FROM items WHERE owner = 3 ORDER BY embedding <=> %(q)s LIMIT 10"
+        plans, bad = {}, 0
+        with p.connect(autocommit=False) as c:
+            for name, sql in forms.items():
+                v = {"q": HalfVector(qs[0])}
+                plans[name] = " ".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) " + sql, v).fetchall())
+                c.execute("COMMIT")
+                for q in qs:
+                    v = {"q": HalfVector(q)}
+                    c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                    a = [r[1] for r in c.execute(sql, v).fetchall()]
+                    c.execute("SET LOCAL enable_indexscan = off")
+                    c.execute("SET LOCAL enable_bitmapscan = off")
+                    b = [r[1] for r in c.execute(truth_a if name == "a" else truth, v).fetchall()]
+                    c.execute("COMMIT")
+                    bad += a != b
+        ok_b = "BitmapOr" in plans["b"] and "items_ix" not in plans["b"]
+        ok_c = plans["c"].count("Index Scan using items_ix") == 2
+        check("X59: an OR across filter columns that keeps almost no rows plans a BitmapOr of the B-trees, not the proven scan "
+              "and its pass over the table; the UNION ALL form searches the proven index in each branch; exact",
+              ok_b and ok_c and bad == 0,
+              f"(b) BitmapOr {'BitmapOr' in plans['b']}, proven {'items_ix' in plans['b']}; (c) proven scans {plans['c'].count('Index Scan using items_ix')}; "
+              f"differing {bad} of 15")
+    finally:
+        p.destroy()
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":
