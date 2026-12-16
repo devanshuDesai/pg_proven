@@ -4676,9 +4676,11 @@ def t_v8_filter_scan_checks_the_ids():
     backend reads the damaged ids with no WARNING, and its count is still right, as such a scan's bitmap is every page
     of the table (X42: the index does not hold rows with a NULL vector, so it cannot say which rows the filter keeps;
     before that fix the count was wrong); a new backend reads the file whole as it maps it, and its count matches. No
-    server crash."""
+    server crash. On Postgres 17 the planner never takes a filter-only bitmap scan there (its path costs more than a disabled sequential scan), so the counts are
+    checked for the answers, and that the plan is not the index's."""
     p = Node("pri", 28999).init().start()
     extensions(p)
+    pg18 = int(p.one("SHOW server_version_num")) >= 180000
     q = "SELECT count(*), sum(id) FROM items WHERE cat = 3"
     try:
         load(p, n=20_000)
@@ -4711,14 +4713,19 @@ def t_v8_filter_scan_checks_the_ids():
         # (the control, without read checks: the mapping backend uses the damaged ids and its count is wrong; a new
         # backend reads the file whole as it maps it, finds the damage and removes the file)
         control = out.pop()
-        ok = (all(g0 == want and pl0 == "index" and g1 == want and pl1 == "index" and w and r and g2 == want
-                  for _, g0, pl0, _, _, g1, pl1, w, r, g2, _ in out)
-              and control[1] == want and control[5] == want and not control[7] and control[9] == want
-              and want[0] > 0 and not crashed(p.log()))
+        if pg18:
+            ok = (all(g0 == want and pl0 == "index" and g1 == want and pl1 == "index" and w and r and g2 == want
+                      for _, g0, pl0, _, _, g1, pl1, w, r, g2, _ in out)
+                  and control[1] == want and control[5] == want and not control[7] and control[9] == want
+                  and want[0] > 0 and not crashed(p.log()))
+        else:
+            ok = (all(g0 == want and pl0 == "other" and g1 == want and pl1 == "other" and g2 == want and pl2 == "other"
+                      for _, g0, pl0, _, _, g1, pl1, _, _, g2, pl2 in out + [control])
+                  and want[0] > 0 and not crashed(p.log()))
         out.append(control)
         check("V8: a filter-only bitmap scan that reads damaged ids answers from the table, warns, and has the cache made "
               "again (formats 5 and 4; without read checks, the control, no warning, and the count right: every page is read)", ok,
-              f"want (count, sum) {want}; " +
+              f"Postgres 18 {pg18}; want (count, sum) {want}; " +
               "; ".join(f"format {f}: before {g0} ({pl0}); {n // 8} of {count} ids damaged; the mapping backend {g1} ({pl1}), "
                         f"warned {w}, removed {r}; a new backend {g2} ({pl2})"
                         for f, g0, pl0, n, count, g1, pl1, w, r, g2, pl2 in out)
@@ -4787,9 +4794,11 @@ def t_v9_filter_columns_checked():
     filter: an index of sets of vectors (as V6's) with cat a filter column, format 5, the same damage to its values
     after a backend mapped it (12 queries WHERE cat = 4): its 12 queries `faces ==> vquery(..) AND cat = 3` by an index
     scan must match a sequential scan's, with the WARNING and the file removed, and a new backend's too; without read
-    checks some must differ. No server crash."""
+    checks some must differ. No server crash. On Postgres 17 the planner never takes a filter-only bitmap scan there (its path costs more than a disabled sequential scan): the backend maps the
+    cache by one exact search WHERE cat = 4, and only the ordered and ==> scans are checked."""
     p = Node("pri", 28999).init().start()
     extensions(p)
+    pg18 = int(p.one("SHOW server_version_num")) >= 180000
     q = "SELECT count(*), sum(id) FROM items WHERE cat = 3"
     q4 = "SELECT count(*), sum(id) FROM items WHERE cat = 4"
     ordered = "SELECT id, embedding <=> %s AS dist FROM items WHERE cat = 3 ORDER BY embedding <=> %s LIMIT 10"
@@ -4801,6 +4810,7 @@ def t_v9_filter_columns_checked():
             c.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
             want, want4 = c.execute(q).fetchone(), c.execute(q4).fetchone()
             truth = [[r[1] for r in c.execute(ordered, (v, v)).fetchall()] for v in qs]
+            truth4 = [r[1] for r in c.execute(ordered.replace("cat = 3", "cat = 4"), (qs[0], qs[0])).fetchall()]
 
         def bitmap(c, sql=q):
             with c.transaction():
@@ -4819,17 +4829,30 @@ def t_v9_filter_columns_checked():
                     bad += [r[1] for r in got] != t or len({r[0] for r in got}) != len(got)
             return bad, ("index" if "Index Scan using items_ix" in plan else "other")
 
+        def first(c):
+            """Maps the cache and keeps no bits for cat = 3: a bitmap count WHERE cat = 4 on Postgres 18, one exact search
+            WHERE cat = 4 by an index scan on 17. (Right, the plan.)"""
+            if pg18:
+                got, plan = bitmap(c, q4)
+                return got == want4, plan
+            sql = ordered.replace("cat = 3", "cat = 4")
+            with c.transaction():
+                c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_indexscan = on")
+                plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + sql, (qs[0], qs[0])).fetchall())
+                got = [r[1] for r in c.execute(sql, (qs[0], qs[0])).fetchall()]
+            return got == truth4, ("index" if "Index Scan using items_ix" in plan else "other")
+
         out = []
         for fmt, opts, what in (("5", "", "values"), ("4", " WITH (codes_in_pages = true)", "values"), ("5", "", "NULL bits"),
                                 ("5", "", "zeroed"),
                                 ("5 without read checks", " WITH (read_checks = false)", "values"),
                                 ("5 without read checks", " WITH (read_checks = false)", "NULL bits"),
                                 ("5 without read checks", " WITH (read_checks = false)", "zeroed")):
-            for scan in ("bitmap", "ordered"):
+            for scan in (("bitmap", "ordered") if pg18 else ("ordered",)):
                 p.sql("DROP INDEX IF EXISTS items_ix")
                 p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat){opts}")
                 c = p.connect()
-                got0, plan0 = bitmap(c, q4)
+                got0, plan0 = first(c)
                 path = p.cache_files("items_ix")[-1]
                 log0 = len(p.log())
                 changed, magic = damage_column(path, what)
@@ -4846,7 +4869,7 @@ def t_v9_filter_columns_checked():
                 with p.connect() as c2:
                     got2, plan2 = bitmap(c2)
                     bad2, plan2b = nearest(c2)
-                out.append(dict(fmt=fmt, what=what, scan=scan, magic=magic.decode(errors="replace"), before=got0 == want4 and plan0 == "index",
+                out.append(dict(fmt=fmt, what=what, scan=scan, magic=magic.decode(errors="replace"), before=got0 and plan0 == "index",
                                 changed=changed, got1=got1, plan1=plan1, right1=right1, warned=warned, removed=removed,
                                 new=got2 == want and bad2 == 0, new_got=(got2, bad2), new_plans=(plan2, plan2b)))
         # ==> with a filter: an index of sets of vectors (as V6's) with cat as a filter column.
@@ -4896,13 +4919,13 @@ def t_v9_filter_columns_checked():
                   and o["removed"] and o["new"] for o in checked)
               and all(o["before"] and o["magic"] == "PROVEN08" and o["changed"] > 0 and o["right1"] == (o["scan"] == "bitmap")
                       and o["plan1"] == "index" and not o["warned"] and o["new"] for o in control)
-              and len(checked) == 9 and len(control) == 7 and want[0] > 0 and min(len(w or []) for w in swant) > 0 and not crashed(p.log()))
+              and len(checked) == (9 if pg18 else 5) and len(control) == (7 if pg18 else 4) and want[0] > 0 and min(len(w or []) for w in swant) > 0 and not crashed(p.log()))
         got = lambda o: o["got1"] if o["scan"] == "bitmap" else f"{o['got1']} of {20 if o['scan'] == 'ordered' else len(asks)} differ"
         new = lambda o: f"{o['new_got'][0]} of {len(asks)} differ" if o["scan"] == "==>" else f"{o['new_got'][0]}, {o['new_got'][1]} of 20 differ"
         check("V9: a scan that reads damaged filter column values or NULL bits answers from the table, warns, and has the "
               "cache made again (formats 5 and 4; bitmap, ordered and ==> scans; without read checks, the control, the searches "
               "are wrong and the count right)", ok,
-              f"want (count, sum) {want}; ==> rows matched per query {[len(w or []) for w in swant]}; " +
+              f"Postgres 18 {pg18}; want (count, sum) {want}; ==> rows matched per query {[len(w or []) for w in swant]}; " +
               "; ".join(f"format {o['fmt']} ({o['magic']}), {o['what']}, {o['scan']}: {o['changed']} damaged; the mapping backend "
                         f"{got(o)} ({o['plan1']}), warned {o['warned']}, removed {o['removed']}; a new backend {new(o)} {o['new_plans']}"
                         for o in out)
@@ -4921,9 +4944,12 @@ def t_v10_columns_without_sums_read():
     500 rows inserted and folded (proven_fold: the fold's file is PROVEN07); after rows deleted and VACUUM; and after
     the cache files are removed (format 4 makes the cache from its pages; format 5 from the table, waited for with
     proven.rebuild_wait). No WARNING or ERROR of damage, nor of REINDEX. After REINDEX (without the fault) the cache
-    has column sums: values damaged through a second mapping (as V9) are found, and the scan answers right. No crash."""
+    has column sums: values damaged through a second mapping (as V9) are found, and the scan answers right. No crash. On Postgres 17
+    the planner never takes a filter-only bitmap scan there (its path costs more than a disabled sequential scan): the counts there come from the table, and
+    the damage after REINDEX is found by exact searches."""
     p = Node("pri", 28999).init().start()
     extensions(p)
+    pg18 = int(p.one("SHOW server_version_num")) >= 180000
     q = "SELECT count(*), sum(id) FROM items WHERE cat = 3"
     q4 = "SELECT count(*), sum(id) FROM items WHERE cat = 4"
     ordered = "SELECT id, embedding <=> %s AS dist FROM items WHERE cat = 3 ORDER BY embedding <=> %s LIMIT 10"
@@ -4950,7 +4976,7 @@ def t_v10_columns_without_sums_read():
                               "SET LOCAL proven.rebuild_wait = '600s'")
                     plan2 = "Index Scan using items_ix" in "\n".join(r[0] for r in c.execute("EXPLAIN " + ordered, (qs[0], qs[0])).fetchall())
                     bad = sum([r[1] for r in c.execute(ordered, (v, v)).fetchall()] != t for v, t in zip(qs, want[1]))
-            return dict(right=got == want[0] and bad == 0, got=got, bad=bad, index=plan1 and plan2)
+            return dict(right=got == want[0] and bad == 0, got=got, bad=bad, index=(plan1 if pg18 else not plan1) and plan2)
 
         def magic():
             files = p.cache_files("items_ix")
@@ -4991,14 +5017,21 @@ def t_v10_columns_without_sums_read():
             # (column sums after the REINDEX: damage to the values is found)
             log1 = len(p.log())
             c = p.connect()
+            # (on Postgres 17 by exact searches: the planner never takes a filter-only bitmap scan there)
+            by = ("SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = on" if pg18 else
+                  "SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_indexscan = on")
             with c.transaction():
-                c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = on")
-                c.execute(q4).fetchone()
+                c.execute(by)
+                if pg18:
+                    c.execute(q4).fetchone()
+                else:
+                    c.execute(ordered.replace("cat = 3", "cat = 4"), (qs[0], qs[0])).fetchall()
             path = p.cache_files("items_ix")[-1]
             o["probe_changed"], o["reindexed_magic"] = damage_column(path)
             with c.transaction():
-                c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = on")
-                o["probe_right"] = c.execute(q).fetchone() == want[0]
+                c.execute(by)
+                o["probe_right"] = (c.execute(q).fetchone() == want[0] if pg18 else
+                                    all([r[1] for r in c.execute(ordered, (v, v)).fetchall()] == t for v, t in zip(qs, want[1])))
             c.close()
             o["probe_warned"] = "read damaged bytes (the values of filter column 0" in p.log()[log1:]
             o["steps"] = steps
@@ -5009,7 +5042,7 @@ def t_v10_columns_without_sums_read():
               and not crashed(p.log()))
         check("V10: an index whose build wrote PROVEN07 caches without column sums reads them as such: right after its build, "
               "a fold, VACUUM and a lost cache (formats 5 and 4), with no word of damage; REINDEX gives it column sums", ok,
-              "; ".join(f"format {o['fmt']}: built {o['built']}" + (f" without sums {o['no_sums']}" if "no_sums" in o else "")
+              f"Postgres 18 {pg18}; " + "; ".join(f"format {o['fmt']}: built {o['built']}" + (f" without sums {o['no_sums']}" if "no_sums" in o else "")
                         + f", folded {o['folded']}, remade {o['remade']}; "
                         + ", ".join(f"{k}: {'right' if s['right'] else (s['got'], s['bad'])}{'' if s['index'] else ' (not the index)'}" for k, s in o["steps"].items())
                         + f"; damage or REINDEX in the log {o['noise']}; after REINDEX damage found {o['probe_warned']}, "
@@ -5028,25 +5061,36 @@ def t_v11_damaged_page_columns():
     ERROR that says the pages are damaged and to REINDEX it, as does the one after; a DELETE and VACUUM still run (a
     WARNING says why no cache is written). Format 5: the same first scan; the next answers right from the table
     (no ERROR), and the worker that would make the cache from the table checks the pages' columns first and fails with
-    that ERROR without reading the table; VACUUM runs. After REINDEX both answer right by the index. No crash."""
+    that ERROR without reading the table; VACUUM runs. After REINDEX both answer right by the index. No crash. On
+    Postgres 17 the planner never takes a filter-only bitmap scan there (its path costs more than a disabled sequential scan), so each scan there
+    is an exact search WHERE cat = 3 by an index scan, its distances compared with a sequential scan's."""
     p = Node("pri", 28999).init().start()
     extensions(p)
+    pg18 = int(p.one("SHOW server_version_num")) >= 180000
     q = "SELECT count(*), sum(id) FROM items WHERE cat = 3"
+    # (on Postgres 17 an exact search WHERE cat = 3 by an index scan: the planner never takes a filter-only bitmap scan there)
+    search = "SELECT id, embedding <=> %(v)s AS d FROM items WHERE cat = 3 ORDER BY embedding <=> %(v)s LIMIT 10"
+    qv = HalfVector(queries(1)[0])
     damaged = "the index's pages are damaged: the values of filter column 0"
     try:
         def truth():
             with p.connect() as c:
                 c.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
-                return c.execute(q).fetchone()
+                return c.execute(q).fetchone() if pg18 else tuple(r[1] for r in c.execute(search, {"v": qv}).fetchall())
 
         def bitmap():
             """A bitmap scan WHERE cat = 3 in a new backend: (its answer, or its error's first line; the plan)."""
             with p.connect() as c:
                 try:
                     with c.transaction():
-                        c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = on")
-                        plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + q).fetchall())
-                        return c.execute(q).fetchone(), ("index" if "Bitmap Index Scan on items_ix" in plan else "other")
+                        if pg18:
+                            c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = on")
+                            plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + q).fetchall())
+                            return c.execute(q).fetchone(), ("index" if "Bitmap Index Scan on items_ix" in plan else "other")
+                        c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_indexscan = on")
+                        plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + search, {"v": qv}).fetchall())
+                        return (tuple(r[1] for r in c.execute(search, {"v": qv}).fetchall()),
+                                "index" if "Index Scan using items_ix" in plan else "other")
                 except psycopg.Error as e:
                     return str(e).splitlines()[0], "error"
 
@@ -5087,7 +5131,7 @@ def t_v11_damaged_page_columns():
               and f5["second"][0] == want and f5["third"][0] == want and not f5["table_read"] and not crashed(p.log()))
         check("V11: an index whose pages' filter columns do not match their sums is not made again from them: format 4 "
               "raises an ERROR to REINDEX it, format 5's rebuild fails so before reading the table; VACUUM runs", ok,
-              f"want {want}; " + "; ".join(f"format {o['fmt']}: first scan {o['first']} warned {o['first_warned']}, then {o['second']}, "
+              f"Postgres 18 {pg18}; want {want}; " + "; ".join(f"format {o['fmt']}: first scan {o['first']} warned {o['first_warned']}, then {o['second']}, "
                                             f"{o['third']}; VACUUM {o['vacuum']}; the ERROR logged {o['logged']}, the table read "
                                             f"for a cache {o['table_read']}; right after REINDEX {o['reindexed']}" for o in out)
               + f"; crashed {crashed(p.log())[:1]}")
@@ -7517,20 +7561,26 @@ def t_x25_shared_runs():
     search(c, where="WHERE cat = 3")
     small = [x for x in runs(p, oid) if x[1] - x[0] == 256][0][3]
     plan = "\n".join(row[0] for row in c.execute("EXPLAIN SELECT count(*) FROM t WHERE cat = 3").fetchall())
-    spoil_heads(small)
-    n_c = len(said_c)
-    count_c = c.execute("SELECT count(*) FROM t WHERE cat = 3").fetchone()[0]
-    warned_count = [m for m in said_c[n_c:] if "fails its checks" in m]
-    search(c, where="WHERE cat = 3")  # (maps the file made again: c read the damage note and let go of its maps)
-    small = [x for x in runs(p, oid) if x[1] - x[0] == 256][0][3]
+    # (on Postgres 17 the planner never takes the count's filter-only bitmap scan: the count comes from the table, and
+    # only the search is checked for the damage)
+    pg18 = int(p.one("SHOW server_version_num")) >= 180000
+    if pg18:
+        spoil_heads(small)
+        n_c = len(said_c)
+        count_c = c.execute("SELECT count(*) FROM t WHERE cat = 3").fetchone()[0]
+        warned_count = [m for m in said_c[n_c:] if "fails its checks" in m]
+        search(c, where="WHERE cat = 3")  # (maps the file made again: c read the damage note and let go of its maps)
+        small = [x for x in runs(p, oid) if x[1] - x[0] == 256][0][3]
+    else:
+        count_c, warned_count = c.execute("SELECT count(*) FROM t WHERE cat = 3").fetchone()[0], None
     spoil_heads(small)
     n_c = len(said_c)
     bad_c = exact(p, table="t", plan="index", where="WHERE cat = 3", conn=c)[0]
     warned_search = [m for m in said_c[n_c:] if "fails its checks" in m]
     c.close()
     check("X25 (i): a run file's heads damaged in place under a backend that maps it: a count and a search under the filter warn, make it again and answer exactly",
-          "t_idx" in plan and count_c == true_n and warned_count and bad_c == 0 and warned_search,
-          f"count {count_c} of {true_n} (plan uses t_idx: {'t_idx' in plan}), warned {warned_count[:1]}; search differing {bad_c}, warned {warned_search[:1]}")
+          (("t_idx" in plan and warned_count) if pg18 else "t_idx" not in plan) and count_c == true_n and bad_c == 0 and warned_search,
+          f"Postgres 18 {pg18}; count {count_c} of {true_n} (plan uses t_idx: {'t_idx' in plan}), warned {(warned_count or [])[:1]}; search differing {bad_c}, warned {warned_search[:1]}")
     a.close()
     b.close()
 
