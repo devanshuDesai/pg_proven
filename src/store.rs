@@ -3217,6 +3217,7 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
                     verified::keep_progress(&seen, n, *lanes);
                 }
                 pgrx::check_for_interrupts();
+                crate::exit_if_orphaned();
                 // SAFETY: a backend's or a worker's latch, as any wait.
                 unsafe { crate::rebuild::pause(if n == 0 { "whole_read" } else { "whole_read_more" }) };
             };
@@ -3404,6 +3405,7 @@ fn check_path(path: &Path, want: &CacheId, pace: &mut dyn FnMut(u64)) -> Option<
     let sum = sealed_sum(
         checksum_ticked(&map[..body], || {
             pgrx::check_for_interrupts();
+            crate::exit_if_orphaned();
             pace(read);
             read += 32 << 20;
         }),

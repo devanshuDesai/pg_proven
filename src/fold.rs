@@ -244,6 +244,9 @@ pub extern "C-unwind" fn proven_fold_main(arg: pg_sys::Datum) {
     unsafe {
         pg_sys::BackgroundWorkerInitializeConnectionByOid(pg_sys::Oid::from(db), pg_sys::InvalidOid, 0);
         catalog_search_path();
+        // (no timeout a database or role sets for its sessions: a fold is one transaction, seconds
+        // at millions of rows; round 29, A2)
+        crate::worker_settings(c"0");
     }
     let t0 = std::time::Instant::now();
     // SAFETY: a connected worker, outside a transaction; the index opened, locked and closed in it.

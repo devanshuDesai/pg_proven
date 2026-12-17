@@ -47,6 +47,42 @@ pub(crate) unsafe fn set_signal(signo: u32, handler: pg_sys::pqsigfunc) {
     }
 }
 
+/// The settings of a pg_proven background worker, over those a database or role sets for its
+/// users' sessions (`ALTER DATABASE ... SET`, `ALTER ROLE ... SET`, which reach a worker's
+/// connection too), as autovacuum's: a `transaction_timeout` or `statement_timeout` set for an
+/// application must not end a verification, a rebuild, a fold-forward or a fold, each a long
+/// transaction (red team round 29, A2; before, only the REINDEX worker had them). Read committed,
+/// so that a transaction keeps no snapshot once its active one is popped. `lock_timeout`: the
+/// worker's own.
+pub(crate) unsafe fn worker_settings(lock_timeout: &std::ffi::CStr) {
+    let set = |name: &std::ffi::CStr, value: &std::ffi::CStr| {
+        // SAFETY: the worker's own settings.
+        unsafe { pg_sys::SetConfigOption(name.as_ptr(), value.as_ptr(), pg_sys::GucContext::PGC_SUSET, pg_sys::GucSource::PGC_S_OVERRIDE) }
+    };
+    set(c"zero_damaged_pages", c"off");
+    set(c"statement_timeout", c"0");
+    set(c"transaction_timeout", c"0");
+    set(c"idle_in_transaction_session_timeout", c"0");
+    set(c"lock_timeout", lock_timeout);
+    set(c"default_transaction_isolation", c"read committed");
+    set(c"default_transaction_read_only", c"off");
+    // SAFETY: a plain read of the server's setting.
+    let off = unsafe { pg_sys::synchronous_commit } <= pg_sys::SyncCommitLevel::SYNCHRONOUS_COMMIT_OFF as std::ffi::c_int;
+    set(c"synchronous_commit", if off { c"off" } else { c"local" });
+}
+
+/// For a long read's ticks: a process whose postmaster has died exits (red team round 29, A1). A
+/// check for interrupts does not look, and an orphan that went on reading would keep the old
+/// shared memory attached, so that a new postmaster would not start.
+pub(crate) fn exit_if_orphaned() {
+    // SAFETY: Postgres's own test, a read of the postmaster's pipe; and an exit as on its death.
+    unsafe {
+        if pg_sys::IsUnderPostmaster && !pg_sys::PostmasterIsAliveInternal() {
+            pg_sys::proc_exit(1);
+        }
+    }
+}
+
 /// Lists a search scans, nearest first; 0 scans them all, which makes the result exact.
 pub(crate) static PROBES: GucSetting<i32> = GucSetting::<i32>::new(0);
 /// The share of the true nearest rows a scan should find; 1 means all of them, exactly.

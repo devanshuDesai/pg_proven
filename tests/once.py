@@ -7239,7 +7239,9 @@ def t_x21_partitions_share():
     (b) "tenants": `IN` of two tenants of 0.1% each (the planner takes 1%), spread over the space and over every
     partition, so that the rows through the LIMIT come from all 8 partitions at once. Each partition's scan must count
     its own rows, not the other partitions': the partitioned table must find as many of the true rows as the plain one
-    does, less 0.02, and at least 0.93."""
+    does, less 0.02, and at least 0.93. (Sorts are off, so that the plan is the MergeAppend under test: priced with the
+    work of the rows each scan hands out, Postgres 17 takes a Gather Merge over a Parallel Append of the same eight
+    scans, as fast or faster here: 46 against 46 ms, and 54 against 65 ms; JOURNAL P140.)"""
     p = Node("parts", 28986).init(conf="autovacuum = off").start()
     extensions(p)
     load(p, table="flat", n=100_000, d=32)
@@ -7268,7 +7270,7 @@ def t_x21_partitions_share():
     }
     with p.connect() as ref, p.connect() as c:
         ref.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
-        c.execute("SET enable_seqscan = off; SET proven.recall = 0.95; SET client_min_messages = debug1")
+        c.execute("SET enable_seqscan = off; SET enable_sort = off; SET proven.recall = 0.95; SET client_min_messages = debug1")
         c.add_notice_handler(lambda d: said.append(d.message_primary))
         for case, (where, args) in cases.items():
             for table in ("flat", "parts"):
@@ -10417,11 +10419,12 @@ def t_x61_partitions_share_the_limit():
     """X61: the review of round 25's A3 price. Each partition's path was priced for the whole LIMIT, both the pass over
     its table and the pages its scan fetches, though under a MergeAppend each partition gives only its share of the
     LIMIT's rows. 16 hash partitions of 20,000 rows of 32 dimensions, each row with a 992-byte filler (7 rows a page,
-    as rows of 768 dimensions are), g = id % 60 (1.7% of rows) not in the index and with no index of its own, LIMIT
-    100, sequential scans allowed: the plan is a MergeAppend of the proven scans (on the library before, a sequential
-    scan of the 53,000 pages), and its rows are a sequential scan's. The test checks the price, not which plan is
-    faster: at this size the two take about the same time (85 and 79 ms, the sequential scan in parallel), and their
-    times are logged, not checked."""
+    as rows of 768 dimensions are), g = id % 60 (1.7% of rows) not in the index and with no index of its own,
+    sequential scans allowed. Under LIMIT 10 the plan is a MergeAppend of the proven scans (priced for the whole
+    LIMIT, each partition would count 16 times its rows, and a sequential scan of the 53,000 pages would win), and its
+    rows are a sequential scan's. Under LIMIT 100 the two plans took about the same time (85 to 102 ms for the merge,
+    79 to 89 ms for a parallel sequential scan): since the work of the rows each scan hands out is priced (JOURNAL
+    P140), either may be chosen. Its plan and both times are logged, and its rows checked."""
     p = Node("pl61", 28979).init(conf="autovacuum = off").start()
     extensions(p)
     try:
@@ -10435,31 +10438,33 @@ def t_x61_partitions_share_the_limit():
         p.sql("VACUUM ANALYZE pl")
         p.sql("CREATE INDEX pl_ix ON pl USING proven (embedding vector_l2_ops)")
         pages = p.one("SELECT sum(relpages) FROM pg_class WHERE relname ~ '^pl[0-9]+$'")
-        sql = "SELECT id, embedding <-> %(q)s AS d FROM pl WHERE g = 3 ORDER BY embedding <-> %(q)s LIMIT 100"
         qs = queries(5, 32)
-        bad, ms = 0, {"chosen": [], "other": []}
-        with p.connect(autocommit=False) as c:
-            plan = " ".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) " + sql, {"q": Vector(qs[0])}).fetchall())
-            c.execute("COMMIT")
-            for q in qs:
-                v = {"q": Vector(q)}
-                c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
-                t0 = time.time()
-                a = [r[1] for r in c.execute(sql, v).fetchall()]
-                ms["chosen"].append((time.time() - t0) * 1e3)
-                c.execute("SET LOCAL enable_indexscan = off")
-                t0 = time.time()
-                b = [r[1] for r in c.execute(sql, v).fetchall()]
-                ms["other"].append((time.time() - t0) * 1e3)
+        res = {}
+        for k in (10, 100):
+            sql = f"SELECT id, embedding <-> %(q)s AS d FROM pl WHERE g = 3 ORDER BY embedding <-> %(q)s LIMIT {k}"
+            bad, ms = 0, {"chosen": [], "other": []}
+            with p.connect(autocommit=False) as c:
+                plan = " ".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) " + sql, {"q": Vector(qs[0])}).fetchall())
                 c.execute("COMMIT")
-                bad += a != b or len(a) != 100
-        merge = "Merge Append" in plan and "Index Scan using pl" in plan and "Seq Scan" not in plan
-        med = {k: sorted(v)[len(v) // 2] for k, v in ms.items()}
-        check("X61: on 16 partitions under LIMIT 100 and a filter the index does not hold, each partition is priced for its "
-              "share of the LIMIT: a MergeAppend of the proven scans, not a sequential scan; exact",
-              merge and bad == 0,
-              f"plan merge of proven scans {merge} ({'Seq Scan' in plan and 'sequential' or 'no sequential'}); table pages {pages}; "
-              f"differing {bad} of 5; median ms: chosen {med['chosen']:.1f}, with index scans off {med['other']:.1f}")
+                for q in qs:
+                    v = {"q": Vector(q)}
+                    c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                    t0 = time.time()
+                    a = [r[1] for r in c.execute(sql, v).fetchall()]
+                    ms["chosen"].append((time.time() - t0) * 1e3)
+                    c.execute("SET LOCAL enable_indexscan = off")
+                    t0 = time.time()
+                    b = [r[1] for r in c.execute(sql, v).fetchall()]
+                    ms["other"].append((time.time() - t0) * 1e3)
+                    c.execute("COMMIT")
+                    bad += a != b or len(a) != k
+            merge = "Merge Append" in plan and "Index Scan using pl" in plan and "Seq Scan" not in plan
+            res[k] = (merge, bad, {h: sorted(v)[len(v) // 2] for h, v in ms.items()})
+        check("X61: on 16 partitions under LIMIT 10 and a filter the index does not hold, each partition is priced for its "
+              "share of the LIMIT: a MergeAppend of the proven scans, not a sequential scan; under LIMIT 10 and 100, exact",
+              res[10][0] and res[10][1] == 0 and res[100][1] == 0,
+              f"table pages {pages}; " + "; ".join(f"LIMIT {k}: merge of proven scans {m}, differing {b} of 5, median ms chosen "
+                                                  f"{med['chosen']:.1f}, with index scans off {med['other']:.1f}" for k, (m, b, med) in res.items()))
     finally:
         p.destroy()
 
@@ -11104,6 +11109,295 @@ def t_x68_explain_shows_the_scan():
            f"(a) exact: searches {prop(a, 'Proven Searches')}, lists {prop(a, 'Proven Lists Read')} of {prop(a, 'Proven Lists')}, exact {prop(a, 'Proven Exact')}; "
            f"(b) probes 2: searches {prop(b, 'Proven Searches')}, lists {prop(b, 'Proven Lists Read')}, exact {prop(b, 'Proven Exact')}; "
            f"(c) a post-filter that keeps nothing: passes {prop(c, 'Proven Table Passes')}; (d) JSON {ok_j}; plain EXPLAIN adds nothing {ok_plain}")
+
+
+def t_x69_rows_handed_out_are_priced():
+    """X69: JOURNAL P140. Under a filter the index does not hold, an ordered scan hands out LIMIT / share rows, and the
+    executor fetches and filters each. It was priced as a page a row and no more: at random_page_cost 1.1 (a common
+    setting for SSDs) a filter that kept 0.1% of Cohere 1M's rows under LIMIT 100 took the proven scan, 667 to 756 ms,
+    against 149 ms for a sequential scan. Now the work of those rows is priced too (am.rs, amcostestimate). 200,000
+    Cohere rows as halfvec(768), a filter on an expression that keeps 0.6% of them with statistics on it (CREATE
+    STATISTICS) and no index, LIMIT 100, random_page_cost 1.1: the planner does not take the proven scan, its plan
+    takes less time than the proven scan forced, and its rows are a sequential scan's."""
+    p = Node("rp69", 28963).init(conf="autovacuum = off\nrandom_page_cost = 1.1").start()
+    extensions(p)
+    try:
+        load(p, n=200_000)
+        f = "(id::int8 * 7901) % 1000003 < 6000"
+        p.sql("CREATE STATISTICS items_f ON ((id::int8 * 7901) % 1000003) FROM items")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        p.sql("VACUUM ANALYZE items")
+        kept = p.one(f"SELECT count(*) FROM items WHERE {f}")
+        sql = f"SELECT id, embedding <=> %(q)s AS d FROM items WHERE {f.replace('%', '%%')} ORDER BY embedding <=> %(q)s LIMIT 100"
+        qs = queries(6)
+        bad, ms = 0, {"chosen": [], "proven": []}
+        with p.connect(autocommit=False) as c:
+            register_vector(c)
+            plan = " ".join(r[0] for r in c.execute("EXPLAIN " + sql, {"q": HalfVector(qs[0])}).fetchall())
+            c.execute("COMMIT")
+            for i, q in enumerate(qs):
+                v = {"q": HalfVector(q)}
+                c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                t0 = time.time()
+                a = [r[1] for r in c.execute(sql, v).fetchall()]
+                ms["chosen"].append((time.time() - t0) * 1e3)
+                for s in ("enable_seqscan", "enable_bitmapscan", "enable_sort"):
+                    c.execute(f"SET LOCAL {s} = off")
+                t0 = time.time()
+                b = [r[1] for r in c.execute(sql, v).fetchall()]
+                ms["proven"].append((time.time() - t0) * 1e3)
+                for s in ("enable_seqscan", "enable_bitmapscan", "enable_sort"):
+                    c.execute(f"SET LOCAL {s} = on")
+                c.execute("SET LOCAL enable_indexscan = off")
+                s = [r[1] for r in c.execute(sql, v).fetchall()]
+                c.execute("COMMIT")
+                if i:
+                    bad += a != s or b != s or len(a) != min(100, kept)
+                else:
+                    ms["chosen"].pop(), ms["proven"].pop()
+        med = {k: sorted(v)[len(v) // 2] for k, v in ms.items()}
+        proven = "Index Scan using items_ix" in plan
+        check("X69: under a filter the index does not hold that keeps 0.6% of 200,000 rows, LIMIT 100, random_page_cost "
+              "1.1: the planner does not take the proven scan, its plan is faster than the proven scan forced, and exact",
+              not proven and med["chosen"] < med["proven"] and bad == 0,
+              f"rows kept {kept}; plan takes the proven scan {proven} ({plan[:160]}); median ms: chosen {med['chosen']:.1f}, "
+              f"proven forced {med['proven']:.1f}; differing {bad} of 5")
+    finally:
+        p.destroy()
+
+
+def t_x70_check_ends_on_sigterm():
+    """X70: red team round 29, A1 and A3. The preload check kept pgrx's SIGTERM handler, which only sets a flag, and
+    its reads never looked at that flag: pg_terminate_backend on a check returned true and the check went on, and a
+    fast shutdown waited for its whole startup read (minutes for caches of 10M rows from disk). That read also held
+    a snapshot, a recovery conflict on a standby. Here the startup read is held at its first tick
+    (`proven_pause_whole_read` in the data directory): (a) the check's backend_xmin is null; (b) pg_terminate_backend
+    ends it within 3 s; (c) a fast shutdown, with a later check held at the same point, ends within 15 s."""
+    n = Node("st70", 28962).init(conf="proven.preload = on\nautovacuum = off", preload=True).start()
+    extensions(n)
+    pause = n.dir / "proven_pause_whole_read"
+    try:
+        load(n, n=20_000, d=32)
+        n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        n.stop()
+        pause.write_text("")
+        n.start()
+
+        def held(k, timeout):
+            t0 = time.time()
+            while time.time() - t0 < timeout:
+                rows = n.sql("SELECT pid, backend_xmin::text FROM pg_stat_activity WHERE backend_type = 'proven preload check'")
+                if rows and n.log().count("pauses at whole_read") >= k:
+                    return rows[0]
+                time.sleep(0.2)
+            return None, None
+        pid, xmin = held(1, 30)
+        ended, waited = False, None
+        if pid:
+            n.sql("SELECT pg_terminate_backend(%s)", pid)
+            t0 = time.time()
+            while time.time() - t0 < 3 and not ended:
+                ended = not n.sql("SELECT 1 FROM pg_stat_activity WHERE pid = %s", pid)
+                time.sleep(0.1)
+            waited = round(time.time() - t0, 1)
+        again, _ = held(2, 40)
+        t0 = time.time()
+        r = n.pg("pg_ctl", "-D", n.dir, "-m", "fast", "-t", "15", "-w", "stop", check=False)
+        stop_s, stopped = round(time.time() - t0, 1), r.returncode == 0
+        check("X70: a preload check held in its startup read holds no snapshot, and pg_terminate_backend and a fast "
+              "shutdown each end it",
+              pid is not None and xmin is None and ended and stopped,
+              f"check held {pid is not None}; its backend_xmin {xmin}; ended by pg_terminate_backend {ended} (in {waited} s); "
+              f"a later check held {again is not None}; fast shutdown {'ended' if stopped else 'did not end'} in {stop_s} s")
+    finally:
+        pause.unlink(missing_ok=True)
+        n.destroy()
+
+
+def t_x71_worker_settings_override_timeouts():
+    """X71: red team round 29, A2. A database's or role's settings reach a background worker's connection, and
+    `transaction_timeout` ends a transaction with a FATAL. Only the REINDEX worker overrode such timeouts (A5): a
+    database with `transaction_timeout` shorter than a verification ended it every time, and the fold, rebuild and
+    view workers were exposed too. Now every pg_proven worker overrides them, as autovacuum does. 30,000 rows of 96
+    dimensions (a cache of about 0.6 MB): (a) `transaction_timeout` 300 ms on the database and the verification at
+    1 MB a second (about 0.6 s): a `verify:` line comes; (b) 50 ms: 12,000 rows inserted past the fold line are folded by the fold worker;
+    (c) 50 ms: a cache removed while the server was stopped is made again; the log shows no transaction timeout, and
+    searches are exact."""
+    conf = "proven.preload = on\nautovacuum = off\nproven.verify_interval = 0\nproven.verify_io_limit = 1"
+    n = Node("tt71", 28961).init(conf=conf, preload=True).start()
+    extensions(n)
+    try:
+        load(n, n=30_000, d=96)
+        n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        size = round(n.one("SELECT built_bytes FROM proven_index_info('items_ix'::regclass)") / 2**20, 1)
+        # (a)
+        n.sql("ALTER DATABASE postgres SET transaction_timeout = '300ms'")
+        n.sql("ALTER SYSTEM SET proven.verify_interval = 4")
+        n.sql("SELECT pg_reload_conf()")
+        t0, verified = time.time(), None
+        while time.time() - t0 < 45 and verified is None:
+            if "proven: verify:" in n.log():
+                verified = round(time.time() - t0, 1)
+            time.sleep(0.5)
+        n.sql("ALTER SYSTEM SET proven.verify_interval = 0")
+        n.sql("SELECT pg_reload_conf()")
+        # (b)
+        n.sql("ALTER DATABASE postgres SET transaction_timeout = '50ms'")
+        before = info(n, "items_ix")["fold"]
+        with n.connect() as c:
+            c.execute("SET transaction_timeout = 0")
+            for k in range(24):
+                c.execute("INSERT INTO items (id, embedding, cat) SELECT id + 1000000, embedding, cat FROM items "
+                          "WHERE id >= %s AND id < %s", (k * 500, (k + 1) * 500))
+        t0, folded = time.time(), None
+        while time.time() - t0 < 60 and folded is None:
+            if info(n, "items_ix")["fold"] > before:
+                folded = round(time.time() - t0, 1)
+            time.sleep(0.3)
+        # (c)
+        cdir = n.cache_dir()
+        n.stop()
+        shutil.rmtree(cdir, ignore_errors=True)
+        n.start()
+        rebuilt = wait_rebuilt(n, "items_ix", timeout=60)
+        n.sql("ALTER DATABASE postgres RESET transaction_timeout")
+        bad, _ = exact(n, typ="halfvec", d=96, nq=10)
+        log = n.log()
+        timeouts = [l for l in log.splitlines() if "transaction timeout" in l]
+        check("X71: with transaction_timeout set on the database, the verification, a fold worker's fold and a cache's "
+              "rebuild finish, no worker ends with a transaction timeout, and searches are exact",
+              verified is not None and folded is not None and rebuilt is not None and not timeouts and bad == 0,
+              f"cache {size} MB; verify line after {verified} s; folded after {folded} s; rebuilt after "
+              f"{rebuilt and round(rebuilt, 1)} s; transaction timeouts in the log {len(timeouts)} {timeouts[:2]}; differing {bad} of 10")
+    finally:
+        n.destroy()
+
+
+def t_x72_cache_dir_after_restart():
+    """X72: check.sql's proven.cache_dir checks, made with restarts. Since round 27 (X67) the directory a server
+    started with holds until it restarts, so check.sql, which cannot restart its server, checks only that. Here:
+    (a) set and restarted: a cache made before, in pg_proven, is still found; a build writes its cache to cache_dir,
+    under one directory for the cluster; a fold writes the new cache to cache_dir and removes the old one, wherever
+    it was; DROP INDEX removes its cache there. (b) A cache_dir that cannot be made: builds and folds write to
+    pg_proven. (c) Unset: DROP TABLE removes the caches. (d) A fold that wrote its file (a VACUUM's mask) in
+    cache_dir but did not move the metapage on (an injected ERROR between the two) is done again with cache_dir
+    unset, so its file goes to pg_proven, as long as the undone one's; with cache_dir set again, the undone fold's file in cache_dir (looked
+    at first) is not taken. Searches are exact after each step; DROP TABLE removes both files."""
+    cdir = ROOT / "once-cdir72"
+    shutil.rmtree(cdir, ignore_errors=True)
+    cdir.mkdir()
+    os.chmod(cdir, 0o1777)
+    # (a fold removes the file it replaced at once, as in check.sql, so that files can be counted)
+    n = Node("cd72", 28960).init(conf="autovacuum = off\nproven.replaced_cache_keep = 0").start()
+    steps, bad, seen = {}, {}, {}
+    try:
+        extensions(n)
+        dboid = n.one("SELECT oid FROM pg_database WHERE datname = 'postgres'")
+
+        def oid(ix):
+            return n.one("SELECT %s::regclass::oid", ix)
+
+        def disk(o):
+            d = n.dir / "pg_proven" / str(dboid)
+            return sorted(f.name for f in d.glob(f"{o}-*")) if d.exists() else []
+
+        def ram(o):
+            return sorted(f.name for f in cdir.glob(f"*/{dboid}/{o}-*"))
+
+        def restart(value):
+            n.conf(f"proven.cache_dir = '{value}'")
+            n.stop()
+            n.start()
+
+        def same(step, table, ops=("<->", "<=>")):
+            bad[step] = sum(exact(n, table=table, op=op, d=64, nq=5, plan="index")[0] for op in ops)
+
+        def made_again(o):
+            # (a cache in the directory a server started with before is not found after a restart that moved it:
+            # the first search starts its rebuild from the table, in the directory used now)
+            t0 = time.time()
+            while time.time() - t0 < 120 and (not disk(o) or n.one("SELECT count(*) FROM proven_rebuilds WHERE state IN ('starting', 'running')")):
+                time.sleep(0.5)
+
+        load(n, table="ram", n=4000, d=64)
+        n.sql("CREATE INDEX ram_old ON ram USING proven (embedding halfvec_l2_ops)")
+        n.sql("ANALYZE ram")
+        old = oid("ram_old")
+        # (a)
+        restart(cdir)
+        same("a cache made before it was set", "ram", ("<->",))
+        steps["a cache in pg_proven is found there"] = len(disk(old)) == 1 and len(ram(old)) == 0
+        n.sql("CREATE INDEX ram_new ON ram USING proven (embedding halfvec_cosine_ops)")
+        new = oid("ram_new")
+        steps["a build writes its cache to cache_dir"] = len(disk(new)) == 0 and len(ram(new)) == 1
+        steps["under one directory for the cluster"] = len(list(cdir.iterdir())) == 1
+        same("built there", "ram", ("<=>",))
+        load(n, table="ram", n=500, d=64, start_id=10_000, create=False)
+        n.sql("SELECT proven_fold('ram_old'::regclass), proven_fold('ram_new'::regclass)")
+        seen["fold"] = (disk(old), ram(old), ram(new))
+        steps["a fold writes the new cache to cache_dir and removes the old one, wherever it was"] = \
+            len(disk(old)) == 0 and len(ram(old)) == 1 and len(ram(new)) == 1
+        same("after a fold", "ram")
+        n.sql("DROP INDEX ram_new")
+        steps["DROP INDEX removes its cache from cache_dir"] = len(ram(new)) == 0
+        # (b)
+        restart("/proc/pg_proven_check_cannot_be_made")
+        n.sql("CREATE INDEX ram_fallback ON ram USING proven (embedding halfvec_cosine_ops)")
+        fallback = oid("ram_fallback")
+        steps["a cache_dir that cannot be made: the build's cache goes to pg_proven"] = len(disk(fallback)) == 1
+        same("cache_dir that cannot be made, the old index's cache made again", "ram", ("<->",))
+        made_again(old)
+        load(n, table="ram", n=300, d=64, start_id=20_000, create=False)
+        n.sql("SELECT proven_fold('ram_fallback'::regclass), proven_fold('ram_old'::regclass)")
+        seen["fallback folds"] = (disk(fallback), disk(old), ram(old))
+        steps["... and so do folds"] = len(disk(fallback)) == 1 and len(disk(old)) == 1
+        same("cache_dir that cannot be made", "ram")
+        # (c)
+        restart("")
+        n.sql("DROP TABLE ram")
+        steps["DROP TABLE removes the caches"] = len(disk(old)) + len(disk(fallback)) == 0
+        # (d)
+        restart(cdir)
+        load(n, table="undone", n=3000, d=64)
+        n.sql("ALTER TABLE undone SET (autovacuum_enabled = off)")
+        n.sql("CREATE INDEX undone_i ON undone USING proven (embedding halfvec_l2_ops)")
+        n.sql("ANALYZE undone")
+        undone = oid("undone_i")
+        load(n, table="undone", n=1500, d=64, start_id=10_000, create=False)
+        n.sql("DELETE FROM undone WHERE id % 10 = 0")
+        err = ""
+        with n.connect() as c:
+            c.execute("SET proven.inject_fault = 'fold_before_metapage'")
+            try:
+                c.execute("VACUUM undone")
+            except psycopg.Error as e:
+                err = str(e)
+        steps["the undone fold left its file in cache_dir"] = "injected fault" in err and len(ram(undone)) == 2
+        restart("")
+        # (the cache, in cache_dir, is not found now: made again from the table, in pg_proven)
+        same("cache_dir unset, before the fold done again", "undone", ("<->",))
+        made_again(undone)
+        # (a cache as long as the undone fold's: added rows, queries among them, moved to new ctids)
+        n.sql("INSERT INTO undone SELECT id + 487000, embedding, cat FROM undone WHERE id BETWEEN 10000 AND 20000 AND (id % 487 = 3 OR id % 5 = 2)")
+        n.sql("DELETE FROM undone WHERE id BETWEEN 10000 AND 20000 AND (id % 487 = 3 OR id % 5 = 2)")
+        n.sql("VACUUM undone")
+        seen["done again"] = (disk(undone), ram(undone))
+        # (the fold's file is a mask of the removed rows; the cache file beside it in pg_proven was made again
+        # from the table after the restart)
+        again, left = [f for f in disk(undone) if "-1." in f], [f for f in ram(undone) if "-1." in f]
+        steps["the fold done again wrote to pg_proven"] = len(again) == 1 and len(left) == 1 and again != left
+        restart(cdir)
+        same("a fold done again, the undone one's file left in cache_dir", "undone", ("<->",))
+        n.sql("DROP TABLE undone")
+        steps["DROP TABLE removes the caches, the undone fold's too"] = len(ram(undone)) + len(disk(undone)) == 0
+    finally:
+        n.destroy()
+        shutil.rmtree(cdir, ignore_errors=True)
+    failed = [k for k, v in steps.items() if not v]
+    check("X72: proven.cache_dir across restarts: builds, folds and DROP there; a directory that cannot be made; "
+          "an undone fold's file there not taken (check.sql's checks before round 27)",
+          not failed and len(steps) == 11 and not any(bad.values()) and len(bad) == 7,
+          f"failed {failed}; queries differing {bad}; files {seen if failed else ''}")
 
 
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}

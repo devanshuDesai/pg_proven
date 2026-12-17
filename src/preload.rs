@@ -15,8 +15,11 @@
 //! otherwise hold the cache of its last check, and after a promotion its first scans would wait for
 //! a fold-forward (at 10M rows, the whole 7 GB cache written again). A check is a short-lived worker connected to the database: it
 //! lists the proven indexes and, for each with no cache on this node and none to fold forward
-//! from, starts its rebuild (`rebuild::cache_ready`), as a query would. It holds its connection
-//! for milliseconds, so it does not keep `DROP DATABASE` or `CREATE DATABASE` waiting for long.
+//! from, starts its rebuild (`rebuild::cache_ready`), as a query would. Once the caches are noted
+//! it holds its connection for milliseconds; at start, and during each verification, for as long
+//! as its reads take (minutes at 10M rows), and `DROP DATABASE`, `ALTER DATABASE ... RENAME` and
+//! `CREATE DATABASE ... TEMPLATE` fail meanwhile (a superuser's `DROP DATABASE ... WITH (FORCE)`
+//! ends it: SIGTERM is Postgres's `die`, round 29, A1).
 //!
 //! Every `proven.verify_interval` (a day by default; not at startup, when the first map of each file
 //! reads it whole), a database's check also reads each cache file whole first, as `proven_verify`
@@ -177,8 +180,12 @@ pub extern "C-unwind" fn proven_preload_launcher(_arg: pg_sys::Datum) {
             // seen, then every interval; not every database's in the same second, round 28, A3)
             let at = *verify_at.entry(db).or_insert_with(|| now + every.mul_f64(0.5 + (db.wrapping_mul(2_654_435_761) % 1000) as f64 / 2000.0));
             let times = due.entry(db).or_default();
-            if !every.is_zero() && at <= now && !times.first().is_some_and(|&t| t <= now) {
-                times.insert(0, now);
+            // (not while another database verifies: its check would start, find no verification
+            // free and end in milliseconds, then start again a second later, for as long as the
+            // other read lasts; queued at its due time, so that the longest due verifies next;
+            // round 29, A5)
+            if !every.is_zero() && at <= now && verifying.is_empty() && !times.first().is_some_and(|&t| t <= now) {
+                times.insert(0, at);
             }
         }
         verify_at.retain(|db, _| seen.contains_key(db));
@@ -225,7 +232,14 @@ pub extern "C-unwind" fn proven_preload_launcher(_arg: pg_sys::Datum) {
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
     let (db, verify) = (arg.value() as u64 as u32, arg.value() as u64 & VERIFY != 0);
-    BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM);
+    // SAFETY: a background worker's start: SIGTERM is Postgres's `die`, as in pg_proven's other
+    // workers, so that the next check for interrupts (each 32 MB of a read) ends the check. With
+    // pgrx's handler a SIGTERM only set a flag that the reads never looked at: a fast shutdown, or
+    // pg_terminate_backend, waited for a check's whole startup read (round 29, A1).
+    unsafe {
+        crate::set_signal(pg_sys::SIGTERM, Some(crate::fold::on_sigterm));
+        pg_sys::BackgroundWorkerUnblockSignals();
+    }
     // SAFETY: a worker connects once, to the database it was started for (as the bootstrap
     // superuser: it reads the catalog and the indexes' metapages only).
     // (BGWORKER_BYPASS_ALLOWCONN: a database that allows no connections is passed over just below,
@@ -234,11 +248,11 @@ pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
         pg_sys::BackgroundWorkerInitializeConnectionByOid(pg_sys::Oid::from(db), pg_sys::InvalidOid, pg_sys::BGWORKER_BYPASS_ALLOWCONN);
         crate::rebuild::catalog_search_path();
         // (read committed, as the rebuild worker: a transaction keeps no snapshot once its active
-        // one is popped; and a lock wait of a second at most: an index that a plain REINDEX or
-        // other DDL holds is passed over until the next check, so checks do not queue behind DDL
-        // and hold the cap for other databases, round 28, A3)
-        pg_sys::SetConfigOption(c"default_transaction_isolation".as_ptr(), c"read committed".as_ptr(), pg_sys::GucContext::PGC_SUSET, pg_sys::GucSource::PGC_S_OVERRIDE);
-        pg_sys::SetConfigOption(c"lock_timeout".as_ptr(), c"1000".as_ptr(), pg_sys::GucContext::PGC_SUSET, pg_sys::GucSource::PGC_S_OVERRIDE);
+        // one is popped; no timeout a database or role sets for its sessions, round 29, A2; and a
+        // lock wait of a second at most: an index that a plain REINDEX or other DDL holds is passed
+        // over until the next check, so checks do not queue behind DDL and hold the cap for other
+        // databases, round 28, A3)
+        crate::worker_settings(c"1000");
     }
     // (a read-only query, `select`: pgrx's Spi::get_one runs as an update, which a standby refuses
     // with "cannot assign TransactionIds during recovery")
@@ -315,6 +329,17 @@ pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
     }
     let started = BackgroundWorker::transaction(|| {
         let oids = proven_oids();
+        // (with no snapshot from here: a startup read of a file, and a fold-forward the check makes
+        // itself when no rebuild worker is free, write or read for seconds to a minute at 10M
+        // rows, and on a standby a snapshot's xmin is a recovery conflict with replayed cleanup,
+        // which after max_standby_streaming_delay ended the check, to start over at the next one.
+        // pgrx's snapshot and the catalog's are popped, as for the verification above and as the
+        // rebuild worker does while it folds forward; nothing below reads the table. Round 29, A3.)
+        // SAFETY: the snapshot pgrx's transaction pushed, and the catalog snapshot.
+        unsafe {
+            pg_sys::PopActiveSnapshot();
+            pg_sys::InvalidateCatalogSnapshot();
+        }
         let (mut started, mut read, mut forwarded) = (0, 0, 0);
         for oid in oids {
             // Each index in a subtransaction of its own: an ERROR on one (its file gone meanwhile)
@@ -345,9 +370,15 @@ pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
                     // the new cache at its next run.
                     let mut meta = crate::store::read_meta(rel);
                     let fresh = meta.v5() && !crate::rebuild::noted(rel, &meta);
+                    // (the catalog snapshot that opening the index took, let go before any read of its
+                    // file: `forward_in_worker` maps a cache of the current fold that it finds, which
+                    // reads the file whole the first time)
+                    pg_sys::InvalidateCatalogSnapshot();
                     if crate::rebuild::in_subtransaction("a preload check could not look at an index's cache", || crate::rebuild::forward_in_worker(rel, &mut meta)) == Some(true) {
                         forwarded += 1;
                     } else {
+                        // (and any catalog snapshot taken since, before the read)
+                        pg_sys::InvalidateCatalogSnapshot();
                         let mapped = crate::rebuild::in_subtransaction("a preload check could not map an index's cache", || crate::store::mapped(rel, &mut meta).is_some());
                         match mapped {
                             Some(true) if fresh => read += 1,
@@ -363,6 +394,8 @@ pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
                 (started, read, forwarded) = (started + s, read + r, forwarded + fw);
             }
         }
+        // SAFETY: as pgrx's transaction left it, for what follows and its commit.
+        unsafe { pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot()) };
         // The caches of files that are gone (a REINDEX, TRUNCATE or DROP replayed: a standby's
         // transactions run no `at_commit`), also after a restart.
         crate::store::sweep_this_database();
@@ -397,16 +430,16 @@ fn proven_oids() -> Vec<i64> {
 }
 
 /// Sleeps, where `read` bytes read since `start` is ahead of `limit` MB a second (0: no limit), until
-/// it is not; a SIGTERM (the server shutting down) ends the worker.
+/// it is not; a SIGTERM (`die`: the server shutting down, pg_terminate_backend) ends the worker at
+/// the check for interrupts, as at each 32 MB of the read itself.
 fn pace_to(limit: u64, start: Instant, read: u64) {
     if limit == 0 {
         return;
     }
     let due = Duration::from_secs_f64(read as f64 / (limit << 20) as f64);
     while let Some(left) = due.checked_sub(start.elapsed()).filter(|d| !d.is_zero()) {
-        if !BackgroundWorker::wait_latch(Some(left.min(Duration::from_millis(200)))) {
-            // SAFETY: a background worker that was asked to stop; exits as at the end of its main.
-            unsafe { pg_sys::proc_exit(0) };
-        }
+        BackgroundWorker::wait_latch(Some(left.min(Duration::from_millis(200))));
+        pgrx::check_for_interrupts();
+        crate::exit_if_orphaned();
     }
 }

@@ -215,8 +215,9 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   partitions) one worker an index took every free slot (before pg_proven's fix for round 24). An
   index past the cap is read from the table, and its next scan asks again. Up to 64 rebuilds keep a
   slot (running, waiting or failed in their pause). `SELECT * FROM proven_rebuilds` shows each:
-  index, state, phase, rows done of the total, failures in a row, start. The view is its owner's
-  unless granted; the function under it, `proven_rebuilds_info()`, which any role may call, shows
+  index, state, phase, rows done of the total, failures in a row, start. The view is granted to
+  `pg_monitor`, as `proven_reindexes` and `proven_table_reads` are (before round 29, to no role but
+  their owner); the function under it, `proven_rebuilds_info()`, which any role may call, shows
   other databases' rows only to members of `pg_monitor`, as `proven_reindexes_info()` does
   (`tests/once.py` X67). Meanwhile an index scan
   reads the table itself if fewer than `proven.rebuild_passes` scans of the index (default 1) do
@@ -279,17 +280,33 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   the folds it replays), each database at its own point in that interval, not all at once.
   `proven.max_check_workers` (default 2; read on reload) checks run at once over all databases, as
   `proven.max_fold_workers` caps folds: they share `max_worker_processes` with parallel query,
-  logical replication, folds and rebuilds. One check at a time verifies (below), so a long
-  verification leaves the other slots to short checks, and a check waits at most a second for an
-  index's lock: an index that DDL holds (a plain `REINDEX`, say) is passed over until the next
-  check, rather than holding a slot for the DDL's length. A check is a worker connected to the database that
+  logical replication, folds and rebuilds. At their defaults pg_proven's workers can number 10 at
+  once (the launcher, 2 checks, 2 rebuilds, 2 view workers, 2 folds and 1 REINDEX), and Postgres's
+  default `max_worker_processes` is 8: raise it by 10, or parallel query and logical replication
+  can find no slot (red team round 29, A6). One check at a time verifies (below), so a long
+  verification leaves the other slots to short checks; a check that reads a database's caches whole
+  after a start, or folds a cache forward itself, still holds its slot for as long as that takes. A
+  check waits at most a second for an index's lock: an index that DDL holds (a plain `REINDEX`,
+  say) is passed over until the next check, rather than holding a slot for the DDL's length. A check is a worker connected to the database that
   starts the rebuild of each proven index with no cache on this node (template0 and template1 are
   not checked, nor a database with `datallowconn = false`, which before failed its check with a
   FATAL every 30 s on a standby; a database left invalid by an interrupted `DROP DATABASE` still
   fails its connection so). It takes milliseconds once every cache is noted; at startup it reads
-  each cache file it has not noted whole, holding that index's lock and a snapshot meanwhile
-  (seconds at 10M rows from the page cache, up to about a minute from disk), and at each
-  `proven.verify_interval` every file (below). `tests/once.py` X66 runs four databases with
+  each cache file it has not noted whole, holding that index's lock but no snapshot (seconds at
+  10M rows from the page cache, up to about a minute from disk; before round 29, A3, it held a
+  snapshot too, a recovery conflict on a standby), and at each `proven.verify_interval` every file
+  (below). While it reads it keeps its connection to the database, so `DROP DATABASE`,
+  `ALTER DATABASE ... RENAME` and `CREATE DATABASE ... TEMPLATE` fail meanwhile (a superuser's
+  `DROP DATABASE ... WITH (FORCE)` ends the check; a database owner that is not a superuser or
+  member of `pg_signal_backend` cannot). A SIGTERM (`pg_terminate_backend`, a fast shutdown) ends
+  a check at its next 32 MB: before round 29, A1, a check ignored it until its reads ended, and a
+  fast shutdown waited for them (`tests/once.py` X70 holds a startup read and checks that the
+  check's `backend_xmin` is null and that a terminate and a fast shutdown each end it). pg_proven's
+  workers (checks, rebuilds, view workers, folds and the REINDEX worker) override the timeouts a
+  database or role sets for its sessions (`statement_timeout`, `transaction_timeout`,
+  `idle_in_transaction_session_timeout`), as autovacuum does: before round 29, A2, only the REINDEX
+  worker did, and a database's `transaction_timeout` shorter than a verification ended it every
+  time (X71). `tests/once.py` X66 runs four databases with
   `proven.max_check_workers = 1` and checks that no two checks run at once, that 15 s of temporary
   tables from two clients start no check, and that a new proven index starts one within 5 s. On a
   standby of 100,000 rows, with a check slot free, the cache of an index REINDEXed on the primary
@@ -304,7 +321,9 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   team round 26, A6), and on a
   standby it has a rebuild worker fold an older cache forward to the current fold, and does not
   wait for it. When no worker can start (none free), the check folds forward itself, in its own
-  worker process; queries meanwhile search the view described above.
+  worker process, holding the index's lock and no snapshot (before round 29, A3, a snapshot too:
+  replayed cleanup waited for it up to `max_standby_streaming_delay`, then ended the check);
+  queries meanwhile search the view described above.
 - **`proven.verify_interval`** (a day by default; 0 never; read on reload): with `proven.preload`
   on, a database's check reads each cache file whole once an interval, as `proven_verify` does. A
   server otherwise reads a file whole only when it first maps it. A file that fails is counted as
@@ -314,10 +333,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   that had it mapped then found the exact rows (0 of 40 queries differ). The check finds each
   file under the index's lock, lets the lock go, pops its snapshot, and reads the file with no lock
   and no snapshot held (a cache file is replaced only by rename, never rewritten, so the file read
-  is the one found), at no more than `proven.verify_io_limit` a second over the whole check (64 MB
-  by default, 0 for no limit): about two minutes for a 7.1 GB file. A reload changes the rate of
-  later checks; a check under way keeps the rate it started with. Each database's verification
-  comes due at its own point in the interval, one at a time. Before round 27, A3, it read at full speed while
+  is the one found), at `proven.verify_io_limit` a second on average over the whole check (64 MB
+  by default, 0 for no limit), in 32 MB steps each read at full speed: about two minutes for a
+  7.1 GB file. A reload changes the rate of later checks; a check under way keeps the rate it
+  started with. Each database's verification comes due at its own point in the interval, one at a
+  time; one that comes due while another database verifies waits, the longest due first, and no
+  check of its database starts for it meanwhile (before round 29, A5, one started every second). Before round 27, A3, it read at full speed while
   holding the index's lock, so DDL on the index, and every query behind the DDL, waited for the
   read (1 to 2 s for 7.1 GB in memory, up to about a minute from disk), and it held a snapshot,
   which held back VACUUM. X66 checks, at 1 MB a second, that the read of a file of several MB
@@ -1930,6 +1951,16 @@ output folder).
   `tags && ARRAY[1, 2] AND id % 2 = 0` (1,142 rows pass; Postgres guesses 13) took 4.2 ms by a
   sequential scan and sort, and 1.7 ms through the index once `CREATE STATISTICS ... ON (id % 2)`
   gave the planner the true share (open-search-bench JOURNAL P138).
+  The work of handing those rows out is priced too. Each of a search's first 1,000 rows costs
+  about 6.5 us and 0.027 us a dimension (27 us at 768 dimensions), as the search grows to find
+  them, and each row after about 6.5 us; a search of every list of an index of n rows costs about
+  0.016 us a row before its first. These were measured on Cohere 1M as halfvec(768) on one 4-core
+  x86 machine. Priced for their pages only, a filter that kept 0.1% of the rows under LIMIT 100 at
+  `random_page_cost` 1.1 took the proven scan, 667 to 756 ms, against 149 ms for a sequential scan,
+  and a filter with a B-tree that kept 1% under LIMIT 10 took it, 67 to 73 ms, against 15 to 17 ms
+  for a bitmap scan and a sort. Both now take the faster plan (`tests/once.py` X69;
+  open-search-bench JOURNAL P140). Where a plan still looks wrong, time it against the plan with
+  `enable_indexscan` off.
   Make one for each JSONB expression the application filters by, as the application writes it:
   `(meta->>'year')::integer` is another expression than `meta->>'year'`. A call such as
   `jsonb_path_match(meta, ...)` is not covered.

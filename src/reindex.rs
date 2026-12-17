@@ -413,6 +413,7 @@ CREATE VIEW proven_reindexes AS
 SELECT r.index::regclass AS index, r.index AS index_oid, r.state, r.pid, r.since, r.next_try
 FROM proven_reindexes_info() r, (SELECT oid FROM pg_database WHERE datname = current_database()) d
 WHERE r.database = d.oid;
+GRANT SELECT ON proven_reindexes TO pg_monitor;
 "#,
     name = "proven_reindexes_view",
     requires = [proven_reindexes_info]
@@ -519,18 +520,10 @@ unsafe fn settings() {
         // SAFETY: the worker's own settings, before its connection.
         unsafe { pg_sys::SetConfigOption(name.as_ptr(), value.as_ptr(), pg_sys::GucContext::PGC_SUSET, pg_sys::GucSource::PGC_S_OVERRIDE) }
     };
-    set(c"zero_damaged_pages", c"off");
-    set(c"statement_timeout", c"0");
-    set(c"transaction_timeout", c"0");
-    set(c"idle_in_transaction_session_timeout", c"0");
-    set(c"lock_timeout", c"1h");
-    set(c"default_transaction_isolation", c"read committed");
-    set(c"default_transaction_read_only", c"off");
+    // SAFETY: as above.
+    unsafe { crate::worker_settings(c"1h") };
     set(c"deadlock_timeout", c"1ms");
     set(c"log_lock_waits", c"off");
-    // SAFETY: a plain read of the server's setting.
-    let off = unsafe { pg_sys::synchronous_commit } <= pg_sys::SyncCommitLevel::SYNCHRONOUS_COMMIT_OFF as std::ffi::c_int;
-    set(c"synchronous_commit", if off { c"off" } else { c"local" });
 }
 
 /// The worker's repeating timeout: has the lock wait under way (if any) check for a deadlock again.

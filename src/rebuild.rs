@@ -471,7 +471,7 @@ pub extern "C-unwind" fn proven_view_main(arg: pg_sys::Datum) {
     unsafe {
         pg_sys::BackgroundWorkerInitializeConnectionByOid(pg_sys::Oid::from(db), pg_sys::InvalidOid, 0);
         catalog_search_path();
-        pg_sys::SetConfigOption(c"default_transaction_isolation".as_ptr(), c"read committed".as_ptr(), pg_sys::GucContext::PGC_SUSET, pg_sys::GucSource::PGC_S_OVERRIDE);
+        crate::worker_settings(c"0");
     }
     // SAFETY: in the worker's transactions.
     unsafe {
@@ -1092,6 +1092,7 @@ SELECT r.database, CASE WHEN r.database = d.oid THEN r.index::regclass END AS in
        r.rows_done, r.rows_total, r.failures, r.started
 FROM proven_rebuilds_info() r, (SELECT oid FROM pg_database WHERE datname = current_database()) d
 WHERE r.database = d.oid OR pg_has_role('pg_monitor', 'USAGE');
+GRANT SELECT ON proven_rebuilds TO pg_monitor;
 "#,
     name = "proven_rebuilds_view",
     requires = [proven_rebuilds_info]
@@ -1171,8 +1172,9 @@ pub extern "C-unwind" fn proven_rebuild_main(arg: pg_sys::Datum) {
         catalog_search_path();
         // (each transaction's snapshot is let go of as it ends, or sooner while it folds forward:
         // at REPEATABLE READ or SERIALIZABLE, the transaction's first snapshot stays registered,
-        // and with it an xmin that replayed cleanup cancels)
-        pg_sys::SetConfigOption(c"default_transaction_isolation".as_ptr(), c"read committed".as_ptr(), pg_sys::GucContext::PGC_SUSET, pg_sys::GucSource::PGC_S_OVERRIDE);
+        // and with it an xmin that replayed cleanup cancels); and no timeout a database or role
+        // sets for its sessions (round 29, A2)
+        crate::worker_settings(c"0");
     }
     let t0 = std::time::Instant::now();
     // SAFETY: a connected worker, outside a transaction.

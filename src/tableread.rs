@@ -184,6 +184,7 @@ extension_sql!(
 -- from itself), when last, and how often a plan or scan met it.
 CREATE VIEW proven_table_reads AS
 SELECT r.index::regclass AS index, r.reason, r.since, r.last, r.times FROM proven_table_reads_info() r;
+GRANT SELECT ON proven_table_reads TO pg_monitor;
 "#,
     name = "proven_table_reads_view",
     requires = [proven_table_reads_info]

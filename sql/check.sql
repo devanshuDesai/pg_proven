@@ -409,8 +409,10 @@ CREATE FUNCTION pg_temp.tenant_filters() RETURNS text[] LANGUAGE sql AS $$ SELEC
   'WHERE org = ''org 7'' AND tenant = md5(''tenant 7'')::uuid ', 'WHERE org = ''org 12'' AND id % 2 = 0 ',
   'WHERE team = ''team 3'' ', 'WHERE team IN (''team 1'', ''team 2'') ', 'WHERE team = ANY(ARRAY[''team 4'', ''team 5'']::varchar[]) ',
   'WHERE tenant <> md5(''tenant 7'')::uuid ', 'WHERE org <> ''org 7'' AND team = ''team 7'' ', 'WHERE org > ''org 35'' '] $$;
--- The index condition of a filtered query's scan ('' if none).
-CREATE FUNCTION pg_temp.tenant_cond(w text) RETURNS text LANGUAGE plpgsql AS $$
+-- The index condition of a filtered query's scan ('' if none). It checks the conditions the index
+-- takes, not the plan: on 12,000 rows, a post-filter the planner guesses keeps few rows (`org = 'org 12'
+-- AND id % 2 = 0`) makes a sequential scan and sort its choice, so the ordered scan is forced, as in tag_cond.
+CREATE FUNCTION pg_temp.tenant_cond(w text) RETURNS text LANGUAGE plpgsql SET enable_seqscan = off SET enable_bitmapscan = off AS $$
 DECLARE plan text;
 BEGIN
   EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM proven_tenants %s ORDER BY embedding <-> (SELECT embedding FROM proven_tenants WHERE id = 3) LIMIT 10', w) INTO plan;
@@ -1419,93 +1421,36 @@ SELECT proven_fold('proven_four_l2'::regclass) AS folded;
 SELECT pg_temp.differing('four_bit_levels, after a fold', '<->', 'proven_four');
 DROP TABLE proven_four;
 
--- proven.cache_dir puts the caches in another directory than pg_proven (one on a RAM-backed file
--- system keeps the index on disk once, in its pages), under a directory for this cluster: a build,
--- a fold and a search that makes a missing cache write there; a cache already in pg_proven is
--- still found, and a fold moves it; DROP INDEX removes the files there; and a directory that cannot
--- be made leaves the caches in pg_proven. (A relative path is taken from the data directory.)
+-- proven.cache_dir puts the caches in another directory than pg_proven. The directory a server
+-- started with holds until it restarts (a reload that moved it made every index miss its cache and
+-- make it again from the table): set and reloaded, the setting shows the new value, but a build and
+-- a fold still write to pg_proven, nothing is made in the new directory, and searches are exact.
+-- once.py X72 checks the caches in cache_dir after a restart (a build, a fold that moves a cache
+-- from pg_proven, DROP INDEX, a directory that cannot be made, an undone fold's file), and X67 this.
 DROP TABLE IF EXISTS proven_ram;
 CREATE TABLE proven_ram AS SELECT i AS id, pg_temp.vec(i) AS embedding FROM generate_series(1, 4000) i;
 CREATE INDEX proven_ram_old ON proven_ram USING proven (embedding vector_l2_ops);
 ANALYZE proven_ram;
--- The cache files of index `ix` in pg_proven, and in the cache_dir of this check.
+-- The cache files of index `ix` in pg_proven.
 CREATE FUNCTION pg_temp.disk_files(ix oid) RETURNS text[] LANGUAGE sql AS $$
   SELECT coalesce(array_agg(f ORDER BY f), '{}') FROM pg_ls_dir('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()), true, false) f WHERE f LIKE ix || '-%' $$;
-CREATE FUNCTION pg_temp.ram_files(ix oid) RETURNS text[] LANGUAGE sql AS $$
-  SELECT coalesce(array_agg(f ORDER BY f), '{}') FROM pg_ls_dir('pg_proven_check_ram', true, false) c,
-    pg_ls_dir('pg_proven_check_ram/' || c || '/' || (SELECT oid FROM pg_database WHERE datname = current_database()), true, false) f WHERE f LIKE ix || '-%' $$;
 ALTER SYSTEM SET proven.cache_dir = 'pg_proven_check_ram';
 SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
 SELECT pg_temp.check(current_setting('proven.cache_dir') = 'pg_proven_check_ram', 'proven.cache_dir is set') AS cache_dir;
-SELECT pg_temp.differing('cache_dir, a cache made before it was set', '<->', 'proven_ram', 'vector', ARRAY['']);
-SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_ram_old'::regclass)) = 1 AND cardinality(pg_temp.ram_files('proven_ram_old'::regclass)) = 0,
-  'a cache in pg_proven is found there') AS cache_dir;
+SELECT pg_temp.differing('cache_dir set and reloaded, a cache made before', '<->', 'proven_ram', 'vector', ARRAY['']);
 CREATE INDEX proven_ram_new ON proven_ram USING proven (embedding vector_cosine_ops);
-SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_ram_new'::regclass)) = 0 AND cardinality(pg_temp.ram_files('proven_ram_new'::regclass)) = 1,
-  'a build writes its cache to cache_dir') AS cache_dir;
-SELECT pg_temp.check((SELECT count(*) FROM pg_ls_dir('pg_proven_check_ram') c) = 1, 'under one directory for the cluster') AS cache_dir;
-SELECT pg_temp.differing('cache_dir, built there', '<=>', 'proven_ram', 'vector', ARRAY['']);
 INSERT INTO proven_ram SELECT 10000 + i, pg_temp.vec(i + 11) FROM generate_series(1, 500) i;
 SELECT proven_fold('proven_ram_old'::regclass) AS folded_old, proven_fold('proven_ram_new'::regclass) AS folded_new;
-SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_ram_old'::regclass)) = 0 AND cardinality(pg_temp.ram_files('proven_ram_old'::regclass)) = 1
-  AND cardinality(pg_temp.ram_files('proven_ram_new'::regclass)) = 1, 'a fold writes the new cache to cache_dir and removes the old one, wherever it was') AS cache_dir;
-SELECT pg_temp.differing('cache_dir, after a fold', op, 'proven_ram', 'vector', ARRAY['']) FROM unnest(ARRAY['<->', '<=>']) op;
-SELECT 'proven_ram_new'::regclass::oid AS ram_new \gset
-DROP INDEX proven_ram_new;
-SELECT pg_temp.check(cardinality(pg_temp.ram_files(:ram_new)) = 0, 'DROP INDEX removes its cache from cache_dir') AS cache_dir;
--- A directory that cannot be made: builds and folds write to pg_proven instead.
-ALTER SYSTEM SET proven.cache_dir = '/proc/pg_proven_check_cannot_be_made';
-SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
-CREATE INDEX proven_ram_fallback ON proven_ram USING proven (embedding vector_cosine_ops);
-SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_ram_fallback'::regclass)) = 1, 'a cache_dir that cannot be made: the build''s cache goes to pg_proven') AS cache_dir;
-INSERT INTO proven_ram SELECT 20000 + i, pg_temp.vec(i + 13) FROM generate_series(1, 300) i;
-SELECT proven_fold('proven_ram_fallback'::regclass) AS folded, proven_fold('proven_ram_old'::regclass) AS folded_old;
-SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_ram_fallback'::regclass)) = 1 AND cardinality(pg_temp.disk_files('proven_ram_old'::regclass)) = 1,
-  '... and so do folds') AS cache_dir;
-SELECT pg_temp.differing('cache_dir that cannot be made', op, 'proven_ram', 'vector', ARRAY['']) FROM unnest(ARRAY['<->', '<=>']) op;
+SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_ram_old'::regclass)) = 1 AND cardinality(pg_temp.disk_files('proven_ram_new'::regclass)) = 1
+  AND NOT EXISTS (SELECT FROM pg_ls_dir('pg_proven_check_ram', true, false)),
+  'until a restart, a build and a fold write to pg_proven, and nothing is made in the new cache_dir') AS cache_dir;
+SELECT pg_temp.differing('cache_dir set and reloaded, built and folded', op, 'proven_ram', 'vector', ARRAY['']) FROM unnest(ARRAY['<->', '<=>']) op;
 ALTER SYSTEM RESET proven.cache_dir;
 SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
 SELECT pg_temp.check(current_setting('proven.cache_dir') = '', 'proven.cache_dir is reset') AS cache_dir;
-SELECT 'proven_ram_old'::regclass::oid AS ram_old, 'proven_ram_fallback'::regclass::oid AS ram_fallback \gset
+SELECT 'proven_ram_old'::regclass::oid AS ram_old, 'proven_ram_new'::regclass::oid AS ram_new \gset
 DROP TABLE proven_ram;
-SELECT pg_temp.check(cardinality(pg_temp.disk_files(:ram_old)) + cardinality(pg_temp.disk_files(:ram_fallback)) = 0, 'DROP TABLE removes the caches') AS cache_dir;
--- A fold that wrote its cache file but did not move the metapage on (an ERROR between the two, as
--- here; a crash that loses its WAL record, or a timeline that pg_rewind or a restore leaves, does
--- as much) is done again later, from other rows, under the same fold number. The file it left in
--- cache_dir is not taken for the cache of the fold done again, which went to pg_proven (here with
--- cache_dir unset meanwhile; a cache_dir that was full, or a backend that had not read its new
--- value yet, does as much), though it has the length the metapage gives.
-DROP TABLE IF EXISTS proven_undone;
-CREATE TABLE proven_undone (id int, embedding vector(64)) WITH (autovacuum_enabled = off);
-INSERT INTO proven_undone SELECT i, pg_temp.vec(i) FROM generate_series(1, 3000) i;
-ALTER SYSTEM SET proven.cache_dir = 'pg_proven_check_ram';
-SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
-CREATE INDEX proven_undone_i ON proven_undone USING proven (embedding vector_l2_ops);
-ANALYZE proven_undone;
-INSERT INTO proven_undone SELECT 10000 + i, pg_temp.vec(i + 5) FROM generate_series(1, 1500) i;
-DELETE FROM proven_undone WHERE id % 10 = 0;
-SET proven.inject_fault = 'fold_before_metapage';
-\set ON_ERROR_STOP 0
-\echo 'an ERROR "injected fault" is expected next:'
-VACUUM proven_undone;
-\set ON_ERROR_STOP 1
-RESET proven.inject_fault;
-SELECT pg_temp.check(cardinality(pg_temp.ram_files('proven_undone_i'::regclass)) = 2, 'the undone fold left its file in cache_dir') AS cache_dir;
-ALTER SYSTEM RESET proven.cache_dir;
-SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
--- (a cache as long as the undone fold's: added rows, queries among them, moved to new ctids)
-INSERT INTO proven_undone SELECT id + 487000, embedding FROM proven_undone WHERE id BETWEEN 10000 AND 20000 AND (id % 487 = 3 OR id % 5 = 2);
-DELETE FROM proven_undone WHERE id BETWEEN 10000 AND 20000 AND (id % 487 = 3 OR id % 5 = 2);
-VACUUM proven_undone;
-SELECT pg_temp.check(cardinality(pg_temp.disk_files('proven_undone_i'::regclass)) = 1, 'the fold done again wrote to pg_proven') AS cache_dir;
-ALTER SYSTEM SET proven.cache_dir = 'pg_proven_check_ram';
-SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
-SELECT pg_temp.differing('a fold done again, the undone one''s file left in cache_dir', '<->', 'proven_undone', 'vector', ARRAY['']);
-SELECT 'proven_undone_i'::regclass::oid AS undone \gset
-DROP TABLE proven_undone;
-SELECT pg_temp.check(cardinality(pg_temp.ram_files(:undone)) + cardinality(pg_temp.disk_files(:undone)) = 0, 'DROP TABLE removes the caches, the undone fold''s too') AS cache_dir;
-ALTER SYSTEM RESET proven.cache_dir;
-SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
+SELECT pg_temp.check(cardinality(pg_temp.disk_files(:ram_old)) + cardinality(pg_temp.disk_files(:ram_new)) = 0, 'DROP TABLE removes the caches') AS cache_dir;
 
 -- An index's cache file (as large as the index) goes when the transaction that drops it, or gives
 -- it a new file, commits, and not before: a rollback, of the transaction or of a savepoint, keeps
@@ -2392,7 +2337,11 @@ DROP TABLE proven_ver_z, proven_ver_bits;
 -- making custom plans, which have the value. A plan forced generic is priced from the planner's
 -- guess at the share the qual keeps (a third for `id < $2`; 4% pass); its first search is sized by
 -- that guess, and the share test searches wider, so it finds proven.recall's share less 0.02.
+-- (Sequential scans are off for the first check: on 8,000 rows a sequential scan and sort costs
+-- less than the index's custom plan too, since the rows a scan hands out are priced with their work,
+-- and the check is of the plan cache's choice between the index's plans.)
 SET proven.recall = 0.9;
+SET enable_seqscan = off;
 PREPARE proven_gen(vector, int) AS SELECT id FROM proven_cal WHERE id < $2 ORDER BY embedding <=> $1 LIMIT 10;
 CREATE FUNCTION pg_temp.gen_run(q vector) RETURNS int[] LANGUAGE plpgsql AS $$
 DECLARE r record; ids int[] := '{}';
@@ -2409,8 +2358,11 @@ END $$;
 SELECT count(pg_temp.gen_run(pg_temp.vec(i))) AS runs FROM generate_series(1, 8) i;
 SELECT pg_temp.check(plan LIKE '%proven_cal_cos%' AND plan LIKE '%(id < 400)%' AND plan NOT LIKE '%$2%',
   'after 8 runs, the plan cache still makes custom plans: ' || plan) AS generic FROM pg_temp.gen_plan(9) plan;
+RESET enable_seqscan;
+DEALLOCATE proven_gen;
+PREPARE proven_gen(vector, int) AS SELECT id FROM proven_cal WHERE id < $2 ORDER BY embedding <=> $1 LIMIT 10;
 SET plan_cache_mode = force_generic_plan;
-SELECT pg_temp.check(plan LIKE '%$2%', 'a plan forced generic (on 10,000 rows the sequential scan costs less than the index searched whole): ' || plan) AS generic FROM pg_temp.gen_plan(9) plan;
+SELECT pg_temp.check(plan LIKE '%$2%', 'a plan forced generic (on 8,000 rows the sequential scan costs less than the index searched whole): ' || plan) AS generic FROM pg_temp.gen_plan(9) plan;
 DEALLOCATE proven_gen;
 SET enable_seqscan = off;
 PREPARE proven_gen(vector, int) AS SELECT id FROM proven_cal WHERE id < $2 ORDER BY embedding <=> $1 LIMIT 10;

@@ -619,3 +619,6 @@ CREATE VIEW proven_reindexes AS
 SELECT r.index::regclass AS index, r.index AS index_oid, r.state, r.pid, r.since, r.next_try
 FROM proven_reindexes_info() r, (SELECT oid FROM pg_database WHERE datname = current_database()) d
 WHERE r.database = d.oid;
+
+-- The monitoring views, for pg_monitor's members (red team round 29).
+GRANT SELECT ON proven_table_reads, proven_reindexes, proven_rebuilds TO pg_monitor;

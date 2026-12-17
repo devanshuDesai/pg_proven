@@ -2970,6 +2970,10 @@ unsafe extern "C-unwind" fn amcostestimate(
         // read the table), and leaves the CPU to the rebuild.
         let rel = pg_sys::index_open((*info).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
         let ready = crate::rebuild::cache_ready(rel) || crate::rebuild::scan_waits(rel);
+        // (the vector's dimensions, for the work of the rows a scan hands out: 768 where the column
+        // has no declared size)
+        let dims = PgTupleDesc::from_pg_unchecked((*rel).rd_att).get(0).map_or(-1, |a| a.atttypmod);
+        let dims = if dims > 0 { dims as f64 } else { 768.0 };
         pg_sys::index_close(rel, pg_sys::NoLock as pg_sys::LOCKMODE);
         let price_out = move |startup: *mut pg_sys::Cost, total: *mut pg_sys::Cost| {
             if !ready {
@@ -3113,6 +3117,21 @@ unsafe extern "C-unwind" fn amcostestimate(
                     *startup += (fetched - priced) * random;
                     *total += (fetched - priced) * random;
                 }
+                // The work of handing those rows out, beyond their pages. A search sized for more rows
+                // takes more of them through the deeper levels before the first comes out, and each
+                // row handed out is checked, fetched and filtered. Measured on Cohere 1M as
+                // halfvec(768) under LIMIT 10 and 100 (lab/vec/pricesweep.py, partlimit.py; JOURNAL
+                // P140): each of a search's first 1,000 rows about 27 us (6.5 + 0.027 a dimension), each
+                // after about 6.5 us, and a search of every list of 62,500 rows about 1 ms before its
+                // first row (0.016 us a row). The unit is a sequential page read from the OS cache,
+                // about 1.3 us on that machine. Priced as a page a row and no more, a filter that keeps
+                // 0.1% of the rows under LIMIT 100 at random_page_cost 1.1 took the proven scan, 667 to
+                // 756 ms, against 149 ms for a sequential scan.
+                let mut seq_page = 1.0;
+                pg_sys::get_tablespace_page_costs((*rel).reltablespace, std::ptr::null_mut(), &mut seq_page);
+                let us = fetch * 6.5 + fetch.min(1000.0) * 0.027 * dims + (*info).tuples.max(1.0) * 0.016;
+                *startup += us / 1.3 * seq_page;
+                *total += us / 1.3 * seq_page;
             }
         }
         // The rows a signature column's quals keep only by chance (`chance_priced`): each one the
