@@ -1528,7 +1528,7 @@ enum NotMade {
 
 /// A segment, and the filter columns after it, built into a new cache file.
 struct Made {
-    map: memmap2::MmapMut,
+    map: crate::sigbus::GuardedMut,
     tmp: store::TempFile, // removed if the build or the switch fails
     path: std::path::PathBuf,
     generation: u64,
@@ -1710,6 +1710,7 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
     // (proven.inject_fault = 'build_step_slow': the build's thread first spends 20 s in a step that
     // reads no stop flag, as the kernel's eigendecomposition does at many dimensions)
     let slow = crate::fault("build_step_slow");
+    let cut = store::cut_for_tests(); // (read here: the build's threads may not read a setting)
     let built = wait_for(&stop, || {
         pool.install(|| {
             if slow {
@@ -1729,7 +1730,7 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
                 segment_bytes = len.next_multiple_of(8);
                 let mut failed = None;
                 for (i, (_, tmp)) in places.iter().enumerate() {
-                    match store::create_mapped(tmp, segment_bytes + filter_columns * 8 * (n + words) + sums_len) {
+                    match store::create_mapped(tmp, segment_bytes + filter_columns * 8 * (n + words) + sums_len, cut) {
                         Ok(map) => {
                             chosen = i;
                             return Ok(map);
@@ -1755,6 +1756,11 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
     }
     let mut map = built?;
     let (path, tmp) = places.into_iter().nth(chosen).expect("the place the build took");
+    // (a write through the map that faulted, as on a full copy-on-write file system: the file
+    // lacks those bytes, and what the build would read back of it is not the file's)
+    if let Some(why) = map.failed() {
+        return Err(NotMade::Failed(format!("could not write cache file {}: {why}", tmp.display())));
+    }
     if sums_len > 0 && !store::sums_columns(&map[..]) {
         sums_len = 0;
         map = store::shorten_mapped(map, &tmp, segment_bytes + filter_columns * 8 * (n + words)).unwrap_or_else(|e| error!("proven: could not write cache file {}: {e}", tmp.display()));
@@ -1768,6 +1774,12 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
     // (a map is page-aligned, as reading the segment back needs)
     let (seg_part, columns) = map.split_at_mut(segment_bytes);
     let (at, rows_in) = proven::ids_at(&seg_part[..proven::HEAD_BYTES]).unwrap_or_else(|e| error!("proven: {e}"));
+    // (for tests: a write that faults after the check above, on the page of the middle row's id
+    // slot, as a rewrite of a page written back can on a full copy-on-write file system; round 30,
+    // A1. The check at the end of this function finds it.)
+    if rows_in > 0 && crate::fault("cache_map_late") {
+        crate::sigbus::fault_for_tests(seg_part[at + 8 * (rows_in / 2)..].as_ptr() as usize);
+    }
     let mut order = Vec::new();
     if order.try_reserve_exact(rows_in).is_err() {
         out_of_memory("the segment's row order", rows_in * 4);
@@ -1841,6 +1853,19 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
         }
     }
     drop(seg);
+    // The file written out before anything read back from it goes further. A write error the
+    // kernel meets when it writes a page back raises no signal: the page is marked clean, and once
+    // evicted reads back as the file's zeros, as it was on the disk; the error comes back only to a
+    // flush (round 31, A1). (`cache_flush_eio`, for tests: such an error.)
+    let flushed = if crate::fault("cache_flush_eio") { Err(std::io::Error::from_raw_os_error(libc::EIO)) } else { map.flush() };
+    if let Err(e) = flushed {
+        return Err(NotMade::Failed(format!("could not write cache file {}: {e}", tmp.display())));
+    }
+    // (a read or write through the map that faulted after the check above: what was read back
+    // since, the rows' order and the read checks made again over it, is not the file's; round 30, A1)
+    if let Some(why) = map.failed() {
+        return Err(NotMade::Failed(format!("could not write cache file {}: {why}", tmp.display())));
+    }
     Ok(Made { map, tmp, path, generation, segment_bytes, shape, recall, filtered, recall100, order, crowd })
 }
 
@@ -1968,6 +1993,29 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
                     pgrx::check_for_interrupts();
                 }
             }
+            // (the rows just appended were read from the temporary file's map: a read of it that
+            // faulted gave zeros; round 31's notes)
+            if map.as_ref().is_some_and(|m| m.failed().is_some()) {
+                error!("proven: a read of the build's temporary file failed (SIGBUS): the build stops, and keeps nothing it made from it");
+            }
+        }
+        // The spool was written with write() and read back through its map; it is never synced. A
+        // write error the kernel met when it wrote a page of it back raised no signal, and the page,
+        // marked clean and evicted, read back as zeros: rows the build took for zero vectors. Such an
+        // error is asked for here, after the spool's last read and before any page of the index is
+        // written from what was read (round 32, A1). (SYNC_FILE_RANGE_WAIT_BEFORE starts no writing;
+        // it waits for what is under way and returns an error met since the file was opened.)
+        // (`spool_eio`, for tests: such an error.)
+        if state.vectors.written > 0 {
+            // (FileSize opens the descriptor again if fd.c closed it to stay under its limit; an error
+            // never seen by anyone is reported to a descriptor opened after it, too)
+            pg_sys::FileSize(state.vectors.file);
+            let fd = pg_sys::FileGetRawDesc(state.vectors.file);
+            let rc = if crate::fault("spool_eio") { -1 } else { libc::sync_file_range(fd, 0, 0, libc::SYNC_FILE_RANGE_WAIT_BEFORE) };
+            if rc != 0 {
+                let e = if crate::fault("spool_eio") { std::io::Error::from_raw_os_error(libc::EIO) } else { std::io::Error::last_os_error() };
+                error!("proven: a write of the build's temporary file failed ({e}): the build stops, and keeps nothing it made from it");
+            }
         }
         drop(map);
         pg_sys::FileClose(state.vectors.file);
@@ -1975,6 +2023,11 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
         if let Some(m) = made {
             generation = m.generation;
             let cache_bytes = m.map.len() as u64;
+            // (for tests: a read of the map that faults while its bytes go to the pages, as a page
+            // written back and read again from a bad sector does; round 30, A1)
+            if crate::fault("cache_map_late_copy") {
+                crate::sigbus::fault_for_tests(m.map[m.map.len() / 2..].as_ptr() as usize);
+            }
             let id = match hash_key {
                 // Format 5: the model, the ctids and hashes, and the filter columns go to the pages;
                 // the segment's codes only to the cache file.
@@ -1990,6 +2043,11 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
                     None
                 }
             };
+            // A read or write through the map that faulted since `make_segment` asked: the pages just
+            // written may hold its zeros. The ERROR rolls the build back, pages and all (round 30, A1).
+            if let Some(why) = m.map.failed() {
+                error!("proven: could not write cache file {}: {why}", m.path.display());
+            }
             store::finish_cache(m.map, &m.tmp, &m.path, id).unwrap_or_else(|e| warning!("proven: could not write cache file {}: {e}", m.path.display()));
         } else if n == 0 {
             generation = store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &[], 0, 0, filter_columns, 0, state.d, (0, 0, 0), order.metric(), [(0, 0.0); 16], [0.0; 16], [0.0; 16], store::new_generation(), 0.0, empty_v5, 0.0).generation;
@@ -3901,9 +3959,31 @@ unsafe fn grow_once(index: pg_sys::Relation, meta: &store::Meta) -> Result<bool,
         // directory for dropped indexes' files: an insert's catalog snapshot does not see an index
         // another transaction is creating.)
         let id = meta.v5().then(|| store::CacheId { generation: made.generation, fold: 0, nonce: 0, rows: n as u64, folded: 0 });
+        // (for tests: a read of the map that faults while its bytes are copied to the pages; injected
+        // in adopt's last check, after the pages are written, so that the check itself is tested)
+        let late_copy = crate::fault("cache_map_late_copy");
+        // A read or write through the map that faulted: neither the file nor the pages may take its
+        // bytes, and the metapage is not moved to them (adopt asks again before it writes it).
+        let failed = |made: &Made| made.map.failed().map(|why| NotMade::Failed(format!("could not write cache file {}: {why}", made.path.display())));
+        if let Some(e) = failed(&made) {
+            return Err(e);
+        }
         let named = store::name_cache_kept(&made.map, &made.tmp, &made.path, id).map_err(|e| warning!("proven: could not write cache file {}: {e}", made.path.display())).is_ok();
-        let adopted = store::adopt(index, meta, &what, encode);
+        let adopted = store::adopt(index, meta, &what, encode, || {
+            if late_copy {
+                crate::sigbus::fault_for_tests(made.map[made.map.len() / 2..].as_ptr() as usize);
+            }
+            made.map.failed().is_none()
+        });
         drop(seg);
+        if !adopted {
+            if let Some(e) = failed(&made) {
+                if named {
+                    let _ = std::fs::remove_file(&made.path);
+                }
+                return Err(e);
+            }
+        }
         if !adopted && named {
             let _ = std::fs::remove_file(&made.path);
         }

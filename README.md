@@ -288,10 +288,20 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   after a start, or folds a cache forward itself, still holds its slot for as long as that takes. A
   check waits at most a second for an index's lock: an index that DDL holds (a plain `REINDEX`,
   say) is passed over until the next check, rather than holding a slot for the DDL's length. A check is a worker connected to the database that
-  starts the rebuild of each proven index with no cache on this node (template0 and template1 are
-  not checked, nor a database with `datallowconn = false`, which before failed its check with a
-  FATAL every 30 s on a standby; a database left invalid by an interrupted `DROP DATABASE` still
-  fails its connection so). It takes milliseconds once every cache is noted; at startup it reads
+  starts the rebuild of each proven index with no cache on this node. Some databases are not
+  checked: template0 and template1; a database with `datallowconn = false` (before, its check
+  failed with a FATAL every 30 s on a standby); one that an interrupted `DROP DATABASE` left
+  invalid; a directory with no `pg_database` row; and a template database (a check connected to one
+  makes `CREATE DATABASE ... TEMPLATE` fail once its 5 s wait runs out). The launcher, connected
+  to no database, reads `pg_database` in a transaction of its own, with the workers' settings (read
+  committed, no timeouts), before it starts a check. In `tests/once.py` X74 the round 29 library
+  logged 12 or 13 FATALs in 35 s for an invalid database and a directory with no row, this one
+  none. The launcher shows in `pg_stat_activity`. `pg_cancel_backend` does nothing to it.
+  `pg_terminate_backend` ends it, with the FATAL "terminating background worker ... due to
+  administrator command" that each shutdown logs too, and the postmaster starts it again 10 s
+  later with its schedule anew: it checks every database again, and does not count checks still
+  running, so for a while more than `proven.max_check_workers` may run. A check takes
+  milliseconds once every cache is noted; at startup it reads
   each cache file it has not noted whole, holding that index's lock but no snapshot (seconds at
   10M rows from the page cache, up to about a minute from disk; before round 29, A3, it held a
   snapshot too, a recovery conflict on a standby), and at each `proven.verify_interval` every file
@@ -594,6 +604,38 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   before stayed connected. A process notes at most 32,768 maps at once (a partition's index takes
   its cache file, its mask and up to about ten files of unfolded rows); a read error under a map
   past those ends the server's sessions as before.
+
+  A write through a map faults the same way where the file system cannot give the page room: a
+  copy-on-write file system near full (on btrfs a write to a page can need new room after
+  `posix_fallocate`, which pg_proven calls before it writes a file, succeeded), or a file cut
+  short under the map. So the maps that a build, a fold and a rebuild write their files through
+  are noted too. A write that faults goes on into a new page of the process's memory, of zeros,
+  which the file never sees; what that page held before reads back as zeros. A write error the
+  kernel meets when it writes a page back raises no signal: the page is marked clean and, once
+  evicted, reads back as the file's zeros; only a flush reports the error. So each writer flushes
+  the map after its last write to it, asks again after its last read, and discards the file on a
+  SIGBUS or a failed flush
+  (round 31, A1); what it wrote to the index's pages from that read is rolled back with its
+  transaction, or the metapage is not moved to it. The build's temporary file of vectors, written
+  with `write` and never synced, is asked for such an error (`sync_file_range`, which starts no
+  writing) after its last read (round 32, A1). So: `CREATE INDEX` fails with an ERROR (its transaction, pages and
+  all, rolls back); an index created empty keeps its rows as vectors, and its first segment is not
+  adopted; a fold fails with an ERROR at its next 8,192 rows or at its end; a rebuild at its next
+  chunk of rows or at its end (it is tried again after 2 s, doubling). In X73 a file being written
+  was cut to nothing under its map, so that every write faulted; in other cases a fault was put on
+  one page after the build had first asked, or in a grow after its pages were written, or the
+  flush was made to fail with EIO (each simulated by a fault point, not by a failing device) (round 30, A1: without the later asks, `CREATE INDEX` succeeded
+  with a WARNING, and once the cache was made again from the pages 1 of 20 exact searches gave
+  other rows than a sequential scan). Each failed with an ERROR that names the SIGBUS or the I/O
+  error, or was not adopted, every search was exact, and the server did not restart; without the fault, the rebuild
+  made the cache 4 s later. Until a writer stops, the pages that faulted are memory of the
+  backend's: a build, written by the kernel in one call, holds up to its cache file's size. Where the backend cannot get such a page (`vm.overcommit_memory = 2` at its
+  limit, `vm.max_map_count`), or the OOM killer takes it, the server restarts, as it did before
+  for every such fault. A real btrfs volume was not tested here (`mkfs.btrfs` is not installed).
+  In X75 a real device failed its writes at writeback: an ext4 file system on a loop device whose
+  backing file lies on a 16 MB tmpfs, as `proven.cache_dir`. The kernel logged its I/O errors;
+  `CREATE INDEX` of 40,000 rows failed with "No space left on device", which the build's flush
+  reported, and left no index. On the round 29 library the same build committed, with no error.
 
   The checksums are sums of 32-bit lanes with distinct prime weights, checked over groups of
   units. They catch every 1- and 2-bit error in a group, 1 to 4 flipped bits in one 32-bit word,
@@ -1958,9 +2000,21 @@ output folder).
   x86 machine. Priced for their pages only, a filter that kept 0.1% of the rows under LIMIT 100 at
   `random_page_cost` 1.1 took the proven scan, 667 to 756 ms, against 149 ms for a sequential scan,
   and a filter with a B-tree that kept 1% under LIMIT 10 took it, 67 to 73 ms, against 15 to 17 ms
-  for a bitmap scan and a sort. Both now take the faster plan (`tests/once.py` X69;
-  open-search-bench JOURNAL P140). Where a plan still looks wrong, time it against the plan with
-  `enable_indexscan` off.
+  for a bitmap scan and a sort. Both now take the faster plan when the query holds its values
+  (`tests/once.py` X69; open-search-bench JOURNAL P140). The work per dimension was fitted at 768
+  dimensions only. A prepared statement's generic plan, which drivers get after five runs, prices
+  such a filter's rows from the planner's guess at the share it keeps, and with `LIMIT $1` (as many
+  drivers bind it) does not price them at all; so it may keep the proven scan where plans for the
+  values would not (round 30, A4; by the red team's estimate from X69's times, about 134 ms against
+  56 ms there). Pricing it as if the filter kept one row would make the generic plan a sequential
+  scan for every value, also for values where the proven scan is many times faster, so it is left so.
+  The price also errs for an approximate search, toward other plans (it is priced as an exact one,
+  with the search of every list); for a `vector` column with no declared dimensions, priced at 768
+  (toward the proven scan for wider vectors, such as 1,536, and toward other plans for narrower
+  ones); and where `seq_page_cost` is far from
+  1, as the work is priced in sequential page reads (below 1, toward the proven scan).
+  Where a plan still looks wrong, time it against the plan with `enable_indexscan` off, or set
+  `plan_cache_mode = force_custom_plan` for that statement's role or database.
   Make one for each JSONB expression the application filters by, as the application writes it:
   `(meta->>'year')::integer` is another expression than `meta->>'year'`. A call such as
   `jsonb_path_match(meta, ...)` is not covered.

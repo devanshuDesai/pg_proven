@@ -1182,9 +1182,15 @@ fn write_run(path: &Path, lsn: u64, extra: &Extra, heads: &[u8], gone: bool, spa
         out.write_all(&vec![0u8; at - RUN_HEADER - heads.len()])?;
         extra.write_to(&mut out)?;
         let file = out.into_inner().map_err(|e| e.into_error())?;
-        // (the checksum of all the file holds, read back through a map of it: from the page cache)
+        // (the checksum of all the file holds, read back through a map of it: from the page cache;
+        // the map guarded, so that a read error there is this write's failure, not the server's)
         // SAFETY: a read-only map of the file this backend has just written and alone holds.
-        let sum = checksum_ticked(&unsafe { Mmap::map(&file) }?, || pgrx::check_for_interrupts());
+        let back = crate::sigbus::Guarded::new(unsafe { Mmap::map(&file) }?);
+        let sum = checksum_ticked(&back, || pgrx::check_for_interrupts());
+        if let Some(why) = back.failed() {
+            return Err(io::Error::other(why));
+        }
+        drop(back);
         (&file).write_all(&[sum.to_le_bytes(), RUN_TRAILER.to_le_bytes()].concat())?;
         fs::rename(&*tmp, path)?;
         tmp.published = true;
@@ -1244,7 +1250,10 @@ fn map_run(path: &Path, seg: &Segment, head: usize, span: (u64, u64), generation
     let name = path.file_name().unwrap_or_default().as_encoded_bytes();
     let seen = Seen::of(&before, sum, name);
     let held = verified::holds(&seen);
-    // (the whole file the first time; a cancel stops it)
+    // (the whole file the first time; a cancel stops it. A page of a run file that a write error at
+    // writeback left to read back as zeros is caught later too: each record the kernel reads is
+    // checked against its CRC-32C, which zeros fail. Read whole at every map, a run file of up to
+    // 65,536 rows, tens of MB, made each new backend's first search slow; round 33, A1.)
     if checksum(&map[..RUN_HEADER - 8]) != word(RUN_HEADER - 8) || (!held && checksum_ticked(&map[..len - 16], || pgrx::check_for_interrupts()) != sum) || map.failed().is_some() {
         // (in the server's log, as for a cache file: the bytes changed after they were written)
         verified::damaged(&before);
@@ -2538,14 +2547,18 @@ fn seal(to: &Path, len: usize, id: Option<&CacheId>) -> io::Result<()> {
 
 /// Writes a cache file of a `len`-byte cache at `to` by filling a map of it (so it costs page
 /// cache, not memory), ends it with its checksum, and syncs it.
-fn write_mapped(to: &Path, len: usize, id: Option<&CacheId>, fill: impl FnOnce(&mut [u8])) -> io::Result<()> {
+fn write_mapped(to: &Path, len: usize, id: Option<&CacheId>, fill: impl FnOnce(&mut [u8], crate::sigbus::Watch)) -> io::Result<()> {
     fs::create_dir_all(to.parent().expect("a file in a directory"))?;
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(to)?;
     let tlen = if id.is_some() { TRAILER5_LEN } else { TRAILER_LEN };
     file.set_len((len + tlen) as u64)?;
     reserve(&file, len + tlen)?;
     // SAFETY: our own new file, mapped by nothing else.
-    let mut map = unsafe { MmapMut::map_mut(&file)? };
+    let mut map = crate::sigbus::GuardedMut::new(unsafe { MmapMut::map_mut(&file)? });
+    if cut_for_tests() {
+        let _ = file.set_len(0);
+    }
+    let watch = map.watch();
     // The file goes to the disk a few MB at a time, each piece written before the next starts:
     // while the map fills, a thread sweeps it, and the rest goes after. A sync of the whole file
     // at the end, or a request every 50 ms to start writing all that is dirty, puts hundreds of
@@ -2575,18 +2588,27 @@ fn write_mapped(to: &Path, len: usize, id: Option<&CacheId>, fill: impl FnOnce(&
         });
         // (set on the way out, an ERROR's unwinding included, so the scope can end)
         let _done = Done(&done);
-        fill(&mut map[..len]);
+        fill(&mut map[..len], watch);
     });
     write_out(fd, len, &std::sync::atomic::AtomicBool::new(false), &failed);
     match failed.load(std::sync::atomic::Ordering::Relaxed) {
         0 => {}
         e => return Err(io::Error::from_raw_os_error(e)),
     }
+    map.check()?;
     let sum = checksum(&map[..len]);
     map[len..].copy_from_slice(&trailer(sum, id));
     map.flush()?;
+    map.check()?;
     drop(map);
     file.sync_all()
+}
+
+/// For tests (`proven.inject_fault = 'cache_map_cut'`): whether a file being written through a map
+/// is cut to nothing under it, so that each write through the map faults, as on a full
+/// copy-on-write file system (round 27, A5). On the backend's own thread only.
+pub(crate) fn cut_for_tests() -> bool {
+    crate::fault("cache_map_cut")
 }
 
 /// Runs `f`, which starts threads, with every signal blocked in this thread: the threads inherit
@@ -2667,8 +2689,11 @@ pub(crate) fn cache_paths(index: pg_sys::Relation, generation: u64) -> Vec<(Path
         .collect()
 }
 
-/// A new file of `len` zeroed bytes at `tmp`, its blocks reserved, mapped for writing.
-pub(crate) fn create_mapped(tmp: &Path, len: usize) -> io::Result<MmapMut> {
+/// A new file of `len` zeroed bytes at `tmp`, its blocks reserved, mapped for writing (a write that
+/// faults marks the map: `GuardedMut::failed`, which the writer asks before it uses the file).
+/// `cut`: `cut_for_tests`, asked on the backend's own thread (a build calls this from one of its
+/// threads, which may not read a setting).
+pub(crate) fn create_mapped(tmp: &Path, len: usize, cut: bool) -> io::Result<crate::sigbus::GuardedMut> {
     fs::create_dir_all(tmp.parent().expect("a file in a directory"))?;
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(tmp)?;
     file.set_len(len as u64)?;
@@ -2678,24 +2703,29 @@ pub(crate) fn create_mapped(tmp: &Path, len: usize) -> io::Result<MmapMut> {
     }
     reserved?;
     // SAFETY: our own new file, mapped by nothing else.
-    unsafe { MmapMut::map_mut(&file) }
+    let map = crate::sigbus::GuardedMut::new(unsafe { MmapMut::map_mut(&file)? });
+    if cut {
+        let _ = file.set_len(0);
+    }
+    Ok(map)
 }
 
 /// Makes a build's file, written through `create_mapped` and mapped by `map`, `len` bytes long
 /// (shorter than it was: what is past `len` is dropped), and maps it again.
-pub(crate) fn shorten_mapped(map: MmapMut, tmp: &Path, len: usize) -> io::Result<MmapMut> {
+pub(crate) fn shorten_mapped(map: crate::sigbus::GuardedMut, tmp: &Path, len: usize) -> io::Result<crate::sigbus::GuardedMut> {
+    map.check()?;
     drop(map);
     let file = OpenOptions::new().read(true).write(true).open(tmp)?;
     file.set_len(len as u64)?;
     // SAFETY: our own new file, mapped by nothing else.
-    unsafe { MmapMut::map_mut(&file) }
+    Ok(crate::sigbus::GuardedMut::new(unsafe { MmapMut::map_mut(&file)? }))
 }
 
 /// Ends a build's cache, written through `create_mapped`, with its checksum, syncs it and gives it
 /// its name. Best effort: a search makes a missing cache again from the pages. The index's own
 /// other files (those of the file a REINDEX or TRUNCATE replaces) are left to the end of the
 /// transaction (`built`), which may yet roll the build back.
-pub(crate) fn finish_cache(map: MmapMut, tmp: &Path, path: &Path, id: Option<CacheId>) -> io::Result<()> {
+pub(crate) fn finish_cache(map: crate::sigbus::GuardedMut, tmp: &Path, path: &Path, id: Option<CacheId>) -> io::Result<()> {
     let result = name_cache(map, tmp, path, id);
     let own = path.file_name().and_then(|n| n.to_str()).and_then(|n| ident_of(n.trim_end_matches(".seg")));
     if let Some(db) = db_of(path) {
@@ -3903,8 +3933,14 @@ fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], 
     let id = id.map(|i| CacheId { rows: n as u64, ..i });
     // A fold writes the whole cache (7 GB at 10M rows): it answers a cancel or a termination every
     // 8,192 rows, not only at its end (an ERROR unwinds through the writing and removes the file).
-    write_mapped(to, len, id.as_ref(), |out| {
-        fold.write_with(&mut out[..fold.len()], || pgrx::check_for_interrupts()).unwrap_or_else(|e| error!("proven: {e}"));
+    // (A write that faults, as on a full copy-on-write file system, ends it at the next 8,192 rows
+    // too, so that it holds no more than that in memory: `sigbus::Watch`.)
+    write_mapped(to, len, id.as_ref(), |out, watch| {
+        fold.write_with(&mut out[..fold.len()], || {
+            pgrx::check_for_interrupts();
+            watch.stop_if_failed(to);
+        })
+        .unwrap_or_else(|e| error!("proven: {e}"));
         if sums_columns(out) != sums_columns(from.bytes) {
             error!("proven: a fold's segment does not keep the read checks its source keeps");
         }
@@ -3913,6 +3949,7 @@ fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], 
         for i in 0..n {
             if columns > 0 && i % 8192 == 8191 {
                 pgrx::check_for_interrupts();
+                watch.stop_if_failed(to);
             }
             for c in 0..columns {
                 let (value, null) = match fold.source(i) {
@@ -4289,7 +4326,7 @@ pub(crate) struct Made<'a> {
 /// caller holds the fold lock, so nothing else folds or removes rows meanwhile; appenders wait on
 /// the metapage, and one that made its record for the old layout finds the generation changed
 /// (`append`) and makes it again. The old delta's blocks stay, unused, until a REINDEX.
-pub(crate) unsafe fn adopt(index: pg_sys::Relation, meta: &Meta, made: &Made, mut encode: impl FnMut(&[u8]) -> Option<Vec<u8>>) -> bool {
+pub(crate) unsafe fn adopt(index: pg_sys::Relation, meta: &Meta, made: &Made, mut encode: impl FnMut(&[u8]) -> Option<Vec<u8>>, sound: impl Fn() -> bool) -> bool {
     // SAFETY: the metapage is held exclusively throughout, so nothing appends meanwhile and no reader
     // sees the new layout before every page of it is written; the new pages are past every block the
     // metapage counts, so no reader reads them before then either.
@@ -4370,6 +4407,11 @@ pub(crate) unsafe fn adopt(index: pg_sys::Relation, meta: &Meta, made: &Made, mu
             pg_sys::GenericXLogFinish(state);
         }
         next.delta_bytes = delta.len() as u64;
+        // (`sound`: the bytes just written came through a map that no read or write faulted under,
+        // round 30, A1; if not, the metapage stays, and the pages written are unused, as after a crash)
+        if !sound() {
+            return false;
+        }
         // The metapage, with room for every field (one written before they existed is shorter).
         let state = pg_sys::GenericXLogStart(index);
         let page = pg_sys::GenericXLogRegisterBuffer(state, meta_buf.0, 0).cast::<u8>();
@@ -4384,8 +4426,8 @@ pub(crate) unsafe fn adopt(index: pg_sys::Relation, meta: &Meta, made: &Made, mu
 /// are): for `am::grow`, which names the file before the metapage names its segment (`adopt`), so
 /// that a backend that reads the metapage then finds the file, and the planner neither prices the
 /// index out nor starts a rebuild meanwhile. Best effort, as `name_cache` is.
-pub(crate) fn name_cache_kept(map: &MmapMut, tmp: &Path, path: &Path, id: Option<CacheId>) -> io::Result<()> {
-    let result = map.flush().and_then(|()| {
+pub(crate) fn name_cache_kept(map: &crate::sigbus::GuardedMut, tmp: &Path, path: &Path, id: Option<CacheId>) -> io::Result<()> {
+    let result = map.check().and_then(|()| map.flush()).and_then(|()| map.check()).and_then(|()| {
         seal(tmp, map.len(), id.as_ref())?;
         let file = File::open(tmp)?;
         fs::rename(tmp, path)?;
@@ -4403,9 +4445,9 @@ pub(crate) fn name_cache_kept(map: &MmapMut, tmp: &Path, path: &Path, id: Option
 /// its file without one too, by `name_cache_kept`: their catalog snapshot does not see an index
 /// another transaction is still creating, so a sweep from there could take its file.) Best effort,
 /// as `finish_cache` is.
-pub(crate) fn name_cache(map: MmapMut, tmp: &Path, path: &Path, id: Option<CacheId>) -> io::Result<()> {
+pub(crate) fn name_cache(map: crate::sigbus::GuardedMut, tmp: &Path, path: &Path, id: Option<CacheId>) -> io::Result<()> {
     let len = map.len();
-    let result = map.flush().and_then(|()| {
+    let result = map.check().and_then(|()| map.flush()).and_then(|()| map.check()).and_then(|()| {
         drop(map);
         seal(tmp, len, id.as_ref())?; // the checksum a backend verifies when it maps the file
         let file = File::open(tmp)?;

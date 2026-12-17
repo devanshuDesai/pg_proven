@@ -1551,7 +1551,7 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
             })
         };
         let Some(tmp) = tmp else { return Outcome::Gone("the index is gone".to_owned()) };
-        match store::create_mapped(&tmp, total) {
+        match store::create_mapped(&tmp, total, store::cut_for_tests()) {
             Ok(map) => {
                 made = Some((tmp, map, root));
                 break;
@@ -1560,6 +1560,9 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
         }
     }
     let Some((tmp, mut map, root)) = made else { error!("proven: could not write a rebuild's file in any cache directory") };
+    // (a write that faults, as on a full copy-on-write file system, ends the rebuild at its next
+    // chunk, and the file goes with the unwinding: `sigbus::Watch`)
+    let watch = map.watch();
     map[seg_len..].copy_from_slice(&columns);
     let threads = crate::capped_threads(match REBUILD_THREADS.get() {
         // SAFETY: a setting's value.
@@ -1616,6 +1619,7 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
                 done += group.len() as u64;
                 set_phase(t, i, 1, done);
                 pgrx::check_for_interrupts();
+                watch.stop_if_failed(&tmp);
             }
             let clock = std::time::Instant::now();
             if let Some(h) = busy.take() {
@@ -1636,7 +1640,9 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
         present
     };
     let clock = std::time::Instant::now();
+    watch.stop_if_failed(&tmp);
     map.flush().unwrap_or_else(|e| error!("proven: could not write a rebuild's file: {e}"));
+    watch.stop_if_failed(&tmp);
     found.secs[2] += clock.elapsed().as_secs_f64();
     drop(map);
     set_phase(t, i, 2, order.len() as u64);

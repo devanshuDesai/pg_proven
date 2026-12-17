@@ -63,6 +63,7 @@ pub(crate) fn register() {
         .set_type("proven preload launcher")
         .set_function("proven_preload_launcher")
         .set_library("pg_proven")
+        .enable_spi_access() // (a connection to no database: `connectable` reads the shared pg_database)
         .set_start_time(BgWorkerStartTime::ConsistentState)
         .set_restart_time(Some(Duration::from_secs(10)))
         .load();
@@ -119,6 +120,43 @@ fn main_files(dir: &std::path::Path) -> u64 {
     sig
 }
 
+/// The databases a check can connect to: those with a row in pg_database that is valid, allows
+/// connections and is not a template (a check connected to one makes `CREATE DATABASE ... TEMPLATE`
+/// fail, round 30, A6). A database that an interrupted DROP DATABASE left invalid (datconnlimit -2), and a
+/// directory with no row (a dropped database's, left behind), failed each check's connection with a
+/// FATAL in the log, every period: BGWORKER_BYPASS_ALLOWCONN does not pass over either (round 28's
+/// notes). Read in a transaction of the launcher's, connected to no database (the shared catalogs
+/// only, as Postgres's logical replication launcher is).
+fn connectable() -> std::collections::HashSet<u32> {
+    BackgroundWorker::transaction(|| {
+        let mut out = std::collections::HashSet::new();
+        // SAFETY: a heap scan of a shared catalog under its catalog snapshot, in a transaction, as
+        // autovacuum's launcher reads the same list (get_database_list); each tuple's fixed part read
+        // while the scan holds its page.
+        unsafe {
+            let rel = pg_sys::table_open(pg_sys::DatabaseRelationId, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+            let scan = pg_sys::table_beginscan_catalog(rel, 0, std::ptr::null_mut());
+            loop {
+                let tuple = pg_sys::heap_getnext(scan, pg_sys::ScanDirection::ForwardScanDirection);
+                if tuple.is_null() {
+                    break;
+                }
+                let form = pg_sys::GETSTRUCT!(tuple).get().cast::<pg_sys::FormData_pg_database>();
+                // (-2: DATCONNLIMIT_INVALID_DB)
+                if (*form).datallowconn && !(*form).datistemplate && (*form).datconnlimit != -2 {
+                    out.insert(u32::from((*form).oid));
+                }
+            }
+            pg_sys::table_endscan(scan);
+            pg_sys::table_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        }
+        out
+    })
+}
+
+/// A handler that does nothing (the launcher's SIGINT).
+unsafe extern "C-unwind" fn ignore_signal(_: std::ffi::c_int) {}
+
 fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
@@ -143,6 +181,24 @@ fn start_check(db: u32, verify: bool) -> Option<DynamicBackgroundWorker> {
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn proven_preload_launcher(_arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM);
+    // SIGTERM is Postgres's `die`, as in the other workers, so that it ends the launcher also in a
+    // lock wait of its catalog scan (exit code 1: started again 10 s later, but not at a shutdown);
+    // SIGINT, a cancel, is ignored: there is no query of the launcher's to cancel, and an ERROR
+    // would restart it and lose its schedule (round 32, A4).
+    // SAFETY: this worker's own signal handlers, set before it waits on anything.
+    unsafe {
+        crate::set_signal(pg_sys::SIGTERM, Some(crate::fold::on_sigterm));
+        crate::set_signal(pg_sys::SIGINT, Some(ignore_signal));
+        pg_sys::BackgroundWorkerUnblockSignals();
+    }
+    // (to no database: the shared catalogs only, for `connectable`; its transactions read committed,
+    // with no timeout a role sets, whatever postgresql.conf says: `default_transaction_isolation =
+    // serializable` on a hot standby made each of them fail, and the launcher restart every 10 s;
+    // round 30, A3)
+    BackgroundWorker::connect_worker_to_spi(None, None);
+    // SAFETY: this worker's own settings, after it connected, as the other workers set theirs (no
+    // lock timeout: an ERROR there would restart the launcher and lose its schedule; round 31, A2).
+    unsafe { crate::worker_settings(c"0") };
     log!("proven: the preload launcher started");
     let (mut seen, mut due, mut running) = (HashMap::<u32, u64>::new(), HashMap::<u32, Vec<Instant>>::new(), HashMap::<u32, DynamicBackgroundWorker>::new());
     let mut known = HashMap::new();
@@ -194,11 +250,31 @@ pub extern "C-unwind" fn proven_preload_launcher(_arg: pg_sys::Datum) {
         verifying.retain(|db| running.contains_key(db));
         // (the databases due, the longest due first; at most proven.max_check_workers checks at
         // once: one past the cap is checked when a check ends, at a later turn of this loop)
-        let mut order: Vec<(Instant, u32)> = due.iter().filter_map(|(&db, t)| t.first().filter(|&&t| t <= now).map(|&t| (t, db))).collect();
+        // (by each database's oldest time past due: a periodic check's time is put first in its list,
+        // ahead of older ones; round 28's notes)
+        let mut order: Vec<(Instant, u32)> = due.iter().filter_map(|(&db, t)| t.iter().copied().filter(|&t| t <= now).min().map(|t| (t, db))).collect();
         order.sort();
+        // (read once in a turn that starts a check, at most: `connectable`)
+        let mut can = None;
         for (_, db) in order {
             if running.len() >= MAX_CHECK_WORKERS.get().max(1) as usize {
                 break;
+            }
+            if !running.contains_key(&db) && !can.get_or_insert_with(connectable).contains(&db) {
+                debug1!("proven: preload: database {db} is invalid, a template, allows no connections or has no row in pg_database: not checked");
+                // (its times to come are kept: a database whose row is not yet committed, as during
+                // CREATE DATABASE, is checked at the next; round 30, A6)
+                if let Some(times) = due.get_mut(&db) {
+                    times.retain(|&t| t > now);
+                }
+                // (and its verification moves on, else it is queued again at once, and pg_database
+                // scanned every second; round 31, A5)
+                if let Some(at) = verify_at.get_mut(&db) {
+                    if *at <= now {
+                        *at = now + every;
+                    }
+                }
+                continue;
             }
             let Some(times) = due.get_mut(&db) else { continue };
             // (one check of a database at a time: a busy one is checked at its next time)
@@ -226,6 +302,11 @@ pub extern "C-unwind" fn proven_preload_launcher(_arg: pg_sys::Datum) {
             unsafe { pg_sys::ProcessConfigFile(pg_sys::GucContext::PGC_SIGHUP) };
         }
     }
+    // Ended by SIGTERM: exit code 1, so that the postmaster starts it again 10 s later. Ended with
+    // code 0, a launcher that `pg_terminate_backend` ended was never started again until the server
+    // restarted (round 31, A2); at a shutdown the postmaster starts nothing again either way.
+    // SAFETY: a worker's own exit.
+    unsafe { pg_sys::proc_exit(1) };
 }
 
 #[pg_guard]

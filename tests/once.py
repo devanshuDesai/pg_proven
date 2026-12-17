@@ -10932,7 +10932,9 @@ def t_x66_preload_checks_governed():
         expect = size / (1 << 20)  # (seconds at 1 MB a second)
         log_a = n.log()[at:]
         fatal_nc = log_a.count('database "nc" is not currently accepting connections')
-        passed_over = "allows no connections: not checked" in log_a
+        # (the launcher passes over such a database before it starts a worker; the worker says the same
+        # if the database changed after the launcher read pg_database)
+        passed_over = re.search(r"allows no connections[^\n]*: not checked", log_a) is not None
         # (c) temporary tables, with the verification off
         n.sql("ALTER SYSTEM SET proven.verify_interval = 0")
         n.sql("ALTER SYSTEM SET proven.max_check_workers = 4")
@@ -11398,6 +11400,320 @@ def t_x72_cache_dir_after_restart():
           "an undone fold's file there not taken (check.sql's checks before round 27)",
           not failed and len(steps) == 11 and not any(bad.values()) and len(bad) == 7,
           f"failed {failed}; queries differing {bad}; files {seen if failed else ''}")
+
+
+def t_x73_write_map_sigbus():
+    """X73: round 27, A5. A write through the map of a cache file being written faults (SIGBUS) where the file system
+    cannot give the page room: a copy-on-write file system near full (on btrfs, a write can need room after
+    posix_fallocate succeeded), or a file cut short under the map. Here the file is cut to nothing under the map
+    (proven.inject_fault = 'cache_map_cut'), so that every write through it faults. Before, the backend died of the
+    signal and the postmaster ended every session and ran crash recovery. Now: (a) CREATE INDEX fails with an ERROR
+    that names the SIGBUS, and leaves no file; built again without the fault, exact. (b) A fold (proven_fold after
+    3,000 inserts) fails with such an ERROR, the index keeps its cache file, searches are exact; the fold again without
+    the fault, exact. (c) The rebuild worker, the cache file removed while the server was down and the fault set in
+    postgresql.conf: the rebuild fails and the log says why, searches are exact from the table; with the fault gone
+    (a reload), the cache is made, exact. Round 30, A1: a fault after the build's first check wrote zeros where the
+    rows' ids were read back, and the pages took them: (d) a write fault on the middle row's id slot after that check
+    (`cache_map_late`) and a read fault on the map just before the build's bytes go to the pages
+    (`cache_map_late_copy`) must each fail CREATE INDEX with that ERROR, and leave no index and no file; (e) the same faults, set in postgresql.conf, during the first
+    segment of an index created empty (the fold worker's, then proven_fold's): no segment is adopted (built_rows 0),
+    exact; without them, proven_fold adopts one, exact. Throughout, the server does not restart: a session opened at
+    each start is still there, and the log has no crash. Round 31, A1: a write error the kernel meets when it writes a
+    page back raises no signal, and the page then reads back as the file's zeros; `cache_flush_eio` makes the flush
+    before the build's last check report it (EIO), which must fail CREATE INDEX and keep a grow from being adopted, as
+    (d) and (e) do (the fault point stands in for the flush's result). In (e) `cache_map_late_copy` faults the map inside
+    adopt's last check, after the pages are written. Round 32, A1: the build's spool of vectors is never synced, so a
+    write error at its writeback is asked for after its last read (`spool_eio` stands in for that error): CREATE
+    INDEX must fail with it, and leave no index and no file."""
+    p = Node("wm73", 28959).init(conf="autovacuum = off\nproven.replaced_cache_keep = 0").start()
+    out, bad = {}, {}
+    try:
+        extensions(p)
+        load(p, n=20_000, d=64)
+        dboid = p.one("SELECT oid FROM pg_database WHERE datname = 'postgres'")
+
+        def temps():
+            # (a file being written that was not discarded: in pg_proven, outside the cache files' names)
+            return sorted(f.name for f in (p.dir / "pg_proven").rglob("*") if f.is_file() and ("tmp" in f.name or "tmp" in f.parent.name))
+
+        def caches():
+            d = p.dir / "pg_proven" / str(dboid)
+            return sorted(f.name for f in d.glob("*.seg")) if d.exists() else []
+
+        def failing(sql):
+            with p.connect() as c:
+                c.execute("SET proven.inject_fault = 'cache_map_cut'")
+                try:
+                    c.execute(sql)
+                    return ""
+                except psycopg.Error as e:
+                    return str(e).splitlines()[0][:220]
+
+        other = p.connect()
+        started = other.execute("SELECT pg_postmaster_start_time()").fetchone()[0]
+        log0 = len(p.log())
+        # (a)
+        err = failing("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        out["a"] = dict(error=err, index=p.one("SELECT count(*) FROM pg_class WHERE relname = 'items_ix'"), temps=temps(), caches=caches())
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        p.sql("ANALYZE items")
+        bad["a"] = exact(p, d=64, nq=5, plan="index")[0]
+        # (b)
+        load(p, n=3000, d=64, start_id=100_000, create=False)
+        before = caches()
+        err = failing("SELECT proven_fold('items_ix'::regclass)")
+        out["b"] = dict(error=err, kept=caches() == before, temps=temps())
+        bad["b, after the failed fold"] = exact(p, d=64, nq=5, plan="index")[0]
+        p.sql("SELECT proven_fold('items_ix'::regclass)")
+        out["b"]["folded"] = caches() != before
+        bad["b"] = exact(p, d=64, nq=5, plan="index")[0]
+        # (d)
+        out["d"] = {}
+        for fault in ("cache_map_late", "cache_map_late_copy", "cache_flush_eio", "spool_eio"):
+            with p.connect() as c:
+                c.execute(f"SET proven.inject_fault = '{fault}'")
+                try:
+                    c.execute("CREATE INDEX items_late ON items USING proven (embedding halfvec_l2_ops)")
+                    err = ""
+                except psycopg.Error as e:
+                    err = str(e).splitlines()[0][:160]
+            out["d"][fault] = dict(error="SIGBUS" in err or "Input/output error" in err, index=p.one("SELECT count(*) FROM pg_class WHERE relname = 'items_late'"), temps=temps())
+        bad["d"] = exact(p, d=64, nq=5, plan="index")[0]
+        # (e)
+        p.sql("CREATE TABLE grown (id int, embedding halfvec(64), cat int)")
+        p.sql("CREATE INDEX grown_ix ON grown USING proven (embedding halfvec_cosine_ops)")
+        out["e"] = {}
+        for fault in ("cache_map_late", "cache_map_late_copy", "cache_flush_eio"):
+            p.sql(f"ALTER SYSTEM SET proven.inject_fault = '{fault}'")
+            p.sql("SELECT pg_reload_conf()")
+            time.sleep(1)
+            if fault == "cache_map_late":
+                load(p, table="grown", n=12_000, d=64, create=False)
+                time.sleep(5)
+            try:
+                p.sql("SELECT proven_fold('grown_ix'::regclass)")
+            except psycopg.Error:
+                pass
+            out["e"][fault] = info(p, "grown_ix")["built_rows"]
+            bad[f"e, {fault}"] = exact(p, table="grown", d=64, nq=5, plan="index")[0]
+        p.sql("ALTER SYSTEM RESET proven.inject_fault")
+        p.sql("SELECT pg_reload_conf()")
+        time.sleep(1)
+        p.sql("SELECT proven_fold('grown_ix'::regclass)")
+        out["e"]["after"] = info(p, "grown_ix")["built_rows"]
+        bad["e"] = exact(p, table="grown", d=64, nq=5, plan="index")[0]
+        out["e"]["logged"] = sum(("SIGBUS" in line or "Input/output error" in line) and "keeps its" in line for line in p.log()[log0:].splitlines())
+        alive_ab = other.execute("SELECT pg_postmaster_start_time()").fetchone()[0] == started
+        other.close()
+        # (c)
+        files = [p.dir / "pg_proven" / str(dboid) / f for f in caches()]
+        p.stop()
+        for f in files:
+            f.unlink()
+        p.conf("proven.inject_fault = 'cache_map_cut'")
+        p.start()
+        other = p.connect()
+        started_c = other.execute("SELECT pg_postmaster_start_time()").fetchone()[0]
+        log1 = len(p.log())
+        bad["c, the rebuild failing"] = exact(p, d=64, nq=5, plan="index")[0]
+        t0 = time.time()
+        while time.time() - t0 < 60 and "SIGBUS" not in p.log()[log1:]:
+            time.sleep(0.5)
+        said = [line.split("LOG:", 1)[-1].strip()[:200] for line in p.log()[log1:].splitlines() if "SIGBUS" in line]
+        out["c"] = dict(logged=said[:1], caches_while_failing=caches())
+        p.conf("proven.inject_fault = ''")
+        p.sql("SELECT pg_reload_conf()")
+        t0 = time.time()
+        while time.time() - t0 < 120 and not caches():
+            exact(p, d=64, nq=1)
+            time.sleep(2)
+        out["c"]["made"] = bool(caches())
+        out["c"]["secs"] = round(time.time() - t0, 1)
+        bad["c"] = exact(p, d=64, nq=5, plan="index")[0]
+        alive_c = other.execute("SELECT pg_postmaster_start_time()").fetchone()[0] == started_c
+        other.close()
+        log = p.log()[log0:]
+        crashed = "terminated by signal" in log or "terminating any other active server processes" in log
+    finally:
+        p.destroy()
+    ok = ("SIGBUS" in out["a"]["error"] and out["a"]["index"] == 0 and not out["a"]["temps"] and not out["a"]["caches"]
+          and "SIGBUS" in out["b"]["error"] and out["b"]["kept"] and not out["b"]["temps"] and out["b"]["folded"]
+          and out["c"]["logged"] and not out["c"]["caches_while_failing"] and out["c"]["made"]
+          and all(v["error"] and v["index"] == 0 and not v["temps"] for v in out["d"].values())
+          and out["e"]["cache_map_late"] == 0 and out["e"]["cache_map_late_copy"] == 0 and out["e"]["cache_flush_eio"] == 0
+          and out["e"]["after"] >= 12_000 and out["e"]["logged"] >= 3
+          and alive_ab and alive_c and not crashed and not any(bad.values()) and len(bad) == 10)
+    check("X73: a write through a cache file's map that faults (SIGBUS) fails the build, fold or rebuild with an ERROR, "
+          "not the server (round 27, A5)", ok, f"{out}; queries differing {bad}; sessions alive {alive_ab}, {alive_c}; crash in the log {crashed}")
+
+
+def t_x74_check_skips_invalid_databases():
+    """X74: round 28's notes. A preload check of a database that an interrupted DROP DATABASE left invalid
+    (datconnlimit -2), or of a directory under base/ with no pg_database row (a dropped database's, left behind),
+    failed its connection with a FATAL at each check: BGWORKER_BYPASS_ALLOWCONN does not pass over either. Now the
+    launcher reads pg_database (connected to no database, as Postgres's logical replication launcher is) and starts
+    no check for them. Here: a database with a proven index marked invalid, then a file name added to its directory;
+    and a directory base/987654 with a relation-like file. Each change schedules 6 checks over 30 s; 35 s later, the
+    log may hold no FATAL for either. A valid database, changed at the same time, is still checked: its check logs
+    that it read and noted the new index's cache. A template database (datistemplate) is not checked either: marked
+    a template before its index is built, no check logs that it read and noted that index's cache, and a CREATE
+    DATABASE from it succeeds. A cancel leaves the launcher running; a terminate ends it, and a new one starts. A hot standby whose
+    postgresql.conf sets default_transaction_isolation = serializable starts its launcher once in 25 s, with no
+    "cannot use serializable mode" (round 30, A3)."""
+    n = Node("pl74", 28958).init(conf="proven.preload = on\nlog_min_messages = debug1", preload=True).start()
+    fatals, checked, tmpl_checked, copied, skipped, standby, signals = None, False, True, False, [], {}, {}
+    try:
+        extensions(n)
+        n.sql("CREATE DATABASE gone")
+        extensions(n, db="gone")
+        load(n, n=2000, d=32, db="gone")
+        n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)", db="gone")
+        oid = n.one("SELECT oid FROM pg_database WHERE datname = 'gone'")
+        n.sql("CREATE DATABASE tmpl")
+        extensions(n, db="tmpl")
+        tmpl = n.one("SELECT oid FROM pg_database WHERE datname = 'tmpl'")
+        # (a template before its index is built: the checks its index's creation schedules would log that they read
+        # and noted its cache, on a build that checks templates; round 33, A2)
+        n.sql("ALTER DATABASE tmpl IS_TEMPLATE true")
+        at = len(n.log())
+        load(n, n=2000, d=32, db="tmpl")
+        n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)", db="tmpl")
+        n.sql("UPDATE pg_database SET datconnlimit = -2 WHERE datname = 'gone'")
+        time.sleep(1)
+        (n.dir / "base" / str(oid) / "999999").write_bytes(b"")
+        (n.dir / "base" / str(tmpl) / "999999").write_bytes(b"")
+        fake = n.dir / "base" / "987654"
+        fake.mkdir()
+        (fake / "16384").write_bytes(b"")
+        # (a valid database's change, checked as before)
+        load(n, n=2000, d=32)
+        n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        time.sleep(5)
+        copied = True
+        try:
+            n.sql("CREATE DATABASE fromtmpl TEMPLATE tmpl")
+        except psycopg.Error:
+            copied = False
+        time.sleep(30)
+        log = n.log()[at:]
+        tmpl_checked = any(f"of database {tmpl} " in line for line in log.splitlines())
+        fatals = [line.split("FATAL:", 1)[-1].strip()[:120] for line in log.splitlines() if "FATAL:" in line]
+        pg = n.one("SELECT oid FROM pg_database WHERE datname = 'postgres'")
+        checked = any(f"of database {pg} " in line and ("read and noted" in line or "rebuilds are started" in line or "fold them forward" in line) for line in log.splitlines())
+        skipped = [line.split("DEBUG:", 1)[-1].strip()[:140] for line in log.splitlines() if "not checked" in line][:2]
+        (n.dir / "base" / str(oid) / "999999").unlink()
+        (n.dir / "base" / str(tmpl) / "999999").unlink()
+        shutil.rmtree(fake, ignore_errors=True)
+        n.sql("UPDATE pg_database SET datconnlimit = -1 WHERE datname = 'gone'")
+        # (round 32, A4: a cancel does nothing to the launcher; a terminate ends it, and the postmaster starts it again)
+        launcher = "SELECT pid FROM pg_stat_activity WHERE backend_type = 'proven preload launcher'"
+        pid0 = n.one(launcher)
+        n.sql("SELECT pg_cancel_backend(%s)", pid0)
+        time.sleep(2)
+        pid1 = n.one(launcher)
+        n.sql("SELECT pg_terminate_backend(%s)", pid1)
+        t0 = time.time()
+        pid2 = None
+        while time.time() - t0 < 30 and pid2 in (None, pid1):
+            time.sleep(1)
+            pid2 = n.one(launcher)
+        signals = dict(cancel_kept=pid0 is not None and pid1 == pid0, restarted=pid2 is not None and pid2 != pid1)
+        # (round 30, A3: a hot standby whose postgresql.conf asks for serializable transactions; the launcher's scan of
+        # pg_database refused that ("cannot use serializable mode in a hot standby") and restarted every 10 s)
+        sb = Node("pl74s", 28956).standby_of(n, "default_transaction_isolation = serializable").start()
+        try:
+            time.sleep(25)
+            slog = sb.log()
+            standby = dict(started=slog.count("preload launcher started"), refused=slog.count("cannot use serializable mode"))
+        finally:
+            sb.destroy()
+    finally:
+        n.destroy()
+    check("X74: no preload check of an invalid database or of a directory with no pg_database row (no FATAL in 35 s)",
+          fatals == [] and checked and not tmpl_checked and copied and standby.get("started") == 1 and standby.get("refused") == 0
+          and signals.get("cancel_kept") and signals.get("restarted"),
+          f"FATAL lines {len(fatals or [])}: {(fatals or [])[:3]}; valid database checked {checked}; template checked {tmpl_checked}, "
+          f"copied while its directory changed {copied}; skips logged {skipped}; serializable standby {standby}; launcher signals {signals}")
+
+
+def t_x75_device_fails_writeback():
+    """X75: round 33, A4. A device that fails its writes when the kernel writes pages back, with no fault point: an
+    ext4 file system (128 MB, no journal) on a loop device whose backing file lies on a 16 MB tmpfs, so that the pages
+    past that room fail
+    at writeback ("Buffer I/O error" in the kernel's log; fsync returns the error). proven.cache_dir on it, a build
+    of 40,000 Cohere rows (a cache file of about 30 MB): the build's flush reports the error, CREATE INDEX fails with
+    it and leaves no index, and the server does not restart (round 31, A1 on a real device). After a restart with
+    cache_dir unset, the build succeeds and is exact. Skipped where the loop device or the mounts cannot be made."""
+    base = ROOT / "once-dev75"  # (not "once-lt75": the node's own directory)
+    tm, mnt = base / "t", base / "m"
+    shutil.rmtree(base, ignore_errors=True)
+    tm.mkdir(parents=True)
+    mnt.mkdir()
+    loop = None
+    steps = []
+
+    def sh(*cmd):
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            steps.append(f"{cmd[0]}: {r.stderr.strip()[:100]}")
+        return r
+
+    try:
+        made = sh("mount", "-t", "tmpfs", "-o", "size=16m", "tmpfs", str(tm)).returncode == 0
+        if made:
+            sh("truncate", "-s", "128M", str(tm / "back.img"))
+            r = sh("losetup", "-f", "--show", str(tm / "back.img"))
+            loop = r.stdout.strip() if r.returncode == 0 else None
+            # (no journal, inode tables made lazily: the file system's own writes fit in the 16 MB)
+            made = bool(loop) and sh("mkfs.ext4", "-q", "-F", "-O", "^has_journal", "-E", "lazy_itable_init=1", loop).returncode == 0 \
+                and sh("mount", loop, str(mnt)).returncode == 0
+        if not made:
+            record("X75: a device that fails its writes at writeback (skipped: no loop device or mount here)", True, f"skipped: {steps}")
+            return
+        shutil.chown(mnt, "vecbench")
+        os.chmod(mnt, 0o700)
+        n = Node("lt75", 28955).init(conf=f"proven.cache_dir = '{mnt}'").start()
+        try:
+            extensions(n)
+            load(n, n=40_000, d=768)
+            other = n.connect()
+            started = other.execute("SELECT pg_postmaster_start_time()").fetchone()[0]
+            log0 = len(n.log())
+            err = ""
+            try:
+                n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+            except psycopg.Error as e:
+                err = str(e).splitlines()[0][:200]
+            index = n.one("SELECT count(*) FROM pg_class WHERE relname = 'items_ix'")
+            alive = other.execute("SELECT pg_postmaster_start_time()").fetchone()[0] == started
+            other.close()
+            log = n.log()[log0:]
+            crashed = "terminated by signal" in log or "terminating any other active server processes" in log
+            n.conf("proven.cache_dir = ''")
+            n.stop()
+            n.start()
+            n.sql("DROP INDEX IF EXISTS items_ix")
+            n.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+            n.sql("ANALYZE items")
+            bad = exact(n, d=768, nq=5, plan="index")[0]
+        finally:
+            n.destroy()
+        kernel = sh("dmesg").stdout.count("Buffer I/O error")
+        failed = ("No space left on device" in err or "Input/output error" in err) and index == 0
+        check("X75: a device that fails its writes at writeback: CREATE INDEX fails with the error, leaves no index, the "
+              "server does not restart (round 31, A1; round 33, A4)",
+              failed and alive and not crashed and bad == 0,
+              f"error {err!r}; index left {index}; session alive {alive}; crash in the log {crashed}; then exact: {bad} of 5 differ; "
+              f"kernel I/O errors in its log {kernel}")
+    finally:
+        for _ in range(10):
+            if sh("umount", str(mnt)).returncode == 0 or not os.path.ismount(mnt):
+                break
+            time.sleep(1)
+        if loop:
+            sh("losetup", "-d", loop)
+        sh("umount", str(tm))
+        shutil.rmtree(base, ignore_errors=True)
 
 
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
