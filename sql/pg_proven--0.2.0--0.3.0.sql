@@ -41,10 +41,12 @@ CREATE FUNCTION proven_rebuilds_info() RETURNS TABLE (
 -- row per index). Rows of other databases are shown only to members of pg_monitor, and with the
 -- index's oid only.
 CREATE VIEW proven_rebuilds AS
-SELECT r.database, CASE WHEN r.database = d.oid THEN r.index::regclass END AS index, r.index AS index_oid, r.state, r.phase, r.pid,
-       r.rows_done, r.rows_total, r.failures, r.started
-FROM proven_rebuilds_info() r, (SELECT oid FROM pg_database WHERE datname = current_database()) d
-WHERE r.database = d.oid OR pg_has_role('pg_monitor', 'USAGE');
+SELECT r.database, CASE WHEN r.database OPERATOR(pg_catalog.=) d.oid THEN r.index::pg_catalog.regclass END AS index, r.index AS index_oid,
+       r.state, r.phase, r.pid, r.rows_done, r.rows_total, r.failures, r.started
+FROM @extschema@.proven_rebuilds_info() r,
+     (SELECT oid FROM pg_catalog.pg_database WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database()) d
+WHERE r.database OPERATOR(pg_catalog.=) d.oid
+   OR pg_catalog.pg_has_role('pg_monitor'::pg_catalog.name, 'USAGE'::pg_catalog.text);
 
 -- Filter columns of uuid and text (and varchar, which takes text's class), kept as a 64-bit hash
 -- of each value, by the type's own hash function under the column's collation: = only (with IN
@@ -107,7 +109,7 @@ CREATE FUNCTION proven_calibration("index" oid) RETURNS TABLE (lists int, recall
 -- calibrate: the table changes what every role's searches at proven.recall find. It takes no lock
 -- but its queries': if the index is built again meanwhile (a REINDEX, the automatic one too), it
 -- stores nothing and says so. Format 5, and not an index of sets (whose build measures no counts).
-CREATE FUNCTION proven_calibrate("index" regclass, queries anyarray, k int DEFAULT 10)
+CREATE FUNCTION proven_calibrate_text("index" regclass, queries text[], k int)
 RETURNS TABLE (lists int, recall real, mean real) VOLATILE LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 SET proven.probes = 0 SET proven.recall = 1 SET proven.tail = 0.5 SET proven.hedge = 0.4
@@ -118,6 +120,11 @@ DECLARE
     query text; plan text; counts int[]; sum1 float8[]; sum2 float8[]; sum3 float8[]; hits float8[]; hit int; share float8; asked float8 := 0;
     means float8[]; bounds real[]; n int := 0; truth tid[]; got tid[]; q record;
 BEGIN
+    -- (the schema this function names, by name, must still be pg_proven's: red team round 35, U5)
+    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_proven') THEN
+        RAISE EXCEPTION 'pg_proven: the schema pg_proven was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
     -- (the checks that need no measurement come first: a calibration can take minutes)
     IF pg_is_in_recovery() THEN
         RAISE EXCEPTION 'proven: an index cannot be calibrated during recovery' USING ERRCODE = 'read_only_sql_transaction';
@@ -130,12 +137,20 @@ BEGIN
     IF NOT pg_has_role(tbl_owner, 'USAGE') THEN
         RAISE EXCEPTION 'proven_calibrate: must be owner of table %', tbl USING ERRCODE = 'insufficient_privilege';
     END IF;
-    -- An expression (the first key, which the queries compute) or a predicate can call functions of
-    -- the table's owner, and would run as the caller: a superuser or a member of the owner's role
+    -- An expression (of a key, which the queries compute, or of a filter column) or a predicate can
+    -- call functions of the table's owner, and would run as the caller: a superuser or a member of the owner's role
     -- may have rights the owner has not.
-    IF (SELECT x.indkey[0] = 0 OR x.indpred IS NOT NULL FROM pg_index x WHERE x.indexrelid = "index")
+    IF (SELECT x.indexprs IS NOT NULL OR x.indpred IS NOT NULL FROM pg_index x WHERE x.indexrelid = "index")
        AND tbl_owner IS DISTINCT FROM (SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user) THEN
-        RAISE EXCEPTION 'proven_calibrate: the first key of index % is an expression, or it has a predicate, which can call functions of the owner of table %; they would run as you, so only the owner may calibrate it', "index", tbl
+        RAISE EXCEPTION 'proven_calibrate: index % has an expression or a predicate, which can call functions of the owner of table %; they would run as you, so only the owner may calibrate it', "index", tbl
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    -- (as proven_measure_recall: a table's row security policies can call functions of its owner, which would run
+    -- as you; a superuser or a role with BYPASSRLS is exempt from them: red team round 36, V14)
+    IF (SELECT c.relrowsecurity FROM pg_class c WHERE c.oid = tbl)
+       AND tbl_owner IS DISTINCT FROM (SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user)
+       AND NOT (SELECT r.rolsuper OR r.rolbypassrls FROM pg_roles r WHERE r.rolname = current_user) THEN
+        RAISE EXCEPTION 'proven_calibrate: table % has row security, whose policies can call functions of its owner; they would run as you, so only the owner may calibrate index %', tbl, "index"
             USING ERRCODE = 'insufficient_privilege';
     END IF;
     IF NOT valid THEN
@@ -145,19 +160,23 @@ BEGIN
     IF k < 1 THEN
         RAISE EXCEPTION 'proven_calibrate: k must be at least 1' USING ERRCODE = 'invalid_parameter_value';
     END IF;
-    SELECT i.generation, i.format INTO gen, fmt FROM @extschema@.proven_index_info("index") i;
+    SELECT i.generation, i.format INTO gen, fmt FROM @extschema@.proven_index_info("index"::pg_catalog.oid) i;
     IF fmt <> 5 THEN
         RAISE EXCEPTION 'proven: only a format 5 index can be calibrated (REINDEX it)' USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
     IF coalesce(cardinality(queries), 0) = 0 THEN
-        PERFORM @extschema@.proven_set_calibration("index", gen, '{}', '{}', 0, 0);
+        PERFORM @extschema@.proven_set_calibration("index"::pg_catalog.oid, gen::pg_catalog.text, '{}'::pg_catalog.int4[], '{}'::pg_catalog.float4[],
+                                                   0::pg_catalog.int4, 0::pg_catalog.int4);
         RETURN;
     END IF;
     -- The index's first key (a column or an expression), the type its distance operator takes on
     -- the right, that operator (schema-qualified: no search_path chooses it), the index's
     -- predicate, and whether it indexes sets of vectors. Names are printed under this function's
     -- search_path, so qualified where needed.
-    SELECT '(' || pg_get_indexdef(x.indexrelid, 1, true) || ')',
+    -- (a key whose type is not the operator class's, a domain over it, is cast to that type, so that the
+    -- operator is found by its exact argument types: red team round 35, U2)
+    SELECT '(' || pg_get_indexdef(x.indexrelid, 1, true) || ')'
+             || CASE WHEN ia.atttypid <> oc.opcintype THEN '::' || format_type(oc.opcintype, NULL) ELSE '' END,
            format_type(m.amoprighttype, CASE WHEN a.atttypid = m.amoprighttype THEN a.atttypmod END),
            pg_get_expr(x.indpred, x.indrelid), format('%I.%s', s.nspname, o.oprname), quote_ident(c.relname), t.typcategory = 'A'
       INTO col, typ, pred, op, name, sets
@@ -169,6 +188,7 @@ BEGIN
       JOIN pg_operator o ON o.oid = m.amopopr
       JOIN pg_namespace s ON s.oid = o.oprnamespace
       LEFT JOIN pg_attribute a ON x.indkey[0] <> 0 AND a.attrelid = x.indrelid AND a.attnum = x.indkey[0]
+      JOIN pg_attribute ia ON ia.attrelid = x.indexrelid AND ia.attnum = 1
      WHERE x.indexrelid = "index";
     IF col IS NULL THEN
         RAISE EXCEPTION 'proven_calibrate: % has no distance operator to order by', "index" USING ERRCODE = 'wrong_object_type';
@@ -177,7 +197,7 @@ BEGIN
         RAISE EXCEPTION 'proven_calibrate: % indexes sets of vectors, whose build measures no list counts (proven.recall searches every list there; proven.probes sets a count)', "index"
             USING ERRCODE = 'feature_not_supported';
     END IF;
-    SELECT array_agg(r.lists ORDER BY r.lists) INTO counts FROM @extschema@.proven_recall("index") r;
+    SELECT array_agg(r.lists ORDER BY r.lists) INTO counts FROM @extschema@.proven_recall("index"::pg_catalog.oid) r;
     IF counts IS NULL THEN
         RAISE EXCEPTION 'proven_calibrate: % has no list counts to measure (built on too few rows, or on none: proven.recall searches every list)', "index"
             USING ERRCODE = 'object_not_in_prerequisite_state';
@@ -234,8 +254,40 @@ BEGIN
                            LATERAL (SELECT a.s / n AS x, a.s2 / n - (a.s / n) ^ 2 AS v) d,
                            LATERAL (SELECT CASE WHEN d.v > 1e-12 THEN (a.s3 / n - 3 * d.x * a.s2 / n + 2 * d.x ^ 3) / d.v ^ 1.5 ELSE 0 END AS g) m
                      ORDER BY a.o);
-    PERFORM @extschema@.proven_set_calibration("index", gen, counts, bounds, n, k);
-    RETURN QUERY SELECT c.lists, c.recall, m.x::real FROM @extschema@.proven_calibration("index") c JOIN unnest(counts, means) AS m(l, x) ON m.l = c.lists ORDER BY c.lists;
+    PERFORM @extschema@.proven_set_calibration("index"::pg_catalog.oid, gen::pg_catalog.text, counts::pg_catalog.int4[], bounds::pg_catalog.float4[],
+                                               n::pg_catalog.int4, k::pg_catalog.int4);
+    RETURN QUERY SELECT c.lists, c.recall, m.x::real FROM @extschema@.proven_calibration("index"::pg_catalog.oid) c JOIN unnest(counts, means) AS m(l, x) ON m.l = c.lists ORDER BY c.lists;
+END
+$$;
+CREATE FUNCTION proven_calibrate("index" regclass, queries anyarray, k int DEFAULT 10)
+RETURNS TABLE (lists int, recall real, mean real) VOLATILE LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE want oid; elem oid; base oid;
+BEGIN
+    -- (the schema this function names, by name, must still be pg_proven's: red team round 35, U5)
+    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_proven') THEN
+        RAISE EXCEPTION 'pg_proven: the schema pg_proven was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
+    -- (the queries' type must be the type the index's distance operator takes, a domain over it, or text: a cast of
+    -- another role's type, applied to them below, would run as you: red team round 36, V4)
+    SELECT m.amoprighttype INTO want FROM pg_catalog.pg_index x JOIN pg_catalog.pg_opclass oc ON oc.oid = x.indclass[0]
+      JOIN pg_catalog.pg_amop m ON m.amopfamily = oc.opcfamily AND m.amoppurpose = 'o' AND m.amoplefttype = oc.opcintype
+     WHERE x.indexrelid = "index" LIMIT 1;
+    SELECT et.oid, NULLIF(et.typbasetype, 0) INTO elem, base
+      FROM pg_catalog.pg_type at JOIN pg_catalog.pg_type et ON et.oid = at.typelem WHERE at.oid = pg_catalog.pg_typeof(queries);
+    -- (and with no such type found, as for a relation that is not a proven index, queries that are not text are
+    -- refused too, before the cast below: red team round 37, W5)
+    IF elem IS DISTINCT FROM 'pg_catalog.text'::pg_catalog.regtype AND want IS NULL THEN
+        RAISE EXCEPTION 'proven_calibrate: % is not a proven index', "index" USING ERRCODE = 'wrong_object_type';
+    END IF;
+    IF elem IS DISTINCT FROM 'pg_catalog.text'::pg_catalog.regtype AND coalesce(base, elem) IS DISTINCT FROM want THEN
+        RAISE EXCEPTION '%: the queries must be an array of %, of a domain over it, or of text', 'proven_calibrate', pg_catalog.format_type(want, NULL)
+            USING ERRCODE = 'datatype_mismatch';
+    END IF;
+    RETURN QUERY SELECT * FROM @extschema@.proven_calibrate_text("index"::pg_catalog.regclass,
+        ARRAY(SELECT u.v::pg_catalog.text FROM pg_catalog.unnest(queries) WITH ORDINALITY AS u(v, o) ORDER BY u.o)::pg_catalog.text[], k::pg_catalog.int4);
 END
 $$;
 
@@ -271,6 +323,7 @@ DECLARE
     n int := 0; m int := 0; hit int; share float8; s1 float8 := 0; s2 float8 := 0; s3 float8 := 0; hits float8 := 0;
     asked float8 := 0; least_share float8 := 1; under int := 0; t0 timestamptz; t_exact float8 := 0; t_target float8 := 0;
     mean float8; v float8; g float8; p float8; se float8;
+    want oid; elem oid; base oid;
 BEGIN
     IF target IS NULL OR NOT (target > 0 AND target <= 1) OR k IS NULL OR k < 1 OR k > 1000 THEN
         RAISE EXCEPTION 'proven_measure_recall: target must be above 0 and at most 1, and k from 1 to 1000' USING ERRCODE = 'invalid_parameter_value';
@@ -291,8 +344,8 @@ BEGIN
     -- that watches every index (pg_cron's, say) may have rights the owner has not.
     SELECT r.oid, r.rolsuper OR r.rolbypassrls INTO me, exempt FROM pg_roles r WHERE r.rolname = current_user;
     IF tbl_owner IS DISTINCT FROM me THEN
-        IF (SELECT x.indkey[0] = 0 OR x.indpred IS NOT NULL FROM pg_index x WHERE x.indexrelid = "index") THEN
-            RAISE EXCEPTION 'proven_measure_recall: the first key of index % is an expression, or it has a predicate, which can call functions of the owner of table %; they would run as you, so only the owner may measure it', "index", tbl
+        IF (SELECT x.indexprs IS NOT NULL OR x.indpred IS NOT NULL FROM pg_index x WHERE x.indexrelid = "index") THEN
+            RAISE EXCEPTION 'proven_measure_recall: index % has an expression or a predicate, which can call functions of the owner of table %; they would run as you, so only the owner may measure it', "index", tbl
                 USING ERRCODE = 'insufficient_privilege';
         END IF;
         IF rls AND NOT exempt THEN
@@ -304,12 +357,29 @@ BEGIN
         RAISE EXCEPTION 'proven_measure_recall: index % is not valid (a CREATE INDEX CONCURRENTLY or REINDEX that did not finish)', "index"
             USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
+    -- (the queries' type must be the type the index's distance operator takes, a domain over it, or text: a cast of
+    -- another role's type, applied to them below, would run as you: red team round 36, V4)
+    SELECT m.amoprighttype INTO want FROM pg_catalog.pg_index x JOIN pg_catalog.pg_opclass oc ON oc.oid = x.indclass[0]
+      JOIN pg_catalog.pg_amop m ON m.amopfamily = oc.opcfamily AND m.amoppurpose = 'o' AND m.amoplefttype = oc.opcintype
+     WHERE x.indexrelid = "index" LIMIT 1;
+    SELECT et.oid, NULLIF(et.typbasetype, 0) INTO elem, base
+      FROM pg_catalog.pg_type at JOIN pg_catalog.pg_type et ON et.oid = at.typelem WHERE at.oid = pg_catalog.pg_typeof(queries);
+    -- (and with no such type found, as for a relation that is not a proven index, queries that are not text are
+    -- refused too, before the cast below: red team round 37, W5)
+    IF elem IS DISTINCT FROM 'pg_catalog.text'::pg_catalog.regtype AND want IS NULL THEN
+        RAISE EXCEPTION 'proven_measure_recall: % is not a proven index', "index" USING ERRCODE = 'wrong_object_type';
+    END IF;
+    IF elem IS DISTINCT FROM 'pg_catalog.text'::pg_catalog.regtype AND coalesce(base, elem) IS DISTINCT FROM want THEN
+        RAISE EXCEPTION 'proven_measure_recall: the queries must be an array of %, of a domain over it, or of text', pg_catalog.format_type(want, NULL)
+            USING ERRCODE = 'datatype_mismatch';
+    END IF;
     IF NOT EXISTS (SELECT 1 FROM unnest(queries) AS u(v) WHERE u.v IS NOT NULL) THEN
         RAISE EXCEPTION 'proven_measure_recall: no queries given (or only NULLs)' USING ERRCODE = 'invalid_parameter_value';
     END IF;
     -- (the index's first key, the type its distance operator takes on the right, that operator and
     -- the predicate, as proven_calibrate finds them)
-    SELECT '(' || pg_get_indexdef(x.indexrelid, 1, true) || ')',
+    SELECT '(' || pg_get_indexdef(x.indexrelid, 1, true) || ')'
+             || CASE WHEN ia.atttypid <> oc.opcintype THEN '::' || format_type(oc.opcintype, NULL) ELSE '' END,
            format_type(o2.amoprighttype, CASE WHEN att.atttypid = o2.amoprighttype THEN att.atttypmod END),
            pg_get_expr(x.indpred, x.indrelid), format('%I.%s', s.nspname, o.oprname), quote_ident(c.relname), t.typcategory = 'A'
       INTO col, typ, pred, op, name, sets
@@ -321,6 +391,7 @@ BEGIN
       JOIN pg_operator o ON o.oid = o2.amopopr
       JOIN pg_namespace s ON s.oid = o.oprnamespace
       LEFT JOIN pg_attribute att ON x.indkey[0] <> 0 AND att.attrelid = x.indrelid AND att.attnum = x.indkey[0]
+      JOIN pg_attribute ia ON ia.attrelid = x.indexrelid AND ia.attnum = 1
      WHERE x.indexrelid = "index";
     IF col IS NULL THEN
         RAISE EXCEPTION 'proven_measure_recall: % has no distance operator to order by', "index" USING ERRCODE = 'wrong_object_type';
@@ -406,6 +477,11 @@ AS $$
 DECLARE
     tbl regclass; tbl_owner oid; src text; k int; sample record;
 BEGIN
+    -- (the schema this function names, by name, must still be pg_proven's: red team round 35, U5)
+    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_proven') THEN
+        RAISE EXCEPTION 'pg_proven: the schema pg_proven was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
     SELECT x.indrelid::regclass, c.relowner INTO tbl, tbl_owner
       FROM pg_index x JOIN pg_class c ON c.oid = x.indrelid WHERE x.indexrelid = "index";
     IF tbl IS NULL THEN
@@ -427,13 +503,13 @@ BEGIN
     END IF;
     -- (the option was checked as it was set to be one SELECT with no semicolon; the line break
     -- ends a comment at its end)
-    EXECUTE format(E'SELECT ARRAY(SELECT s.q FROM (%s\n) s(q) LIMIT 10001) AS a', src) INTO sample;
+    EXECUTE format(E'SELECT ARRAY(SELECT s.q::pg_catalog.text FROM (%s\n) s(q) LIMIT 10001) AS a', src) INTO sample;
     IF cardinality(sample.a) > 10000 THEN
         RAISE EXCEPTION 'proven_recalibrate: the calibrate_with query of index % returns more than 10000 rows', "index"
             USING ERRCODE = 'program_limit_exceeded',
                   HINT = 'A sample of 100 to a few thousand queries is enough; proven_calibrate''s margin wants 100 or more.';
     END IF;
-    RETURN QUERY SELECT * FROM @extschema@.proven_calibrate("index", sample.a, coalesce(k, 10));
+    RETURN QUERY SELECT * FROM @extschema@.proven_calibrate_text("index"::pg_catalog.regclass, sample.a::pg_catalog.text[], coalesce(k, 10)::pg_catalog.int4);
 END
 $$;
 
@@ -465,17 +541,23 @@ SET enable_bitmapscan = off
 AS $$
 DECLARE
     tbl regclass; idxname text; am name; kind "char"; valid bool; expr text; pred text; op text; tuples float8; pages int;
-    own_code bool; is_owner bool; sound bool; why text; typ text;
+    own_code bool; is_owner bool; policies bool; sound bool; why text; typ text; base text;
     f record; v record; r record; q text; s text; plan text; n int := 0; bad int := 0; first_bad text;
     t0 timestamptz := clock_timestamp();
 BEGIN
+    -- (the schema this function names, by name, must still be pg_proven's: red team round 35, U5)
+    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_proven') THEN
+        RAISE EXCEPTION 'pg_proven: the schema pg_proven was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
     IF queries IS NULL OR k IS NULL OR queries < 0 OR k < 1 OR k > 1000 THEN
         RAISE EXCEPTION 'proven_verify: queries must be 0 or more, and k from 1 to 1000' USING ERRCODE = 'invalid_parameter_value';
     END IF;
     SELECT x.indrelid::regclass, c.relname::text, a.amname, c.relkind, x.indisvalid, pg_get_indexdef(x.indexrelid, 1, true),
-           pg_get_expr(x.indpred, x.indrelid, true), c.reltuples, t.relpages, x.indkey[0] = 0 OR x.indpred IS NOT NULL,
-           t.relowner = (SELECT o.oid FROM pg_roles o WHERE o.rolname = current_user)
-      INTO tbl, idxname, am, kind, valid, expr, pred, tuples, pages, own_code, is_owner
+           pg_get_expr(x.indpred, x.indrelid, true), c.reltuples, t.relpages, x.indexprs IS NOT NULL OR x.indpred IS NOT NULL,
+           t.relowner = (SELECT o.oid FROM pg_roles o WHERE o.rolname = current_user),
+           t.relrowsecurity AND NOT (SELECT o.rolsuper OR o.rolbypassrls FROM pg_roles o WHERE o.rolname = current_user)
+      INTO tbl, idxname, am, kind, valid, expr, pred, tuples, pages, own_code, is_owner, policies
       FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid JOIN pg_am a ON a.oid = c.relam
       JOIN pg_class t ON t.oid = x.indrelid
      WHERE x.indexrelid = "index";
@@ -490,7 +572,7 @@ BEGIN
     -- The file on disk, read whole. Nothing is made or removed here: a file that fails is counted
     -- as damaged, and each backend's next search drops its map and finds the damage.
     "check" := 'cache file';
-    SELECT * INTO f FROM @extschema@.proven_check_cache("index");
+    SELECT * INTO f FROM @extschema@.proven_check_cache("index"::pg_catalog.oid);
     IF NOT FOUND THEN
         ok := NULL;
         detail := 'not checked: this node has no cache file of the index (searches read the table until a background worker makes it)';
@@ -506,7 +588,11 @@ BEGIN
 
     "check" := 'exact answers';
     ok := NULL;
-    SELECT format('OPERATOR(%I.%s)', n.nspname, o.oprname), format_type(ia.atttypid, ia.atttypmod) INTO op, typ
+    -- (the queries are cast to the operator class's input type, a pgvector type, not to the column's:
+    -- a domain's CHECK would run as you; and a key of a domain type is cast to that type too, so
+    -- that the operator is found by its exact argument types)
+    SELECT format('OPERATOR(%I.%s)', n.nspname, o.oprname), format_type(oc.opcintype, CASE WHEN ia.atttypid = oc.opcintype THEN ia.atttypmod END),
+           CASE WHEN ia.atttypid <> oc.opcintype THEN format_type(oc.opcintype, NULL) END INTO op, typ, base
       FROM pg_index x JOIN pg_opclass oc ON oc.oid = x.indclass[0]
       JOIN pg_amop ao ON ao.amopfamily = oc.opcfamily AND ao.amoppurpose = 'o' AND ao.amoplefttype = oc.opcintype AND ao.amoprighttype = oc.opcintype
       JOIN pg_operator o ON o.oid = ao.amopopr JOIN pg_namespace n ON n.oid = o.oprnamespace
@@ -520,11 +606,15 @@ BEGIN
         why := format('%s is not valid (a CREATE INDEX CONCURRENTLY or REINDEX that did not finish)', "index");
     ELSIF sound IS FALSE THEN
         why := 'the cache file is damaged (above)';
-    -- An expression (the first key, which the queries below compute) or a predicate can call
-    -- functions of the table's owner. Postgres runs them as the owner when it builds or rebuilds
-    -- the index; this function cannot, and so runs them only for the owner.
+    -- An expression (of a key, which the queries below compute, or of a filter column) or a
+    -- predicate can call functions of the table's owner, as can its row security policies.
+    -- Postgres runs index code as the owner when it builds or rebuilds the index; this function
+    -- cannot, and so runs it only for the owner.
     ELSIF own_code AND NOT is_owner THEN
-        why := format('the index''s first key is an expression, or it has a predicate, which can call functions of the owner of %s; they would run as you, '
+        why := format('the index has an expression or a predicate, which can call functions of the owner of %s; they would run as you, '
+                      'so only the owner may check it', tbl);
+    ELSIF policies AND NOT is_owner THEN
+        why := format('table %s has row security, whose policies can call functions of its owner; they would run as you, '
                       'so only the owner may check it', tbl);
     END IF;
     IF why IS NOT NULL THEN
@@ -544,7 +634,7 @@ BEGIN
                                 WHERE dist <> 'NaN' ORDER BY dist + 0 LIMIT %5$s)
         SELECT ARRAY(SELECT dist FROM i) AS by_index, ARRAY(SELECT dist FROM s ORDER BY dist) AS by_scan,
                (SELECT count(DISTINCT row_id) FROM i) AS distinct_rows$q$,
-        expr, op, tbl, coalesce(' WHERE ' || pred, ''), k, typ);
+        CASE WHEN base IS NULL THEN expr ELSE format('(%s)::%s', expr, base) END, op, tbl, coalesce(' WHERE ' || pred, ''), k, typ);
     -- The queries: rows of the table, at random; from a large table, rows of a sample of its pages
     -- (64 pages or more, and pages enough for 4 times the rows wanted, as the index's count says).
     s := format('SELECT (%s)::text AS vec FROM ONLY %s%s WHERE (%s) IS NOT NULL%s ORDER BY random() LIMIT %s',
@@ -609,16 +699,104 @@ CREATE FUNCTION proven_table_reads_info() RETURNS TABLE (
     index oid, reason text, since timestamptz, last timestamptz, times bigint)
     STRICT VOLATILE PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_table_reads_info_wrapper';
 CREATE VIEW proven_table_reads AS
-SELECT r.index::regclass AS index, r.reason, r.since, r.last, r.times FROM proven_table_reads_info() r;
+SELECT r.index::pg_catalog.regclass AS index, r.reason, r.since, r.last, r.times FROM @extschema@.proven_table_reads_info() r;
 -- The automatic REINDEXes of the current database's proven indexes: queued, starting, running, or
 -- failed (next_try: when the index may be tried again).
 CREATE FUNCTION proven_reindexes_info() RETURNS TABLE (
     database oid, index oid, state text, pid int, since timestamptz, next_try timestamptz)
     STRICT VOLATILE PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_reindexes_info_wrapper';
 CREATE VIEW proven_reindexes AS
-SELECT r.index::regclass AS index, r.index AS index_oid, r.state, r.pid, r.since, r.next_try
-FROM proven_reindexes_info() r, (SELECT oid FROM pg_database WHERE datname = current_database()) d
-WHERE r.database = d.oid;
+SELECT r.index::pg_catalog.regclass AS index, r.index AS index_oid, r.state, r.pid, r.since, r.next_try
+FROM @extschema@.proven_reindexes_info() r,
+     (SELECT oid FROM pg_catalog.pg_database WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database()) d
+WHERE r.database OPERATOR(pg_catalog.=) d.oid;
 
 -- The monitoring views, for pg_monitor's members (red team round 29).
 GRANT SELECT ON proven_table_reads, proven_reindexes, proven_rebuilds TO pg_monitor;
+
+-- vquery's constructors, as a fresh 0.3.0 makes them (names qualified, search_path pinned, the schema's name
+-- checked, the dictionary checked: a table of the right column types, found by oid: red team rounds 34 to 36,
+-- T13, U5, U6, V1, V3 and V5).
+CREATE OR REPLACE FUNCTION vquery(query text, names text[], vectors @extschema:vector@.vector[], radius float8) RETURNS @extschema@.vquery
+    IMMUTABLE PARALLEL SAFE LANGUAGE sql RETURN ROW(query, names, vectors, radius)::@extschema@.vquery;
+
+CREATE OR REPLACE FUNCTION vquery(query text, dictionary regclass, radius float8) RETURNS @extschema@.vquery
+    STABLE LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+-- (q is a record: a variable of the type @extschema@.vquery would be looked up by that name as the function is
+-- compiled, before the schema's check below: red team round 36, V1)
+DECLARE q record; wanted text[];
+BEGIN
+    -- (the schema this function names, by name, must still be pg_proven's: red team round 35, U5)
+    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_proven') THEN
+        RAISE EXCEPTION 'pg_proven: the schema pg_proven was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
+    -- (a table, not a view, whose code would run as you (red team round 36, V5); and with no row security
+    -- of another role's, whose policies would too)
+    IF (SELECT c.relkind NOT IN ('r', 'p') OR (c.relrowsecurity AND c.relowner <> (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = current_user)
+                                                AND NOT (SELECT r.rolsuper OR r.rolbypassrls FROM pg_catalog.pg_roles r WHERE r.rolname = current_user))
+          FROM pg_catalog.pg_class c WHERE c.oid = dictionary) THEN
+        RAISE EXCEPTION 'the dictionary % must be a table (not a view), with no row security of another role''s', dictionary
+            USING ERRCODE = 'wrong_object_type';
+    END IF;
+    -- (the dictionary's columns of the types the query below reads without a cast of its owner's: a
+    -- CREATE CAST of the table's owner for its own type would run as you: red team round 35, U6)
+    IF coalesce((SELECT a.atttypid IN ('pg_catalog.text'::pg_catalog.regtype, 'pg_catalog.varchar'::pg_catalog.regtype,
+                                       'pg_catalog.name'::pg_catalog.regtype, 'pg_catalog.bpchar'::pg_catalog.regtype)
+                   FROM pg_catalog.pg_attribute a WHERE a.attrelid = dictionary AND a.attname = 'name' AND NOT a.attisdropped), false) IS NOT TRUE
+       OR coalesce((SELECT a.atttypid = (SELECT t.oid FROM pg_catalog.pg_type t JOIN pg_catalog.pg_extension e ON e.extnamespace = t.typnamespace
+                                         WHERE e.extname = 'vector' AND t.typname = 'vector')
+                      FROM pg_catalog.pg_attribute a WHERE a.attrelid = dictionary AND a.attname = 'embedding' AND NOT a.attisdropped), false) IS NOT TRUE THEN
+        RAISE EXCEPTION 'vquery: % must have a column name of type text (or varchar, name or char) and a column embedding of type vector', dictionary
+            USING ERRCODE = 'datatype_mismatch';
+    END IF;
+    wanted := @extschema@.vquery_terms(query);
+    EXECUTE format('SELECT $1 AS query, array_agg(name::text) AS names, array_agg(embedding) AS vectors, $2 AS radius FROM %s WHERE name::text = ANY($3)', dictionary)
+        INTO q USING query, radius, wanted;
+    IF coalesce(array_length(q.names, 1), 0) < array_length(wanted, 1) THEN
+        RAISE EXCEPTION 'vquery: % has no embedding for %', dictionary, (SELECT string_agg(w, ', ') FROM unnest(wanted) w WHERE w <> ALL (coalesce(q.names, '{}')));
+    END IF;
+    RETURN q;
+END $$;
+
+CREATE OR REPLACE FUNCTION vquery_l2(query text, names text[], vectors @extschema:vector@.vector[], radius float8) RETURNS @extschema@.vquery_l2
+    IMMUTABLE PARALLEL SAFE LANGUAGE sql RETURN ROW(query, names, vectors, radius)::@extschema@.vquery_l2;
+
+CREATE OR REPLACE FUNCTION vquery_l2(query text, dictionary regclass, radius float8) RETURNS @extschema@.vquery_l2
+    STABLE LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+-- (q is a record: a variable of the type @extschema@.vquery_l2 would be looked up by that name as the function is
+-- compiled, before the schema's check below: red team round 36, V1)
+DECLARE q record; wanted text[];
+BEGIN
+    -- (the schema this function names, by name, must still be pg_proven's: red team round 35, U5)
+    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_proven') THEN
+        RAISE EXCEPTION 'pg_proven: the schema pg_proven was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
+    -- (a table, not a view, whose code would run as you (red team round 36, V5); and with no row security
+    -- of another role's, whose policies would too)
+    IF (SELECT c.relkind NOT IN ('r', 'p') OR (c.relrowsecurity AND c.relowner <> (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = current_user)
+                                                AND NOT (SELECT r.rolsuper OR r.rolbypassrls FROM pg_catalog.pg_roles r WHERE r.rolname = current_user))
+          FROM pg_catalog.pg_class c WHERE c.oid = dictionary) THEN
+        RAISE EXCEPTION 'the dictionary % must be a table (not a view), with no row security of another role''s', dictionary
+            USING ERRCODE = 'wrong_object_type';
+    END IF;
+    -- (the dictionary's columns of the types the query below reads without a cast of its owner's: a
+    -- CREATE CAST of the table's owner for its own type would run as you: red team round 35, U6)
+    IF coalesce((SELECT a.atttypid IN ('pg_catalog.text'::pg_catalog.regtype, 'pg_catalog.varchar'::pg_catalog.regtype,
+                                       'pg_catalog.name'::pg_catalog.regtype, 'pg_catalog.bpchar'::pg_catalog.regtype)
+                   FROM pg_catalog.pg_attribute a WHERE a.attrelid = dictionary AND a.attname = 'name' AND NOT a.attisdropped), false) IS NOT TRUE
+       OR coalesce((SELECT a.atttypid = (SELECT t.oid FROM pg_catalog.pg_type t JOIN pg_catalog.pg_extension e ON e.extnamespace = t.typnamespace
+                                         WHERE e.extname = 'vector' AND t.typname = 'vector')
+                      FROM pg_catalog.pg_attribute a WHERE a.attrelid = dictionary AND a.attname = 'embedding' AND NOT a.attisdropped), false) IS NOT TRUE THEN
+        RAISE EXCEPTION 'vquery_l2: % must have a column name of type text (or varchar, name or char) and a column embedding of type vector', dictionary
+            USING ERRCODE = 'datatype_mismatch';
+    END IF;
+    wanted := @extschema@.vquery_terms(query);
+    EXECUTE format('SELECT $1 AS query, array_agg(name::text) AS names, array_agg(embedding) AS vectors, $2 AS radius FROM %s WHERE name::text = ANY($3)', dictionary)
+        INTO q USING query, radius, wanted;
+    IF coalesce(array_length(q.names, 1), 0) < array_length(wanted, 1) THEN
+        RAISE EXCEPTION 'vquery_l2: % has no embedding for %', dictionary, (SELECT string_agg(w, ', ') FROM unnest(wanted) w WHERE w <> ALL (coalesce(q.names, '{}')));
+    END IF;
+    RETURN q;
+END $$;

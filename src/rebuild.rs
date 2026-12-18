@@ -1034,15 +1034,20 @@ unsafe fn wait(index: pg_sys::Relation, meta: &mut Meta, limit: Option<i64>) -> 
 fn proven_rebuild(index: pg_sys::Oid, wait: default!(bool, true)) -> String {
     // SAFETY: the index is opened and closed here, under AccessShareLock.
     unsafe {
-        let rel = pg_sys::index_open(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
-        if (*(*rel).rd_rel).relam != pg_sys::get_am_oid(c"proven".as_ptr(), false) {
+        // (what a query that uses the index may do: so SELECT on its table; checked before the
+        // index is locked, so that a role with no rights on it cannot queue on its lock: red team
+        // round 34, T14)
+        let heap = pg_sys::IndexGetRelation(index, true);
+        if heap == pg_sys::InvalidOid {
             error!("proven: not a proven index");
         }
-        // (what a query that uses the index may do: so SELECT on its table)
-        let heap = pg_sys::IndexGetRelation(index, false);
         let acl = pg_sys::pg_class_aclcheck(heap, pg_sys::GetUserId(), pg_sys::ACL_SELECT as pg_sys::AclMode);
         if acl != pg_sys::AclResult::ACLCHECK_OK {
             pg_sys::aclcheck_error(acl, pg_sys::ObjectType::OBJECT_TABLE, pg_sys::get_rel_name(heap));
+        }
+        let rel = pg_sys::index_open(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        if (*(*rel).rd_rel).relam != pg_sys::get_am_oid(c"proven".as_ptr(), false) {
+            error!("proven: not a proven index");
         }
         let mut meta = store::read_meta(rel);
         if !meta.v5() {
@@ -1088,10 +1093,12 @@ extension_sql!(
 -- this node has under way, or did last (one row per index). Rows of other databases are shown only
 -- to members of pg_monitor, and with the index's oid only.
 CREATE VIEW proven_rebuilds AS
-SELECT r.database, CASE WHEN r.database = d.oid THEN r.index::regclass END AS index, r.index AS index_oid, r.state, r.phase, r.pid,
-       r.rows_done, r.rows_total, r.failures, r.started
-FROM proven_rebuilds_info() r, (SELECT oid FROM pg_database WHERE datname = current_database()) d
-WHERE r.database = d.oid OR pg_has_role('pg_monitor', 'USAGE');
+SELECT r.database, CASE WHEN r.database OPERATOR(pg_catalog.=) d.oid THEN r.index::pg_catalog.regclass END AS index, r.index AS index_oid,
+       r.state, r.phase, r.pid, r.rows_done, r.rows_total, r.failures, r.started
+FROM @extschema@.proven_rebuilds_info() r,
+     (SELECT oid FROM pg_catalog.pg_database WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database()) d
+WHERE r.database OPERATOR(pg_catalog.=) d.oid
+   OR pg_catalog.pg_has_role('pg_monitor'::pg_catalog.name, 'USAGE'::pg_catalog.text);
 GRANT SELECT ON proven_rebuilds TO pg_monitor;
 "#,
     name = "proven_rebuilds_view",

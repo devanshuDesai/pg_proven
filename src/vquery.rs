@@ -13,6 +13,7 @@
 
 use pgrx::prelude::*;
 use proven::Metric;
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 /// A query's shape; terms are numbered in the order the query's names were given.
@@ -34,6 +35,10 @@ pub(crate) struct Query {
 }
 
 fn tokens(text: &str) -> Result<Vec<String>, String> {
+    // (the text is capped before it is split, so that a long one costs no memory first: red team round 36, V7)
+    if text.len() > MAX_QUERY_BYTES {
+        return Err(format!("the query is longer than {MAX_QUERY_BYTES} bytes"));
+    }
     let (mut out, mut chars) = (Vec::new(), text.chars().peekable());
     while let Some(&c) = chars.peek() {
         if c.is_whitespace() {
@@ -61,15 +66,33 @@ fn tokens(text: &str) -> Result<Vec<String>, String> {
 }
 
 const MAX_DEPTH: usize = 64;
+const TOO_MANY: &str = "the query's terms combine into more rows than work_mem allows";
+const MAX_TOKENS: usize = 4096;
+const MAX_QUERY_BYTES: usize = 65_536;
 
-struct Parser<'a> {
+/// The parts of an AND or an OR with repeats left out: `a OR a` is `a`, and so is `a AND a`.
+fn distinct(parts: Vec<Node>) -> Vec<Node> {
+    let mut out: Vec<Node> = Vec::with_capacity(parts.len());
+    for p in parts {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+struct Parser {
     tokens: Vec<String>,
     at: usize,
     depth: usize,
-    names: &'a [String],
+    /// Each name's term number, in the order the query first uses the names (`used`): only the vectors
+    /// of those names are read (red team round 37, W2), and each is looked up once, not by a pass over
+    /// the names at each term (round 36, V8).
+    index: std::collections::HashMap<String, usize>,
+    used: Vec<String>,
 }
 
-impl Parser<'_> {
+impl Parser {
     fn peek(&self) -> Option<&str> {
         self.tokens.get(self.at).map(String::as_str)
     }
@@ -87,27 +110,31 @@ impl Parser<'_> {
         while self.take("OR") {
             parts.push(self.both()?);
         }
+        let mut parts = distinct(parts);
         Ok(if parts.len() == 1 { parts.pop().unwrap() } else { Node::Any(parts) })
     }
     // both := one ((AND NOT | AND | nothing) one)*
+    // A chain of AND and AND NOT means every term it ANDs and none it ANDs NOT, in any order, so it
+    // is kept flat: All(kept) without Any(excluded). (Built as a left-leaning tree, a chain of
+    // 3,000,000 AND NOTs nested as deep, and `matches`, `rows` and the tree's drop overflowed the
+    // stack: red team round 34, T10.)
     fn both(&mut self) -> Result<Node, String> {
-        let mut node = self.one()?;
+        let (mut kept, mut out) = (vec![self.one()?], Vec::new());
         while let Some(next) = self.peek() {
             if matches!(next, "OR" | ")" | "]" | ",") {
                 break;
             }
             let not = self.take("AND") && self.take("NOT");
             let right = self.one()?;
-            node = match (not, node) {
-                (true, left) => Node::Without(Box::new(left), Box::new(right)),
-                (false, Node::All(mut parts)) => {
-                    parts.push(right);
-                    Node::All(parts)
-                }
-                (false, left) => Node::All(vec![left, right]),
-            };
+            if not { out.push(right) } else { kept.push(right) }
         }
-        Ok(node)
+        let (mut kept, mut out) = (distinct(kept), distinct(out));
+        let kept = if kept.len() == 1 { kept.pop().unwrap() } else { Node::All(kept) };
+        Ok(match out.len() {
+            0 => kept,
+            1 => Node::Without(Box::new(kept), Box::new(out.pop().unwrap())),
+            _ => Node::Without(Box::new(kept), Box::new(Node::Any(out))),
+        })
     }
     fn list(&mut self) -> Result<Vec<Node>, String> {
         self.expect("[")?;
@@ -140,11 +167,11 @@ impl Parser<'_> {
             }
             "[" => {
                 self.at -= 1;
-                Ok(Node::Any(self.list()?))
+                Ok(Node::Any(distinct(self.list()?)))
             }
             "ALL" => {
                 self.expect("OF")?;
-                Ok(Node::All(self.list()?))
+                Ok(Node::All(distinct(self.list()?)))
             }
             "AT" => {
                 self.expect("LEAST")?;
@@ -162,19 +189,31 @@ impl Parser<'_> {
                 if name.contains(['*', '~', '^', ':', '/']) || matches!(name, "TO" | "NEAR" | "THEN") {
                     return Err(format!("{name} is not something a vector query can say"));
                 }
-                self.names.iter().position(|n| n == name).map(Node::Term).ok_or_else(|| format!("no vector was given for {name}"))
+                let next = self.used.len();
+                let t = *self.index.entry(name.to_owned()).or_insert(next);
+                if t == next {
+                    self.used.push(name.to_owned());
+                }
+                Ok(Node::Term(t))
             }
         }
     }
 }
 
-pub(crate) fn parse(text: &str, names: &[String]) -> Result<Node, String> {
-    let mut p = Parser { tokens: tokens(text)?, at: 0, depth: 0, names };
-    let root = p.either()?;
-    match p.peek() {
-        None => Ok(root),
-        Some(extra) => Err(format!("{extra} is left over")),
+/// A query's tree, and the names it uses, each once, in the order of their term numbers.
+pub(crate) fn parse(text: &str) -> Result<(Node, Vec<String>), String> {
+    let tokens = tokens(text)?;
+    // (a cap on the query's words, and so on its terms: each term's rows are a set in memory while the
+    // query is answered: red team round 35, U10)
+    if tokens.len() > MAX_TOKENS {
+        return Err(format!("the query has more than {MAX_TOKENS} words and signs"));
     }
+    let mut p = Parser { tokens, at: 0, depth: 0, index: std::collections::HashMap::new(), used: Vec::new() };
+    let root = p.either()?;
+    if let Some(extra) = p.peek() {
+        return Err(format!("{extra} is left over"));
+    }
+    Ok((root, p.used))
 }
 
 impl Node {
@@ -192,36 +231,97 @@ impl Node {
     /// (The rows that may match, the rows that certainly do), given the same two sets per term: the
     /// rows the index cannot prove to lack the term, and those it can prove to have it. Every row
     /// that matches is among the first; only those not among the second need checking on the heap.
-    pub fn rows(&self, may: &[HashSet<u64>], sure: &[HashSet<u64>]) -> (HashSet<u64>, HashSet<u64>) {
-        fn all(mut sets: Vec<HashSet<u64>>) -> HashSet<u64> {
-            sets.sort_by_key(HashSet::len);
+    /// The rows that may match and those that surely do. `left` is how many rows the sets this makes may
+    /// hold in all (the AND, OR and AT LEAST nodes' sets as well as the result: red team round 36, V6):
+    /// past it, an Err.
+    pub fn rows(&self, may: &mut [HashSet<u64>], sure: &mut [HashSet<u64>], mut left: usize) -> Result<(HashSet<u64>, HashSet<u64>), String> {
+        // (a query of one term, the commonest, answers with that term's sets, moved, not copied: the copy
+        // was not counted, and its memory not taken so that a failure is an ERROR: red team round 38)
+        if let Node::Term(t) = self {
+            return Ok((std::mem::take(&mut may[*t]), std::mem::take(&mut sure[*t])));
+        }
+        let (m, s) = self.rows_of(may, sure, &mut left)?;
+        // (every other node makes its own sets: these are owned, and `into_owned` copies nothing)
+        Ok((m.into_owned(), s.into_owned()))
+    }
+
+    /// `rows`, with a term's sets borrowed, not copied at each place the term stands (red team round 35,
+    /// U10: `a OR a OR ...` copied the set of `a` for each).
+    fn rows_of<'s>(&self, may: &'s [HashSet<u64>], sure: &'s [HashSet<u64>], left: &mut usize) -> Result<(Cow<'s, HashSet<u64>>, Cow<'s, HashSet<u64>>), String> {
+        // (each set is counted against `left` as it grows, and its room taken as `room_for` takes it, not
+        // made whole and counted after: red team round 37, W1)
+        fn gather(ids: impl Iterator<Item = u64>, left: usize) -> Result<HashSet<u64>, String> {
+            let mut out = HashSet::new();
+            for (i, id) in ids.enumerate() {
+                if out.len() >= left && !out.contains(&id) {
+                    return Err(TOO_MANY.into());
+                }
+                crate::am::set_room(&mut out, "the rows of a ==> query's terms");
+                out.insert(id);
+                if i % 65_536 == 65_535 {
+                    pgrx::check_for_interrupts();
+                }
+            }
+            Ok(out)
+        }
+        fn all(sets: &[Cow<HashSet<u64>>], left: usize) -> Result<HashSet<u64>, String> {
+            let mut sets: Vec<&HashSet<u64>> = sets.iter().map(|s| &**s).collect();
+            sets.sort_by_key(|s| s.len());
             let (first, rest) = sets.split_first().unwrap();
-            first.iter().copied().filter(|id| rest.iter().all(|s| s.contains(id))).collect()
+            gather(first.iter().copied().filter(|id| rest.iter().all(|s| s.contains(id))), left)
         }
-        fn at_least(n: usize, sets: Vec<HashSet<u64>>) -> HashSet<u64> {
+        fn at_least(n: usize, sets: &[Cow<HashSet<u64>>], left: usize) -> Result<HashSet<u64>, String> {
             let mut count = std::collections::HashMap::new();
-            sets.iter().flatten().for_each(|&id| *count.entry(id).or_insert(0usize) += 1);
-            count.into_iter().filter(|&(_, c)| c >= n).map(|(id, _)| id).collect()
+            for &id in sets.iter().flat_map(|s| s.iter()) {
+                if count.len() >= left && !count.contains_key(&id) {
+                    return Err(TOO_MANY.into());
+                }
+                if count.len() == count.capacity() && count.try_reserve(count.len().max(1024)).is_err() {
+                    crate::am::out_of_memory("the rows of a ==> query's terms", count.len().max(1024) * 17);
+                }
+                *count.entry(id).or_insert(0usize) += 1;
+            }
+            gather(count.into_iter().filter(|&(_, c)| c >= n).map(|(id, _)| id), left)
         }
-        let parts = |parts: &[Node]| -> (Vec<HashSet<u64>>, Vec<HashSet<u64>>) { parts.iter().map(|p| p.rows(may, sure)).unzip() };
+        fn parts<'s>(parts: &[Node], may: &'s [HashSet<u64>], sure: &'s [HashSet<u64>], left: &mut usize)
+            -> Result<(Vec<Cow<'s, HashSet<u64>>>, Vec<Cow<'s, HashSet<u64>>>), String> {
+            let (mut m, mut s) = (Vec::with_capacity(parts.len()), Vec::with_capacity(parts.len()));
+            for p in parts {
+                let (pm, ps) = p.rows_of(may, sure, left)?;
+                m.push(pm);
+                s.push(ps);
+            }
+            Ok((m, s))
+        }
+        // (each set made here counts against `left`, so that the sets held at once stay within it: the
+        // first is made within `left`, the second within what the first leaves)
+        let made = |left: &mut usize, m: &dyn Fn(usize) -> Result<HashSet<u64>, String>, s: &dyn Fn(usize) -> Result<HashSet<u64>, String>|
+         -> Result<(Cow<'s, HashSet<u64>>, Cow<'s, HashSet<u64>>), String> {
+            pgrx::check_for_interrupts();
+            let m = m(*left)?;
+            *left -= m.len();
+            let s = s(*left)?;
+            *left -= s.len();
+            Ok((Cow::Owned(m), Cow::Owned(s)))
+        };
         match self {
-            Node::Term(t) => (may[*t].clone(), sure[*t].clone()),
+            Node::Term(t) => Ok((Cow::Borrowed(&may[*t]), Cow::Borrowed(&sure[*t]))),
             Node::All(p) => {
-                let (m, s) = parts(p);
-                (all(m), all(s))
+                let (m, s) = parts(p, may, sure, left)?;
+                made(left, &|l| all(&m, l), &|l| all(&s, l))
             }
             Node::Any(p) => {
-                let (m, s) = parts(p);
-                (m.into_iter().flatten().collect(), s.into_iter().flatten().collect())
+                let (m, s) = parts(p, may, sure, left)?;
+                made(left, &|l| gather(m.iter().flat_map(|x| x.iter().copied()), l), &|l| gather(s.iter().flat_map(|x| x.iter().copied()), l))
             }
             // a AND NOT b: may match unless it surely has b; surely matches if it surely has a and cannot have b
             Node::Without(a, b) => {
-                let ((am, asure), (bm, bsure)) = (a.rows(may, sure), b.rows(may, sure));
-                (am.difference(&bsure).copied().collect(), asure.difference(&bm).copied().collect())
+                let ((am, asure), (bm, bsure)) = (a.rows_of(may, sure, left)?, b.rows_of(may, sure, left)?);
+                made(left, &|l| gather(am.difference(&bsure).copied(), l), &|l| gather(asure.difference(&bm).copied(), l))
             }
             Node::AtLeast(n, p) => {
-                let (m, s) = parts(p);
-                (at_least(*n, m), at_least(*n, s))
+                let (m, s) = parts(p, may, sure, left)?;
+                made(left, &|l| at_least(*n, &m, l), &|l| at_least(*n, &s, l))
             }
         }
     }
@@ -247,6 +347,14 @@ fn r2(metric: Metric, radius: f64) -> f64 {
 
 /// The non-NULL elements of an array datum.
 pub(crate) unsafe fn array_elements(datum: pg_sys::Datum) -> Vec<pg_sys::Datum> {
+    // SAFETY: as `elements`.
+    unsafe { elements(datum, None) }
+}
+
+/// The elements of an array datum, with NULL elements dropped, or (`no_nulls`) an ERROR that names
+/// them. The list's room is taken so that a failure is an ERROR, not the backend's end (red team round
+/// 38: an array of up to 1 GB, each element a list entry).
+unsafe fn elements(datum: pg_sys::Datum, no_nulls: Option<&str>) -> Vec<pg_sys::Datum> {
     // SAFETY: a non-null array datum; the element type's storage is looked up, not assumed.
     unsafe {
         let array = pg_sys::pg_detoast_datum(datum.cast_mut_ptr()).cast::<pg_sys::ArrayType>();
@@ -254,7 +362,16 @@ pub(crate) unsafe fn array_elements(datum: pg_sys::Datum) -> Vec<pg_sys::Datum> 
         pg_sys::get_typlenbyvalalign((*array).elemtype, &mut len, &mut byval, &mut align);
         let (mut values, mut nulls, mut n) = (std::ptr::null_mut(), std::ptr::null_mut(), 0);
         pg_sys::deconstruct_array(array, (*array).elemtype, len as i32, byval, align, &mut values, &mut nulls, &mut n);
-        let out = (0..n as usize).filter(|&i| !*nulls.add(i)).map(|i| *values.add(i)).collect();
+        let mut out = crate::am::with_room(n as usize, "an array's elements");
+        for i in 0..n as usize {
+            if *nulls.add(i) {
+                if let Some(what) = no_nulls {
+                    error!("proven: {what} cannot be NULL");
+                }
+                continue;
+            }
+            out.push(*values.add(i));
+        }
         // (the lists only: an element passed by reference points into the array, which stays; a
         // rescan for each outer row of a join would otherwise leave them in the query's memory)
         pg_sys::pfree(values.cast());
@@ -279,6 +396,12 @@ pub(crate) unsafe fn each_vector(datum: pg_sys::Datum, is_set: bool, kind: crate
 
 /// Reads a `vquery` or `vquery_l2` value: (query text, names text[], vectors vector[], radius float8).
 /// The type says which distance the radius is in; the caller says which type it was.
+///
+/// Only the vectors of the names the query uses are read (the first, for a name given twice), and the
+/// names are compared where they lie in the array, not copied; the text's size is read from its header
+/// before the text is copied. (Red team round 37, W2: every name and vector was copied first, so a
+/// value of 500,000 names and a short query cost 2.2 s at each use, and a 10 MB text was copied before
+/// its length was checked.)
 pub(crate) unsafe fn read(datum: pg_sys::Datum, metric: Metric) -> Query {
     // SAFETY: a non-null composite datum of type vquery; attributes are fetched by number.
     unsafe {
@@ -291,23 +414,72 @@ pub(crate) unsafe fn read(datum: pg_sys::Datum, metric: Metric) -> Query {
             }
             d
         };
-        let text = |d: pg_sys::Datum| std::ffi::CStr::from_ptr(pg_sys::text_to_cstring(d.cast_mut_ptr())).to_string_lossy().into_owned();
-        let names: Vec<String> = array_elements(field(2)).into_iter().map(text).collect();
-        let mut vectors = Vec::new();
-        each_vector(field(3), true, crate::am::Kind::Vector, |v| vectors.push(v.to_vec()));
+        // (NULL names or vectors are refused, not dropped: dropped, they paired each name after one with
+        // another's vector: red team round 38)
+        let (names, vectors) = (elements(field(2), Some("a vquery's names")), elements(field(3), Some("a vquery's vectors")));
         let radius = f64::from_datum(field(4), false).unwrap();
         if names.len() != vectors.len() || !(radius >= 0.0) {
             error!("proven: a vquery needs one vector for each name and a radius of 0 or more");
         }
-        if metric == Metric::Cosine && vectors.iter().any(|v| v.iter().all(|&x| x == 0.0)) {
+        let query = field(1);
+        if pg_sys::toast_raw_datum_size(query) > MAX_QUERY_BYTES + 4 {
+            error!("proven: vquery: the query is longer than {MAX_QUERY_BYTES} bytes");
+        }
+        let text = std::ffi::CStr::from_ptr(pg_sys::text_to_cstring(query.cast_mut_ptr())).to_string_lossy().into_owned();
+        let (root, used) = parse(&text).unwrap_or_else(|e| error!("proven: vquery: {e}"));
+        let wanted: std::collections::HashMap<&str, usize> = used.iter().enumerate().map(|(t, n)| (n.as_str(), t)).collect();
+        let (mut at, mut found) = (vec![usize::MAX; used.len()], 0);
+        for (i, &d) in names.iter().enumerate() {
+            if found == used.len() {
+                break;
+            }
+            if i % 65_536 == 65_535 {
+                pgrx::check_for_interrupts();
+            }
+            // (an array's elements are never compressed nor out of line; the call only makes sure.
+            // Compared as the text the query was read as: invalid UTF-8 as its replacement)
+            let name = pgrx::varlena::varlena_to_byte_slice(pg_sys::pg_detoast_datum_packed(d.cast_mut_ptr()));
+            if let Some(&t) = wanted.get(&*String::from_utf8_lossy(name)) {
+                if at[t] == usize::MAX {
+                    (at[t], found) = (i, found + 1);
+                }
+            }
+        }
+        if let Some(t) = at.iter().position(|&i| i == usize::MAX) {
+            error!("proven: vquery: no vector was given for {}", used[t]);
+        }
+        let mut out = crate::am::with_room(used.len(), "a vquery's vectors");
+        for &i in &at {
+            let mut v = Vec::new();
+            crate::am::floats(vectors[i], crate::am::Kind::Vector, &mut v);
+            out.push(v);
+        }
+        if metric == Metric::Cosine && out.iter().any(|v: &Vec<f32>| v.iter().all(|&x| x == 0.0)) {
             error!("proven: cosine distance to a zero vector is undefined");
         }
-        let root = parse(&text(field(1)), &names).unwrap_or_else(|e| error!("proven: vquery: {e}"));
-        Query { root, vectors, metric, r2: r2(metric, radius) }
+        Query { root, vectors: out, metric, r2: r2(metric, radius) }
+    }
+}
+
+impl Node {
+    /// About how many bytes the tree holds.
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<Node>()
+            + match self {
+                Node::Term(_) => 0,
+                Node::All(p) | Node::Any(p) | Node::AtLeast(_, p) => p.iter().map(Node::bytes).sum(),
+                Node::Without(a, b) => a.bytes() + b.bytes(),
+            }
     }
 }
 
 impl Query {
+    /// About how many bytes the query holds once read: what a scan's `==>` keys count against the
+    /// session's budget while the scan keeps them (red team round 38).
+    pub(crate) fn bytes(&self) -> usize {
+        std::mem::size_of::<Query>() + self.root.bytes() + self.vectors.iter().map(|v| std::mem::size_of::<Vec<f32>>() + 4 * v.len()).sum::<usize>()
+    }
+
     /// Whether a row holding `vectors` (`dim` floats each) matches.
     pub fn matches(&self, vectors: &[f32], dim: usize) -> bool {
         if dim != 0 && self.vectors.iter().any(|v| v.len() != dim) {
@@ -387,11 +559,15 @@ fn proven_set_cosine_distance(fcinfo: pg_sys::FunctionCallInfo) -> Option<f64> {
 fn vquery_terms(query: &str) -> Vec<String> {
     const WORDS: [&str; 13] = ["AND", "OR", "NOT", "ALL", "OF", "AT", "LEAST", "CONTAINS", "(", ")", "[", "]", ","];
     let mut names: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let all = tokens(query).unwrap_or_else(|e| error!("proven: vquery: {e}"));
+    if all.len() > MAX_TOKENS {
+        error!("proven: vquery: the query has more than {MAX_TOKENS} words and signs");
+    }
     for (i, t) in all.iter().enumerate() {
         let after_least = i > 0 && all[i - 1] == "LEAST" && t.parse::<usize>().is_ok();
         let name = t.strip_prefix('"').unwrap_or(t).to_string();
-        if (t.starts_with('"') || !WORDS.contains(&t.as_str())) && !after_least && !names.contains(&name) {
+        if (t.starts_with('"') || !WORDS.contains(&t.as_str())) && !after_least && seen.insert(name.clone()) {
             names.push(name);
         }
     }

@@ -90,6 +90,14 @@ const STARTING: u32 = 1; // claimed by a backend, the worker not yet running
 const RUNNING: u32 = 2;
 const FAILED: u32 = 3; // the index's last worker failed: not again until `since` + RETRY
 const QUEUED: u32 = 4; // asked for while another rebuild ran: started as one ends (`start_next`)
+// A worker between two tries of its REINDEX: it does not hold the server's one runner meanwhile
+// (`busy` leaves it out, and the queue goes on), and takes it back when no other rebuild runs.
+// (Before red team round 34's T11, a worker kept the runner through its 1, 2 and 4 minute pauses,
+// so a table owner whose index's REINDEX kept failing held every other index's in the queue.)
+// `since` is when its pause ends.
+const PAUSED: u32 = 5;
+/// How many workers may pause between tries at once (each keeps its process).
+const MAX_PAUSED: usize = 2;
 
 /// A worker claimed but not running after this long (it could not start) is given up.
 const START_WAIT: i64 = 30_000_000;
@@ -340,7 +348,7 @@ unsafe fn start(db: u32, oid: u32, owner: u32) {
         // one statement each needed one, and most stayed unrebuilt. It is queued, and the running
         // worker starts the oldest as it ends. One slot an index: its own if it has one.)
         let live = |s: &Slot| match s.state.load(Relaxed) {
-            QUEUED | RUNNING => true,
+            QUEUED | RUNNING | PAUSED => true,
             STARTING => at - s.since.load(Relaxed) < START_WAIT,
             _ => false,
         };
@@ -396,6 +404,7 @@ fn proven_reindexes_info() -> TableIterator<'static, (name!(database, pg_sys::Oi
                 QUEUED => ("queued", None),
                 STARTING if mono - r.4 < START_WAIT => ("starting", None),
                 RUNNING => ("running", None),
+                PAUSED => ("paused", at(r.4)),
                 FAILED if mono - r.4 < RETRY => ("failed", at(r.4 + RETRY)),
                 _ => continue,
             };
@@ -410,9 +419,10 @@ extension_sql!(
 -- The automatic REINDEXes of the current database's proven indexes: queued (one runs at a time on
 -- the server), starting, running, or failed (four tries, then the index waits an hour: next_try).
 CREATE VIEW proven_reindexes AS
-SELECT r.index::regclass AS index, r.index AS index_oid, r.state, r.pid, r.since, r.next_try
-FROM proven_reindexes_info() r, (SELECT oid FROM pg_database WHERE datname = current_database()) d
-WHERE r.database = d.oid;
+SELECT r.index::pg_catalog.regclass AS index, r.index AS index_oid, r.state, r.pid, r.since, r.next_try
+FROM @extschema@.proven_reindexes_info() r,
+     (SELECT oid FROM pg_catalog.pg_database WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database()) d
+WHERE r.database OPERATOR(pg_catalog.=) d.oid;
 GRANT SELECT ON proven_reindexes TO pg_monitor;
 "#,
     name = "proven_reindexes_view",
@@ -481,10 +491,46 @@ pub extern "C-unwind" fn proven_reindex_main(arg: pg_sys::Datum) {
         if done {
             break;
         }
+        // (the runner let go of for the pause, and taken back after it once no other rebuild runs; a
+        // paused worker keeps its process, so at most MAX_PAUSED pause at once, and a further index
+        // whose REINDEX failed waits as after its last try: red team round 35, U8)
+        let paused = locked(t, || {
+            let s = &t.slots[i];
+            if t.slots.iter().filter(|o| o.state.load(Relaxed) == PAUSED).count() >= MAX_PAUSED {
+                return false;
+            }
+            if s.pid.load(Relaxed) == me {
+                s.state.store(PAUSED, Relaxed);
+                s.since.store(now() + minutes as i64 * 60_000_000, Relaxed);
+            }
+            true
+        });
+        if !paused {
+            log!("proven: the REINDEX of index {} is not tried again now: {MAX_PAUSED} other REINDEXes wait to try again", u32::from(oid));
+            break;
+        }
         log!("proven: the REINDEX of index {} is tried again in {minutes} min", u32::from(oid));
-        // SAFETY: a connected worker, outside a transaction.
+        // SAFETY: a worker of the server, its slot paused; then a connected worker, outside a
+        // transaction.
         unsafe {
+            start_next();
             pause(minutes * 60_000);
+            loop {
+                let back = locked(t, || {
+                    let s = &t.slots[i];
+                    let at = now();
+                    let ok = s.pid.load(Relaxed) == me && s.state.load(Relaxed) == PAUSED && !busy(t, at);
+                    if ok {
+                        s.state.store(RUNNING, Relaxed);
+                        s.since.store(at, Relaxed);
+                    }
+                    ok
+                });
+                if back {
+                    break;
+                }
+                pause(10_000);
+            }
             done = attempt(oid, &mut last, &mut measure);
         }
     }
@@ -568,7 +614,7 @@ unsafe extern "C-unwind" fn on_exit(_code: std::ffi::c_int, arg: pg_sys::Datum) 
     let me = unsafe { pg_sys::MyProcPid };
     let ended = locked(t, || {
         let s = &t.slots[i];
-        let mine = s.pid.load(Relaxed) == me && s.state.load(Relaxed) == RUNNING;
+        let mine = s.pid.load(Relaxed) == me && matches!(s.state.load(Relaxed), RUNNING | PAUSED);
         if mine {
             s.state.store(FAILED, Relaxed);
             s.since.store(now(), Relaxed);
@@ -822,9 +868,11 @@ unsafe fn after_rebuild(target: &Target, calibrated: u32) {
                         pg_sys::enable_timeout_after(pg_sys::TimeoutId::STATEMENT_TIMEOUT, limit);
                     }
                     // (two statements: the second reads the table the first stored)
-                    c.update(&format!("SELECT pg_catalog.count(*) FROM {schema}.proven_recalibrate($1)"), None, &[oid.into()])?;
+                    // (exact argument types: an overload in pg_proven's schema cannot capture the call,
+                    // red team round 34, T3)
+                    c.update(&format!("SELECT pg_catalog.count(*) FROM {schema}.proven_recalibrate($1::pg_catalog.regclass)"), None, &[oid.into()])?;
                     let mut queries = 0;
-                    for r in c.select(&format!("SELECT c.queries FROM {schema}.proven_calibration($1) c LIMIT 1"), None, &[oid.into()])? {
+                    for r in c.select(&format!("SELECT c.queries FROM {schema}.proven_calibration($1::pg_catalog.oid) c LIMIT 1"), None, &[oid.into()])? {
                         queries = r.get::<i32>(1)?.unwrap_or(0);
                     }
                     Ok::<_, pgrx::spi::SpiError>(Found::Measured(queries))

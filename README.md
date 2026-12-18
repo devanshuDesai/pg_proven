@@ -87,6 +87,194 @@ alone: with `enable_seqscan` off, 18 takes such a path, and its bitmap is every 
 The kernel is a Git dependency pinned to a revision (`Cargo.toml`). How the kernel bounds a row is
 in its [README](https://github.com/devanshuDesai/proven#how-it-works).
 
+### Roles that are not superusers
+
+A superuser installs pg_proven (`superuser = true`, `trusted = false`), as for pgvector. Install it
+into a schema that only trusted roles can write: on Postgres 15 and later, `public` belongs to the
+database's owner, who can then add functions and operators beside pg_proven's. A trusted
+extension (`trusted = true`) is not offered: its first installer owns it, and `DROP EXTENSION ...
+CASCADE` then drops every role's proven indexes, which is how Postgres defines trusted extensions.
+
+**Who pg_proven trusts.** Superusers; the database's owner; and any role that can create objects in,
+or rename, pg_proven's schema or pgvector's schema. pg_proven protects every other role. Red team
+round 36 (V2) showed why the line is there: such a role can rename pg_proven's schema while one of
+pg_proven's PL/pgSQL functions runs, put its own objects under the old name, and the function then
+calls them as its caller. PL/pgSQL looks names up as it runs, so a check at the start of a call cannot
+hold for the whole call. Closing this would take those functions rewritten in C.
+
+Red team round 34 (`open-search-bench/research/vec/critics/17-round34.md`) looked for every way a
+role that is not a superuser could gain rights through pg_proven. Fixed, with `tests/once.py` X76:
+
+- **Index code runs only where it cannot reach another role.** A query's backend evaluates an index's
+  expressions and predicate itself in two places: the pass over the table made when the node has no
+  cache of the index (or the index is too big for one), and the one-pass drain (an ordered scan under a
+  filter that keeps almost no rows). Both now run only if that code is trusted, or if the role running
+  the query owns the table. Trusted code has only expression nodes pg_proven knows (columns,
+  constants, calls and operators, boolean and null tests, CASE, COALESCE, array constructors,
+  collations, relabels, I/O and array coercions, coercions to a domain), and a superuser owns every
+  function they call and every type they produce, domains under them included: Postgres's own and
+  those of extensions a superuser installed, as in an index on `(embedding::halfvec(768))`. Anything
+  else is untrusted, `JSON_VALUE(... RETURNING a_domain)` among them, whose domain CHECK runs with no
+  function in the tree (red team round 35, U1). Where the code is untrusted and another role queries,
+  the drain is not used, and the pass over the table is refused with an ERROR that says the cache is
+  being made: the rebuild worker makes it, running the index's code as the owner in a session of its
+  own. (Round 34's first fix ran that code as the owner inside the querying session; round 35 found
+  that the owner's code could then read the querying session's open cursors and settings, U3.)
+  Before, the code ran with the querying role's rights, so a table owner's function in an index ran
+  as a superuser when a superuser queried the table.
+- **The check functions run no owner code of the index's as you.** `proven_verify`, `proven_calibrate` and
+  `proven_measure_recall` refuse a caller who is not the table's owner when the index has any
+  expression or a predicate, and `proven_verify` and `proven_measure_recall` also when the table has
+  row security (a superuser or a role with BYPASSRLS excepted: policies do not apply to them).
+  `proven_verify` casts its queries to the operator class's type, not to the column's, so a
+  domain's CHECK does not run; and the three cast a key of a domain type to the operator class's
+  type, so that the distance operator is found by its exact argument types, not an operator a role
+  put in pgvector's schema for the domain (round 35, U2). The planner, which plans their queries,
+  can still run other indexes' predicates and extended statistics' expressions as you: see the last
+  of "Not changed" (N1, N2).
+- **pg_proven's own calls cannot be captured.** Each call from one of pg_proven's functions to
+  another, and the automatic rebuild's calls, name the schema and give exact argument types, so an
+  overload in pg_proven's schema is never chosen. (`proven_calibrate` takes `anyarray`, which any
+  overload of a concrete type would match better, so the work is in `proven_calibrate_text`, which
+  `proven_calibrate` and `proven_recalibrate` call with exact types.) The functions that name pg_proven's
+  schema by name in their bodies check first that the name still means pg_proven's schema, and refuse
+  to run if it was renamed and another schema took its name (round 35, U5). `vquery(text, regclass,
+  float8)` reads a dictionary table only if its `name` column is of type text (or varchar, name or
+  char) and its `embedding` column of type vector, so no cast of the table owner's runs (U6).
+- **The install and update scripts name everything they use**: pgvector's types and operators as
+  `@extschema:vector@.vector`, `@extschema:vector@.<->` and so on, pg_proven's own as
+  `@extschema@.`, and built-in functions as `pg_catalog.`. Before, objects a role had put in the
+  target schema could capture the script's calls, which run as the superuser who installs it.
+  `no_relocate = 'vector'` keeps pgvector's schema where the scripts found it.
+- **A long `vquery` is an answer, not a crash.** A chain of `AND` and `AND NOT` is kept flat; before,
+  3,000,000 `AND NOT`s nested as deep and overflowed the stack, which restarted the server. A term
+  repeated in an `AND` or `OR` counts once, each term's rows are not copied where it stands, a query
+  has at most 4,096 words and signs, and the rows a query's names match are held within a budget
+  (work_mem times hash_mem_multiplier, at 16 bytes a row, and at least 16M rows): past it, an ERROR.
+  Before, `'a' || repeat(' OR a', 800)` on 20,000 rows took 485 MB (round 35, U10).
+- **The automatic REINDEX lets go of the server's one runner between its tries**, so an index whose
+  REINDEX keeps failing does not hold every other index's in the queue through its 1, 2 and 4
+  minute pauses. A paused worker keeps its process, so at most two pause at once; a further index
+  whose REINDEX failed waits an hour, as after its last try (round 35, U8).
+- **`proven_rebuild` checks your right to read the table before it locks the index.**
+
+Red team round 36 (`open-search-bench/research/vec/critics/19-round36.md`) tested those fixes. Fixed, with X77
+and X78:
+
+- **`vquery`'s dictionary must be a table** (not a view, a foreign table or a materialized view), with
+  no row security of another role's (V5). A view's functions run as the role that reads the view, so a
+  view owner's function ran as the caller of `vquery`. Its check finds pgvector's `vector` type through
+  pgvector's extension record, not by name (V3), and its local variable is a `record`, so PL/pgSQL
+  looks up no type of pg_proven's schema by name before the check runs (V1).
+- **The check functions take only queries of the right type** (V4). `proven_calibrate` and
+  `proven_measure_recall` take an array of the distance operator's right-hand type, of a domain over
+  it, or of text. Before, an array of another type was cast with a cast its owner made, as the caller.
+  `proven_calibrate` now refuses a table with row security, as `proven_verify` does (V14).
+- **`vquery`'s budget counts what the query makes, too** (V6): each set an `AND`, `OR` or `NOT` makes
+  counts against the work_mem budget, as the names' rows do. A query text longer than 64 KB is refused
+  before it is split (V7). Names are found through a hash table, not a scan of the list, and long
+  loops check for a cancel (V8).
+- **The owner's own index code runs in a security-restricted operation** when the owner's query runs
+  it (the drain and the pass over the table), as Postgres's maintenance runs it, so that it cannot
+  change role (V10). Before, a superuser that did `SET ROLE` to the owner ran that code with no
+  restriction.
+
+Red team round 37 (`open-search-bench/research/vec/critics/20-round37.md`) tested those fixes. Fixed, with
+X79:
+
+- **`vquery`'s budget is the session's, not one scan's** (W1). A `==>` scan with no ORDER BY keeps its
+  list of rows until it ends, so a statement of many such scans (a UNION ALL, a join) held a budget for
+  each. Now the rows every `==>` scan of the session holds count against each new query's budget, and
+  sets are counted as they grow, with their memory taken so that a failed allocation is an ERROR. A bitmap
+  scan lets go of its list once the bitmap holds it, and every scan lets go of its list when it ends.
+- **A `vquery` reads only the vectors its query uses** (W2), the first of a name given twice. The names
+  are compared where they lie in the array, not copied, and the query text's size is read from its
+  header before the text is copied out of the value. Before, every name and vector was copied at each use
+  of the value. The value itself is still read whole at each use (Postgres's own copy), and a list of its
+  elements made, 8 bytes each.
+  A side effect: a zero vector under cosine is refused only if the query uses it.
+- **The drain checks its role before each pass** (W3), not only when the scan begins: a cursor that the
+  table's owner opened and another role fetches from does not run the owner's index code as that role.
+  The red team rated this low; on the library before the fix, X79 showed it was a privilege escalation. A
+  superuser opened such a cursor after `SET ROLE` to the owner and fetched from it after `RESET ROLE`: the
+  drain ran the owner's predicate as the superuser, and the predicate made the owner a superuser.
+- **The drain undoes the settings the owner's code changes** (W4), as `index_build` does. It does not
+  restrict search_path, as `index_build` does, because the query's own quals run in the pass too and
+  must read names as they do when the executor checks the rows handed out.
+- **`proven_calibrate` refuses queries of another type when its first argument is not a proven index**
+  (W5). Before, with no type to compare against, the check was skipped and the queries were cast to text.
+
+Red team round 38 (`open-search-bench/research/vec/critics/21-round38.md`) tested those fixes. It found no
+wrong row and no crash in normal use. Fixed, with X80:
+
+- **A query of one term is answered with that term's sets, moved, not copied.** The copy was not counted
+  in the budget, and its memory was not taken so that a failure is an ERROR; a query of one name (`a`,
+  `(a)`, `a OR a`) is the commonest kind.
+- **The queries a `==>` key reads count against the session's budget** while the scan keeps them, as the
+  lists of rows do, and each is read in a memory context emptied after it. Before, a statement of many
+  bitmap scans of `==> ANY($1)`, with $1 a large array of queries, held each branch's copy at once (Postgres
+  starts every bitmap scan as the plan starts). The lists of an array's elements and of a key's values take
+  their memory so that a failure is an ERROR.
+- **NULL names or vectors in a vquery are refused.** Before, they were dropped from both arrays, and the
+  name after a NULL was paired with another name's vector. (The index and the operator agreed, so results
+  matched a sequential scan.)
+- **A `==>` scan with no ORDER BY on a node with no cache takes its table pass at its first fetch**, not
+  when the plan starts: a cursor opened and not fetched from held one of the node's passes, and other
+  scans of the index waited for the rebuild.
+- **A `==>` scan's list made from the table counts for the session's later `==>` queries**, as one made
+  from the cache does.
+- **A bitmap scan of every page checks the scan's own rows again**, as it did before round 37 made the
+  list at the first fetch, so that damage to them is found; with no cache, it reads nothing more.
+- EXPLAIN counts no drain that the role check refused.
+
+Not changed: a `==>` scan's search for one name still makes the engine's list of the rows it finds before
+the budget counts them; that list holds at most the index's rows, and its memory is not taken so that a
+failure is an ERROR. The sets of `AT LEAST` and a growing set can hold about twice the rows the budget
+counts while they grow (their memory is taken so that a failure is an ERROR). A statement with a large
+constant array also costs Postgres's planner memory for each copy of it: 25 bitmap scans of one array of
+100,000 queries (10 MB) took 654 MB to plan, before any of pg_proven's code ran.
+
+Install pgvector, too, into a schema only trusted roles can write: pg_proven's operator classes
+take pgvector's operators by their oids, but its check functions name the distance operator, and a
+role that can create objects in that schema could add one there.
+
+Not changed:
+- A try of an automatic REINDEX, or a rebuild of a cache, whose index code is slow (say, a function
+  that sleeps) holds the server's one REINDEX runner, or one of `proven.max_rebuild_workers`, for as
+  long as it runs: these workers set no statement timeout, as a REINDEX of a large index takes long.
+  Other indexes then wait (and answer from the table, if they have no cache). Find such a worker in
+  `pg_stat_activity` (`proven reindex`, `proven rebuild`) and end it with `pg_terminate_backend`
+  (round 35, U7 and U9).
+- An overload with an extra argument that has a default, put in pg_proven's schema, makes pg_proven's
+  calls ambiguous: they fail, and run nothing of the role's (U11). Keep the schema to trusted roles.
+- Updating an install of 0.1.0 to 0.3.0 fails (`proven_pin_bench` does not exist): drop it and create
+  0.3.0 (U12).
+- A fold worker waits for its index's lock with no time limit, so that a table, its index and a load
+  made in one transaction are folded as that transaction commits. A table owner that holds two of its
+  own indexes locked therefore holds both of the server's fold workers (`proven.max_fold_workers`) for
+  as long as it likes (round 36, V9). Meanwhile other indexes' inserts fold for themselves once they
+  pass four times the fold line, which makes those inserts slower; no answer is wrong. Find such a
+  worker in `pg_stat_activity` (`proven fold`, waiting on a lock) and end the transaction that holds the
+  lock, or the worker. (A worker that gives up at once was tried: the loading session then folded its own
+  load as it went, which changes how such loads behave, so it was not kept.)
+- The owner test is exact: a member of the role that owns the table is not the owner, so its queries
+  get no drain, and the pass over the table refuses them while no cache exists (V11). Running the
+  owner's code with a member's rights could give that code more rights than the owner has.
+- Trusted code is code whose functions a superuser owns. That includes any superuser-installed
+  extension's SQL and PL/pgSQL functions that look names up in the caller's search_path (V12). Core
+  Postgres and pgvector have none that an index can use; review other extensions before you index
+  their functions.
+- One role can fill both places for paused REINDEX workers; other indexes whose REINDEX fails then wait
+  an hour (V13). The 64 shared slots for rebuild requests are shared by all roles.
+- Postgres itself, not pg_proven: the planner evaluates an index predicate's immutable function with
+  constant arguments while it plans, in the querying session, for any index type (round 35, N1).
+  While it estimates a partial index's selectivity, it also calls the predicate's operator functions
+  on the column's statistics, with no constant needed, and `EXPLAIN` alone is enough (round 36, N2).
+  Do not query tables whose indexes untrusted roles define with a superuser's session.
+- `proven.delta_memory` and `proven.filter_order_memory` are settings any role may raise, as
+  `work_mem` is; and cache files are outside tablespace quotas (`proven_files`, for `pg_monitor`,
+  lists them).
+
 ## How it works in Postgres
 
 `pg_proven` uses the protocol Postgres has for lossy ordered index scans: the scan returns each
@@ -477,10 +665,10 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   distances, in the same order, as a sequential scan's in the same snapshot, with no row twice
   (the scan leaves out the rows the index does not hold: NULLs, and zero vectors under cosine). A
   row is its own nearest, so a damaged code of a row fails the query made of its vector. It does
-  not search a cache file that fails. Where the index's first key is an expression, or the index
-  has a predicate, only the table's owner may run 'exact answers' (or `proven_calibrate`): they
+  not search a cache file that fails. Where the index has an expression or a predicate, or the
+  table has row security, only the table's owner may run 'exact answers' (or `proven_calibrate`): they
   can call the owner's functions, which would run as the caller (a superuser too), where Postgres
-  runs them as the owner when it builds the index. If the cache file fails, every backend drops its
+  runs them as the owner when it builds the index (see "Roles that are not superusers"). If the cache file fails, every backend drops its
   map of it before its next search, maps it again and reads it whole, removes it and has the
   cache made again from the table, as after a lost cache file (searches read the table
   meanwhile). Before this, a backend that had mapped the file kept its map until the next fold:

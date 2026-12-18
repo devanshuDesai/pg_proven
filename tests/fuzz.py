@@ -549,10 +549,14 @@ def judge(idx, ora, recheck, spec, exact):
                             errs.append(f"rank {r}: id {x[0]}, oracle id {y[0]} (ORDER BY d, id)")
                             break
                 elif exp:
-                    lo = exp[0][1] if offset else None
-                    hi = None if ties else exp[-1][1]
+                    # (the rows tied with the first row under OFFSET, or with the last, may be any of
+                    # them: Postgres sets no order among ties. A NULL or NaN distance ties too: seed
+                    # 244511042, 310 rows under the filter and LIMIT 300, the last 10 places among
+                    # rows of NULL distance, where the boundary's None had read as "no boundary")
+                    lo, has_lo = (exp[0][1], True) if offset else (None, False)
+                    hi, has_hi = (None, False) if ties else (exp[-1][1], True)
                     def inner(rows):
-                        return {i for i, d in rows if not (lo is not None and feq(d, lo)) and not (hi is not None and feq(d, hi))}
+                        return {i for i, d in rows if not (has_lo and feq(d, lo)) and not (has_hi and feq(d, hi))}
                     a, b = inner(idx), inner(exp)
                     if len(idx) != len(ora):
                         # (fewer rows than the oracle's, the rest NULL or NaN: which of the oracle's NaN
@@ -1438,7 +1442,10 @@ def reproducer_sql(P, steps, final, result):
     """A psql script from an empty database: the steps, with B's and W's statements through dblink."""
     out = ["-- pg_proven fuzz reproducer (psql -X -f this.sql, on a database with vector, pg_proven and dblink installed)",
            "CREATE EXTENSION IF NOT EXISTS vector;", "CREATE EXTENSION IF NOT EXISTS pg_proven;"]
-    uses = {st["c"] for st in steps if "c" in st} | ({"W"} if final["q"]["form"] == "cursor" and final["q"]["cursor"]["writes"] else set())
+    # (W also for writes inside a cursor's fetches, in an earlier check or the last: seed 244511042's
+    # reproducer had a cursor step with writes, and no connection for them)
+    uses = {st["c"] for st in steps if "c" in st} | ({"W"} if any(s["q"]["form"] == "cursor" and s["q"]["cursor"]["writes"]
+                                                                  for s in list(steps) + [final] if "q" in s) else set())
     if uses & {"B", "W"}:
         out.append("CREATE EXTENSION IF NOT EXISTS dblink;")
     out += [f + ";" for f in FUNCS]

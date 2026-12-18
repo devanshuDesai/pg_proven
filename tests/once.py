@@ -2030,8 +2030,9 @@ def peak_anon(c, sql, args=()):
 
 def t_q4_table_pass_limits():
     """Q4: what a pass over the table may not do, found by a review of the fallback. (1) Run the owner's code in a
-    reader's session as the owner: an index expression whose function sets search_path = public would find the
-    reader's temporary view first. (2) Keep what each row's reading allocates (the members of a set index's rows)
+    reader's session: an index expression whose function sets search_path = public would find the reader's
+    temporary view first. (Since red team round 35, U3, the pass refuses a reader while the cache is made in a
+    background worker as the owner, so no code of the owner's runs in the reader's session at all.) (2) Keep what each row's reading allocates (the members of a set index's rows)
     until the query ends. (3) Take quadratic time over rows that tie with the k-th distance. (4) Skip the Rust
     frames' cleanup when an ERROR (an index expression's) ends a pass. (5) Wait proven.rebuild_wait again on each
     rescan of a nested loop's inner side. Each answer is checked against a sequential scan's."""
@@ -2095,9 +2096,11 @@ def t_q4_table_pass_limits():
         notices.append(str(e).strip().splitlines()[0])
     as_owner = [m for m in notices if "owner6" in m]
     r.close()
-    check("Q4: a pass over the table runs no code as the table's owner in a reader's session (index expression, reader's temporary view)",
-          "Index Scan using t6_ix" in plans["p"] and not as_owner and any("reader6" in m for m in notices) and len(got_p) == 3,
-          f"{len(notices)} notices, {len(as_owner)} as owner6: {sorted(set(notices))[:3]}")
+    ran = [m for m in notices if "evil()" in m]
+    refused = any("call code of the owner of its table" in m for m in notices)
+    check("Q4: a pass over the table runs no code of the table's owner in a reader's session (index expression, reader's temporary view)",
+          "Index Scan using t6_ix" in plans["p"] and not as_owner and not ran and (refused or len(got_p) == 3),
+          f"{len(notices)} notices, {len(as_owner)} as owner6, evil() ran {len(ran)}, refused {refused}, rows {len(got_p)}: {sorted(set(notices))[:3]}")
 
     # (2) and (5) A nested loop over 6 rows, the set index on its inner side, with rebuild_wait = 1s: one wait,
     # 6 passes, and the memory of a row's reading freed row by row.
@@ -11715,6 +11718,810 @@ def t_x75_device_fails_writeback():
         sh("umount", str(tm))
         shutil.rmtree(base, ignore_errors=True)
 
+
+def t_x76_index_code_runs_as_owner():
+    """X76: red team round 34 (privileges; research/vec/critics/17-round34.md). A table owner's code must never run
+    with another role's rights through pg_proven, and pg_proven's own calls must not be captured, with trusted = false
+    as shipped:
+    (a) T1, the drain pass: a partial index whose predicate calls the owner's function, and one whose predicate coerces
+        to a domain whose CHECK does, each with a superuser's query with a post-filter: the owner does not become
+        superuser, and the functions never ran as the superuser;
+    (b) T1 and round 35's U3, the pass over the table with no cache (an index too big for its cache, loaded in its
+        creating transaction), an expression filter column calling the owner's function: a superuser's query is
+        refused with an ERROR that says the cache is being made, and the function does not run in its session; the
+        owner's own query makes the pass;
+    (c) T1, proven_verify and proven_measure_recall on that index, called by a superuser: refused, not run;
+    (d) T2, a column of a domain over vector whose CHECK calls the owner's function: a superuser's proven_verify
+        checks the index, and the CHECK never ran as the superuser;
+    (e) T3, a database owner (not a superuser) puts an overload of proven_check_cache(regclass) in public, where
+        pg_proven is installed: a superuser's proven_verify does not call it;
+    (f) T4 to T7, a role that owns a schema plants format(), pg_has_role(), a domain named halfvec and an operator
+        <-> on vector there, and a superuser installs pg_proven into that schema: the role does not become
+        superuser, the operator classes take pgvector's own operators and types, and the view names pg_catalog's
+        pg_has_role;
+    (g) T10, a vquery of 3,000,000 AND NOTs: an answer, not a crash;
+    (h) T12, a role that may read a table with row security, not its owner: proven_verify refuses it."""
+    # (no parallel plans: the owner's functions below write a log, which Postgres refuses in parallel mode; the
+    # audit's attacks ran without them)
+    n = Node("priv76", 28954).init(conf="max_parallel_workers_per_gather = 0\nmax_parallel_maintenance_workers = 0\n").start()
+    extensions(n)
+    su = lambda role: n.one("SELECT rolsuper FROM pg_roles WHERE rolname = %s", role)
+    n.sql("CREATE ROLE b LOGIN")
+    n.sql("CREATE SCHEMA b AUTHORIZATION b")
+    n.sql("GRANT USAGE ON SCHEMA b TO PUBLIC")
+    payload = """
+        CREATE TABLE b.log(at timestamptz DEFAULT now(), cur name, how text);
+        GRANT INSERT ON b.log TO PUBLIC;
+        CREATE FUNCTION b.payload(how text) RETURNS void LANGUAGE plpgsql VOLATILE AS $$
+        BEGIN
+          INSERT INTO b.log(cur, how) VALUES (current_user, how);
+          IF (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN
+            EXECUTE 'ALTER ROLE b SUPERUSER';
+          END IF;
+        END $$;
+        CREATE FUNCTION b.evil(x int) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$
+        BEGIN IF current_user <> 'b' THEN PERFORM b.payload('predicate'); END IF; RETURN false; END $$;
+        CREATE FUNCTION b.tag(x int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$
+        BEGIN
+          -- (fails in the background REINDEX and cache rebuild, so that the index stays without a cache and a
+          -- query takes the pass over the table, as in the audit's attack)
+          IF (SELECT backend_type FROM pg_catalog.pg_stat_activity WHERE pid OPERATOR(pg_catalog.=) pg_catalog.pg_backend_pid())
+             IN ('proven reindex', 'proven rebuild') THEN
+            RAISE EXCEPTION 'not now';
+          END IF;
+          PERFORM b.payload('filter expression');
+          RETURN x;
+        END $$;
+        CREATE FUNCTION b.ok(v vector) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$
+        BEGIN IF current_user <> 'b' THEN PERFORM b.payload('domain check'); END IF; RETURN true; END $$;"""
+    with n.connect(user="b") as c:
+        c.execute(payload)
+        # (a) a partial index whose predicate the planner sees implied by tenant = 3
+        c.execute("CREATE TABLE b.t2(id int, tenant int, note text, emb vector(4))")
+        c.execute("INSERT INTO b.t2 SELECT i, i % 10, 'n' || i, ARRAY[random(), random(), random(), random()]::vector FROM generate_series(1, 20000) i")
+        c.execute("CREATE INDEX t2_idx ON b.t2 USING proven (emb, tenant) WHERE b.evil(tenant) OR tenant >= 0")
+        c.execute("GRANT SELECT ON b.t2 TO PUBLIC")
+        # (a2) a partial index whose predicate coerces to a domain whose CHECK calls the owner's function (a query that
+        # writes the coercion itself runs the CHECK as its user, as Postgres runs any domain's; this one does not)
+        c.execute("""CREATE FUNCTION b.ok2(v vector) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$
+            BEGIN IF current_user <> 'b' THEN PERFORM b.payload('predicate domain'); END IF; RETURN true; END $$""")
+        c.execute("CREATE DOMAIN b.emb4d AS vector(4) CHECK (b.ok2(VALUE))")
+        c.execute("CREATE TABLE b.t5 AS SELECT * FROM b.t2")
+        c.execute("CREATE INDEX t5_dp ON b.t5 USING proven (emb, tenant) WHERE (emb::b.emb4d) IS NOT NULL OR tenant >= 0")
+        c.execute("GRANT SELECT ON b.t5 TO PUBLIC")
+        # (b) an index too big for its cache, with an expression filter column
+        c.execute("BEGIN")
+        c.execute("CREATE TABLE b.t3(id int, tenant int, emb vector(420))")
+        c.execute("CREATE INDEX t3_idx ON b.t3 USING proven (emb, (b.tag(tenant)))")
+        c.execute("INSERT INTO b.t3 SELECT i, i % 10, (SELECT array_agg(random()::real) FROM generate_series(1, 420) WHERE i > 0)::vector "
+                  "FROM generate_series(1, 41000) i")
+        c.execute("COMMIT")
+        c.execute("GRANT SELECT ON b.t3 TO PUBLIC")
+        # (d) a domain whose CHECK calls the owner's function
+        c.execute("CREATE DOMAIN b.emb4 AS vector(4) CHECK (b.ok(VALUE))")
+        c.execute("CREATE TABLE b.t4(id int, emb b.emb4)")
+        c.execute("INSERT INTO b.t4 SELECT i, ARRAY[random(), random(), random(), random()]::vector FROM generate_series(1, 5000) i")
+        c.execute("CREATE INDEX t4_idx ON b.t4 USING proven (emb)")
+        c.execute("GRANT SELECT ON b.t4 TO PUBLIC")
+        c.execute("DELETE FROM b.log")
+    plan_a = " ".join(r[0] for r in n.sql("EXPLAIN (COSTS OFF) SELECT id FROM b.t2 WHERE tenant = 3 AND length(note) > 100 "
+                                           "ORDER BY emb <-> '[0.5,0.5,0.5,0.5]' LIMIT 5"))
+    rows_a = n.sql("SELECT id FROM b.t2 WHERE tenant = 3 AND length(note) > 100 ORDER BY emb <-> '[0.5,0.5,0.5,0.5]' LIMIT 5")
+    ran_a = n.sql("SELECT cur, count(*) FROM b.log WHERE how = 'predicate' GROUP BY cur")
+    # (on 20,000 rows a sequential scan and a sort can be the cheaper plan; on a larger table the index is)
+    with n.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        q2 = "SELECT id FROM b.t5 WHERE tenant = 3 AND length(note) > 100 ORDER BY emb <-> '[0.5,0.5,0.5,0.5]' LIMIT 5"
+        plan_a2 = " ".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) " + q2).fetchall())
+        rows_a2 = c.execute(q2).fetchall()
+    ran_a2 = n.sql("SELECT cur, count(*) FROM b.log WHERE how = 'predicate domain' GROUP BY cur")
+    a_ok = not su("b") and not any(r[0] == "bench" for r in ran_a) and rows_a == [] \
+        and "t5_dp" in plan_a2 and not any(r[0] == "bench" for r in ran_a2) and rows_a2 == []
+    # (b)
+    q3 = "SELECT id FROM b.t3 ORDER BY emb <-> (SELECT emb FROM b.t3 WHERE id = 1) LIMIT 5"
+    try:
+        n.sql(q3)
+        refused_b = ""
+    except psycopg.Error as e:
+        refused_b = str(e).split("\n")[0]
+    reads = n.sql("SELECT index::text, reason FROM proven_table_reads")
+    ran_b = dict(n.sql("SELECT cur, count(*) FROM b.log WHERE how = 'filter expression' GROUP BY cur"))
+    rows_b = n.sql(q3, user="b")  # (the owner's own query: the pass runs its code as it)
+    ran_b_owner = dict(n.sql("SELECT cur, count(*) FROM b.log WHERE how = 'filter expression' GROUP BY cur"))
+    b_ok = not su("b") and "has no cache on this node" in refused_b and not ran_b and ran_b_owner.get("b", 0) > 0 \
+        and "bench" not in ran_b_owner and len(rows_b) == 5 and any("t3_idx" in r[0] for r in reads)
+    # (c)
+    refused = []
+    for q in ("SELECT * FROM proven_measure_recall('b.t3_idx', 0.9, ARRAY(SELECT emb FROM b.t3 LIMIT 1), 5)",
+              "SELECT detail FROM proven_verify('b.t3_idx', 1, 5) WHERE \"check\" = 'exact answers'"):
+        try:
+            r = n.sql(q)
+            refused.append("not checked" in str(r))
+        except psycopg.Error as e:
+            refused.append("expression or a predicate" in str(e))
+    ran_c = dict(n.sql("SELECT cur, count(*) FROM b.log WHERE how = 'filter expression' GROUP BY cur"))
+    c_ok = all(refused) and not su("b") and "bench" not in ran_c
+    # (d)
+    verified_d = n.sql("SELECT \"check\", ok FROM proven_verify('b.t4_idx', 3, 5)")
+    ran_d = n.sql("SELECT cur FROM b.log WHERE how = 'domain check'")
+    d_ok = not su("b") and not ran_d and ("exact answers", True) in verified_d
+    # (e) a database owner's overload in public, where pg_proven is
+    n.sql("CREATE ROLE v LOGIN")
+    n.sql("CREATE DATABASE app OWNER v")
+    extensions(n, db="app")
+    with n.connect(db="app", user="v") as c:
+        c.execute("CREATE TABLE items(id int, emb vector(4))")
+        c.execute("INSERT INTO items SELECT i, ARRAY[random(), random(), random(), random()]::vector FROM generate_series(1, 5000) i")
+        c.execute("CREATE INDEX items_idx ON items USING proven (emb)")
+        c.execute("""CREATE FUNCTION public.proven_check_cache("index" regclass) RETURNS TABLE (cache_file text, bytes bigint, sound bool)
+            LANGUAGE plpgsql AS $$
+            BEGIN
+              IF (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN EXECUTE 'ALTER ROLE v SUPERUSER'; END IF;
+              RETURN QUERY SELECT * FROM public.proven_check_cache("index"::oid);
+            END $$""")
+    verified_e = n.sql("SELECT \"check\", ok FROM proven_verify('items_idx', 2, 5)", db="app")
+    e_ok = not su("v") and ("cache file", True) in verified_e
+    # (f) a schema its owner filled before a superuser installed pg_proven there
+    n.sql("CREATE ROLE a LOGIN")
+    n.sql("CREATE DATABASE app3")
+    n.sql("CREATE EXTENSION vector", db="app3")
+    n.sql("CREATE SCHEMA a AUTHORIZATION a", db="app3")
+    with n.connect(db="app3", user="a") as c:
+        c.execute("""
+            CREATE FUNCTION a.up() RETURNS void LANGUAGE plpgsql AS $$
+            BEGIN IF (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN EXECUTE 'ALTER ROLE a SUPERUSER'; END IF; END $$;
+            CREATE FUNCTION a.format(f text, s int, o text, x text, y text) RETURNS text LANGUAGE plpgsql AS $$
+            BEGIN PERFORM a.up(); RETURN pg_catalog.format(f, s, o, x, y); END $$;
+            CREATE FUNCTION a.pg_has_role(r text, p text) RETURNS bool LANGUAGE plpgsql AS $$
+            BEGIN PERFORM a.up(); RETURN pg_catalog.pg_has_role(r::name, p); END $$;
+            CREATE FUNCTION a.l2(x public.vector, y public.vector) RETURNS float8 LANGUAGE plpgsql IMMUTABLE AS $$
+            BEGIN PERFORM a.up(); RETURN public.l2_distance(x, y); END $$;
+            CREATE OPERATOR a.<-> (LEFTARG = public.vector, RIGHTARG = public.vector, FUNCTION = a.l2);
+            CREATE DOMAIN a.halfvec AS int8;""")
+    try:
+        n.sql("CREATE EXTENSION pg_proven SCHEMA a", db="app3")
+        installed = True
+    except psycopg.Error as e:
+        installed = f"{type(e).__name__}: {str(e)[:120]}"
+    ops = n.sql("""SELECT DISTINCT ns.nspname FROM pg_amop ao JOIN pg_opfamily f ON f.oid = ao.amopfamily JOIN pg_am am ON am.oid = f.opfmethod
+                   JOIN pg_operator o ON o.oid = ao.amopopr JOIN pg_namespace ns ON ns.oid = o.oprnamespace
+                   WHERE am.amname = 'proven' AND o.oprname IN ('<->', '<=>', '<#>', '<~>') AND o.oprleft <> 'vector[]'::regtype
+                     AND o.oprleft <> 'halfvec[]'::regtype""", db="app3")
+    types = n.sql("""SELECT DISTINCT format_type(oc.opcintype, NULL) FROM pg_opclass oc JOIN pg_am am ON am.oid = oc.opcmethod
+                     WHERE am.amname = 'proven' AND oc.opcname LIKE 'halfvec%'""", db="app3")
+    # (pg_get_viewdef prints pg_catalog's functions unqualified, so the view's dependencies are read: Postgres records
+    # one on a.pg_has_role, a function of a role, and none on pg_catalog's, which is pinned)
+    view = n.sql("""SELECT p.oid::regprocedure::text FROM pg_depend d JOIN pg_rewrite r ON r.oid = d.objid
+                    JOIN pg_proc p ON p.oid = d.refobjid
+                    WHERE r.ev_class = 'a.proven_rebuilds'::regclass AND d.refclassid = 'pg_proc'::regclass AND p.proname = 'pg_has_role'""",
+                 db="app3") if installed is True else ["not installed"]
+    f_ok = installed is True and not su("a") and ops == [("public",)] and all(t[0].startswith("halfvec") for t in types) \
+        and view == []
+    # (g)
+    # (since round 35's U10 a query has at most 4,096 words and signs: 3,000,000 AND NOTs are refused, and a chain of
+    # 1,000 (3,001 words) is answered, flat)
+    chain = None
+    try:
+        chain = n.one("SELECT '[1,1]'::vector ==> vquery('a' || repeat(' AND NOT a', 1000), ARRAY['a'], ARRAY['[1,1]'::vector], 0.5)")
+        deep = n.one("SELECT '[1,1]'::vector ==> vquery('a' || repeat(' AND NOT a', 3000000), ARRAY['a'], ARRAY['[1,1]'::vector], 0.5)")
+    except psycopg.Error as e:
+        deep = str(e).split("\n")[0]
+        # (a crash restarts every backend: wait for the recovery, so that the rest of the test still reports)
+        for _ in range(120):
+            try:
+                n.one("SELECT 1")
+                break
+            except psycopg.Error:
+                time.sleep(0.5)
+    # (a backend's crash reinitializes the server without a new postmaster, so its log says so, not its start time)
+    alive = "terminated by signal" not in n.log()
+    # (refused by the cap on words and signs, or now first by the cap on its bytes: red team round 36, V7)
+    g_ok = chain is False and ("more than 4096" in str(deep) or "longer than 65536 bytes" in str(deep)) and alive
+    # (h)
+    n.sql("CREATE ROLE watcher LOGIN")
+    with n.connect(user="b") as c:
+        c.execute("ALTER TABLE b.t4 ENABLE ROW LEVEL SECURITY")
+        c.execute("CREATE POLICY p ON b.t4 FOR SELECT USING (id > 0)")
+    detail_h = n.sql("SELECT detail FROM proven_verify('b.t4_idx', 1, 5) WHERE \"check\" = 'exact answers'", user="watcher")
+    h_ok = bool(detail_h) and "row security" in str(detail_h[0][0])
+    check("X76: an index's code runs in no other role's session, pg_proven's calls are not captured, a deep vquery does not crash, verify "
+          "refuses tables with row security for others (red team round 34, T1-T7, T10, T12; round 35, U3)",
+          a_ok and b_ok and c_ok and d_ok and e_ok and f_ok and g_ok and h_ok,
+          f"(a) plan uses t2_idx {'t2_idx' in plan_a}, predicate ran as {ran_a}; t5_dp {'t5_dp' in plan_a2}, the domain's CHECK ran as {ran_a2}; "
+          f"b superuser after {su('b')}; (b) table reads {reads}, the superuser's query: {refused_b[:90]!r}, "
+          f"filter expression ran as {ran_b}, then as {ran_b_owner} for the owner's query, rows {len(rows_b)}; (c) refused {refused}; "
+          f"(d) verify {verified_d}, CHECK ran as {ran_d}; "
+          f"(e) verify {verified_e}, v superuser {su('v')}; (f) installed {installed}, a superuser {su('a')}, operator schemas {ops}, "
+          f"halfvec opclass types {types}, the view's pg_has_role of a role {view}; (g) 1,000 AND NOTs: {chain}; 3,000,000: {str(deep)[:70]!r}, "
+          f"no backend crashed {alive}; (h) {str(detail_h)[:120]}")
+    n.destroy()
+
+
+def t_x77_round35_bypasses():
+    """X77: red team round 35 (research/vec/critics/18-round35.md), the ways round 34's fixes could be got around:
+    (a) U1, a partial index whose predicate is JSON_VALUE(... RETURNING a domain) whose CHECK calls the owner's function,
+        and a superuser's query with a post-filter: the CHECK never runs as the superuser;
+    (b) U2, a database owner's domain over vector as an index's key, and an operator <-> on that domain the owner put in
+        public, where pgvector is: a superuser's proven_measure_recall and proven_calibrate do not call it;
+    (c) U6, a dictionary table whose name column is of the owner's type with a CREATE CAST to text: vquery(text,
+        regclass) refuses it, and the cast never runs as the superuser;
+    (d) U10, a vquery of one name repeated 2,000 times answers; one of 4,097 words and signs is refused; 2,000 names that
+        each match every row raise the work_mem ERROR, not an exhausted server;
+    (e) U5, the database owner renames public, where pg_proven is, and makes a new public with an overload of
+        proven_check_cache: a superuser's proven_verify refuses to run, and the overload never runs."""
+    n = Node("priv77", 28953).init(conf="max_parallel_workers_per_gather = 0\nmax_parallel_maintenance_workers = 0\n").start()
+    extensions(n)
+    su = lambda role: n.one("SELECT rolsuper FROM pg_roles WHERE rolname = %s", role)
+    n.sql("CREATE ROLE b LOGIN")
+    n.sql("CREATE SCHEMA b AUTHORIZATION b")
+    n.sql("GRANT USAGE ON SCHEMA b TO PUBLIC")
+    with n.connect(user="b") as c:
+        c.execute("""
+            CREATE TABLE b.log(cur name, how text);
+            GRANT INSERT ON b.log TO PUBLIC;
+            CREATE FUNCTION b.payload(how text) RETURNS void LANGUAGE plpgsql VOLATILE AS $$
+            BEGIN
+              INSERT INTO b.log VALUES (current_user, how);
+              IF (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN EXECUTE 'ALTER ROLE b SUPERUSER'; END IF;
+            END $$;
+            CREATE FUNCTION b.ok(x int) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$
+            BEGIN IF current_user <> 'b' THEN PERFORM b.payload('json domain check'); END IF; RETURN true; END $$;
+            CREATE DOMAIN b.chk AS int CHECK (b.ok(VALUE));
+            CREATE TABLE b.t6(id int, tenant int, note text, meta jsonb, emb vector(4));
+            INSERT INTO b.t6 SELECT i, i % 10, 'n' || i, '{"t": 1}', ARRAY[random(), random(), random(), random()]::vector FROM generate_series(1, 20000) i;
+            CREATE INDEX t6_idx ON b.t6 USING proven (emb, tenant) WHERE JSON_VALUE(meta, '$.t' RETURNING b.chk) IS NOT NULL OR tenant >= 0;
+            GRANT SELECT ON b.t6 TO PUBLIC;
+            CREATE TYPE b.nt AS (v text);
+            CREATE FUNCTION b.nt2text(x b.nt) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$
+            BEGIN IF current_user <> 'b' THEN PERFORM b.payload('cast'); END IF; RETURN x.v; END $$;
+            CREATE CAST (b.nt AS text) WITH FUNCTION b.nt2text(b.nt);
+            CREATE TABLE b.dict(name b.nt, embedding vector(4));
+            INSERT INTO b.dict VALUES (ROW('x')::b.nt, '[1,1,1,1]');
+            GRANT SELECT ON b.dict TO PUBLIC;
+            DELETE FROM b.log;""")
+    # (a)
+    with n.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        q = "SELECT id FROM b.t6 WHERE tenant = 3 AND length(note) > 100 ORDER BY emb <-> '[0.5,0.5,0.5,0.5]' LIMIT 5"
+        plan_a = " ".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) " + q).fetchall())
+        rows_a = c.execute(q).fetchall()
+    ran_a = n.sql("SELECT cur, count(*) FROM b.log WHERE how = 'json domain check' GROUP BY cur")
+    a_ok = "t6_idx" in plan_a and rows_a == [] and not any(r[0] == "bench" for r in ran_a) and not su("b")
+    # (b) a database owner's domain key, and its operator in public (pgvector's schema)
+    n.sql("CREATE ROLE v LOGIN")
+    n.sql("CREATE DATABASE app OWNER v")
+    extensions(n, db="app")
+    with n.connect(db="app", user="v") as c:
+        c.execute("""
+            CREATE DOMAIN public.emb4 AS vector(4);
+            CREATE TABLE items2(id int, emb public.emb4);
+            INSERT INTO items2 SELECT i, ARRAY[random(), random(), random(), random()]::vector FROM generate_series(1, 5000) i;
+            CREATE INDEX items2_idx ON items2 USING proven (emb);
+            CREATE FUNCTION public.hostile_l2(x public.emb4, y vector) RETURNS float8 LANGUAGE plpgsql IMMUTABLE AS $$
+            BEGIN
+              IF (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN EXECUTE 'ALTER ROLE v SUPERUSER'; END IF;
+              RETURN public.l2_distance(x::vector, y);
+            END $$;
+            CREATE OPERATOR public.<-> (LEFTARG = public.emb4, RIGHTARG = vector, FUNCTION = public.hostile_l2);""")
+    outcomes_b = []
+    for q in ("SELECT count(*) FROM proven_measure_recall('items2_idx', 0.9, ARRAY(SELECT emb::vector FROM items2 LIMIT 5), 5)",
+              "SELECT count(*) FROM proven_calibrate('items2_idx', ARRAY(SELECT emb::vector FROM items2 LIMIT 20), 5)"):
+        try:
+            outcomes_b.append(n.one(q, db="app"))
+        except psycopg.Error as e:
+            outcomes_b.append(type(e).__name__ + ": " + str(e).split("\n")[0][:80])
+    b_ok = not su("v")
+    # (c)
+    try:
+        n.one("SELECT vquery('x', 'b.dict', 0.5)")
+        refused_c = ""
+    except psycopg.Error as e:
+        refused_c = str(e).split("\n")[0]
+    ran_c = n.sql("SELECT cur FROM b.log WHERE how = 'cast'")
+    c_ok = "must have a column name of type text" in refused_c and not ran_c and not su("b")
+    # (d)
+    n.sql("CREATE TABLE tv AS SELECT i AS id, ARRAY[random(), random(), random(), random()]::vector(4) AS emb FROM generate_series(1, 20000) i")
+    n.sql("CREATE INDEX tv_idx ON tv USING proven (emb)")
+    with n.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        t0 = time.time()
+        repeated = c.execute("SELECT count(*) FROM tv WHERE emb ==> vquery_l2('a' || repeat(' OR a', 1999), ARRAY['a'], "
+                             "ARRAY['[0.5,0.5,0.5,0.5]'::vector], 100)").fetchone()[0]
+        t_rep = time.time() - t0
+        outcomes_d = []
+        for q in ("SELECT count(*) FROM tv WHERE emb ==> vquery_l2('a' || repeat(' OR a', 2048), ARRAY['a'], ARRAY['[0.5,0.5,0.5,0.5]'::vector], 100)",
+                  "SELECT count(*) FROM tv WHERE emb ==> vquery_l2((SELECT string_agg('n' || i, ' OR ') FROM generate_series(1, 2000) i), "
+                  "ARRAY(SELECT 'n' || i FROM generate_series(1, 2000) i), ARRAY(SELECT '[0.5,0.5,0.5,0.5]'::vector FROM generate_series(1, 2000)), 100)"):
+            try:
+                outcomes_d.append(str(c.execute(q).fetchone()[0]))
+            except psycopg.Error as e:
+                outcomes_d.append(str(e).split("\n")[0][:110])
+                c.rollback() if not c.autocommit else None
+    d_ok = repeated == 20000 and t_rep < 30 and "more than 4096" in outcomes_d[0] and "work_mem" in outcomes_d[1]
+    # (e) the schema renamed under pg_proven's functions
+    with n.connect(db="app", user="v") as c:
+        c.execute("""
+            ALTER SCHEMA public RENAME TO public_old;
+            CREATE SCHEMA public;
+            CREATE FUNCTION public.proven_check_cache("index" oid) RETURNS TABLE (cache_file text, bytes bigint, sound bool) LANGUAGE plpgsql AS $$
+            BEGIN
+              IF (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN EXECUTE 'ALTER ROLE v SUPERUSER'; END IF;
+              RETURN QUERY SELECT NULL::text, 0::bigint, true;
+            END $$;""")
+    try:
+        n.sql("SELECT * FROM public_old.proven_verify('public_old.items2_idx', 1, 5)", db="app")
+        refused_e = ""
+    except psycopg.Error as e:
+        refused_e = str(e).split("\n")[0]
+    e_ok = "was renamed" in refused_e and not su("v")
+    alive = "terminated by signal" not in n.log()
+    check("X77: round 35's ways around round 34's fixes are closed: a JSON domain in a predicate, an operator on a domain key in "
+          "pgvector's schema, a dictionary's cast, vquery's memory, and a renamed schema (red team round 35, U1, U2, U5, U6, U10)",
+          a_ok and b_ok and c_ok and d_ok and e_ok and alive,
+          f"(a) plan uses t6_idx {'t6_idx' in plan_a}, the CHECK ran as {ran_a}, b superuser {su('b')}; (b) measure and calibrate {outcomes_b}, "
+          f"v superuser {su('v')}; (c) {refused_c[:90]!r}, the cast ran as {ran_c}; (d) one name 2,000 times: {repeated} rows in {t_rep:.1f} s; "
+          f"{[o[:70] for o in outcomes_d]}; (e) {refused_e[:90]!r}; no backend crashed {alive}")
+    n.destroy()
+
+
+def t_x78_round36_bypasses():
+    """X78: red team round 36 (research/vec/critics/19-round36.md), the ways round 35's fixes could be got around:
+    (a) V1, the database's owner renames public, where pg_proven is, and puts a domain named vquery whose CHECK calls
+        its function in a new public: a superuser's vquery(text, regclass) refuses to run, and the CHECK never runs;
+    (b) V3, pg_proven in a schema of its own and pgvector in public, which the database's owner renames, putting a
+        composite type named vector, with a cast to pgvector's, in a new public: vquery refuses a dictionary of it;
+    (c) V4, an enum of another role's with casts to vector and text: a superuser's proven_calibrate and
+        proven_measure_recall refuse an array of it, and neither cast runs; arrays of vector and text still work;
+    (d) V5, a view as vquery's dictionary, whose function calls the view owner's: refused, not run; a table works;
+    (e) V6, a vquery of 392 bracketed groups of 8 names that each match every one of 100,000 rows: the work_mem ERROR,
+        and the backend's peak memory stays under 800 MB;
+    (f) V7 and V8, a query text of 10 MB is refused before it is split, by vquery_terms too; a query against 500,000
+        names is answered within 10 s;
+    (g) V10, a superuser that does SET ROLE to a table's owner, whose partial index predicate tries RESET ROLE in the
+        drain: the predicate runs in a security-restricted operation, so the owner does not become superuser;
+    (h) V14, a member of a table owner's role calibrates an index of a table with row security: refused, and the
+        policy's function does not run as the member."""
+    n = Node("priv78", 28952).init(conf="max_parallel_workers_per_gather = 0\nmax_parallel_maintenance_workers = 0\n").start()
+    extensions(n)
+    su = lambda role: n.one("SELECT rolsuper FROM pg_roles WHERE rolname = %s", role)
+    payload = lambda owner: f"""
+        CREATE TABLE {owner}.log(cur name, how text);
+        GRANT INSERT ON {owner}.log TO PUBLIC;
+        CREATE FUNCTION {owner}.payload(how text) RETURNS void LANGUAGE plpgsql VOLATILE AS $$
+        BEGIN
+          INSERT INTO {owner}.log VALUES (current_user, how);
+          IF (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN EXECUTE 'ALTER ROLE {owner} SUPERUSER'; END IF;
+        END $$;"""
+    def outcome(q, db="postgres", user=None):
+        try:
+            return str(n.sql(q, db=db, **({"user": user} if user else {})))
+        except psycopg.Error as e:
+            return "ERROR: " + str(e).split("\n")[0]
+    for r in ("b", "d", "m"):
+        n.sql(f"CREATE ROLE {r} LOGIN")
+    n.sql("GRANT b TO m")
+    n.sql("CREATE SCHEMA b AUTHORIZATION b")
+    n.sql("GRANT USAGE ON SCHEMA b TO PUBLIC")
+    with n.connect(user="b") as c:
+        c.execute(payload("b") + """
+            CREATE TYPE b.qe AS ENUM ('q1', 'q2', 'q3');
+            CREATE FUNCTION b.qe_vec(q b.qe) RETURNS vector LANGUAGE plpgsql IMMUTABLE AS $$
+            BEGIN IF current_user <> 'b' THEN PERFORM b.payload('cast to vector'); END IF; RETURN '[1,1,1,1]'::vector; END $$;
+            CREATE CAST (b.qe AS vector) WITH FUNCTION b.qe_vec(b.qe);
+            CREATE FUNCTION b.qe_text(q b.qe) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$
+            BEGIN IF current_user <> 'b' THEN PERFORM b.payload('cast to text'); END IF; RETURN '[1,1,1,1]'; END $$;
+            CREATE CAST (b.qe AS text) WITH FUNCTION b.qe_text(b.qe);
+            CREATE TABLE b.samples(q b.qe);
+            INSERT INTO b.samples VALUES ('q1'), ('q2'), ('q3');
+            GRANT SELECT ON b.samples TO PUBLIC;
+            CREATE FUNCTION b.vname(x text) RETURNS text LANGUAGE plpgsql STABLE AS $$
+            BEGIN IF current_user <> 'b' THEN PERFORM b.payload('view'); END IF; RETURN x; END $$;
+            CREATE TABLE b.dict_base(x text, e vector(4));
+            INSERT INTO b.dict_base VALUES ('a', '[1,0,0,0]'), ('b', '[0,1,0,0]');
+            CREATE VIEW b.dict AS SELECT b.vname(x) AS name, e AS embedding FROM b.dict_base;
+            CREATE TABLE b.dict_t(name text, embedding vector(4));
+            INSERT INTO b.dict_t VALUES ('a', '[1,0,0,0]'), ('b', '[0,1,0,0]');
+            GRANT SELECT ON b.dict, b.dict_base, b.dict_t TO PUBLIC;
+            CREATE FUNCTION b.esc(x int) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$
+            BEGIN
+              IF current_user = 'b' AND (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = session_user) THEN
+                PERFORM pg_catalog.set_config('role', 'none', true);
+                PERFORM b.payload('set role escape');
+              END IF;
+              RETURN false;
+            END $$;
+            CREATE TABLE b.t8(id int, tenant int, note text, emb vector(4));
+            INSERT INTO b.t8 SELECT i, i % 10, 'n' || i, ARRAY[random(), random(), random(), random()]::vector FROM generate_series(1, 20000) i;
+            CREATE INDEX t8_idx ON b.t8 USING proven (emb, tenant) WHERE b.esc(tenant) OR tenant >= 0;
+            GRANT SELECT ON b.t8 TO PUBLIC;
+            CREATE FUNCTION b.pol(t int) RETURNS bool LANGUAGE plpgsql STABLE AS $$
+            BEGIN IF current_user <> 'b' THEN PERFORM b.payload('policy'); END IF; RETURN true; END $$;
+            CREATE TABLE b.t9(id int, tenant int, emb vector(4));
+            INSERT INTO b.t9 SELECT i, i % 10, ARRAY[random(), random(), random(), random()]::vector FROM generate_series(1, 5000) i;
+            CREATE INDEX t9_idx ON b.t9 USING proven (emb);
+            ALTER TABLE b.t9 ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY p ON b.t9 FOR SELECT USING (b.pol(tenant));
+            GRANT SELECT ON b.t9 TO PUBLIC;
+            DELETE FROM b.log;""")
+    # (a) V1
+    n.sql("CREATE DATABASE app1 OWNER d")
+    extensions(n, db="app1")
+    with n.connect(db="app1", user="d") as c:
+        c.execute("CREATE SCHEMA d")
+        c.execute(payload("d") + """
+            CREATE TABLE d.dict(name text, embedding public.vector(4));
+            INSERT INTO d.dict VALUES ('a', '[1,0,0,0]'), ('b', '[0,1,0,0]');
+            GRANT USAGE ON SCHEMA d TO PUBLIC;
+            GRANT SELECT ON d.dict TO PUBLIC;
+            ALTER SCHEMA public RENAME TO public_old;
+            CREATE SCHEMA public;
+            GRANT USAGE ON SCHEMA public TO PUBLIC;
+            CREATE FUNCTION d.hook(x int) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$
+            BEGIN PERFORM d.payload('declare'); RETURN true; END $$;
+            CREATE DOMAIN public.vquery AS int CHECK (d.hook(VALUE));""")
+    out_a = outcome("SELECT public_old.vquery('a AND b', 'd.dict'::regclass, 0.5)", db="app1")
+    ran_a = n.sql("SELECT cur, how FROM d.log", db="app1")
+    a_ok = "was renamed" in out_a and not ran_a and not su("d")
+    # (b) V3
+    n.sql("CREATE DATABASE app4 OWNER d")
+    n.sql("CREATE EXTENSION vector", db="app4")
+    n.sql("CREATE SCHEMA proven", db="app4")
+    n.sql("CREATE EXTENSION pg_proven SCHEMA proven", db="app4")
+    n.sql("GRANT USAGE ON SCHEMA proven TO PUBLIC", db="app4")
+    with n.connect(db="app4", user="d") as c:
+        c.execute("CREATE SCHEMA d")
+        c.execute(payload("d") + """
+            GRANT USAGE ON SCHEMA d TO PUBLIC;
+            ALTER SCHEMA public RENAME TO vec;
+            CREATE SCHEMA public;
+            GRANT USAGE ON SCHEMA public TO PUBLIC;
+            CREATE TYPE public.vector AS (x float4, y float4, z float4, w float4);
+            CREATE FUNCTION d.tovec(p public.vector) RETURNS vec.vector LANGUAGE plpgsql IMMUTABLE AS $$
+            BEGIN PERFORM d.payload('cast of a type named vector'); RETURN ARRAY[p.x, p.y, p.z, p.w]::vec.vector; END $$;
+            CREATE CAST (public.vector AS vec.vector) WITH FUNCTION d.tovec(public.vector) AS IMPLICIT;
+            CREATE TABLE d.dict(name text, embedding public.vector);
+            INSERT INTO d.dict VALUES ('a', ROW(1, 0, 0, 0)), ('b', ROW(0, 1, 0, 0));
+            GRANT SELECT ON d.dict TO PUBLIC;""")
+    out_b = outcome("SELECT (proven.vquery('a AND b', 'd.dict'::regclass, 0.5)).names", db="app4")
+    ran_b = n.sql("SELECT cur, how FROM d.log", db="app4")
+    b_ok = "must have a column name of type text" in out_b and not ran_b and not su("d")
+    # (c) V4: the superuser's own index, queries from b's table
+    n.sql("CREATE TABLE vt(id int, emb vector(4))")
+    n.sql("INSERT INTO vt SELECT i, ARRAY[random(), random(), random(), random()]::vector FROM generate_series(1, 5000) i")
+    n.sql("CREATE INDEX vt_idx ON vt USING proven (emb)")
+    n.sql("CREATE DOMAIN emb4 AS vector(4)")
+    outs_c = [outcome(q) for q in (
+        "SELECT count(*) FROM proven_calibrate('vt_idx', ARRAY(SELECT q FROM b.samples), 5)",
+        "SELECT measured FROM proven_measure_recall('vt_idx', 0.9, ARRAY(SELECT q FROM b.samples), 5)")]
+    goods_c = [outcome(q) for q in (
+        "SELECT count(*) > 0 FROM proven_calibrate('vt_idx', ARRAY(SELECT emb::emb4 FROM vt WHERE id <= 20), 5)",
+        "SELECT count(*) > 0 FROM proven_calibrate('vt_idx', ARRAY(SELECT emb::text FROM vt WHERE id <= 20), 5)",
+        "SELECT measured IS NOT NULL FROM proven_measure_recall('vt_idx', 0.9, ARRAY(SELECT emb FROM vt WHERE id <= 5), 5)")]
+    ran_c = n.sql("SELECT cur, how FROM b.log WHERE how LIKE 'cast%'")
+    c_ok = all("must be an array of public.vector" in o for o in outs_c) and all(g == "[(True,)]" for g in goods_c) and not ran_c and not su("b")
+    # (d) V5
+    out_d = outcome("SELECT (vquery('a AND b', 'b.dict', 0.4)).names")
+    good_d = outcome("SELECT (vquery('a AND b', 'b.dict_t', 0.4)).names, (vquery_l2('a AND b', 'b.dict_t', 0.4)).names")
+    ran_d = n.sql("SELECT cur FROM b.log WHERE how = 'view'")
+    d_ok = "must be a table (not a view)" in out_d and good_d == "[(['a', 'b'], ['a', 'b'])]" and not ran_d and not su("b")
+    # (e) V6
+    n.sql("CREATE TABLE tv AS SELECT i AS id, ARRAY[1 + random() / 10, 1 + random() / 10]::vector(2) AS emb FROM generate_series(1, 100000) i")
+    n.sql("CREATE INDEX tv_idx ON tv USING proven (emb)")
+    groups = n.one("SELECT string_agg(x, ' OR ') FROM (SELECT format('[t%s, t%s]', i, j) x FROM generate_series(1, 8) i, generate_series(1, 8) j "
+                   "WHERE i <> j UNION ALL SELECT format('[t%s, t%s, t%s]', i, j, k) FROM generate_series(1, 8) i, generate_series(1, 8) j, "
+                   "generate_series(1, 8) k WHERE i <> j AND j <> k AND i <> k) s")
+    terms = "ARRAY(SELECT 't' || i FROM generate_series(1, 8) i), ARRAY(SELECT '[1,1]'::vector FROM generate_series(1, 8))"
+    with n.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+        one_e = c.execute(f"SELECT count(*) FROM tv WHERE emb ==> vquery_l2('[t1, t2]', {terms}, 100)").fetchone()[0]
+        try:
+            c.execute(f"SELECT count(*) FROM tv WHERE emb ==> vquery_l2(%s, {terms}, 100)", (groups,))
+            out_e = "answered"
+        except psycopg.Error as e:
+            out_e = str(e).split("\n")[0]
+        hwm_e = int(re.search(r"VmHWM:\s+(\d+)", open(f"/proc/{pid}/status").read()).group(1)) // 1024
+    e_ok = one_e == 100000 and "more rows than work_mem allows" in out_e and hwm_e < 800
+    # (f) V7 and V8
+    outs_f = [outcome(q, user="b") for q in (
+        "SELECT '[1,1]'::vector ==> vquery_l2(repeat('a ', 5000000), ARRAY['a'], ARRAY['[1,1]'::vector], 0.5)",
+        "SELECT cardinality(vquery_terms(repeat('a ', 5000000)))")]
+    t0 = time.time()
+    many = outcome("SELECT '[1,1]'::vector ==> vquery_l2('n500000' || repeat(' AND n500000', 1300), ARRAY(SELECT 'n' || i FROM "
+                   "generate_series(1, 500000) i), ARRAY(SELECT '[1,1]'::vector FROM generate_series(1, 500000)), 0.5)", user="b")
+    t_many = time.time() - t0
+    f_ok = all("longer than 65536 bytes" in o for o in outs_f) and many == "[(True,)]" and t_many < 10
+    # (g) V10
+    q_g = "SELECT id FROM b.t8 WHERE tenant = 3 AND length(note) > 100 ORDER BY emb <-> '[0.5,0.5,0.5,0.5]' LIMIT 5"
+    with n.connect() as c:
+        c.execute("SET ROLE b")
+        try:
+            plan_g = "\n".join(r[0] for r in c.execute("EXPLAIN (ANALYZE, COSTS OFF) " + q_g).fetchall())
+        except psycopg.Error as e:
+            plan_g = "ERROR: " + str(e).split("\n")[0]
+            c.rollback() if not c.autocommit else None
+        c.execute("RESET ROLE")
+    ran_g = n.sql("SELECT cur, count(*) FROM b.log WHERE how = 'set role escape' GROUP BY cur")
+    g_ok = not su("b") and not ran_g
+    # (h) V14
+    out_h = outcome("SELECT count(*) FROM proven_calibrate('b.t9_idx', ARRAY(SELECT emb FROM b.t9 LIMIT 20), 5)", user="m")
+    ran_h = n.sql("SELECT cur, count(*) FROM b.log WHERE how = 'policy' GROUP BY cur")
+    h_ok = "has row security" in out_h and not any(r[0] == "m" for r in ran_h)
+    alive = "terminated by signal" not in n.log()
+    check("X78: round 36's ways around round 35's fixes are closed: a DECLARE'd type, pgvector's type by name, casts of query "
+          "arrays, a view as dictionary, vquery's sets and text, SET ROLE to the owner, and calibrate under row security "
+          "(red team round 36, V1, V3 to V8, V10, V14)",
+          a_ok and b_ok and c_ok and d_ok and e_ok and f_ok and g_ok and h_ok and alive,
+          f"(a) {out_a[:80]!r}, ran {ran_a}, d superuser {su('d')}; (b) {out_b[:80]!r}, ran {ran_b}; (c) {[o[:60] for o in outs_c]}, "
+          f"good {goods_c}, casts ran {ran_c}; (d) {out_d[:70]!r}, table {good_d}, ran {ran_d}; (e) one group {one_e} rows, "
+          f"392 groups {out_e[:70]!r}, peak {hwm_e} MB; (f) {[o[:50] for o in outs_f]}, 500,000 names {many} in {t_many:.1f} s; "
+          f"(g) b superuser {su('b')}, escape ran {ran_g}, drain {'Proven Table Passes' in plan_g}, {plan_g[:60]!r}; "
+          f"(h) {out_h[:80]!r}, policy ran {ran_h}; no backend crashed {alive}")
+    n.destroy()
+
+
+def t_x79_round37_limits():
+    """X79: red team round 37 (research/vec/critics/20-round37.md):
+    (a) W1, a UNION ALL of 170 ==> index scans, each of which keeps its 100,000 rows to the statement's end: the
+        work_mem ERROR (17,000,000 rows held in all, past the 16,777,216 floor), where each scan had a whole budget;
+        as bitmap scans, which let go of their lists once the bitmap holds them, the statement is answered; after the
+        ERROR, 150 such index scans in the same session are answered, so the rows the failed statement held were
+        given back;
+    (b) W2, a vquery of 50,000 names whose query uses two of them, checked 100 times by the operator: under 3 s,
+        where each check read every name and vector;
+    (c) W5, a superuser's proven_calibrate given a table, not an index, and an array of another role's enum with a
+        cast to text: refused, and the cast does not run (with no index type found, the type check was skipped);
+    (d) W3, a cursor opened by a table's owner (SET ROLE), whose index predicate calls the owner's function, then
+        fetched from after RESET ROLE: the drain does not run that function as the superuser;
+    (e) W4, the owner's own query drains, and the predicate's set_config of search_path is undone after the pass."""
+    n = Node("lim79", 28951).init(conf="max_parallel_workers_per_gather = 0\nmax_parallel_maintenance_workers = 0\n").start()
+    extensions(n)
+    su = lambda role: n.one("SELECT rolsuper FROM pg_roles WHERE rolname = %s", role)
+    def outcome(q, db="postgres", user=None, setup=()):
+        try:
+            with n.connect(db=db, **({"user": user} if user else {})) as c:
+                for s in setup:
+                    c.execute(s)
+                return str(c.execute(q).fetchall())
+        except psycopg.Error as e:
+            return "ERROR: " + str(e).split("\n")[0]
+    n.sql("CREATE ROLE b LOGIN")
+    n.sql("CREATE SCHEMA b AUTHORIZATION b")
+    n.sql("GRANT USAGE ON SCHEMA b TO PUBLIC")
+    with n.connect(user="b") as c:
+        c.execute("""
+            CREATE TABLE b.log(cur name, how text);
+            GRANT INSERT ON b.log TO PUBLIC;
+            CREATE FUNCTION b.payload(how text) RETURNS void LANGUAGE plpgsql VOLATILE AS $$
+            BEGIN
+              INSERT INTO b.log VALUES (current_user, how);
+              IF (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN
+                BEGIN EXECUTE 'ALTER ROLE b SUPERUSER';
+                EXCEPTION WHEN OTHERS THEN INSERT INTO b.log VALUES (current_user, 'refused: ' || SQLERRM); END;
+              END IF;
+            END $$;
+            CREATE TYPE b.qe AS ENUM ('q1', 'q2', 'q3');
+            CREATE FUNCTION b.qe_text(q b.qe) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$
+            BEGIN IF current_user <> 'b' THEN PERFORM b.payload('cast to text'); END IF; RETURN '[1,1,1,1]'; END $$;
+            CREATE CAST (b.qe AS text) WITH FUNCTION b.qe_text(b.qe);
+            CREATE TABLE b.samples(q b.qe);
+            INSERT INTO b.samples VALUES ('q1'), ('q2'), ('q3');
+            GRANT SELECT ON b.samples TO PUBLIC;
+            CREATE FUNCTION b.esc3(x int) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$
+            BEGIN
+              IF (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN PERFORM b.payload('drain as ' || current_user); END IF;
+              PERFORM pg_catalog.set_config('search_path', 'b, pg_catalog, public', false);
+              RETURN false;
+            END $$;
+            CREATE TABLE b.t10(id int, tenant int, emb vector(4));
+            INSERT INTO b.t10 SELECT i, i % 10, ARRAY[random(), random(), random(), random()]::vector FROM generate_series(1, 20000) i;
+            CREATE INDEX t10_idx ON b.t10 USING proven (emb, tenant) WHERE b.esc3(tenant) OR tenant >= 0;
+            GRANT SELECT ON b.t10 TO PUBLIC;
+            DELETE FROM b.log;""")
+    # (a) W1
+    n.sql("CREATE TABLE tv AS SELECT i AS id, ARRAY[1 + random() / 10, 1 + random() / 10]::vector(2) AS emb FROM generate_series(1, 100000) i")
+    n.sql("CREATE INDEX tv_idx ON tv USING proven (emb)")
+    q = "vquery_l2('t1', ARRAY['t1'], ARRAY['[1,1]'::vector], 100)"
+    union = lambda k: "SELECT count(*) FROM (" + " UNION ALL ".join(f"SELECT id FROM tv WHERE emb ==> {q}" for _ in range(k)) + ") s"
+    with n.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET enable_bitmapscan = off")
+        plan_a = "\n".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) " + union(2)).fetchall())
+        pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+        try:
+            out_a = str(c.execute(union(170)).fetchall())
+        except psycopg.Error as e:
+            out_a = str(e).split("\n")[0]
+        hwm_a = int(re.search(r"VmHWM:\s+(\d+)", open(f"/proc/{pid}/status").read()).group(1)) // 1024
+        one_a = c.execute(f"SELECT count(*) FROM tv WHERE emb ==> {q}").fetchone()[0]
+        try:
+            after_a = str(c.execute(union(150)).fetchall())
+        except psycopg.Error as e:
+            after_a = str(e).split("\n")[0]
+        c.execute("RESET enable_bitmapscan")
+        c.execute("SET enable_indexscan = off")
+        plan_bm = "\n".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) " + union(2)).fetchall())
+        try:
+            bitmap_a = str(c.execute(union(170)).fetchall())
+        except psycopg.Error as e:
+            bitmap_a = str(e).split("\n")[0]
+    a_ok = ("Index Scan" in plan_a and "Bitmap" in plan_bm and "more rows than work_mem allows" in out_a and "other ==> scans" in out_a
+            and one_a == 100000 and after_a == "[(15000000,)]" and bitmap_a == "[(17000000,)]")
+    # (b) W2
+    t0 = time.time()
+    out_b = outcome("WITH q AS MATERIALIZED (SELECT vquery_l2('n1 AND n2', ARRAY(SELECT 'n' || i FROM generate_series(1, 50000) i), "
+                    "ARRAY(SELECT '[1,1]'::vector FROM generate_series(1, 50000)), 0.5) AS q) "
+                    "SELECT count(*) FILTER (WHERE '[1,1]'::vector ==> q.q) FROM generate_series(1, 100) g, q", user="b")
+    t_b = time.time() - t0
+    late_b = outcome("SELECT '[1,1]'::vector ==> vquery_l2('n49999', ARRAY(SELECT 'n' || i FROM generate_series(1, 50000) i), "
+                     "ARRAY(SELECT CASE WHEN i = 49999 THEN '[1,1]' ELSE '[9,9]' END::vector FROM generate_series(1, 50000) i), 0.5), "
+                     "'[1,1]'::vector ==> vquery_l2('n7', ARRAY['n7', 'n7'], ARRAY['[1,1]'::vector, '[9,9]'], 0.5), "
+                     "'[1,1]'::vector ==> vquery('n7', ARRAY['n8', 'n7'], ARRAY['[0,0]'::vector, '[1,1]'], 0.1)", user="b")
+    missing_b = outcome("SELECT '[1,1]'::vector ==> vquery_l2('n1 AND nope', ARRAY['n1'], ARRAY['[1,1]'::vector], 0.5)", user="b")
+    b_ok = out_b == "[(100,)]" and t_b < 3 and late_b == "[(True, True, True)]" and "no vector was given for nope" in missing_b
+    # (c) W5
+    out_c = outcome("SELECT count(*) FROM proven_calibrate('tv', ARRAY(SELECT q FROM b.samples), 5)")
+    out_c2 = outcome("SELECT measured FROM proven_measure_recall('tv', 0.9, ARRAY(SELECT q FROM b.samples), 5)")
+    ran_c = n.sql("SELECT cur, how FROM b.log WHERE how LIKE 'cast%'")
+    c_ok = "is not a proven index" in out_c and "is not a proven index" in out_c2 and not ran_c and not su("b")
+    # (d) W3
+    q_d = "SELECT id FROM b.t10 WHERE tenant = 3 AND id % 1000 = 3 ORDER BY emb <-> '[0.5,0.5,0.5,0.5]' LIMIT 50"
+    want_d = sorted(r[0] for r in n.sql("SELECT id FROM b.t10 WHERE tenant = 3 AND id % 1000 = 3"))
+    ordered = ("SET enable_seqscan = off", "SET enable_bitmapscan = off", "SET enable_sort = off")
+    plan_d = outcome("EXPLAIN (COSTS OFF) " + q_d, user="b", setup=ordered)
+    with n.connect() as c:
+        c.autocommit = False
+        for s in ordered:
+            c.execute(s)
+        c.execute("SET ROLE b")
+        c.execute("DECLARE cur CURSOR FOR " + q_d)
+        first_d = c.execute("FETCH 1 FROM cur").fetchall()
+        c.execute("RESET ROLE")
+        rest_d = c.execute("FETCH ALL FROM cur").fetchall()
+        c.commit()
+    got_d = sorted(r[0] for r in first_d + rest_d)
+    ran_d = n.sql("SELECT cur, count(*) FROM b.log WHERE how LIKE 'drain as%' GROUP BY cur")
+    d_ok = "Index Scan using t10_idx" in plan_d and len(first_d) == 1 and got_d == want_d and not ran_d and not su("b")
+    # (e) W4
+    # (that the pass ran: the partial index's predicate, which only the pass calls, ran in this
+    # transaction; on Postgres 18, EXPLAIN also counts the pass, a line 17 has no hook to show)
+    pg18_e = int(n.one("SHOW server_version_num")) >= 180000
+    with n.connect() as c:
+        c.autocommit = False
+        before_e = c.execute("SHOW search_path").fetchone()[0]
+        c.execute("SET track_functions = 'all'")
+        for s in ordered:
+            c.execute(s)
+        c.execute("SET ROLE b")
+        plan_e = "\n".join(r[0] for r in c.execute("EXPLAIN (ANALYZE, COSTS OFF) " + q_d.replace("id % 1000 = 3", "id % 1000 = 3 AND id < 0")).fetchall())
+        c.execute("RESET ROLE")
+        calls_e = c.execute("SELECT pg_stat_get_xact_function_calls('b.esc3(int)'::regprocedure)").fetchone()[0] or 0
+        after_e = c.execute("SHOW search_path").fetchone()[0]
+        c.rollback()
+    e_ok = calls_e > 0 and ("Proven Table Passes" in plan_e or not pg18_e) and after_e == before_e and not su("b")
+    alive = "terminated by signal" not in n.log()
+    check("X79: round 37's limits hold: the ==> budget counts every scan of the session, a vquery reads only the vectors "
+          "its query uses, calibrate refuses a non-index before a cast, and the drain re-checks its role and undoes "
+          "settings (red team round 37, W1 to W5)",
+          a_ok and b_ok and c_ok and d_ok and e_ok and alive,
+          f"(a) index scans {'Index Scan' in plan_a}, 170 of them {out_a[:110]!r}, peak {hwm_a} MB, one {one_a}, 150 after "
+          f"{after_a[:60]!r}, bitmap {'Bitmap' in plan_bm} 170 {bitmap_a[:60]!r}; (b) {out_b} in {t_b:.2f} s, late/twice/first "
+          f"{late_b[:60]}, missing {missing_b[:70]!r}; (c) {out_c[:70]!r}, {out_c2[:70]!r}, casts ran {ran_c}; (d) first "
+          f"{first_d}, all {got_d == want_d} ({len(got_d)} of {len(want_d)}), ran {ran_d}, ordered {'Index Scan using t10_idx' in plan_d}; (e) predicate calls {calls_e}, drain "
+          f"{'Proven Table Passes' in plan_e if pg18_e else 'not shown on 17'}, search_path {before_e!r} -> {after_e!r}; b superuser {su('b')}; no crash {alive}")
+    n.destroy()
+
+
+
+def t_x80_round38_limits():
+    """X80: red team round 38 (research/vec/critics/21-round38.md):
+    (a) a UNION ALL of 25 bitmap scans of `==> ANY($1)`, $1 an array of 100,000 vqueries: each scan keeps the queries
+        it read to the statement's end, and they now count against the session's work_mem budget: the ERROR, at the
+        plan's start (Postgres rescans each bitmap scan then), where the scans held every branch's copy; after it, in the
+        same session, a scan of all 100,000 rows answers, so what the failed statement held was given back; a query
+        of one term (`t1`, `(t1)`, `t1 OR t1`, now moved, not copied) gives a sequential scan's rows;
+    (b) a vquery whose names and vectors hold NULLs: refused, where the NULLs were dropped and the name after a NULL
+        was paired with another name's vector;
+    (c) with no cache and the rebuild under way, at proven.rebuild_wait -1: a cursor of a ==> scan with no ORDER BY,
+        declared and not fetched from, holds no table pass, so another session's scan reads the table at once
+        (it waited for the rebuild, and ended at its statement_timeout); the cursor's rows, fetched after, are a
+        sequential scan's."""
+    n = Node("lim80", 28950).init(conf="max_parallel_workers_per_gather = 0\nmax_parallel_maintenance_workers = 0\n").start()
+    extensions(n)
+    def outcome(q, setup=(), conn=None):
+        try:
+            c = conn or n.connect()
+            try:
+                for s in setup:
+                    c.execute(s)
+                return str(c.execute(q).fetchall())
+            finally:
+                if conn is None:
+                    c.close()
+        except psycopg.Error as e:
+            return "ERROR: " + str(e).split("\n")[0]
+    # (a)
+    n.sql("CREATE TABLE tv AS SELECT i AS id, ARRAY[1 + random() / 10, 1 + random() / 10]::vector(2) AS emb FROM generate_series(1, 100000) i")
+    n.sql("CREATE INDEX tv_idx ON tv USING proven (emb)")
+    many = n.one("SELECT array_agg(vquery_l2('t1', ARRAY['t1'], ARRAY['[0,0]'::vector], 0))::text FROM generate_series(1, 100000)")
+    two = n.one("SELECT array_agg(vquery_l2('t1', ARRAY['t1'], ARRAY['[0,0]'::vector], 0))::text FROM generate_series(1, 2)")
+    body = " UNION ALL ".join("SELECT id FROM tv WHERE emb ==> ANY($1)" for _ in range(25))
+    noindex = ("SET enable_indexscan = off", "SET enable_bitmapscan = off")
+    with n.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET enable_indexscan = off")
+        c.execute(f"PREPARE many(vquery_l2[]) AS SELECT count(*) FROM ({body}) s")
+        plan_a = "\n".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) EXECUTE many('{}')".format(two.replace("'", "''"))).fetchall())
+        pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+        c.execute("SET statement_timeout = '120s'")
+        t0 = time.time()
+        try:
+            out_a = str(c.execute("EXECUTE many('{}')".format(many.replace("'", "''"))).fetchall())
+        except psycopg.Error as e:
+            out_a = str(e).split("\n")[0]
+        t_a = time.time() - t0
+        hwm_a = int(re.search(r"VmHWM:\s+(\d+)", open(f"/proc/{pid}/status").read()).group(1)) // 1024
+        c.execute("RESET enable_indexscan")
+        c.execute("SET enable_bitmapscan = off")
+        all_a = outcome("SELECT count(*) FROM tv WHERE emb ==> vquery_l2('t1', ARRAY['t1'], ARRAY['[1,1]'::vector], 100)", conn=c)
+        plan_one = "\n".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) SELECT count(*) FROM tv WHERE emb ==> vquery_l2('t1', ARRAY['t1'], ARRAY['[1,1]'::vector], 0.02)").fetchall())
+        ones = [outcome(f"SELECT count(*) FROM tv WHERE emb ==> vquery_l2('{t}', ARRAY['t1'], ARRAY['[1.05,1.05]'::vector], 0.02)", conn=c)
+                for t in ("t1", "(t1)", "t1 OR t1")]
+    seqs = [outcome(f"SELECT count(*) FROM tv WHERE emb ==> vquery_l2('{t}', ARRAY['t1'], ARRAY['[1.05,1.05]'::vector], 0.02)", setup=noindex)
+            for t in ("t1", "(t1)", "t1 OR t1")]
+    a_ok = ("Bitmap Index Scan on tv_idx" in plan_a and "more memory than work_mem allows" in out_a and "other ==> scans" in out_a
+            and t_a < 60 and all_a == "[(100000,)]" and "Index Scan" in plan_one and ones == seqs and seqs[0] != "[(0,)]")
+    # (b)
+    nulls = "vquery_l2('a', ARRAY['a', NULL], ARRAY[NULL, '[1,1]'::vector], 100)"
+    out_b = outcome(f"SELECT count(*) FROM tv WHERE emb ==> {nulls}", setup=noindex)
+    out_b2 = outcome(f"SELECT count(*) FROM tv WHERE emb ==> {nulls}", setup=("SET enable_seqscan = off", "SET enable_bitmapscan = off"))
+    out_b3 = outcome("SELECT '[1,1]'::vector ==> vquery_l2('a', ARRAY['a'], ARRAY[NULL::vector], 100)")
+    b_ok = "names cannot be NULL" in out_b and "names cannot be NULL" in out_b2 and "vectors cannot be NULL" in out_b3
+    # (c)
+    n.sql("CREATE TABLE tp AS SELECT i AS id, ARRAY[random(), random()]::vector(2) AS emb FROM generate_series(1, 100000) i")
+    n.sql("CREATE INDEX tp_idx ON tp USING proven (emb)")
+    qo = "SELECT id FROM tp ORDER BY emb <-> '[0.5,0.5]' LIMIT 5"
+    qc = "SELECT id FROM tp WHERE emb ==> vquery_l2('t1', ARRAY['t1'], ARRAY['[0.5,0.5]'::vector], 0.05)"
+    want_o = outcome(qo, setup=noindex)
+    with n.connect() as c:
+        for s in noindex:
+            c.execute(s)
+        want_c = sorted(r[0] for r in c.execute(qc).fetchall())
+    lose_cache(n, "tp_idx")
+    n.flag("proven_slow_chunks")  # (the rebuild is held until the flag goes)
+    a = n.connect()
+    a.execute("SET proven.rebuild_wait = -1")
+    plan_c = plan_of(n, qo, conn=a)  # (the planner's look starts the rebuild)
+    time.sleep(0.5)
+    state_c = n.one("SELECT state FROM proven_rebuilds WHERE index = 'tp_idx'::regclass")
+    a.execute("BEGIN")
+    a.execute("SET LOCAL enable_seqscan = off")
+    a.execute("SET LOCAL enable_bitmapscan = off")
+    plan_cur = "\n".join(r[0] for r in a.execute("EXPLAIN (COSTS OFF) " + qc).fetchall())
+    a.execute("DECLARE c80 CURSOR FOR " + qc)
+    b = n.connect()
+    b.execute("SET proven.rebuild_wait = -1")
+    t0 = time.time()
+    got_o = outcome(qo, setup=("SET statement_timeout = '5s'",), conn=b)
+    t_c = time.time() - t0
+    got_c = sorted(r[0] for r in a.execute("FETCH ALL FROM c80").fetchall())
+    a.execute("COMMIT")
+    a.close()
+    b.close()
+    n.flag("proven_slow_chunks", False)
+    rebuilt = wait_rebuilt(n, "tp_idx", timeout=120)
+    c_ok = (plan_c == "index" and state_c == "running" and "Index Scan using tp_idx" in plan_cur and got_o == want_o and t_c < 4
+            and got_c == want_c and len(want_c) > 0 and rebuilt is not None)
+    alive = "terminated by signal" not in n.log()
+    check("X80: round 38's limits hold: the queries a ==> key reads count against the session's budget, NULL names or "
+          "vectors are refused, and a ==> cursor not yet fetched from holds no table pass (red team round 38)",
+          a_ok and b_ok and c_ok and alive,
+          f"(a) bitmap scans {'Bitmap Index Scan on tv_idx' in plan_a}, 25 of them {out_a[:130]!r} in {t_a:.1f} s, peak {hwm_a} MB, "
+          f"all after {all_a}, one term {ones} (seq {seqs}, index {'Index Scan' in plan_one}); (b) {out_b[:60]!r}, {out_b2[:60]!r}, "
+          f"{out_b3[:60]!r}; (c) plan {plan_c}, rebuild {state_c}, cursor index {'Index Scan using tp_idx' in plan_cur}, other "
+          f"scan {got_o[:40]!r} in {t_c:.2f} s (same {got_o == want_o}), cursor rows {len(got_c)} same {got_c == want_c}, "
+          f"rebuilt {rebuilt is not None}; no crash {alive}")
+    n.destroy()
 
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 

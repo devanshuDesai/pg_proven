@@ -183,7 +183,7 @@ extension_sql!(
 -- yet, or too many rows kept as vectors): why, since when (first met since the index last answered
 -- from itself), when last, and how often a plan or scan met it.
 CREATE VIEW proven_table_reads AS
-SELECT r.index::regclass AS index, r.reason, r.since, r.last, r.times FROM proven_table_reads_info() r;
+SELECT r.index::pg_catalog.regclass AS index, r.reason, r.since, r.last, r.times FROM @extschema@.proven_table_reads_info() r;
 GRANT SELECT ON proven_table_reads TO pg_monitor;
 "#,
     name = "proven_table_reads_view",

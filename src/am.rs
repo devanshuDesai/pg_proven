@@ -57,100 +57,154 @@ extension_sql!(
 -- A row has a name when one of its vectors is within the radius of the name's vector: a cosine
 -- distance (as <=> gives) for vquery, a Euclidean one (as <-> gives) for vquery_l2. The measure
 -- is in the type, so the planner can only pair a query with an index that measures the same way.
-CREATE TYPE vquery AS (query text, names text[], vectors vector[], radius float8);
-CREATE FUNCTION proven_vquery_matches(vector, vquery) RETURNS bool
+CREATE TYPE vquery AS (query text, names text[], vectors @extschema:vector@.vector[], radius float8);
+CREATE FUNCTION proven_vquery_matches(@extschema:vector@.vector, @extschema@.vquery) RETURNS bool
     IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_vquery_matches_wrapper';
-CREATE FUNCTION proven_vquery_matches(vector[], vquery) RETURNS bool
+CREATE FUNCTION proven_vquery_matches(@extschema:vector@.vector[], @extschema@.vquery) RETURNS bool
     IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_vquery_matches_wrapper';
-CREATE OPERATOR ==> (LEFTARG = vector, RIGHTARG = vquery, FUNCTION = proven_vquery_matches, RESTRICT = contsel, JOIN = contjoinsel);
-CREATE OPERATOR ==> (LEFTARG = vector[], RIGHTARG = vquery, FUNCTION = proven_vquery_matches, RESTRICT = contsel, JOIN = contjoinsel);
-CREATE FUNCTION vquery(query text, names text[], vectors vector[], radius float8) RETURNS vquery
-    IMMUTABLE PARALLEL SAFE LANGUAGE sql AS $$ SELECT ROW(query, names, vectors, radius)::vquery $$;
-CREATE FUNCTION vquery(query text, dictionary regclass, radius float8) RETURNS vquery
-    STABLE LANGUAGE plpgsql AS $$
-DECLARE q vquery; wanted text[] := vquery_terms(query);
+CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector, RIGHTARG = @extschema@.vquery, FUNCTION = @extschema@.proven_vquery_matches, RESTRICT = contsel, JOIN = contjoinsel);
+CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema@.vquery, FUNCTION = @extschema@.proven_vquery_matches, RESTRICT = contsel, JOIN = contjoinsel);
+CREATE FUNCTION vquery(query text, names text[], vectors @extschema:vector@.vector[], radius float8) RETURNS @extschema@.vquery
+    IMMUTABLE PARALLEL SAFE LANGUAGE sql RETURN ROW(query, names, vectors, radius)::@extschema@.vquery;
+CREATE FUNCTION vquery(query text, dictionary regclass, radius float8) RETURNS @extschema@.vquery
+    STABLE LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+-- (q is a record: a variable of the type @extschema@.vquery would be looked up by that name as the function is
+-- compiled, before the schema's check below: red team round 36, V1)
+DECLARE q record; wanted text[];
 BEGIN
-    EXECUTE format('SELECT $1, array_agg(name::text), array_agg(embedding), $2 FROM %s WHERE name::text = ANY($3)', dictionary)
+    -- (the schema this function names, by name, must still be pg_proven's: red team round 35, U5)
+    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_proven') THEN
+        RAISE EXCEPTION 'pg_proven: the schema pg_proven was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
+    -- (a table, not a view, whose code would run as you (red team round 36, V5); and with no row security
+    -- of another role's, whose policies would too)
+    IF (SELECT c.relkind NOT IN ('r', 'p') OR (c.relrowsecurity AND c.relowner <> (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = current_user)
+                                                AND NOT (SELECT r.rolsuper OR r.rolbypassrls FROM pg_catalog.pg_roles r WHERE r.rolname = current_user))
+          FROM pg_catalog.pg_class c WHERE c.oid = dictionary) THEN
+        RAISE EXCEPTION 'the dictionary % must be a table (not a view), with no row security of another role''s', dictionary
+            USING ERRCODE = 'wrong_object_type';
+    END IF;
+    -- (the dictionary's columns of the types the query below reads without a cast of its owner's: a
+    -- CREATE CAST of the table's owner for its own type would run as you: red team round 35, U6)
+    IF coalesce((SELECT a.atttypid IN ('pg_catalog.text'::pg_catalog.regtype, 'pg_catalog.varchar'::pg_catalog.regtype,
+                                       'pg_catalog.name'::pg_catalog.regtype, 'pg_catalog.bpchar'::pg_catalog.regtype)
+                   FROM pg_catalog.pg_attribute a WHERE a.attrelid = dictionary AND a.attname = 'name' AND NOT a.attisdropped), false) IS NOT TRUE
+       OR coalesce((SELECT a.atttypid = (SELECT t.oid FROM pg_catalog.pg_type t JOIN pg_catalog.pg_extension e ON e.extnamespace = t.typnamespace
+                                         WHERE e.extname = 'vector' AND t.typname = 'vector')
+                      FROM pg_catalog.pg_attribute a WHERE a.attrelid = dictionary AND a.attname = 'embedding' AND NOT a.attisdropped), false) IS NOT TRUE THEN
+        RAISE EXCEPTION 'vquery: % must have a column name of type text (or varchar, name or char) and a column embedding of type vector', dictionary
+            USING ERRCODE = 'datatype_mismatch';
+    END IF;
+    wanted := @extschema@.vquery_terms(query);
+    EXECUTE format('SELECT $1 AS query, array_agg(name::text) AS names, array_agg(embedding) AS vectors, $2 AS radius FROM %s WHERE name::text = ANY($3)', dictionary)
         INTO q USING query, radius, wanted;
     IF coalesce(array_length(q.names, 1), 0) < array_length(wanted, 1) THEN
         RAISE EXCEPTION 'vquery: % has no embedding for %', dictionary, (SELECT string_agg(w, ', ') FROM unnest(wanted) w WHERE w <> ALL (coalesce(q.names, '{}')));
     END IF;
     RETURN q;
 END $$;
-CREATE TYPE vquery_l2 AS (query text, names text[], vectors vector[], radius float8);
-CREATE FUNCTION proven_vquery_l2_matches(vector, vquery_l2) RETURNS bool
+CREATE TYPE vquery_l2 AS (query text, names text[], vectors @extschema:vector@.vector[], radius float8);
+CREATE FUNCTION proven_vquery_l2_matches(@extschema:vector@.vector, @extschema@.vquery_l2) RETURNS bool
     IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_vquery_l2_matches_wrapper';
-CREATE FUNCTION proven_vquery_l2_matches(vector[], vquery_l2) RETURNS bool
+CREATE FUNCTION proven_vquery_l2_matches(@extschema:vector@.vector[], @extschema@.vquery_l2) RETURNS bool
     IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_vquery_l2_matches_wrapper';
-CREATE OPERATOR ==> (LEFTARG = vector, RIGHTARG = vquery_l2, FUNCTION = proven_vquery_l2_matches, RESTRICT = contsel, JOIN = contjoinsel);
-CREATE OPERATOR ==> (LEFTARG = vector[], RIGHTARG = vquery_l2, FUNCTION = proven_vquery_l2_matches, RESTRICT = contsel, JOIN = contjoinsel);
-CREATE FUNCTION vquery_l2(query text, names text[], vectors vector[], radius float8) RETURNS vquery_l2
-    IMMUTABLE PARALLEL SAFE LANGUAGE sql AS $$ SELECT ROW(query, names, vectors, radius)::vquery_l2 $$;
-CREATE FUNCTION vquery_l2(query text, dictionary regclass, radius float8) RETURNS vquery_l2
-    STABLE LANGUAGE plpgsql AS $$
-DECLARE q vquery_l2; wanted text[] := vquery_terms(query);
+CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector, RIGHTARG = @extschema@.vquery_l2, FUNCTION = @extschema@.proven_vquery_l2_matches, RESTRICT = contsel, JOIN = contjoinsel);
+CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema@.vquery_l2, FUNCTION = @extschema@.proven_vquery_l2_matches, RESTRICT = contsel, JOIN = contjoinsel);
+CREATE FUNCTION vquery_l2(query text, names text[], vectors @extschema:vector@.vector[], radius float8) RETURNS @extschema@.vquery_l2
+    IMMUTABLE PARALLEL SAFE LANGUAGE sql RETURN ROW(query, names, vectors, radius)::@extschema@.vquery_l2;
+CREATE FUNCTION vquery_l2(query text, dictionary regclass, radius float8) RETURNS @extschema@.vquery_l2
+    STABLE LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+-- (q is a record: a variable of the type @extschema@.vquery_l2 would be looked up by that name as the function is
+-- compiled, before the schema's check below: red team round 36, V1)
+DECLARE q record; wanted text[];
 BEGIN
-    EXECUTE format('SELECT $1, array_agg(name::text), array_agg(embedding), $2 FROM %s WHERE name::text = ANY($3)', dictionary)
+    -- (the schema this function names, by name, must still be pg_proven's: red team round 35, U5)
+    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_proven') THEN
+        RAISE EXCEPTION 'pg_proven: the schema pg_proven was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
+    -- (a table, not a view, whose code would run as you (red team round 36, V5); and with no row security
+    -- of another role's, whose policies would too)
+    IF (SELECT c.relkind NOT IN ('r', 'p') OR (c.relrowsecurity AND c.relowner <> (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = current_user)
+                                                AND NOT (SELECT r.rolsuper OR r.rolbypassrls FROM pg_catalog.pg_roles r WHERE r.rolname = current_user))
+          FROM pg_catalog.pg_class c WHERE c.oid = dictionary) THEN
+        RAISE EXCEPTION 'the dictionary % must be a table (not a view), with no row security of another role''s', dictionary
+            USING ERRCODE = 'wrong_object_type';
+    END IF;
+    -- (the dictionary's columns of the types the query below reads without a cast of its owner's: a
+    -- CREATE CAST of the table's owner for its own type would run as you: red team round 35, U6)
+    IF coalesce((SELECT a.atttypid IN ('pg_catalog.text'::pg_catalog.regtype, 'pg_catalog.varchar'::pg_catalog.regtype,
+                                       'pg_catalog.name'::pg_catalog.regtype, 'pg_catalog.bpchar'::pg_catalog.regtype)
+                   FROM pg_catalog.pg_attribute a WHERE a.attrelid = dictionary AND a.attname = 'name' AND NOT a.attisdropped), false) IS NOT TRUE
+       OR coalesce((SELECT a.atttypid = (SELECT t.oid FROM pg_catalog.pg_type t JOIN pg_catalog.pg_extension e ON e.extnamespace = t.typnamespace
+                                         WHERE e.extname = 'vector' AND t.typname = 'vector')
+                      FROM pg_catalog.pg_attribute a WHERE a.attrelid = dictionary AND a.attname = 'embedding' AND NOT a.attisdropped), false) IS NOT TRUE THEN
+        RAISE EXCEPTION 'vquery_l2: % must have a column name of type text (or varchar, name or char) and a column embedding of type vector', dictionary
+            USING ERRCODE = 'datatype_mismatch';
+    END IF;
+    wanted := @extschema@.vquery_terms(query);
+    EXECUTE format('SELECT $1 AS query, array_agg(name::text) AS names, array_agg(embedding) AS vectors, $2 AS radius FROM %s WHERE name::text = ANY($3)', dictionary)
         INTO q USING query, radius, wanted;
     IF coalesce(array_length(q.names, 1), 0) < array_length(wanted, 1) THEN
         RAISE EXCEPTION 'vquery_l2: % has no embedding for %', dictionary, (SELECT string_agg(w, ', ') FROM unnest(wanted) w WHERE w <> ALL (coalesce(q.names, '{}')));
     END IF;
     RETURN q;
 END $$;
-CREATE FUNCTION proven_set_l2_distance(vector[], vector) RETURNS float8
+CREATE FUNCTION proven_set_l2_distance(@extschema:vector@.vector[], @extschema:vector@.vector) RETURNS float8
     IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_set_l2_distance_wrapper';
-CREATE FUNCTION proven_set_cosine_distance(vector[], vector) RETURNS float8
+CREATE FUNCTION proven_set_cosine_distance(@extschema:vector@.vector[], @extschema:vector@.vector) RETURNS float8
     IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_set_cosine_distance_wrapper';
 -- A set of vectors is as far from a vector as its nearest member is.
-CREATE OPERATOR <-> (LEFTARG = vector[], RIGHTARG = vector, FUNCTION = proven_set_l2_distance);
-CREATE OPERATOR <=> (LEFTARG = vector[], RIGHTARG = vector, FUNCTION = proven_set_cosine_distance);
+CREATE OPERATOR <-> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema:vector@.vector, FUNCTION = @extschema@.proven_set_l2_distance);
+CREATE OPERATOR <=> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema:vector@.vector, FUNCTION = @extschema@.proven_set_cosine_distance);
 
-CREATE OPERATOR CLASS vector_l2_ops DEFAULT FOR TYPE vector USING proven AS
-    OPERATOR 1 <-> (vector, vector) FOR ORDER BY float_ops,
-    OPERATOR 10 ==> (vector, vquery_l2);
-CREATE OPERATOR CLASS vector_cosine_ops FOR TYPE vector USING proven AS
-    OPERATOR 1 <=> (vector, vector) FOR ORDER BY float_ops,
-    OPERATOR 10 ==> (vector, vquery);
+CREATE OPERATOR CLASS vector_l2_ops DEFAULT FOR TYPE @extschema:vector@.vector USING proven AS
+    OPERATOR 1 @extschema:vector@.<-> (@extschema:vector@.vector, @extschema:vector@.vector) FOR ORDER BY float_ops,
+    OPERATOR 10 @extschema@.==> (@extschema:vector@.vector, @extschema@.vquery_l2);
+CREATE OPERATOR CLASS vector_cosine_ops FOR TYPE @extschema:vector@.vector USING proven AS
+    OPERATOR 1 @extschema:vector@.<=> (@extschema:vector@.vector, @extschema:vector@.vector) FOR ORDER BY float_ops,
+    OPERATOR 10 @extschema@.==> (@extschema:vector@.vector, @extschema@.vquery);
 -- A column of sets of vectors: every member is indexed, under its row.
-CREATE OPERATOR CLASS vector_set_l2_ops DEFAULT FOR TYPE vector[] USING proven AS
-    OPERATOR 1 <-> (vector[], vector) FOR ORDER BY float_ops,
-    OPERATOR 10 ==> (vector[], vquery_l2);
-CREATE OPERATOR CLASS vector_set_cosine_ops FOR TYPE vector[] USING proven AS
-    OPERATOR 1 <=> (vector[], vector) FOR ORDER BY float_ops,
-    OPERATOR 10 ==> (vector[], vquery);
+CREATE OPERATOR CLASS vector_set_l2_ops DEFAULT FOR TYPE @extschema:vector@.vector[] USING proven AS
+    OPERATOR 1 @extschema@.<-> (@extschema:vector@.vector[], @extschema:vector@.vector) FOR ORDER BY float_ops,
+    OPERATOR 10 @extschema@.==> (@extschema:vector@.vector[], @extschema@.vquery_l2);
+CREATE OPERATOR CLASS vector_set_cosine_ops FOR TYPE @extschema:vector@.vector[] USING proven AS
+    OPERATOR 1 @extschema@.<=> (@extschema:vector@.vector[], @extschema:vector@.vector) FOR ORDER BY float_ops,
+    OPERATOR 10 @extschema@.==> (@extschema:vector@.vector[], @extschema@.vquery);
 -- Inner product: pgvector's <#> is -(q . x); the index orders by it exactly (see Order::Ip).
-CREATE OPERATOR CLASS vector_ip_ops FOR TYPE vector USING proven AS
-    OPERATOR 1 <#> (vector, vector) FOR ORDER BY float_ops;
+CREATE OPERATOR CLASS vector_ip_ops FOR TYPE @extschema:vector@.vector USING proven AS
+    OPERATOR 1 @extschema:vector@.<#> (@extschema:vector@.vector, @extschema:vector@.vector) FOR ORDER BY float_ops;
 -- halfvec: indexed as the floats its halves stand for, rechecked with halfvec's own operators.
-CREATE OPERATOR CLASS halfvec_l2_ops DEFAULT FOR TYPE halfvec USING proven AS
-    OPERATOR 1 <-> (halfvec, halfvec) FOR ORDER BY float_ops;
-CREATE OPERATOR CLASS halfvec_cosine_ops FOR TYPE halfvec USING proven AS
-    OPERATOR 1 <=> (halfvec, halfvec) FOR ORDER BY float_ops;
-CREATE OPERATOR CLASS halfvec_ip_ops FOR TYPE halfvec USING proven AS
-    OPERATOR 1 <#> (halfvec, halfvec) FOR ORDER BY float_ops;
-CREATE FUNCTION proven_set_l2_distance(halfvec[], halfvec) RETURNS float8
+CREATE OPERATOR CLASS halfvec_l2_ops DEFAULT FOR TYPE @extschema:vector@.halfvec USING proven AS
+    OPERATOR 1 @extschema:vector@.<-> (@extschema:vector@.halfvec, @extschema:vector@.halfvec) FOR ORDER BY float_ops;
+CREATE OPERATOR CLASS halfvec_cosine_ops FOR TYPE @extschema:vector@.halfvec USING proven AS
+    OPERATOR 1 @extschema:vector@.<=> (@extschema:vector@.halfvec, @extschema:vector@.halfvec) FOR ORDER BY float_ops;
+CREATE OPERATOR CLASS halfvec_ip_ops FOR TYPE @extschema:vector@.halfvec USING proven AS
+    OPERATOR 1 @extschema:vector@.<#> (@extschema:vector@.halfvec, @extschema:vector@.halfvec) FOR ORDER BY float_ops;
+CREATE FUNCTION proven_set_l2_distance(@extschema:vector@.halfvec[], @extschema:vector@.halfvec) RETURNS float8
     IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_set_l2_distance_wrapper';
-CREATE FUNCTION proven_set_cosine_distance(halfvec[], halfvec) RETURNS float8
+CREATE FUNCTION proven_set_cosine_distance(@extschema:vector@.halfvec[], @extschema:vector@.halfvec) RETURNS float8
     IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_set_cosine_distance_wrapper';
-CREATE OPERATOR <-> (LEFTARG = halfvec[], RIGHTARG = halfvec, FUNCTION = proven_set_l2_distance);
-CREATE OPERATOR <=> (LEFTARG = halfvec[], RIGHTARG = halfvec, FUNCTION = proven_set_cosine_distance);
-CREATE OPERATOR CLASS halfvec_set_l2_ops DEFAULT FOR TYPE halfvec[] USING proven AS
-    OPERATOR 1 <-> (halfvec[], halfvec) FOR ORDER BY float_ops;
-CREATE OPERATOR CLASS halfvec_set_cosine_ops FOR TYPE halfvec[] USING proven AS
-    OPERATOR 1 <=> (halfvec[], halfvec) FOR ORDER BY float_ops;
+CREATE OPERATOR <-> (LEFTARG = @extschema:vector@.halfvec[], RIGHTARG = @extschema:vector@.halfvec, FUNCTION = @extschema@.proven_set_l2_distance);
+CREATE OPERATOR <=> (LEFTARG = @extschema:vector@.halfvec[], RIGHTARG = @extschema:vector@.halfvec, FUNCTION = @extschema@.proven_set_cosine_distance);
+CREATE OPERATOR CLASS halfvec_set_l2_ops DEFAULT FOR TYPE @extschema:vector@.halfvec[] USING proven AS
+    OPERATOR 1 @extschema@.<-> (@extschema:vector@.halfvec[], @extschema:vector@.halfvec) FOR ORDER BY float_ops;
+CREATE OPERATOR CLASS halfvec_set_cosine_ops FOR TYPE @extschema:vector@.halfvec[] USING proven AS
+    OPERATOR 1 @extschema@.<=> (@extschema:vector@.halfvec[], @extschema:vector@.halfvec) FOR ORDER BY float_ops;
 -- sparsevec: indexed as the dense vector of its declared dimension (at most 16,000), rechecked
 -- with sparsevec's own operators; inner product as for vector (see Order::Ip).
-CREATE OPERATOR CLASS sparsevec_l2_ops DEFAULT FOR TYPE sparsevec USING proven AS
-    OPERATOR 1 <-> (sparsevec, sparsevec) FOR ORDER BY float_ops;
-CREATE OPERATOR CLASS sparsevec_cosine_ops FOR TYPE sparsevec USING proven AS
-    OPERATOR 1 <=> (sparsevec, sparsevec) FOR ORDER BY float_ops;
-CREATE OPERATOR CLASS sparsevec_ip_ops FOR TYPE sparsevec USING proven AS
-    OPERATOR 1 <#> (sparsevec, sparsevec) FOR ORDER BY float_ops;
+CREATE OPERATOR CLASS sparsevec_l2_ops DEFAULT FOR TYPE @extschema:vector@.sparsevec USING proven AS
+    OPERATOR 1 @extschema:vector@.<-> (@extschema:vector@.sparsevec, @extschema:vector@.sparsevec) FOR ORDER BY float_ops;
+CREATE OPERATOR CLASS sparsevec_cosine_ops FOR TYPE @extschema:vector@.sparsevec USING proven AS
+    OPERATOR 1 @extschema:vector@.<=> (@extschema:vector@.sparsevec, @extschema:vector@.sparsevec) FOR ORDER BY float_ops;
+CREATE OPERATOR CLASS sparsevec_ip_ops FOR TYPE @extschema:vector@.sparsevec USING proven AS
+    OPERATOR 1 @extschema:vector@.<#> (@extschema:vector@.sparsevec, @extschema:vector@.sparsevec) FOR ORDER BY float_ops;
 -- bit, by Hamming distance (<~>): indexed as a vector of 0s and 1s, whose squared Euclidean
 -- distance is the Hamming distance; rechecked with <~>. (Not the default for bit, so that a bit
 -- column is never taken for a filter column. Jaccard distance, <%>, is no Euclidean one.)
 CREATE OPERATOR CLASS bit_hamming_ops FOR TYPE bit USING proven AS
-    OPERATOR 1 <~> (bit, bit) FOR ORDER BY float_ops;
+    OPERATOR 1 @extschema:vector@.<~> (bit, bit) FOR ORDER BY float_ops;
 -- Columns after the vector are filter columns: their comparisons (and IN lists, = ANY(array) and
 -- <>) are answered inside the index. Each type's values are kept as int8, in the same order (but
 -- uuid's and text's: see below).
@@ -169,7 +223,7 @@ BEGIN
         FOREACH b IN ARRAY ARRAY['int2', 'int4', 'int8'] LOOP
             CONTINUE WHEN a = b;
             FOR s IN 1..6 LOOP
-                EXECUTE format('ALTER OPERATOR FAMILY integer_ops USING proven ADD OPERATOR %s %s (%s, %s)', s, ops[s], a, b);
+                EXECUTE pg_catalog.format('ALTER OPERATOR FAMILY @extschema@.integer_ops USING proven ADD OPERATOR %s pg_catalog.%s (pg_catalog.%s, pg_catalog.%s)', s, ops[s], a, b);
             END LOOP;
         END LOOP;
     END LOOP;
@@ -762,7 +816,7 @@ impl Filters {
                     if key.sk_strategy != 3 {
                         error!("proven: a uuid, text or enum filter column answers only =, not comparison {}", key.sk_strategy);
                     }
-                    datums.into_iter().map(|d| self.value(c, d)).collect()
+                    listed(datums.into_iter().map(|d| self.value(c, d)))
                 }
                 Filter::Signature(ref mut function, collation) => {
                     if array {
@@ -787,14 +841,14 @@ impl Filters {
                     // `@> ANY(array)`, one such signature for each element, of which a row must
                     // have one's bits (`Qual::passes`). A query with no scalar (`{}`, `[]`) gives 0,
                     // which every non-NULL row has: the executor's check decides.
-                    datums.into_iter().map(|d| jsonb_signature(d)).collect()
+                    listed(datums.into_iter().map(|d| jsonb_signature(d)))
                 }
                 Filter::Rounded(_) => {
                     // (the operator class gives the column no other comparison)
                     if key.sk_strategy == 6 {
                         error!("proven: a numeric filter column does not answer <>");
                     }
-                    datums.into_iter().map(|d| numeric_key(d)).collect()
+                    listed(datums.into_iter().map(|d| numeric_key(d)))
                 }
                 Filter::Ordered(column) => {
                     let ty = if array {
@@ -804,7 +858,7 @@ impl Filters {
                     } else {
                         column
                     };
-                    datums.into_iter().map(|d| int_of(ty, d)).collect()
+                    listed(datums.into_iter().map(|d| int_of(ty, d)))
                 }
             }
         }
@@ -867,19 +921,29 @@ pub(crate) unsafe fn kind_of(ty: pg_sys::Oid) -> Kind {
     if ty == pg_sys::BITOID {
         return Kind::Bit;
     }
-    // SAFETY: a syscache lookup, released below; the name is compared before that.
+    // SAFETY: a syscache lookup, released below; the name and the layout are read before that.
     unsafe {
         let tuple = pg_sys::SearchSysCache1(pg_sys::SysCacheIdentifier::TYPEOID as std::ffi::c_int, ty.into());
         if tuple.is_null() {
             return Kind::Vector;
         }
         let form = pg_sys::GETSTRUCT!(tuple).get().cast::<pg_sys::FormData_pg_type>();
+        let (len, domain, base) = ((*form).typlen, (*form).typtype as u8 == b'd', (*form).typbasetype);
         let kind = match std::ffi::CStr::from_ptr((*form).typname.data.as_ptr()).to_bytes() {
             b"halfvec" => Kind::Half,
             b"sparsevec" => Kind::Sparse,
             _ => Kind::Vector,
         };
         pg_sys::ReleaseSysCache(tuple);
+        // (a domain is read as its base type; and every kind read here is a varlena, so a type of
+        // another layout under one of these names, which only a hijacked install could bind to our
+        // functions, is refused, not read through a pointer it is not: red team round 34, T6)
+        if domain {
+            return kind_of(base);
+        }
+        if len != -1 {
+            error!("proven: type {} is not one of pgvector's vector types", u32::from(ty));
+        }
         kind
     }
 }
@@ -1129,6 +1193,79 @@ pub(crate) fn with_room<T>(n: usize, what: &str) -> Vec<T> {
         out_of_memory(what, n.saturating_mul(std::mem::size_of::<T>()));
     }
     v
+}
+
+/// A key's values, as many as its array's elements, their room taken as `with_room` takes it (red team
+/// round 38: an array of up to 1 GB).
+fn listed<T>(items: impl ExactSizeIterator<Item = T>) -> Vec<T> {
+    let mut out = with_room(items.len(), "a scan key's values");
+    out.extend(items);
+    out
+}
+
+/// Room for one more item in `s`, or an ERROR "out of memory" in this session only (`room_for`).
+#[inline]
+pub(crate) fn set_room<T: std::hash::Hash + Eq>(s: &mut HashSet<T>, what: &str) {
+    if s.len() == s.capacity() {
+        let more = s.len().max(1024);
+        if s.try_reserve(more).is_err() {
+            out_of_memory(what, more.saturating_mul(std::mem::size_of::<T>() + 1));
+        }
+    }
+}
+
+thread_local! {
+    /// The rows the lists of this backend's ==> scans hold now (`HeldRows`). Each ==> query's budget
+    /// counts them: a scan keeps its list until it ends, and one statement can hold many such scans
+    /// (a UNION ALL, a join, `==> ANY`), each of which had a whole budget (red team round 37, W1).
+    static VQUERY_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The entries of 16 bytes this backend's ==> scans may hold in all: work_mem times hash_mem_multiplier,
+/// and at least 16M.
+pub(crate) fn vquery_budget() -> usize {
+    // SAFETY: Postgres's own settings, read in the backend.
+    unsafe { (pg_sys::work_mem as f64 * 1024.0 * pg_sys::hash_mem_multiplier / 16.0).max(16_777_216.0) as usize }
+}
+
+/// A scan's share of `VQUERY_HELD`, given back when it is dropped: when the scan lets go of its list
+/// (a rescan, the bitmap handed over, the scan's end), or with the scan's memory at an ERROR.
+pub(crate) struct HeldRows(usize);
+
+impl HeldRows {
+    fn new(n: usize) -> HeldRows {
+        let _ = VQUERY_HELD.try_with(|h| h.set(h.get().saturating_add(n)));
+        HeldRows(n)
+    }
+}
+
+impl Drop for HeldRows {
+    fn drop(&mut self) {
+        let _ = VQUERY_HELD.try_with(|h| h.set(h.get().saturating_sub(self.0)));
+    }
+}
+
+/// `into` with the rows of `from` added, its room taken as `room_for` takes it.
+fn union_into(into: &mut HashSet<u64>, from: HashSet<u64>) {
+    if into.is_empty() {
+        *into = from;
+        return;
+    }
+    if into.try_reserve(from.len()).is_err() {
+        out_of_memory("the rows of a ==> ANY", from.len().saturating_mul(9));
+    }
+    into.extend(from);
+}
+
+/// The rows in both sets, its room taken as `room_for` takes it.
+fn meet(a: &HashSet<u64>, b: &HashSet<u64>) -> HashSet<u64> {
+    let (small, big) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let mut out = HashSet::new();
+    for &id in small.iter().filter(|id| big.contains(id)) {
+        set_room(&mut out, "the rows of a scan's ==> keys");
+        out.insert(id);
+    }
+    out
 }
 
 /// Postgres's report of a failed allocation (ERRCODE_OUT_OF_MEMORY), for this session only.
@@ -4769,9 +4906,13 @@ struct TableRows<'a> {
 
 /// Each row of the table that the index would hold and `snapshot` sees, read as CREATE INDEX reads
 /// rows (the table AM's `index_build_range_scan`): under the ctid of its HOT chain's root, which
-/// is its index entry's; past the index's predicate; its index values computed by the user running
-/// the query, as Postgres computes them for an INSERT (never as the table's owner: the reader's
-/// session, its temporary objects first on the search path, would then run code as the owner).
+/// is its index entry's; past the index's predicate; its index values computed in this session.
+/// That runs the index's expressions and predicate here, so the pass is made only where they call
+/// nothing but code of superusers (`trusted_code`) or the user running the query owns the table;
+/// otherwise an ERROR, and the cache is made in the rebuild worker, which runs them as the owner in a
+/// session of its own. (Before red team round 34's T1 they ran with the reader's rights, a
+/// superuser's among them; round 35's U3 found that running them as the owner in the reader's
+/// session let the owner's code read the reader's open cursors and settings.)
 /// `f` gets each vector of each row the quals keep (a set's members one after another), but no
 /// zero vector under cosine, which the index leaves out. An ERROR met on the way (a cancel, an
 /// index expression's) unwinds through the Rust frames before it reaches Postgres.
@@ -4780,6 +4921,19 @@ unsafe fn each_table_row(index: pg_sys::Relation, snapshot: pg_sys::Snapshot, qu
     // the lock the executor holds already; the build scan ends the table scan it is given.
     unsafe {
         let heap = pg_sys::table_open(pg_sys::IndexGetRelation((*index).rd_id, false), pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        let trusted = trusted_code(index);
+        if !trusted && pg_sys::GetUserId() != (*(*heap).rd_rel).relowner {
+            error!(
+                "proven: index \"{}\" has no cache on this node, and its expressions or predicate call code of the owner of its table, \
+                 which a pass over the table would run in your session; the cache is being made in a background worker, \
+                 so try again when proven_table_reads no longer lists the index",
+                std::ffi::CStr::from_ptr(pg_sys::get_rel_name((*index).rd_id)).to_string_lossy()
+            );
+        }
+        // (the owner's own code, run because the owner queries: in a security-restricted operation with a
+        // search_path of pg_catalog and pg_temp, as Postgres's maintenance runs it, so that it cannot change
+        // role: red team round 36, V10; an ERROR's abort restores the caller's context and settings)
+        let restricted = (!trusted).then(|| crate::rebuild::OwnerContext::enter(heap));
         let info = pg_sys::BuildIndexInfo(index);
         // (the rows the snapshot sees, as a concurrent build reads them: no time checks of its own)
         (*info).ii_Concurrent = true;
@@ -4794,6 +4948,9 @@ unsafe fn each_table_row(index: pg_sys::Relation, snapshot: pg_sys::Snapshot, qu
             (*am).index_build_range_scan.expect("table AM has index_build_range_scan")(heap, index, info, true, false, false, 0, pg_sys::InvalidBlockNumber, Some(table_row), (&raw mut state).cast(), table_scan)
         });
         drop(memory);
+        if let Some(r) = restricted {
+            r.leave();
+        }
         pg_sys::table_close(heap, pg_sys::NoLock as pg_sys::LOCKMODE);
     }
 }
@@ -5000,6 +5157,9 @@ struct ScanState {
     added: Vec<Option<Vec<u64>>>, // per batch of encoded delta rows, a bit per row a search may return (None: all of them)
     asked: Vec<Vec<crate::vquery::Query>>, // the scan's ==> keys, each one query or (`==> ANY`) any of several
     matching: Option<Vec<(u64, bool)>>,  // a scan with no ORDER BY: the rows that may match, in ctid order, and whether each surely does
+    held_rows: Option<HeldRows>,          // `matching`'s count in `VQUERY_HELD`, for a list of ==> rows
+    held_keys: Option<HeldRows>,          // `asked`'s count in `VQUERY_HELD`, in entries of 16 bytes
+    due: Option<usize>,                   // `matching` to be made at the first fetch, for vectors of this many dimensions
     guessed: bool,   // did a search drop rows without proof (some lists only, a tail below 1)?
     scratch: Scratch,
     dim: usize,
@@ -5213,6 +5373,14 @@ impl ScanState {
     /// (`ends_query`). After an interrupt that ends nothing (a barrier event, a request to log
     /// memory), the pass runs again, twice at most.
     unsafe fn drain(&mut self, scan: pg_sys::IndexScanDesc) -> bool {
+        // (the test `drain_threshold` made when the scan began, made again before each drain: the role
+        // that fetches from a cursor need not be the one that opened it, and code that is not trusted
+        // runs only for the table's owner: red team round 37, W3. A drain refused is not counted in
+        // EXPLAIN's passes: round 38)
+        // SAFETY: the scan's open index and table.
+        if unsafe { !trusted_code(self.index) && pg_sys::GetUserId() != (*(*self.heap).rd_rel).relowner } {
+            return false;
+        }
         self.shown.drains += 1;
         // SAFETY: the backend's own count of held-off interrupts.
         let held = unsafe { pg_sys::InterruptHoldoffCount };
@@ -5226,7 +5394,25 @@ impl ScanState {
                 pg_sys::BeginInternalSubTransaction(std::ptr::null());
                 pg_sys::MemoryContextSwitchTo(cx);
                 let r = pg_sys::PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
+                    // (the table owner's code, run because the owner queries: in a security-restricted
+                    // operation, so that it cannot change role, as it could when a superuser did SET ROLE
+                    // to the owner: red team round 36, V10; and with the settings it changes undone after
+                    // the pass, as `index_build` undoes them: round 37, W4. Not under a restricted
+                    // search_path, as `index_build`'s: the query's own quals run in the pass too, and must
+                    // read names as they do when the executor checks the rows handed out. The
+                    // subtransaction's abort restores the user, the context and the settings.)
+                    let restricted = !trusted_code(self.index);
+                    let (mut user, mut sec, mut nest) = (pg_sys::InvalidOid, 0, 0);
+                    if restricted {
+                        pg_sys::GetUserIdAndSecContext(&mut user, &mut sec);
+                        pg_sys::SetUserIdAndSecContext(user, sec | pg_sys::SECURITY_RESTRICTED_OPERATION as i32);
+                        nest = pg_sys::NewGUCNestLevel();
+                    }
                     let r = self.pass(scan);
+                    if restricted {
+                        pg_sys::AtEOXact_GUC(false, nest);
+                        pg_sys::SetUserIdAndSecContext(user, sec);
+                    }
                     pg_sys::ReleaseCurrentSubTransaction();
                     Ok(r)
                 }))
@@ -5530,6 +5716,7 @@ impl ScanState {
             unsafe {
                 each_table_row(index, snapshot, &self.quals, d, self.order == Order::Cosine, &mut |id, _| {
                     if rows.last().is_none_or(|&(last, _)| last != id) {
+                        room_for(&mut rows, "a scan's rows");
                         rows.push((id, false));
                     }
                 })
@@ -5537,6 +5724,11 @@ impl ScanState {
             self.pass = None;
             rows.sort_unstable();
             rows.dedup();
+            // (a ==> scan's list counts for the later ==> queries of this backend, made from the table as
+            // from the cache: red team round 38)
+            if !self.asked.is_empty() {
+                self.held_rows = Some(HeldRows::new(rows.len()));
+            }
             return rows;
         }
         if self.asked.is_empty() {
@@ -5579,19 +5771,23 @@ impl ScanState {
         let asked = std::mem::take(&mut self.asked);
         let mut both: Option<(HashSet<u64>, HashSet<u64>)> = None;
         let mut damaged = false;
+        // (the rows the keys answered so far, and the queries of this `==> ANY` so far, count against the
+        // next query's budget: red team round 37, W1)
+        let size = |b: &Option<(HashSet<u64>, HashSet<u64>)>| b.as_ref().map_or(0, |(m, s)| m.len() + s.len());
         'asked: for any in &asked {
             let (mut may, mut sure) = (HashSet::new(), HashSet::new());
             for query in any {
-                let Some((m, s)) = self.query_rows(query, d) else {
+                let pending = size(&both) + may.len() + sure.len();
+                let Some((m, s)) = self.query_rows(query, d, pending) else {
                     damaged = true;
                     break 'asked;
                 };
-                may.extend(m);
-                sure.extend(s);
+                union_into(&mut may, m);
+                union_into(&mut sure, s);
             }
             both = Some(match both {
                 None => (may, sure),
-                Some((m, s)) => (m.intersection(&may).copied().collect(), s.intersection(&sure).copied().collect()),
+                Some((m, s)) => (meet(&m, &may), meet(&s, &sure)),
             });
         }
         self.asked = asked;
@@ -5599,9 +5795,22 @@ impl ScanState {
             return self.rows_from_the_table(d);
         }
         let (may, sure) = both.expect("a key at least");
-        let mut rows: Vec<(u64, bool)> = may.into_iter().map(|id| (id, sure.contains(&id))).collect();
+        let mut rows: Vec<(u64, bool)> = with_room(may.len(), "the rows of a scan's ==> keys");
+        rows.extend(may.iter().map(|&id| (id, sure.contains(&id))));
+        drop((may, sure));
         rows.sort_unstable();
+        // (the list stays until the scan lets go of it: counted for the later ==> queries of this backend)
+        self.held_rows = Some(HeldRows::new(rows.len()));
         rows
+    }
+
+    /// The list of rows of a scan with no ORDER BY, made at its first fetch rather than at its rescan:
+    /// Postgres rescans each scan of a plan as the plan starts, so a UNION ALL of bitmap scans held
+    /// every branch's list at once, though each branch's bitmap is made in turn (red team round 37, W1).
+    fn make_due(&mut self) {
+        if let Some(d) = self.due.take() {
+            self.matching = Some(self.rows_that_may_match(d));
+        }
     }
 
     /// A rescan found the cache's filter columns damaged (`kept`; the file is then removed) before
@@ -5621,7 +5830,7 @@ impl ScanState {
         (self.mapped, self.live, self.include, self.table) = (None, None, None, Some((self.index, self.snapshot)));
         (self.active, self.done) = (true, false);
         if !ordered {
-            self.matching = Some(self.rows_that_may_match(d));
+            self.due = Some(d);
         }
     }
 
@@ -5644,11 +5853,29 @@ impl ScanState {
     /// the engine cannot prove to be outside the radius, surely inside when its upper bound is (the
     /// delta's rows are measured); then the query's own logic over those sets. `None` if a search
     /// read bytes of the cache that do not match their checksum (the file is then removed).
-    fn query_rows(&mut self, asked: &crate::vquery::Query, d: usize) -> Option<(HashSet<u64>, HashSet<u64>)> {
+    fn query_rows(&mut self, asked: &crate::vquery::Query, d: usize, pending: usize) -> Option<(HashSet<u64>, HashSet<u64>)> {
         let f = self.filter_columns;
         // The check on the heap is our own arithmetic in f64: no more than rounding apart.
         let tol = Tolerance { relative: 1e-9, absolute: 1e-12 };
         let (mut may, mut sure) = (Vec::with_capacity(asked.vectors.len()), Vec::with_capacity(asked.vectors.len()));
+        // (each name's rows are held in memory while the query is answered: a budget, as work_mem times
+        // hash_mem_multiplier at 16 bytes an entry and at least 16M entries, keeps many names, or a radius
+        // that takes every row, from exhausting the server's memory: red team round 35, U10)
+        let budget = vquery_budget();
+        // The budget is the backend's, not the query's: the rows other ==> scans hold in their lists
+        // until they end, and those this scan's other keys and `==> ANY` queries hold so far, count
+        // (`pending`). It is counted as the sets grow, not after (red team round 37, W1: each scan of a
+        // UNION ALL had a whole budget, and a name's set was counted only once it was made).
+        let others = VQUERY_HELD.with(|h| h.get()).saturating_add(pending);
+        let over = |n: usize| {
+            if n.saturating_add(others) > budget {
+                error!(
+                    "proven: the names of this ==> query match more rows than work_mem allows ({n} kept, {others} held by \
+                     other ==> scans and keys of this session, {budget} at most); narrow the radius, use fewer names, or raise work_mem"
+                );
+            }
+        };
+        let mut held = 0usize;
         for term in &asked.vectors {
             let (mut rows, mut inside): (HashSet<u64>, HashSet<u64>) = (HashSet::new(), HashSet::new());
             if let Some(m) = &self.mapped {
@@ -5664,10 +5891,13 @@ impl ScanState {
                     return None;
                 }
                 for h in hits {
+                    set_room(&mut rows, "a ==> query's rows");
                     rows.insert(h.id);
                     if h.upper <= asked.r2 {
+                        set_room(&mut inside, "a ==> query's rows");
                         inside.insert(h.id);
                     }
+                    over(held + rows.len() + inside.len());
                 }
             }
             if let Some(live) = self.live.as_ref().filter(|_| self.levels == 0) {
@@ -5681,18 +5911,29 @@ impl ScanState {
                     // (measured as the heap check measures; a hair inside the radius counts as unsure)
                     let dist = crate::vquery::distance(asked.metric, &v, term);
                     if dist <= asked.r2 * (1.0 + tol.relative) + tol.absolute {
+                        set_room(&mut rows, "a ==> query's rows");
                         rows.insert(id);
                     }
                     if dist <= asked.r2 * (1.0 - tol.relative) - tol.absolute {
+                        set_room(&mut inside, "a ==> query's rows");
                         inside.insert(id);
                     }
+                    over(held + rows.len() + inside.len());
                 }
             }
+            held += rows.len() + inside.len();
+            over(held);
             may.push(rows);
             sure.push(inside);
             pgrx::check_for_interrupts();
         }
-        Some(asked.root.rows(&may, &sure))
+        match asked.root.rows(&mut may, &mut sure, budget.saturating_sub(held.saturating_add(others))) {
+            Ok(r) => Some(r),
+            Err(e) => error!(
+                "proven: {e} ({budget} rows at most, {held} held by the names, {others} by other ==> scans and keys of this session); \
+                 narrow the radius, use fewer names, or raise work_mem"
+            ),
+        }
     }
 
     /// Searches for `k` rows: the segment by its bounds, the delta exactly, merged nearest lower bound first.
@@ -5936,6 +6177,9 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             added: Vec::new(),
             asked: Vec::new(),
             matching: None,
+            held_rows: None,
+            held_keys: None,
+            due: None,
             scratch: spare_scratch(),
             dim: 0,
             table: None,
@@ -6056,11 +6300,13 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         }
         (st.active, st.mapped, st.live, st.include, st.k, st.at, st.done, st.last) = (false, None, None, None, 0, 0, true, f64::NEG_INFINITY);
         (st.searches, st.guessed, st.matching, st.table, st.share) = (0, false, None, None, 1.0);
+        (st.held_rows, st.due) = (None, None);
         (st.measured_delta, st.delta_rows) = (None, 0);
         st.alive = live_share((*scan).heapRelation);
         (st.heap, st.snapshot, st.index) = ((*scan).heapRelation, (*scan).xs_snapshot, (*scan).indexRelation);
         (st.before, st.handed, st.dead, st.dead_at) = (f64::NEG_INFINITY, 0, 0, f64::NAN);
         st.asked.clear();
+        st.held_keys = None;
         st.added.clear();
         st.hits.clear();
         st.returned.clear();
@@ -6172,15 +6418,38 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
                 if datums.is_empty() {
                     return; // = ANY of an array with no query but NULL keeps no row
                 }
-                let mut any = Vec::with_capacity(datums.len());
+                // (the queries read are kept until the scan ends, and count against the session's budget
+                // meanwhile, as the lists of rows do: a UNION ALL of scans of `==> ANY($1)`, with $1 an
+                // array of a million queries, held every branch's copy at once: red team round 38)
+                let mut any = with_room(datums.len(), "a ==> ANY's queries");
+                let (budget, others) = (vquery_budget(), VQUERY_HELD.with(|h| h.get()));
+                let mut bytes = 0usize;
+                // (each query is read in a memory context of its own, emptied after it: what a read copies
+                // in Postgres's memory (a value with a short header, copied whole; the query's text) stayed
+                // until the statement ended, some 7 times what the budget counts. The query read is the
+                // backend's own memory, which the budget counts)
+                let memory = PgMemoryContexts::new("proven: a ==> key's queries");
                 for datum in datums {
+                    let old = pg_sys::MemoryContextSwitchTo(memory.value());
                     let asked = crate::vquery::read(datum, st.metric);
+                    pg_sys::MemoryContextSwitchTo(old);
+                    pg_sys::MemoryContextReset(memory.value());
                     if asked.vectors.iter().any(|v| v.len() != dim) {
                         error!("proven: the query's vectors have {} dimensions, the index {dim}", asked.vectors.first().map_or(0, Vec::len));
+                    }
+                    bytes = bytes.saturating_add(asked.bytes());
+                    if (bytes / 16).saturating_add(others) > budget {
+                        error!(
+                            "proven: the queries of this ==> key take more memory than work_mem allows ({} entries of 16 bytes, {others} \
+                             held by other ==> scans and keys of this session, {budget} at most); use fewer queries, or raise work_mem",
+                            bytes / 16
+                        );
                     }
                     any.push(asked);
                 }
                 st.asked.push(any);
+                let had = st.held_keys.take().map_or(0, |h| h.0);
+                st.held_keys = Some(HeldRows::new(had + bytes / 16));
                 continue;
             }
             let column = key.sk_attno as usize - 2;
@@ -6221,7 +6490,11 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
                 st.table = Some((index, snapshot));
                 (st.active, st.done) = (true, false);
                 if !ordered {
-                    st.matching = Some(st.rows_that_may_match(dim));
+                    // (the list, and so the pass over the table, comes at the first fetch, which takes a
+                    // pass then (`table_pass`): held from here, a cursor opened and never fetched from held
+                    // one of the node's passes: red team round 38)
+                    st.due = Some(dim);
+                    st.pass = None;
                 }
                 return;
             }
@@ -6253,7 +6526,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
                 st.table = Some((index, snapshot));
                 (st.active, st.done) = (true, false);
                 if !ordered {
-                    st.matching = Some(st.rows_that_may_match(dim));
+                    st.due = Some(dim);
                 }
                 return;
             }
@@ -6315,7 +6588,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         st.mapped = mapped;
         (st.live, st.active, st.done) = (Some(live), true, false);
         if !ordered {
-            st.matching = Some(st.rows_that_may_match(dim));
+            st.due = Some(dim);
         } else {
             let lossy = st.quals.iter().any(|q| q.strategy == 7 || q.strategy == 8);
             st.drain_at = *st.drain_every.get_or_insert_with(|| drain_threshold(scan, st.node, lossy));
@@ -6339,9 +6612,10 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
 /// (`@>` and `&&` on an array's signatures, which pass every row whose signature holds the asked
 /// bits: a user of 200 groups against rows of 50 passes almost every row, and the executor's check
 /// then drops almost all of them), the table is a heap
-/// read under an MVCC snapshot, the index is not partial (the planner leaves out of the node's quals
-/// those the index's predicate implies) and orders by a column of the table that holds one vector a
-/// row. Then after a 32nd of the table's rows (at least 1,000).
+/// read under an MVCC snapshot, and the index is not one of sets; an index with an expression or a
+/// predicate drains only if that code is trusted or the querying role owns the table (`pass` computes
+/// the expression and checks the predicate, which the planner leaves out of the node's quals). Then
+/// after a 32nd of the table's rows (at least 1,000).
 unsafe fn drain_threshold(scan: pg_sys::IndexScanDesc, node: *mut pg_sys::IndexScanState, lossy: bool) -> usize {
     // SAFETY: the scan being rescanned, and its plan state node (null when `plan_scans` did not see
     // it: EvalPlanQual's copy of the plan, or no ExecutorStart of ours).
@@ -6359,6 +6633,15 @@ unsafe fn drain_threshold(scan: pg_sys::IndexScanDesc, node: *mut pg_sys::IndexS
         // (an index on an expression and a partial index drain too: `pass` makes the indexed value
         // and checks the predicate; not an index of sets, whose rows the pass cannot measure)
         if is_set(index) {
+            return 0;
+        }
+        // (`pass` evaluates the index's expression and predicate in the querying role's session,
+        // row by row beside the query's own quals, which must run as that role. So the index drains
+        // only if they run nothing but code of superusers (Postgres's own and that of extensions a
+        // superuser installed), or the querying role owns the table. A function of another owner
+        // there would run with the querying role's rights, a superuser's among them: red team round
+        // 34, T1; round 35, U1. Such an index is searched as any other, without the pass.)
+        if !trusted_code(index) && pg_sys::GetUserId() != (*(*heap).rd_rel).relowner {
             return 0;
         }
         // (a volatile function in the quals, such as random(), would run once more for the rows the
@@ -6411,6 +6694,87 @@ unsafe fn initplan_pending(node: *mut pg_sys::IndexScanState) -> bool {
                 return true;
             }
         }
+    }
+}
+
+/// Whether the index's expressions and predicate call only functions a superuser owns (none at all
+/// for an index on plain columns with no predicate).
+unsafe fn trusted_code(index: pg_sys::Relation) -> bool {
+    // SAFETY: an open index; the lists are copies in the current memory context.
+    unsafe {
+        let exprs = pg_sys::RelationGetIndexExpressions(index);
+        let pred = pg_sys::RelationGetIndexPredicate(index);
+        !untrusted_function(exprs.cast(), std::ptr::null_mut()) && !untrusted_function(pred.cast(), std::ptr::null_mut())
+    }
+}
+
+/// An expression tree walker: true at the first node that could run code of a role that is not a
+/// superuser. It allows only node types whose evaluation it knows: column and constant leaves,
+/// calls and operators (each function's owner checked), boolean and null tests, CASE, COALESCE,
+/// array constructors, collation and binary relabels, I/O and array coercions, and coercions to a
+/// domain of a superuser; and it checks that a superuser owns each node's result type (and every
+/// domain under it). Any other node type is taken as untrusted: red team round 35 found
+/// `JSON_VALUE(... RETURNING a_domain)`, which runs the domain's CHECK with no function in the tree.
+#[pg_guard]
+unsafe extern "C-unwind" fn untrusted_function(node: *mut pg_sys::Node, context: *mut std::ffi::c_void) -> bool {
+    use pg_sys::NodeTag::*;
+    // SAFETY: a node of an index expression or predicate, or null.
+    unsafe {
+        if node.is_null() {
+            return false;
+        }
+        let typed = match (*node).type_ {
+            T_List | T_CaseWhen => false,
+            T_Var | T_Const | T_FuncExpr | T_OpExpr | T_DistinctExpr | T_NullIfExpr | T_ScalarArrayOpExpr | T_BoolExpr | T_NullTest
+            | T_BooleanTest | T_RelabelType | T_CoerceViaIO | T_ArrayCoerceExpr | T_CaseExpr | T_CaseTestExpr | T_CoalesceExpr
+            | T_ArrayExpr | T_CollateExpr | T_CoerceToDomain => true,
+            _ => return true,
+        };
+        if typed && !domains_of_superusers(pg_sys::exprType(node)) {
+            return true;
+        }
+        if pg_sys::check_functions_in_node(node, Some(not_a_superusers), context) {
+            return true;
+        }
+        pg_sys::expression_tree_walker_impl(node, Some(untrusted_function), context)
+    }
+}
+
+/// Whether a superuser owns `ty` and, if it is a domain, every domain under it.
+unsafe fn domains_of_superusers(mut ty: pg_sys::Oid) -> bool {
+    // SAFETY: syscache lookups, each released before the next.
+    unsafe {
+        loop {
+            let tuple = pg_sys::SearchSysCache1(pg_sys::SysCacheIdentifier::TYPEOID as std::ffi::c_int, ty.into());
+            if tuple.is_null() {
+                return false;
+            }
+            let form = pg_sys::GETSTRUCT!(tuple).get().cast::<pg_sys::FormData_pg_type>();
+            let (owner, domain, base) = ((*form).typowner, (*form).typtype as u8 == b'd', (*form).typbasetype);
+            pg_sys::ReleaseSysCache(tuple);
+            if !pg_sys::superuser_arg(owner) {
+                return false;
+            }
+            if !domain {
+                return true;
+            }
+            ty = base;
+        }
+    }
+}
+
+/// `untrusted_function`'s check of one function: whether its owner is not a superuser.
+#[pg_guard]
+unsafe extern "C-unwind" fn not_a_superusers(func: pg_sys::Oid, _context: *mut std::ffi::c_void) -> bool {
+    // SAFETY: a syscache lookup, released.
+    unsafe {
+        let tuple = pg_sys::SearchSysCache1(pg_sys::SysCacheIdentifier::PROCOID as std::ffi::c_int, func.into());
+        if tuple.is_null() {
+            return true;
+        }
+        let owner = (*pg_sys::GETSTRUCT!(tuple).get().cast::<pg_sys::FormData_pg_proc>()).proowner;
+        pg_sys::ReleaseSysCache(tuple);
+        !pg_sys::superuser_arg(owner)
     }
 }
 
@@ -6475,6 +6839,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
         if !st.active {
             return false;
         }
+        st.make_due();
         if let Some(rows) = &st.matching {
             // A ==> query with no ORDER BY: the rows that may match; those not sure are checked on the heap.
             let Some(&(id, sure)) = rows.get(st.at) else { return false };
@@ -6987,17 +7352,36 @@ unsafe extern "C-unwind" fn amgetbitmap(scan: pg_sys::IndexScanDesc, tbm: *mut p
             for block in 0..blocks {
                 pg_sys::tbm_add_page(tbm, block);
             }
+            // (the scan's own rows are read all the same, and let go of, so that damage to them is found
+            // and the cache made again, as in any scan: amrescan. Since round 37 the list is made at the
+            // first fetch, which this path had passed by: red team round 38. With no cache there is
+            // nothing to check, and the list would cost a pass over the table.)
+            if st.active && st.table.is_none() {
+                st.make_due();
+            }
+            (st.matching, st.held_rows, st.due) = (None, None, None);
             // (Pages, not rows, as BRIN's estimate.)
             return blocks as i64 * 10;
         }
-        let Some(rows) = st.matching.as_ref().filter(|_| st.active) else { return 0 };
+        // (the list is made now and let go of once the bitmap holds it, not kept to the scan's end: red
+        // team round 37, W1)
+        if st.active {
+            st.make_due();
+        }
+        let Some(rows) = st.matching.take().filter(|_| st.active) else { return 0 };
         // (with filter quals, every row is checked on the heap: see amgettuple)
         let all = !st.quals.is_empty();
+        let mut tids: Vec<pg_sys::ItemPointerData> = with_room(rows.len(), "a bitmap's row ids");
         for recheck in [false, true] {
-            let mut tids: Vec<pg_sys::ItemPointerData> = rows.iter().filter(|&&(_, sure)| (sure && !all) != recheck).map(|&(id, _)| unpack(id)).collect();
+            tids.clear();
+            tids.extend(rows.iter().filter(|&&(_, sure)| (sure && !all) != recheck).map(|&(id, _)| unpack(id)));
             pg_sys::tbm_add_tuples(tbm, tids.as_mut_ptr(), tids.len() as i32, recheck);
         }
-        rows.len() as i64
+        let n = rows.len();
+        drop(tids);
+        drop(rows);
+        st.held_rows = None;
+        n as i64
     }
 }
 
@@ -7007,6 +7391,8 @@ unsafe extern "C-unwind" fn amendscan(scan: pg_sys::IndexScanDesc) {
     // Only its search buffers are taken, for the next scan in this backend (`SPARE`).
     unsafe {
         let st = &mut *(*scan).opaque.cast::<ScanState>();
+        // (the list of rows too, now rather than with the scan's memory at the query's end: red team round 37, W1)
+        (st.matching, st.held_rows, st.held_keys, st.due) = (None, None, None, None);
         let s = std::mem::take(&mut st.scratch);
         if s.bytes() <= SPARE_MOST {
             SPARE.with(|p| *p.borrow_mut() = Some(s));
@@ -7199,7 +7585,11 @@ extension_sql!(
 -- calibrate: the table changes what every role's searches at proven.recall find. It takes no lock
 -- but its queries': if the index is built again meanwhile (a REINDEX, the automatic one too), it
 -- stores nothing and says so. Format 5, and not an index of sets (whose build measures no counts).
-CREATE FUNCTION proven_calibrate("index" regclass, queries anyarray, k int DEFAULT 10)
+-- (the work, on the queries as text: each is cast to the indexed type in the queries below. The
+-- callers below call it with exact argument types, so that no overload of the same name in this
+-- schema can capture the call: proven_calibrate's anyarray is polymorphic, which any overload of
+-- a concrete type would match better.)
+CREATE FUNCTION proven_calibrate_text("index" regclass, queries text[], k int)
 RETURNS TABLE (lists int, recall real, mean real) VOLATILE LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 SET proven.probes = 0 SET proven.recall = 1 SET proven.tail = 0.5 SET proven.hedge = 0.4
@@ -7210,6 +7600,11 @@ DECLARE
     query text; plan text; counts int[]; sum1 float8[]; sum2 float8[]; sum3 float8[]; hits float8[]; hit int; share float8; asked float8 := 0;
     means float8[]; bounds real[]; n int := 0; truth tid[]; got tid[]; q record;
 BEGIN
+    -- (the schema this function names, by name, must still be pg_proven's: red team round 35, U5)
+    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_proven') THEN
+        RAISE EXCEPTION 'pg_proven: the schema pg_proven was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
     -- (the checks that need no measurement come first: a calibration can take minutes)
     IF pg_is_in_recovery() THEN
         RAISE EXCEPTION 'proven: an index cannot be calibrated during recovery' USING ERRCODE = 'read_only_sql_transaction';
@@ -7222,12 +7617,20 @@ BEGIN
     IF NOT pg_has_role(tbl_owner, 'USAGE') THEN
         RAISE EXCEPTION 'proven_calibrate: must be owner of table %', tbl USING ERRCODE = 'insufficient_privilege';
     END IF;
-    -- An expression (the first key, which the queries compute) or a predicate can call functions of
-    -- the table's owner, and would run as the caller: a superuser or a member of the owner's role
+    -- An expression (of a key, which the queries compute, or of a filter column) or a predicate can
+    -- call functions of the table's owner, and would run as the caller: a superuser or a member of the owner's role
     -- may have rights the owner has not.
-    IF (SELECT x.indkey[0] = 0 OR x.indpred IS NOT NULL FROM pg_index x WHERE x.indexrelid = "index")
+    IF (SELECT x.indexprs IS NOT NULL OR x.indpred IS NOT NULL FROM pg_index x WHERE x.indexrelid = "index")
        AND tbl_owner IS DISTINCT FROM (SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user) THEN
-        RAISE EXCEPTION 'proven_calibrate: the first key of index % is an expression, or it has a predicate, which can call functions of the owner of table %; they would run as you, so only the owner may calibrate it', "index", tbl
+        RAISE EXCEPTION 'proven_calibrate: index % has an expression or a predicate, which can call functions of the owner of table %; they would run as you, so only the owner may calibrate it', "index", tbl
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    -- (as proven_measure_recall: a table's row security policies can call functions of its owner, which would run
+    -- as you; a superuser or a role with BYPASSRLS is exempt from them: red team round 36, V14)
+    IF (SELECT c.relrowsecurity FROM pg_class c WHERE c.oid = tbl)
+       AND tbl_owner IS DISTINCT FROM (SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user)
+       AND NOT (SELECT r.rolsuper OR r.rolbypassrls FROM pg_roles r WHERE r.rolname = current_user) THEN
+        RAISE EXCEPTION 'proven_calibrate: table % has row security, whose policies can call functions of its owner; they would run as you, so only the owner may calibrate index %', tbl, "index"
             USING ERRCODE = 'insufficient_privilege';
     END IF;
     IF NOT valid THEN
@@ -7237,19 +7640,23 @@ BEGIN
     IF k < 1 THEN
         RAISE EXCEPTION 'proven_calibrate: k must be at least 1' USING ERRCODE = 'invalid_parameter_value';
     END IF;
-    SELECT i.generation, i.format INTO gen, fmt FROM @extschema@.proven_index_info("index") i;
+    SELECT i.generation, i.format INTO gen, fmt FROM @extschema@.proven_index_info("index"::pg_catalog.oid) i;
     IF fmt <> 5 THEN
         RAISE EXCEPTION 'proven: only a format 5 index can be calibrated (REINDEX it)' USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
     IF coalesce(cardinality(queries), 0) = 0 THEN
-        PERFORM @extschema@.proven_set_calibration("index", gen, '{}', '{}', 0, 0);
+        PERFORM @extschema@.proven_set_calibration("index"::pg_catalog.oid, gen::pg_catalog.text, '{}'::pg_catalog.int4[], '{}'::pg_catalog.float4[],
+                                                   0::pg_catalog.int4, 0::pg_catalog.int4);
         RETURN;
     END IF;
     -- The index's first key (a column or an expression), the type its distance operator takes on
     -- the right, that operator (schema-qualified: no search_path chooses it), the index's
     -- predicate, and whether it indexes sets of vectors. Names are printed under this function's
     -- search_path, so qualified where needed.
-    SELECT '(' || pg_get_indexdef(x.indexrelid, 1, true) || ')',
+    -- (a key whose type is not the operator class's, a domain over it, is cast to that type, so that the
+    -- operator is found by its exact argument types: red team round 35, U2)
+    SELECT '(' || pg_get_indexdef(x.indexrelid, 1, true) || ')'
+             || CASE WHEN ia.atttypid <> oc.opcintype THEN '::' || format_type(oc.opcintype, NULL) ELSE '' END,
            format_type(m.amoprighttype, CASE WHEN a.atttypid = m.amoprighttype THEN a.atttypmod END),
            pg_get_expr(x.indpred, x.indrelid), format('%I.%s', s.nspname, o.oprname), quote_ident(c.relname), t.typcategory = 'A'
       INTO col, typ, pred, op, name, sets
@@ -7261,6 +7668,7 @@ BEGIN
       JOIN pg_operator o ON o.oid = m.amopopr
       JOIN pg_namespace s ON s.oid = o.oprnamespace
       LEFT JOIN pg_attribute a ON x.indkey[0] <> 0 AND a.attrelid = x.indrelid AND a.attnum = x.indkey[0]
+      JOIN pg_attribute ia ON ia.attrelid = x.indexrelid AND ia.attnum = 1
      WHERE x.indexrelid = "index";
     IF col IS NULL THEN
         RAISE EXCEPTION 'proven_calibrate: % has no distance operator to order by', "index" USING ERRCODE = 'wrong_object_type';
@@ -7269,7 +7677,7 @@ BEGIN
         RAISE EXCEPTION 'proven_calibrate: % indexes sets of vectors, whose build measures no list counts (proven.recall searches every list there; proven.probes sets a count)', "index"
             USING ERRCODE = 'feature_not_supported';
     END IF;
-    SELECT array_agg(r.lists ORDER BY r.lists) INTO counts FROM @extschema@.proven_recall("index") r;
+    SELECT array_agg(r.lists ORDER BY r.lists) INTO counts FROM @extschema@.proven_recall("index"::pg_catalog.oid) r;
     IF counts IS NULL THEN
         RAISE EXCEPTION 'proven_calibrate: % has no list counts to measure (built on too few rows, or on none: proven.recall searches every list)', "index"
             USING ERRCODE = 'object_not_in_prerequisite_state';
@@ -7326,8 +7734,40 @@ BEGIN
                            LATERAL (SELECT a.s / n AS x, a.s2 / n - (a.s / n) ^ 2 AS v) d,
                            LATERAL (SELECT CASE WHEN d.v > 1e-12 THEN (a.s3 / n - 3 * d.x * a.s2 / n + 2 * d.x ^ 3) / d.v ^ 1.5 ELSE 0 END AS g) m
                      ORDER BY a.o);
-    PERFORM @extschema@.proven_set_calibration("index", gen, counts, bounds, n, k);
-    RETURN QUERY SELECT c.lists, c.recall, m.x::real FROM @extschema@.proven_calibration("index") c JOIN unnest(counts, means) AS m(l, x) ON m.l = c.lists ORDER BY c.lists;
+    PERFORM @extschema@.proven_set_calibration("index"::pg_catalog.oid, gen::pg_catalog.text, counts::pg_catalog.int4[], bounds::pg_catalog.float4[],
+                                               n::pg_catalog.int4, k::pg_catalog.int4);
+    RETURN QUERY SELECT c.lists, c.recall, m.x::real FROM @extschema@.proven_calibration("index"::pg_catalog.oid) c JOIN unnest(counts, means) AS m(l, x) ON m.l = c.lists ORDER BY c.lists;
+END
+$$;
+CREATE FUNCTION proven_calibrate("index" regclass, queries anyarray, k int DEFAULT 10)
+RETURNS TABLE (lists int, recall real, mean real) VOLATILE LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE want oid; elem oid; base oid;
+BEGIN
+    -- (the schema this function names, by name, must still be pg_proven's: red team round 35, U5)
+    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_proven') THEN
+        RAISE EXCEPTION 'pg_proven: the schema pg_proven was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
+    -- (the queries' type must be the type the index's distance operator takes, a domain over it, or text: a cast of
+    -- another role's type, applied to them below, would run as you: red team round 36, V4)
+    SELECT m.amoprighttype INTO want FROM pg_catalog.pg_index x JOIN pg_catalog.pg_opclass oc ON oc.oid = x.indclass[0]
+      JOIN pg_catalog.pg_amop m ON m.amopfamily = oc.opcfamily AND m.amoppurpose = 'o' AND m.amoplefttype = oc.opcintype
+     WHERE x.indexrelid = "index" LIMIT 1;
+    SELECT et.oid, NULLIF(et.typbasetype, 0) INTO elem, base
+      FROM pg_catalog.pg_type at JOIN pg_catalog.pg_type et ON et.oid = at.typelem WHERE at.oid = pg_catalog.pg_typeof(queries);
+    -- (and with no such type found, as for a relation that is not a proven index, queries that are not text are
+    -- refused too, before the cast below: red team round 37, W5)
+    IF elem IS DISTINCT FROM 'pg_catalog.text'::pg_catalog.regtype AND want IS NULL THEN
+        RAISE EXCEPTION 'proven_calibrate: % is not a proven index', "index" USING ERRCODE = 'wrong_object_type';
+    END IF;
+    IF elem IS DISTINCT FROM 'pg_catalog.text'::pg_catalog.regtype AND coalesce(base, elem) IS DISTINCT FROM want THEN
+        RAISE EXCEPTION '%: the queries must be an array of %, of a domain over it, or of text', 'proven_calibrate', pg_catalog.format_type(want, NULL)
+            USING ERRCODE = 'datatype_mismatch';
+    END IF;
+    RETURN QUERY SELECT * FROM @extschema@.proven_calibrate_text("index"::pg_catalog.regclass,
+        ARRAY(SELECT u.v::pg_catalog.text FROM pg_catalog.unnest(queries) WITH ORDINALITY AS u(v, o) ORDER BY u.o)::pg_catalog.text[], k::pg_catalog.int4);
 END
 $$;
 "#,
@@ -7369,6 +7809,7 @@ DECLARE
     n int := 0; m int := 0; hit int; share float8; s1 float8 := 0; s2 float8 := 0; s3 float8 := 0; hits float8 := 0;
     asked float8 := 0; least_share float8 := 1; under int := 0; t0 timestamptz; t_exact float8 := 0; t_target float8 := 0;
     mean float8; v float8; g float8; p float8; se float8;
+    want oid; elem oid; base oid;
 BEGIN
     IF target IS NULL OR NOT (target > 0 AND target <= 1) OR k IS NULL OR k < 1 OR k > 1000 THEN
         RAISE EXCEPTION 'proven_measure_recall: target must be above 0 and at most 1, and k from 1 to 1000' USING ERRCODE = 'invalid_parameter_value';
@@ -7389,8 +7830,8 @@ BEGIN
     -- that watches every index (pg_cron's, say) may have rights the owner has not.
     SELECT r.oid, r.rolsuper OR r.rolbypassrls INTO me, exempt FROM pg_roles r WHERE r.rolname = current_user;
     IF tbl_owner IS DISTINCT FROM me THEN
-        IF (SELECT x.indkey[0] = 0 OR x.indpred IS NOT NULL FROM pg_index x WHERE x.indexrelid = "index") THEN
-            RAISE EXCEPTION 'proven_measure_recall: the first key of index % is an expression, or it has a predicate, which can call functions of the owner of table %; they would run as you, so only the owner may measure it', "index", tbl
+        IF (SELECT x.indexprs IS NOT NULL OR x.indpred IS NOT NULL FROM pg_index x WHERE x.indexrelid = "index") THEN
+            RAISE EXCEPTION 'proven_measure_recall: index % has an expression or a predicate, which can call functions of the owner of table %; they would run as you, so only the owner may measure it', "index", tbl
                 USING ERRCODE = 'insufficient_privilege';
         END IF;
         IF rls AND NOT exempt THEN
@@ -7402,12 +7843,29 @@ BEGIN
         RAISE EXCEPTION 'proven_measure_recall: index % is not valid (a CREATE INDEX CONCURRENTLY or REINDEX that did not finish)', "index"
             USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
+    -- (the queries' type must be the type the index's distance operator takes, a domain over it, or text: a cast of
+    -- another role's type, applied to them below, would run as you: red team round 36, V4)
+    SELECT m.amoprighttype INTO want FROM pg_catalog.pg_index x JOIN pg_catalog.pg_opclass oc ON oc.oid = x.indclass[0]
+      JOIN pg_catalog.pg_amop m ON m.amopfamily = oc.opcfamily AND m.amoppurpose = 'o' AND m.amoplefttype = oc.opcintype
+     WHERE x.indexrelid = "index" LIMIT 1;
+    SELECT et.oid, NULLIF(et.typbasetype, 0) INTO elem, base
+      FROM pg_catalog.pg_type at JOIN pg_catalog.pg_type et ON et.oid = at.typelem WHERE at.oid = pg_catalog.pg_typeof(queries);
+    -- (and with no such type found, as for a relation that is not a proven index, queries that are not text are
+    -- refused too, before the cast below: red team round 37, W5)
+    IF elem IS DISTINCT FROM 'pg_catalog.text'::pg_catalog.regtype AND want IS NULL THEN
+        RAISE EXCEPTION 'proven_measure_recall: % is not a proven index', "index" USING ERRCODE = 'wrong_object_type';
+    END IF;
+    IF elem IS DISTINCT FROM 'pg_catalog.text'::pg_catalog.regtype AND coalesce(base, elem) IS DISTINCT FROM want THEN
+        RAISE EXCEPTION 'proven_measure_recall: the queries must be an array of %, of a domain over it, or of text', pg_catalog.format_type(want, NULL)
+            USING ERRCODE = 'datatype_mismatch';
+    END IF;
     IF NOT EXISTS (SELECT 1 FROM unnest(queries) AS u(v) WHERE u.v IS NOT NULL) THEN
         RAISE EXCEPTION 'proven_measure_recall: no queries given (or only NULLs)' USING ERRCODE = 'invalid_parameter_value';
     END IF;
     -- (the index's first key, the type its distance operator takes on the right, that operator and
     -- the predicate, as proven_calibrate finds them)
-    SELECT '(' || pg_get_indexdef(x.indexrelid, 1, true) || ')',
+    SELECT '(' || pg_get_indexdef(x.indexrelid, 1, true) || ')'
+             || CASE WHEN ia.atttypid <> oc.opcintype THEN '::' || format_type(oc.opcintype, NULL) ELSE '' END,
            format_type(o2.amoprighttype, CASE WHEN att.atttypid = o2.amoprighttype THEN att.atttypmod END),
            pg_get_expr(x.indpred, x.indrelid), format('%I.%s', s.nspname, o.oprname), quote_ident(c.relname), t.typcategory = 'A'
       INTO col, typ, pred, op, name, sets
@@ -7419,6 +7877,7 @@ BEGIN
       JOIN pg_operator o ON o.oid = o2.amopopr
       JOIN pg_namespace s ON s.oid = o.oprnamespace
       LEFT JOIN pg_attribute att ON x.indkey[0] <> 0 AND att.attrelid = x.indrelid AND att.attnum = x.indkey[0]
+      JOIN pg_attribute ia ON ia.attrelid = x.indexrelid AND ia.attnum = 1
      WHERE x.indexrelid = "index";
     IF col IS NULL THEN
         RAISE EXCEPTION 'proven_measure_recall: % has no distance operator to order by', "index" USING ERRCODE = 'wrong_object_type';
@@ -7510,6 +7969,11 @@ AS $$
 DECLARE
     tbl regclass; tbl_owner oid; src text; k int; sample record;
 BEGIN
+    -- (the schema this function names, by name, must still be pg_proven's: red team round 35, U5)
+    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_proven') THEN
+        RAISE EXCEPTION 'pg_proven: the schema pg_proven was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
     SELECT x.indrelid::regclass, c.relowner INTO tbl, tbl_owner
       FROM pg_index x JOIN pg_class c ON c.oid = x.indrelid WHERE x.indexrelid = "index";
     IF tbl IS NULL THEN
@@ -7531,13 +7995,13 @@ BEGIN
     END IF;
     -- (the option was checked as it was set to be one SELECT with no semicolon; the line break
     -- ends a comment at its end)
-    EXECUTE format(E'SELECT ARRAY(SELECT s.q FROM (%s\n) s(q) LIMIT 10001) AS a', src) INTO sample;
+    EXECUTE format(E'SELECT ARRAY(SELECT s.q::pg_catalog.text FROM (%s\n) s(q) LIMIT 10001) AS a', src) INTO sample;
     IF cardinality(sample.a) > 10000 THEN
         RAISE EXCEPTION 'proven_recalibrate: the calibrate_with query of index % returns more than 10000 rows', "index"
             USING ERRCODE = 'program_limit_exceeded',
                   HINT = 'A sample of 100 to a few thousand queries is enough; proven_calibrate''s margin wants 100 or more.';
     END IF;
-    RETURN QUERY SELECT * FROM @extschema@.proven_calibrate("index", sample.a, coalesce(k, 10));
+    RETURN QUERY SELECT * FROM @extschema@.proven_calibrate_text("index"::pg_catalog.regclass, sample.a::pg_catalog.text[], coalesce(k, 10)::pg_catalog.int4);
 END
 $$;
 "#,
@@ -7584,17 +8048,23 @@ SET enable_bitmapscan = off
 AS $$
 DECLARE
     tbl regclass; idxname text; am name; kind "char"; valid bool; expr text; pred text; op text; tuples float8; pages int;
-    own_code bool; is_owner bool; sound bool; why text; typ text;
+    own_code bool; is_owner bool; policies bool; sound bool; why text; typ text; base text;
     f record; v record; r record; q text; s text; plan text; n int := 0; bad int := 0; first_bad text;
     t0 timestamptz := clock_timestamp();
 BEGIN
+    -- (the schema this function names, by name, must still be pg_proven's: red team round 35, U5)
+    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_proven') THEN
+        RAISE EXCEPTION 'pg_proven: the schema pg_proven was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
     IF queries IS NULL OR k IS NULL OR queries < 0 OR k < 1 OR k > 1000 THEN
         RAISE EXCEPTION 'proven_verify: queries must be 0 or more, and k from 1 to 1000' USING ERRCODE = 'invalid_parameter_value';
     END IF;
     SELECT x.indrelid::regclass, c.relname::text, a.amname, c.relkind, x.indisvalid, pg_get_indexdef(x.indexrelid, 1, true),
-           pg_get_expr(x.indpred, x.indrelid, true), c.reltuples, t.relpages, x.indkey[0] = 0 OR x.indpred IS NOT NULL,
-           t.relowner = (SELECT o.oid FROM pg_roles o WHERE o.rolname = current_user)
-      INTO tbl, idxname, am, kind, valid, expr, pred, tuples, pages, own_code, is_owner
+           pg_get_expr(x.indpred, x.indrelid, true), c.reltuples, t.relpages, x.indexprs IS NOT NULL OR x.indpred IS NOT NULL,
+           t.relowner = (SELECT o.oid FROM pg_roles o WHERE o.rolname = current_user),
+           t.relrowsecurity AND NOT (SELECT o.rolsuper OR o.rolbypassrls FROM pg_roles o WHERE o.rolname = current_user)
+      INTO tbl, idxname, am, kind, valid, expr, pred, tuples, pages, own_code, is_owner, policies
       FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid JOIN pg_am a ON a.oid = c.relam
       JOIN pg_class t ON t.oid = x.indrelid
      WHERE x.indexrelid = "index";
@@ -7609,7 +8079,7 @@ BEGIN
     -- The file on disk, read whole. Nothing is made or removed here: a file that fails is counted
     -- as damaged, and each backend's next search drops its map and finds the damage.
     "check" := 'cache file';
-    SELECT * INTO f FROM @extschema@.proven_check_cache("index");
+    SELECT * INTO f FROM @extschema@.proven_check_cache("index"::pg_catalog.oid);
     IF NOT FOUND THEN
         ok := NULL;
         detail := 'not checked: this node has no cache file of the index (searches read the table until a background worker makes it)';
@@ -7625,7 +8095,11 @@ BEGIN
 
     "check" := 'exact answers';
     ok := NULL;
-    SELECT format('OPERATOR(%I.%s)', n.nspname, o.oprname), format_type(ia.atttypid, ia.atttypmod) INTO op, typ
+    -- (the queries are cast to the operator class's input type, a pgvector type, not to the column's:
+    -- a domain's CHECK would run as you; and a key of a domain type is cast to that type too, so
+    -- that the operator is found by its exact argument types)
+    SELECT format('OPERATOR(%I.%s)', n.nspname, o.oprname), format_type(oc.opcintype, CASE WHEN ia.atttypid = oc.opcintype THEN ia.atttypmod END),
+           CASE WHEN ia.atttypid <> oc.opcintype THEN format_type(oc.opcintype, NULL) END INTO op, typ, base
       FROM pg_index x JOIN pg_opclass oc ON oc.oid = x.indclass[0]
       JOIN pg_amop ao ON ao.amopfamily = oc.opcfamily AND ao.amoppurpose = 'o' AND ao.amoplefttype = oc.opcintype AND ao.amoprighttype = oc.opcintype
       JOIN pg_operator o ON o.oid = ao.amopopr JOIN pg_namespace n ON n.oid = o.oprnamespace
@@ -7639,11 +8113,15 @@ BEGIN
         why := format('%s is not valid (a CREATE INDEX CONCURRENTLY or REINDEX that did not finish)', "index");
     ELSIF sound IS FALSE THEN
         why := 'the cache file is damaged (above)';
-    -- An expression (the first key, which the queries below compute) or a predicate can call
-    -- functions of the table's owner. Postgres runs them as the owner when it builds or rebuilds
-    -- the index; this function cannot, and so runs them only for the owner.
+    -- An expression (of a key, which the queries below compute, or of a filter column) or a
+    -- predicate can call functions of the table's owner, as can its row security policies.
+    -- Postgres runs index code as the owner when it builds or rebuilds the index; this function
+    -- cannot, and so runs it only for the owner.
     ELSIF own_code AND NOT is_owner THEN
-        why := format('the index''s first key is an expression, or it has a predicate, which can call functions of the owner of %s; they would run as you, '
+        why := format('the index has an expression or a predicate, which can call functions of the owner of %s; they would run as you, '
+                      'so only the owner may check it', tbl);
+    ELSIF policies AND NOT is_owner THEN
+        why := format('table %s has row security, whose policies can call functions of its owner; they would run as you, '
                       'so only the owner may check it', tbl);
     END IF;
     IF why IS NOT NULL THEN
@@ -7663,7 +8141,7 @@ BEGIN
                                 WHERE dist <> 'NaN' ORDER BY dist + 0 LIMIT %5$s)
         SELECT ARRAY(SELECT dist FROM i) AS by_index, ARRAY(SELECT dist FROM s ORDER BY dist) AS by_scan,
                (SELECT count(DISTINCT row_id) FROM i) AS distinct_rows$q$,
-        expr, op, tbl, coalesce(' WHERE ' || pred, ''), k, typ);
+        CASE WHEN base IS NULL THEN expr ELSE format('(%s)::%s', expr, base) END, op, tbl, coalesce(' WHERE ' || pred, ''), k, typ);
     -- The queries: rows of the table, at random; from a large table, rows of a sample of its pages
     -- (64 pages or more, and pages enough for 4 times the rows wanted, as the index's count says).
     s := format('SELECT (%s)::text AS vec FROM ONLY %s%s WHERE (%s) IS NOT NULL%s ORDER BY random() LIMIT %s',
