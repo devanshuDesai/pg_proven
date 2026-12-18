@@ -14,6 +14,7 @@ use pgrx::prelude::*;
 
 mod am;
 mod fold;
+mod maxsim;
 mod policy;
 mod preload;
 mod rebuild;
@@ -150,6 +151,8 @@ pub(crate) fn measured(d: usize) -> proven::Tail {
 }
 /// Rows the first search of a scan aims for; 0 takes the query's LIMIT as the planner saw it.
 pub(crate) static K: GucSetting<i32> = GucSetting::<i32>::new(0);
+/// Rows each query vector's stream of a MaxSim scan hands out at most; 0: no limit.
+pub(crate) static MAXSIM_DEPTH: GucSetting<i32> = GucSetting::<i32>::new(0);
 /// The check of a `calibrate_with` option as it is set (CREATE INDEX, ALTER INDEX, a restore):
 /// one SELECT (or VALUES) statement with no semicolon and no INTO, so that `proven_recalibrate`
 /// can run it as a subquery. A syntax error is raised as the parser raises it.
@@ -301,6 +304,16 @@ pub extern "C-unwind" fn _PG_init() {
         c"In a search of only some lists, rotate the query with a 16-bit copy of the index's basis: auto (above 1,024 dimensions), on, or off. Faster at high dimensions; memory in each backend.",
         c"Before it reads a row, a search rotates the query with the index's basis, a pass over about d x d numbers (33 MB at 3,072 dimensions, half of a search's time at 32 lists). A search of some lists, which already gives up rows, may use a copy rounded to 16 bits, half the bytes, and counts that rounding at six standard deviations in each row's bounds: on 3,072-dimension embeddings, 1.22 to 1.37 times faster at the same recall. Each backend makes the copy the first time it needs it (55 ms at 3,072 dimensions, 12 ms at 1,536) and keeps it while it keeps the index mapped: 17 MB of its own memory at 3,072 dimensions, 3.8 MB at 1,536. At 768 dimensions it gained little alone, and with 64 clients on 4 cores it cost 11% to 17% of the queries a second, as each backend's copy pushed the others' out of the processor's cache: auto (the default) makes it only above 1,024 dimensions. Off, searches use the stored basis, one map for all backends, and backends make no copy. A search of every list always uses the stored basis. Only on x86 machines with AVX-512 or F16C; elsewhere it does nothing.",
         &HALF_BASIS,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"proven.maxsim_depth",
+        c"Rows each query vector's stream of a proven scan ordered by a set of vectors (<<=>>, <<->>) reads at most; 0 reads as many as the answer needs.",
+        c"Such a scan reads one ordered scan of the index for each query vector and scores the rows they meet from the table. With 0 (and proven.recall 1) it reads each stream until no row it has not scored can be nearer than the next row it hands out: the rows come out exactly in the operator's order. A positive number stops each stream after that many rows; the rows met are then handed out in their exact order, a row no stream met is missed, and a scan that runs out of rows met reads each stream twice as deep.",
+        &MAXSIM_DEPTH,
+        0,
+        i32::MAX,
         GucContext::Userset,
         GucFlags::default(),
     );

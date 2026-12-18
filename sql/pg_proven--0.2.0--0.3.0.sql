@@ -800,3 +800,33 @@ BEGIN
     END IF;
     RETURN q;
 END $$;
+
+-- MaxSim, new in 0.3.0 (as a fresh 0.3.0 makes it).
+-- A set of vectors against a set of query vectors (late interaction, as ColBERT scores a document):
+-- the sum, over the query's vectors, of each one's distance to the set (to its nearest member). Under
+-- cosine, for vectors of unit length, that is the number of query vectors less the MaxSim score, which
+-- proven_maxsim gives. An index of sets orders by it (`ORDER BY doc <<=>> $1 LIMIT 10`).
+CREATE FUNCTION proven_sets_l2_distance(@extschema:vector@.vector[], @extschema:vector@.vector[]) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_l2_distance_wrapper';
+CREATE FUNCTION proven_sets_cosine_distance(@extschema:vector@.vector[], @extschema:vector@.vector[]) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_cosine_distance_wrapper';
+CREATE FUNCTION proven_sets_l2_distance(@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_l2_distance_wrapper';
+CREATE FUNCTION proven_sets_cosine_distance(@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_cosine_distance_wrapper';
+CREATE FUNCTION proven_maxsim(@extschema:vector@.vector[], @extschema:vector@.vector[]) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_maxsim_wrapper';
+CREATE FUNCTION proven_maxsim(@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_maxsim_wrapper';
+CREATE OPERATOR <<->> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema:vector@.vector[], FUNCTION = @extschema@.proven_sets_l2_distance);
+CREATE OPERATOR <<=>> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema:vector@.vector[], FUNCTION = @extschema@.proven_sets_cosine_distance);
+CREATE OPERATOR <<->> (LEFTARG = @extschema:vector@.halfvec[], RIGHTARG = @extschema:vector@.halfvec[], FUNCTION = @extschema@.proven_sets_l2_distance);
+CREATE OPERATOR <<=>> (LEFTARG = @extschema:vector@.halfvec[], RIGHTARG = @extschema:vector@.halfvec[], FUNCTION = @extschema@.proven_sets_cosine_distance);
+ALTER OPERATOR FAMILY @extschema@.vector_set_l2_ops USING proven ADD
+    OPERATOR 3 @extschema@.<<->> (@extschema:vector@.vector[], @extschema:vector@.vector[]) FOR ORDER BY float_ops;
+ALTER OPERATOR FAMILY @extschema@.vector_set_cosine_ops USING proven ADD
+    OPERATOR 3 @extschema@.<<=>> (@extschema:vector@.vector[], @extschema:vector@.vector[]) FOR ORDER BY float_ops;
+ALTER OPERATOR FAMILY @extschema@.halfvec_set_l2_ops USING proven ADD
+    OPERATOR 3 @extschema@.<<->> (@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) FOR ORDER BY float_ops;
+ALTER OPERATOR FAMILY @extschema@.halfvec_set_cosine_ops USING proven ADD
+    OPERATOR 3 @extschema@.<<=>> (@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) FOR ORDER BY float_ops;

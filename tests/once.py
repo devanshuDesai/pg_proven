@@ -12523,6 +12523,181 @@ def t_x80_round38_limits():
           f"rebuilt {rebuilt is not None}; no crash {alive}")
     n.destroy()
 
+def t_x81_maxsim():
+    """X81: MaxSim. An index of sets orders by `doc <<=>> query` and `doc <<->> query` (a set of query vectors on the
+    right: the sum of each query vector's distance to its nearest member) as the operator does, at proven.recall 1:
+    (a) the same rows and distances as a sequential scan and a sort, for 40 query sets of 1 to 9 vectors (one with a
+    zero vector, one of 40 vectors), at LIMIT 1, 10 and 60, by cosine (vector[]) and by L2 (halfvec[]); (b) under a
+    filter column, under a distance bound with no LIMIT, and through a LATERAL join (rescans); (c) the rows of this
+    transaction's deletes and updates, and not another's uncommitted ones; (d) `doc <=> q` and `doc <<=>> ARRAY[q]`
+    agree to the bit, and proven_maxsim is the number of query vectors less `<<=>>`; (e) proven.maxsim_depth and
+    proven.recall 0.9 still hand out rows in order, as many as the LIMIT asks (streams stopped at the depth go
+    deeper); (f) more than 1,024 query vectors, other dimensions, an empty
+    table, and SERIALIZABLE."""
+    import math, random
+    n = Node("m", 28949).init().start()
+    extensions(n)
+    rng = random.Random(81)
+    D, TOPICS = 16, 40
+
+    def near(t, noise=0.15):
+        return [math.sin(t * 0.37 + d * 0.71) + rng.uniform(-noise, noise) for d in range(D)]
+
+    def vec(v):
+        return "[" + ",".join(f"{x:.5f}" for x in v) + "]"
+
+    def arr(vs):
+        return "{" + ",".join(f'"{vec(v)}"' for v in vs) + "}"
+
+    rows = []
+    for i in range(1, 3001):
+        members = [near((i * (j + 1) * 13) % TOPICS) for j in range(1 + (i * 7) % 12)]
+        rows.append((i, i % 7, arr(members)))
+    with n.connect() as c:
+        c.execute(f"CREATE TABLE docs (id int PRIMARY KEY, tenant int, emb vector({D})[], half halfvec({D})[])")
+        with c.cursor().copy("COPY docs (id, tenant, emb) FROM STDIN") as cp:
+            for r in rows:
+                cp.write_row(r)
+        z = vec([0.0] * D)
+        c.execute(f"INSERT INTO docs (id, tenant, emb) VALUES (3001, 1, NULL), (3002, 1, '{{}}'), (3003, 1, %s), (3004, 1, %s)",
+                  ("{" + f'"{z}","{vec(near(3))}"' + "}", "{" + f'NULL,"{vec(near(5))}"' + "}"))
+        c.execute("INSERT INTO docs (id, tenant, emb) SELECT 3004 + g, 2, emb FROM docs, generate_series(1, 6) g WHERE id = 10")
+        c.execute(f"UPDATE docs SET half = emb::halfvec({D})[]")
+        c.execute("CREATE INDEX docs_c ON docs USING proven (emb vector_set_cosine_ops, tenant) WITH (lists = 20)")
+        c.execute("CREATE INDEX docs_l ON docs USING proven (half halfvec_set_l2_ops) WITH (lists = 20)")
+        c.execute("ANALYZE docs")
+    queries = []
+    for qi in range(40):
+        m = 40 if qi == 1 else 1 + qi % 9
+        vs = [near(rng.randrange(TOPICS), 0.3) for _ in range(m)]
+        if qi == 2:
+            vs.append([0.0] * D)
+        queries.append(arr(vs))
+
+    def run(c, sql, args, index):
+        c.execute("SET enable_seqscan = %s" % ("off" if index else "on"))
+        c.execute("SET enable_bitmapscan = off")
+        c.execute("SET enable_indexscan = %s" % ("on" if index else "off"))
+        return c.execute(sql, args).fetchall()
+
+    def same(a, b):
+        # The same distances in order, and the same rows wherever the distance is below the last one (ties at the
+        # last distance may come out as other rows).
+        if [r[1] for r in a] != [r[1] for r in b]:
+            return False
+        if not a:
+            return True
+        last = a[-1][1]
+        return sorted(r[0] for r in a if r[1] != last) == sorted(r[0] for r in b if r[1] != last)
+
+    bad_a, plans, checked = [], set(), 0
+    with n.connect() as c:
+        for qi, q in enumerate(queries):
+            for op, col, ty, ix in (("<<=>>", "emb", f"vector({D})[]", "docs_c"), ("<<->>", "half", f"halfvec({D})[]", "docs_l")):
+                for k in (1, 10, 60):
+                    sql = f"SELECT id, {col} {op} %s::{ty} AS d FROM docs ORDER BY {col} {op} %s::{ty} LIMIT {k}"
+                    got, want = run(c, sql, (q, q), True), run(c, sql, (q, q), False)
+                    c.execute("SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_indexscan = on")
+                    plans.add("Index Scan using " + ix in "\n".join(r[0] for r in c.execute("EXPLAIN " + sql, (q, q)).fetchall()))
+                    checked += 1
+                    if not same(got, want) or len(got) != k:
+                        bad_a.append((qi, op, k, got[:3], want[:3]))
+    a_ok = not bad_a and plans == {True} and checked == 240
+    # (b) a filter column; a bound; rescans.
+    bad_b = []
+    with n.connect() as c:
+        for q in queries[:10]:
+            sql = f"SELECT id, emb <<=>> %s::vector({D})[] AS d FROM docs WHERE tenant = 3 ORDER BY 2 LIMIT 15"
+            if not same(run(c, sql, (q,), True), run(c, sql, (q,), False)):
+                bad_b.append(("tenant", q[:30]))
+            median = run(c, f"SELECT percentile_disc(0.05) WITHIN GROUP (ORDER BY emb <<=>> %s::vector({D})[]) FROM docs", (q,), False)[0][0]
+            sql = f"SELECT id, emb <<=>> %s::vector({D})[] AS d FROM docs WHERE emb <<=>> %s::vector({D})[] < %s ORDER BY emb <<=>> %s::vector({D})[]"
+            g, w = run(c, sql, (q, q, median, q), True), run(c, sql, (q, q, median, q), False)
+            if g != w and sorted(g) != sorted(w):
+                bad_b.append(("bound", len(g), len(w)))
+        c.execute(f"CREATE TABLE qs (qid int, q vector({D})[])")
+        for qi, q in enumerate(queries[:12]):
+            c.execute("INSERT INTO qs VALUES (%s, %s)", (qi, q))
+        sql = ("SELECT qid, array_agg(d ORDER BY d, id) FROM qs, LATERAL (SELECT id, emb <<=>> qs.q AS d FROM docs ORDER BY emb <<=>> qs.q LIMIT 7) x "
+               "GROUP BY qid ORDER BY qid")
+        g, w = run(c, sql, (), True), run(c, sql, (), False)
+        c.execute("SET enable_seqscan = off; SET enable_indexscan = on")
+        lateral_plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + sql).fetchall())
+        if g != w or len(g) != 12:
+            bad_b.append(("lateral", g[:1], w[:1]))
+    b_ok = not bad_b and "Index Scan using docs_c" in lateral_plan
+    # (c) this transaction's writes, and not another's.
+    q = queries[5]
+    sql = f"SELECT id, emb <<=>> %s::vector({D})[] AS d FROM docs ORDER BY emb <<=>> %s::vector({D})[] LIMIT 20"
+    with n.connect() as base:
+        top = [r[0] for r in run(base, sql, (q, q), True)]
+    a, b = n.connect(autocommit=False), n.connect()
+    a.execute("DELETE FROM docs WHERE id = ANY(%s)", (top[:5],))
+    a.execute("UPDATE docs SET emb = %s WHERE id BETWEEN 100 AND 140", (q,))
+    mine_g, mine_w = run(a, sql, (q, q), True), run(a, sql, (q, q), False)
+    other_g, other_w = run(b, sql, (q, q), True), run(b, sql, (q, q), False)
+    a.commit()
+    after_g, after_w = run(b, sql, (q, q), True), run(b, sql, (q, q), False)
+    a.close(), b.close()
+    c_ok = (same(mine_g, mine_w) and same(other_g, other_w) and same(after_g, after_w) and not set(top[:5]) & {r[0] for r in mine_g}
+            and {r[0] for r in mine_g} & set(range(100, 141)) and [r[0] for r in other_g][:5] == top[:5])
+    # (d) one query vector against `<=>`; proven_maxsim.
+    v = vec(near(7))
+    d1 = n.sql(f"SELECT count(*) FILTER (WHERE (emb <=> %s::vector({D})) IS DISTINCT FROM (emb <<=>> ARRAY[%s::vector({D})])), count(*) FROM docs", v, v)[0]
+    d2 = n.one(f"SELECT max(abs(proven_maxsim(emb, %s::vector({D})[]) - (cardinality(%s::vector({D})[]) - (emb <<=>> %s::vector({D})[])))) FROM docs",
+               queries[3], queries[3], queries[3])
+    d_ok = d1[0] == 0 and d1[1] > 3000 and d2 is not None and d2 < 1e-9
+    # (e) a depth cap, and proven.recall 0.9: rows in order, LIMIT met.
+    e_bad = []
+    with n.connect() as c:
+        for setting in ("SET proven.maxsim_depth = 5", "SET proven.recall = 0.9", "SET proven.maxsim_depth = 100000"):
+            c.execute("RESET proven.maxsim_depth; RESET proven.recall")
+            c.execute(setting)
+            for q in queries[:15]:
+                g = run(c, sql, (q, q), True)
+                ds = [r[1] for r in g]
+                if ds != sorted(ds) or len(g) != 20:
+                    e_bad.append((setting, len(g)))
+                if setting.endswith("100000") and not same(g, run(c, sql, (q, q), False)):
+                    e_bad.append(("deep not exact", q[:20]))
+        c.execute("RESET proven.maxsim_depth; RESET proven.recall")
+        pg18 = int(c.execute("SHOW server_version_num").fetchone()[0]) >= 180000
+        c.execute("SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_indexscan = on")
+        explain = "\n".join(r[0] for r in c.execute("EXPLAIN (ANALYZE, COSTS OFF) " + sql, (queries[2], queries[2])).fetchall())
+    e_ok = not e_bad and (not pg18 or ("Proven MaxSim Streams: 3" in explain and "Proven Exact: true" in explain))
+    # (f) errors and edges.
+    def err(q, *args):
+        try:
+            with n.connect() as c:
+                c.execute("SET enable_seqscan = off; SET enable_bitmapscan = off")
+                c.execute(q, args or None).fetchall()
+            return "no error"
+        except psycopg.Error as e:
+            return e.diag.message_primary or str(e)
+    big = arr([near(i % TOPICS) for i in range(1025)])
+    f1 = err(f"SELECT id FROM docs ORDER BY emb <<=>> %s::vector({D})[] LIMIT 3", big)
+    f2 = err("SELECT id FROM docs ORDER BY emb <<=>> %s::vector(3)[] LIMIT 3", "{\"[1,2,3]\"}")
+    n.sql(f"CREATE TABLE none_yet (id int, emb vector({D})[]); CREATE INDEX ON none_yet USING proven (emb vector_set_cosine_ops)")
+    with n.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        f3 = c.execute(f"SELECT id FROM none_yet ORDER BY emb <<=>> %s::vector({D})[] LIMIT 3", (queries[0],)).fetchall()
+    with n.connect(autocommit=False) as c:
+        c.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        f4 = run(c, sql, (queries[4], queries[4]), True)
+        c.commit()
+    f_ok = "1024" in f1 and "dimensions" in f2 and f3 == [] and len(f4) == 20
+    alive = "terminated by signal" not in n.log() and "PANIC" not in n.log()
+    check("X81: MaxSim: an index of sets orders by a set of query vectors (<<=>>, <<->>) exactly as the operator does, "
+          "under filters, bounds, rescans and writes; one query vector agrees with <=>; depth and recall caps stay in order",
+          a_ok and b_ok and c_ok and d_ok and e_ok and f_ok and alive,
+          f"(a) {checked} queries, {len(bad_a)} differ {bad_a[:2]}, index plans {plans}; (b) {bad_b[:3]}, lateral index "
+          f"{'Index Scan using docs_c' in lateral_plan}; (c) mine {same(mine_g, mine_w)}, other {same(other_g, other_w)}, after "
+          f"{same(after_g, after_w)}; (d) differ from <=> {d1}, maxsim error {d2}; (e) {e_bad[:3]}, explain "
+          f"{[l.strip() for l in explain.splitlines() if 'Proven' in l][:6]}; (f) {f1[:80]!r}, {f2[:60]!r}, empty {f3}, "
+          f"serializable rows {len(f4)}; no crash {alive}")
+    n.destroy()
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":

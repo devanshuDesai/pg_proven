@@ -48,6 +48,7 @@ CREATE INDEX ON photos USING proven (faces vector_set_cosine_ops);             -
 SELECT id FROM photos WHERE faces ==> vquery('"Person A" AND "Person B"', 'people', 0.4);
 SELECT id FROM photos WHERE faces ==> vquery('ann AND NOT bob', ARRAY['ann', 'bob'], ARRAY[$1, $2], 0.4);
 SELECT id FROM photos ORDER BY faces <=> $1 LIMIT 10;                          -- by each photo's nearest face
+SELECT id FROM docs ORDER BY tokens <<=>> $1 LIMIT 10;                         -- MaxSim (ColBERT): $1 is the query's vector[]
 ```
 
 ## Install
@@ -2126,6 +2127,33 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   bound is inside the radius are returned as sure, the others are checked on the heap by the
   function a sequential scan would run. So a query has one meaning, with the index or without.
   It runs as an index scan or as a bitmap that Postgres can combine with other indexes.
+
+- **MaxSim (multi-vector search, as ColBERT scores a document).** `doc <<=>> query` and
+  `doc <<->> query` take a set of vectors on each side (`vector[]` or `halfvec[]`). They give the
+  sum, over the query's vectors, of each one's distance (`<=>` or `<->`) to its nearest member of
+  `doc`. For vectors of unit length, `<<=>>` is the number of query vectors less ColBERT's MaxSim
+  score, so `ORDER BY tokens <<=>> $1 LIMIT 10` gives the ten documents of the highest MaxSim.
+  `proven_maxsim(doc, query)` gives the score itself (the sum of each query vector's largest cosine
+  with a member; a zero query vector adds nothing). An index of sets (`vector_set_cosine_ops`,
+  `vector_set_l2_ops`, `halfvec_set_cosine_ops`, `halfvec_set_l2_ops`) orders by both operators; an
+  index made before 0.3.0 takes them after `ALTER EXTENSION pg_proven UPDATE`.
+
+  The scan runs one ordered scan of the same index for each query vector (a stream: rows by their
+  nearest member to that vector) and scores each row it meets from the table, as the operator does
+  (Fagin's threshold algorithm). It hands out a scored row once no row it has not scored can be
+  nearer, so with every list searched (the default) the rows come out in the operator's exact order,
+  ties apart. `proven.probes` makes each stream search that many lists: faster, and a row whose
+  members no stream reaches is missed. `proven.recall` below 1 has no effect here: an index of sets
+  has no recall table, so the streams search every list. `proven.maxsim_depth` (default 0) stops
+  each stream after that many rows; the rows met then come out in their exact order, a row no stream
+  met is missed, and a scan that runs out of rows met before its LIMIT reads each stream twice as
+  deep. A query takes at most 1,024 vectors (an error names the number); an empty query set gives
+  no rows; vectors of another dimension give an error; an index on an expression cannot order by a
+  set (index the column); and the scan needs an MVCC snapshot. Under `SERIALIZABLE` each stream takes
+  the predicate locks an ordered scan takes. On Postgres 18, `EXPLAIN ANALYZE` shows `Proven MaxSim
+  Streams`, `Proven MaxSim Stream Rows`, `Proven MaxSim Rows Scored`, `Rows Not Visible` and `Rows
+  Dropped`. `tests/once.py` X81 checks 240 queries against a sequential scan's order, the operators
+  and function against a computation in Python, the depth, and the errors.
 
 
 `sql/check.sql` runs index scans against sequential scans through a row's whole life

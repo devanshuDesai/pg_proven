@@ -351,6 +351,12 @@ pub(crate) unsafe fn array_elements(datum: pg_sys::Datum) -> Vec<pg_sys::Datum> 
     unsafe { elements(datum, None) }
 }
 
+/// The elements of an array datum; an ERROR that names `what` for a NULL element.
+pub(crate) unsafe fn elements_strict(datum: pg_sys::Datum, what: &str) -> Vec<pg_sys::Datum> {
+    // SAFETY: as `elements`.
+    unsafe { elements(datum, Some(what)) }
+}
+
 /// The elements of an array datum, with NULL elements dropped, or (`no_nulls`) an ERROR that names
 /// them. The list's room is taken so that a failure is an ERROR, not the backend's end (red team round
 /// 38: an array of up to 1 GB, each element a list entry).
@@ -524,21 +530,15 @@ unsafe fn nearest(fcinfo: pg_sys::FunctionCallInfo, metric: Metric) -> Option<f6
     unsafe {
         let args = (*fcinfo).args.as_slice(2);
         let kind = crate::am::kind_of(pg_sys::get_fn_expr_argtype((*fcinfo).flinfo, 1));
-        let (mut q, mut best) = (Vec::new(), None::<f64>);
+        let mut q = Vec::new();
         crate::am::floats(args[1].value, kind, &mut q);
-        each_vector(args[0].value, true, kind, |v| {
-            if v.len() != q.len() {
-                error!("proven: different vector dimensions {} and {}", v.len(), q.len());
-            }
-            if metric == Metric::L2 || v.iter().any(|&x| x != 0.0) {
-                let d = distance(metric, v, &q);
-                best = Some(best.map_or(d, |b| b.min(d)));
-            }
-        });
-        best.map(|d| match metric {
-            Metric::L2 => d.sqrt(),
-            Metric::Cosine => d / 2.0,
-        })
+        // (as a set of one query vector: the same arithmetic as `<<->>` and `<<=>>`, so that
+        // `doc <=> q` and `doc <<=>> ARRAY[q]` agree to the last bit)
+        let mut query = crate::maxsim::Prepared::new(metric);
+        query.push(&q);
+        let mut doc = Vec::new();
+        let n = crate::maxsim::members(args[0].value, kind, metric, q.len(), &mut doc);
+        crate::maxsim::sum(&doc, n, &query)
     }
 }
 

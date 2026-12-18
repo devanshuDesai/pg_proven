@@ -192,6 +192,34 @@ CREATE OPERATOR CLASS halfvec_set_l2_ops DEFAULT FOR TYPE @extschema:vector@.hal
     OPERATOR 1 @extschema@.<-> (@extschema:vector@.halfvec[], @extschema:vector@.halfvec) FOR ORDER BY float_ops;
 CREATE OPERATOR CLASS halfvec_set_cosine_ops FOR TYPE @extschema:vector@.halfvec[] USING proven AS
     OPERATOR 1 @extschema@.<=> (@extschema:vector@.halfvec[], @extschema:vector@.halfvec) FOR ORDER BY float_ops;
+-- A set of vectors against a set of query vectors (late interaction, as ColBERT scores a document):
+-- the sum, over the query's vectors, of each one's distance to the set (to its nearest member). Under
+-- cosine, for vectors of unit length, that is the number of query vectors less the MaxSim score, which
+-- proven_maxsim gives. An index of sets orders by it (`ORDER BY doc <<=>> $1 LIMIT 10`).
+CREATE FUNCTION proven_sets_l2_distance(@extschema:vector@.vector[], @extschema:vector@.vector[]) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_l2_distance_wrapper';
+CREATE FUNCTION proven_sets_cosine_distance(@extschema:vector@.vector[], @extschema:vector@.vector[]) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_cosine_distance_wrapper';
+CREATE FUNCTION proven_sets_l2_distance(@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_l2_distance_wrapper';
+CREATE FUNCTION proven_sets_cosine_distance(@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_cosine_distance_wrapper';
+CREATE FUNCTION proven_maxsim(@extschema:vector@.vector[], @extschema:vector@.vector[]) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_maxsim_wrapper';
+CREATE FUNCTION proven_maxsim(@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_maxsim_wrapper';
+CREATE OPERATOR <<->> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema:vector@.vector[], FUNCTION = @extschema@.proven_sets_l2_distance);
+CREATE OPERATOR <<=>> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema:vector@.vector[], FUNCTION = @extschema@.proven_sets_cosine_distance);
+CREATE OPERATOR <<->> (LEFTARG = @extschema:vector@.halfvec[], RIGHTARG = @extschema:vector@.halfvec[], FUNCTION = @extschema@.proven_sets_l2_distance);
+CREATE OPERATOR <<=>> (LEFTARG = @extschema:vector@.halfvec[], RIGHTARG = @extschema:vector@.halfvec[], FUNCTION = @extschema@.proven_sets_cosine_distance);
+ALTER OPERATOR FAMILY @extschema@.vector_set_l2_ops USING proven ADD
+    OPERATOR 3 @extschema@.<<->> (@extschema:vector@.vector[], @extschema:vector@.vector[]) FOR ORDER BY float_ops;
+ALTER OPERATOR FAMILY @extschema@.vector_set_cosine_ops USING proven ADD
+    OPERATOR 3 @extschema@.<<=>> (@extschema:vector@.vector[], @extschema:vector@.vector[]) FOR ORDER BY float_ops;
+ALTER OPERATOR FAMILY @extschema@.halfvec_set_l2_ops USING proven ADD
+    OPERATOR 3 @extschema@.<<->> (@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) FOR ORDER BY float_ops;
+ALTER OPERATOR FAMILY @extschema@.halfvec_set_cosine_ops USING proven ADD
+    OPERATOR 3 @extschema@.<<=>> (@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) FOR ORDER BY float_ops;
 -- sparsevec: indexed as the dense vector of its declared dimension (at most 16,000), rechecked
 -- with sparsevec's own operators; inner product as for vector (see Order::Ip).
 CREATE OPERATOR CLASS sparsevec_l2_ops DEFAULT FOR TYPE @extschema:vector@.sparsevec USING proven AS
@@ -291,12 +319,12 @@ CREATE OPERATOR CLASS jsonb_ops DEFAULT FOR TYPE jsonb USING proven AS
 );
 
 /// A heap tuple's ctid as the engine's row id.
-fn pack(tid: pg_sys::ItemPointerData) -> u64 {
+pub(crate) fn pack(tid: pg_sys::ItemPointerData) -> u64 {
     let (block, offset) = pgrx::itemptr::item_pointer_get_both(tid);
     (block as u64) << 16 | offset as u64
 }
 
-fn unpack(id: u64) -> pg_sys::ItemPointerData {
+pub(crate) fn unpack(id: u64) -> pg_sys::ItemPointerData {
     let block = (id >> 16) as u32;
     pg_sys::ItemPointerData { ip_blkid: pg_sys::BlockIdData { bi_hi: (block >> 16) as u16, bi_lo: block as u16 }, ip_posid: id as u16 }
 }
@@ -978,7 +1006,7 @@ pub(crate) unsafe fn spool_bytes(index: pg_sys::Relation, rows: usize, d: usize)
 /// between bit strings) is the squared Euclidean distance between their vectors of 0s and 1s, so
 /// the kernel's bound on that is a bound on it as it is.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Order {
+pub(crate) enum Order {
     L2,
     Cosine,
     Ip,
@@ -987,13 +1015,13 @@ enum Order {
 
 impl Order {
     /// The distance the kernel measures for it.
-    fn metric(self) -> Metric {
+    pub(crate) fn metric(self) -> Metric {
         if self == Order::Cosine { Metric::Cosine } else { Metric::L2 }
     }
 }
 
 /// Which distance the index's operator class orders by.
-unsafe fn order_of(index: pg_sys::Relation) -> Order {
+pub(crate) unsafe fn order_of(index: pg_sys::Relation) -> Order {
     // SAFETY: an open index with one key column; the catalog lookups return palloc'd names.
     unsafe {
         let (family, ty) = (*(*index).rd_opfamily, *(*index).rd_opcintype);
@@ -1233,10 +1261,19 @@ pub(crate) fn vquery_budget() -> usize {
 pub(crate) struct HeldRows(usize);
 
 impl HeldRows {
-    fn new(n: usize) -> HeldRows {
+    pub(crate) fn new(n: usize) -> HeldRows {
         let _ = VQUERY_HELD.try_with(|h| h.set(h.get().saturating_add(n)));
         HeldRows(n)
     }
+
+    pub(crate) fn count(&self) -> usize {
+        self.0
+    }
+}
+
+/// The entries this backend's scans hold now (`HeldRows`).
+pub(crate) fn vquery_held() -> usize {
+    VQUERY_HELD.try_with(|h| h.get()).unwrap_or(0)
 }
 
 impl Drop for HeldRows {
@@ -5203,6 +5240,23 @@ struct ScanState {
     /// (`short_of_share`).
     covers: usize,
     check_at: usize,
+    /// A stream of a MaxSim scan (`maxsim`): not counted as a scan of its own.
+    inner: bool,
+    /// An ordered scan by a set of query vectors (`<<=>>`, `<<->>`): the streams and rows it holds.
+    multi: Option<Box<crate::maxsim::Multi>>,
+}
+
+/// Marks a scan begun by a MaxSim scan as one of its streams (`maxsim::rescan`).
+pub(crate) unsafe fn mark_inner(desc: pg_sys::IndexScanDesc) {
+    // SAFETY: a scan of a proven index, just begun: its state is ours.
+    unsafe { (*(*desc).opaque.cast::<ScanState>()).inner = true }
+}
+
+/// The rows a stream of a MaxSim scan prepares for at first, as a LIMIT above it would set them
+/// (`maxsim::rescan`, after each rescan of the stream).
+pub(crate) unsafe fn stream_limit(desc: pg_sys::IndexScanDesc, rows: f64) {
+    // SAFETY: a scan of a proven index begun by a MaxSim scan: its state is ours.
+    unsafe { (*(*desc).opaque.cast::<ScanState>()).limit = rows }
 }
 
 impl ScanState {
@@ -6201,6 +6255,8 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             covers: usize::MAX,
             check_at: usize::MAX,
             shown: Shown::default(),
+            inner: false,
+            multi: None,
         };
         (*scan).opaque = PgMemoryContexts::CurrentMemoryContext.leak_and_drop_on_delete(state).cast();
         if norderbys > 0 {
@@ -6257,12 +6313,15 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             std::ptr::copy(orderbys, (*scan).orderByData, norderbys as usize);
         }
         let (index, st) = ((*scan).indexRelation, &mut *(*scan).opaque.cast::<ScanState>());
+        // Ordered by a set of query vectors (`<<=>>`, `<<->>`): one stream of this index for each,
+        // which locks and reads as any ordered scan does (`maxsim`).
+        let maxsim = (*scan).numberOfOrderBys == 1 && (*(*scan).orderByData).sk_strategy == crate::maxsim::STRATEGY;
         // Under SERIALIZABLE: a search with an ORDER BY and no quals locks the lists it reads, once it
         // has read them (`serial`); one with an ORDER BY under `=` or `IN` on a filter column locks
         // the values it asks for, first (and, if it reads some lists, those that hold no row and
         // rows farther out, after); any other scan locks the whole index first, as Postgres does
         // for an access method that takes no predicate locks of its own.
-        st.reads = crate::serial::serializable().then(|| crate::serial::Reads::new(index, (*scan).heapRelation, (*scan).xs_snapshot));
+        st.reads = (!maxsim && crate::serial::serializable()).then(|| crate::serial::Reads::new(index, (*scan).heapRelation, (*scan).xs_snapshot));
         if let Some(reads) = st.reads.as_mut() {
             if (*scan).numberOfOrderBys != 1 || !reads.may_lock_lists() {
                 reads.lock_whole();
@@ -6288,15 +6347,22 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         (st.covers, st.check_at) = (usize::MAX, usize::MAX);
         // Counted as other access methods count a scan (pgstat_count_index_scan): idx_scan in
         // pg_stat_user_indexes, and EXPLAIN ANALYZE's index searches.
-        if (*index).pgstat_info.is_null() && (*index).pgstat_enabled {
-            pg_sys::pgstat_assoc_relation(index);
-        }
-        if !(*index).pgstat_info.is_null() {
-            (*(*index).pgstat_info).counts.numscans += 1;
+        if !st.inner {
+            if (*index).pgstat_info.is_null() && (*index).pgstat_enabled {
+                pg_sys::pgstat_assoc_relation(index);
+            }
+            if !(*index).pgstat_info.is_null() {
+                (*(*index).pgstat_info).counts.numscans += 1;
+            }
         }
         #[cfg(feature = "pg18")]
         if !(*scan).instrument.is_null() {
             (*(*scan).instrument).nsearches += 1;
+        }
+        if maxsim {
+            (st.active, st.every_page) = (false, false);
+            st.multi = crate::maxsim::rescan(scan, st.multi.take(), st.bound);
+            return;
         }
         (st.active, st.mapped, st.live, st.include, st.k, st.at, st.done, st.last) = (false, None, None, None, 0, 0, true, f64::NEG_INFINITY);
         (st.searches, st.guessed, st.matching, st.table, st.share) = (0, false, None, None, 1.0);
@@ -6831,6 +6897,9 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
     // SAFETY: the scan we began and its state.
     unsafe {
         let st = &mut *(*scan).opaque.cast::<ScanState>();
+        if let Some(multi) = st.multi.as_mut() {
+            return crate::maxsim::next(scan, multi);
+        }
         if st.every_page {
             // (See amrescan: the index cannot hand out the rows it does not hold. The planner never
             // takes this path, priced out and disabled twice; an error rather than missing rows.)
@@ -7391,6 +7460,9 @@ unsafe extern "C-unwind" fn amendscan(scan: pg_sys::IndexScanDesc) {
     // Only its search buffers are taken, for the next scan in this backend (`SPARE`).
     unsafe {
         let st = &mut *(*scan).opaque.cast::<ScanState>();
+        if let Some(multi) = st.multi.as_mut() {
+            multi.end();
+        }
         // (the list of rows too, now rather than with the scan's memory at the query's end: red team round 37, W1)
         (st.matching, st.held_rows, st.held_keys, st.due) = (None, None, None, None);
         let s = std::mem::take(&mut st.scratch);
@@ -8325,7 +8397,29 @@ pub(crate) mod explain {
             if (*(*(*desc).indexRelation).rd_rel).relam != pg_sys::get_index_am_oid(c"proven".as_ptr(), true) {
                 return;
             }
-            let shown = (*(*desc).opaque.cast::<super::ScanState>()).shown;
+            let st = &*(*desc).opaque.cast::<super::ScanState>();
+            let mut shown = st.shown;
+            if let Some(multi) = st.multi.as_ref() {
+                // (a MaxSim scan: its streams' searches, summed, and what it did with their rows)
+                for inner in multi.stream_scans() {
+                    let s = (*(*inner).opaque.cast::<super::ScanState>()).shown;
+                    (shown.searches, shown.lists_read) = (shown.searches + s.searches, shown.lists_read + s.lists_read);
+                    shown.lists = shown.lists.max(s.lists);
+                    shown.guessed |= s.guessed;
+                    shown.table_searches += s.table_searches;
+                }
+                let c = multi.counts;
+                pg_sys::ExplainPropertyInteger(c"Proven MaxSim Streams".as_ptr(), std::ptr::null(), c.streams as i64, es);
+                pg_sys::ExplainPropertyInteger(c"Proven MaxSim Stream Rows".as_ptr(), std::ptr::null(), c.stream_rows as i64, es);
+                pg_sys::ExplainPropertyInteger(c"Proven MaxSim Rows Scored".as_ptr(), std::ptr::null(), c.scored as i64, es);
+                if c.unseen > 0 {
+                    pg_sys::ExplainPropertyInteger(c"Proven MaxSim Rows Not Visible".as_ptr(), std::ptr::null(), c.unseen as i64, es);
+                }
+                if c.dropped > 0 {
+                    pg_sys::ExplainPropertyInteger(c"Proven MaxSim Rows Dropped".as_ptr(), std::ptr::null(), c.dropped as i64, es);
+                }
+                shown.guessed |= c.capped || c.dropped > 0;
+            }
             if shown.searches > 0 {
                 pg_sys::ExplainPropertyInteger(c"Proven Searches".as_ptr(), std::ptr::null(), shown.searches as i64, es);
                 pg_sys::ExplainPropertyInteger(c"Proven Lists Read".as_ptr(), std::ptr::null(), shown.lists_read as i64, es);
