@@ -6025,12 +6025,13 @@ impl ScanState {
                 // Every list: each row dropped is dropped with proof. Some lists: by proven.tail and
                 // proven.hedge, or, when proven.recall chose how many, by the tail and hedge its table
                 // was measured with (`MEASURED`), so that the search finds what the table promised.
+                let short_basis = crate::short_basis(m.seg.dims());
                 let tail = if probes == 0 || probes >= m.seg.lists() {
-                    1.0.into()
+                    proven::Tail { short_basis, ..proven::Tail::from(1.0) }
                 } else if self.measured {
-                    proven::Tail { half_basis: crate::half_basis(m.seg.dims()), ..crate::MEASURED }
+                    proven::Tail { half_basis: crate::half_basis(m.seg.dims()), short_basis, ..crate::MEASURED }
                 } else {
-                    proven::Tail { share: crate::TAIL.get(), hedge: crate::HEDGE.get(), half_basis: crate::half_basis(m.seg.dims()) }
+                    proven::Tail { share: crate::TAIL.get(), hedge: crate::HEDGE.get(), half_basis: crate::half_basis(m.seg.dims()), short_basis }
                 };
                 // (rows added since the last fold, encoded: read beside the segment's own, list by list)
                 let also = also(&self.live, &self.added);

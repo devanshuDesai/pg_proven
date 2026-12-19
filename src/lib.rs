@@ -31,7 +31,7 @@ mod vquery;
 /// The tail and hedge the recall table is measured with, at build and whenever the index grows,
 /// whatever the session has set; a search whose lists `proven.recall` chose uses them too, so it
 /// finds what the table says. (They are proven.tail's and proven.hedge's defaults.)
-pub(crate) const MEASURED: proven::Tail = proven::Tail { share: 0.5, hedge: 0.4, half_basis: true };
+pub(crate) const MEASURED: proven::Tail = proven::Tail { share: 0.5, hedge: 0.4, half_basis: true, short_basis: false };
 
 /// Sets a background worker's handler for `signo`: Postgres 18 calls the backend's function
 /// `pqsignal_be`, Postgres 17 `pqsignal`.
@@ -142,6 +142,68 @@ pub(crate) fn half_basis(d: usize) -> bool {
         HalfBasis::On | HalfBasis::True | HalfBasis::Yes | HalfBasis::One => true,
         HalfBasis::Off | HalfBasis::False | HalfBasis::No | HalfBasis::Zero => false,
     }
+}
+
+/// Experiment: whether a search rotates the query with the basis's int16 copy
+/// (`proven::Tail::short_basis`), whose error is proved, so searches of every list may use it too.
+pub(crate) static INT16_BASIS: GucSetting<bool> = GucSetting::<bool>::new(true);
+
+/// Dimensions up to which `proven.int16_basis` makes the copy (its error bound costs a Gram matrix
+/// and a Cholesky factor in each backend: 30 ms at 768 dimensions, growing with the cube).
+const INT16_BASIS_UP_TO: usize = 1024;
+
+/// Whether a search in `d` dimensions rotates with the int16 copy (`proven.int16_basis`).
+pub(crate) fn short_basis(d: usize) -> bool {
+    INT16_BASIS.get() && d <= INT16_BASIS_UP_TO
+}
+
+/// Experiment: whether a backend's int16 copy of a basis reads its codes from one file all
+/// backends map (`share_short_codes`), instead of from its own memory.
+pub(crate) static INT16_SHARED: GucSetting<bool> = GucSetting::<bool>::new(true);
+
+/// One copy of each int16 basis copy's codes for all backends (`proven::ShareCodes`): a file in
+/// `pg_proven_short` under the data directory, named by a hash of the codes, written once (by a
+/// rename, never changed after), mapped read-only and locked in memory, so that backends that
+/// take turns on a core read the same pages, as they do the stored basis. The kernel checks the
+/// codes equal to its own before it uses them. (An experiment: the files are never removed, and
+/// their locked pages are not counted in `store::LOCK_AT_MOST`.)
+fn share_short_codes(codes: &[i16]) -> Option<&'static [i16]> {
+    use std::hash::{Hash, Hasher};
+    static MAPS: std::sync::Mutex<Vec<(u64, &'static [i16])>> = std::sync::Mutex::new(Vec::new());
+    if !INT16_SHARED.get() {
+        return None;
+    }
+    let mut hasher = std::hash::DefaultHasher::new();
+    codes.hash(&mut hasher);
+    let key = hasher.finish();
+    let mut maps = MAPS.lock().ok()?;
+    if let Some(&(_, shared)) = maps.iter().find(|&&(k, shared)| k == key && shared == codes) {
+        return Some(shared);
+    }
+    // (the backend's working directory is the data directory)
+    let dir = std::path::Path::new("pg_proven_short");
+    let _ = std::fs::create_dir(dir);
+    let bytes = unsafe { std::slice::from_raw_parts(codes.as_ptr().cast::<u8>(), size_of_val(codes)) };
+    let path = dir.join(format!("{key:016x}-{}.i16", codes.len()));
+    if !std::fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64) {
+        let temp = dir.join(format!("{key:016x}.{}.tmp", std::process::id()));
+        if std::fs::write(&temp, bytes).and_then(|()| std::fs::rename(&temp, &path)).is_err() {
+            let _ = std::fs::remove_file(&temp);
+            return None;
+        }
+    }
+    let map = unsafe { memmap2::Mmap::map(&std::fs::File::open(&path).ok()?) }.ok()?;
+    // (locked in memory, as the basis is (`store::lock_basis`), and compared after the lock: no
+    // check covers these pages after that, and a locked page is never dropped and read again from
+    // a damaged block. Where the lock fails, the backend keeps its own codes.)
+    if map.lock().is_err() || &map[..] != bytes {
+        return None;
+    }
+    // (kept for the backend's life: one map a basis it has searched)
+    let map: &'static memmap2::Mmap = Box::leak(Box::new(map));
+    let shared = unsafe { std::slice::from_raw_parts(map.as_ptr().cast::<i16>(), codes.len()) };
+    maps.push((key, shared));
+    Some(shared)
 }
 
 /// The tail and hedge the build measures its table with (`MEASURED`), and the copy of the basis as
@@ -307,6 +369,23 @@ pub extern "C-unwind" fn _PG_init() {
         GucContext::Userset,
         GucFlags::default(),
     );
+    GucRegistry::define_bool_guc(
+        c"proven.int16_basis",
+        c"Experiment: rotate the query with an int16 copy of the index's basis (error proved), at 1,024 dimensions or fewer.",
+        c"Before it reads a row, a search rotates the query with the index's basis. With this on, each backend makes a copy of the basis in 16-bit integers with one scale a row (half the bytes of the stored basis: 0.8 MB at 768 dimensions), proves a bound on what the copy changes in the rotated query, and adds that bound to every row's bounds, so a search of every list still proves its answer. The copy is made the first time a backend searches the index (30 ms at 768 dimensions) and kept while the index is mapped; with proven.int16_shared on, its codes are then read from one file that all backends map. Off, searches use the stored basis, one map for all backends. Where proven.half_basis applies, the 16-bit float copy is used instead. Only on x86 machines with AVX2; elsewhere it does nothing.",
+        &INT16_BASIS,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"proven.int16_shared",
+        c"Experiment: backends read the int16 basis copy's codes from one shared file (checked) instead of their own memory.",
+        c"The file is pg_proven_short/<hash>-<codes>.i16 under the data directory, written once by a rename and never changed; each backend locks its pages in memory and checks it equal to the codes it made before it uses it, and uses its own codes where it is not or where the lock fails (RLIMIT_MEMLOCK). Takes effect when a backend makes its copy (its first search of an index after it maps the cache). The files are not removed.",
+        &INT16_SHARED,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    proven::share_short_codes(share_short_codes);
     GucRegistry::define_int_guc(
         c"proven.maxsim_depth",
         c"Rows each query vector's stream of a proven scan ordered by a set of vectors (<<=>>, <<->>) reads at most; 0 reads as many as the answer needs.",

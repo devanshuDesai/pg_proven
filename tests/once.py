@@ -5453,7 +5453,10 @@ def t_v12_basis_checked_once():
     search, as a host with a lower limit) must lock nothing and match too, and when 4 KiB in the middle of the basis
     are inverted through a second mapping, its next 10 exact searches must still match a sequential scan, with a
     WARNING that names the damage, and the file removed (logged): it checks the basis at each search, as before. No
-    server crash."""
+    server crash. (Experiment branch: those backends set proven.int16_basis = off, as the searches above read the
+    stored basis only then. With it on, a backend that can lock maps the shared int16 codes and locks them too; one
+    that cannot lock keeps its own codes, made from the basis it checked, and its 10 searches after the damage still
+    match a sequential scan: it reads no byte of the damaged basis.)"""
     import pwd, resource
     p = Node("pri", 28999).init().start()
     extensions(p)
@@ -5466,36 +5469,63 @@ def t_v12_basis_checked_once():
             p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops){opts}")
             with p.connect(autocommit=False) as c:
                 pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+                c.execute("SET proven.int16_basis = off")
                 c.commit()
                 bad, plans = exact(p, plan="index", nq=5, conn=c)
                 out[name] = (bad, plans, vm_locked(pid), basis_length(p.cache_files("items_ix")[-1]))
+            if name == "checked":
+                with p.connect(autocommit=False) as c:
+                    pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+                    c.commit()
+                    bad, plans = exact(p, plan="index", nq=5, conn=c)
+                    shared = any("pg_proven_short" in l for l in Path(f"/proc/{pid}/maps").read_text().splitlines())
+                    out["int16"] = (bad, plans, vm_locked(pid), shared)
         p.sql("DROP INDEX items_ix")
         p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
-        c = p.connect(autocommit=False)
-        pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
-        c.commit()
-        # (as the backend's own user: root here may not change another user's limits)
-        owner = pwd.getpwuid(os.stat(f"/proc/{pid}").st_uid).pw_name
-        subprocess.run(["runuser", "-u", owner, "--", "prlimit", f"--pid={pid}", "--memlock=0:0"], check=True)
+        conns = {}
+        for name, gucs in (("f32", ["SET proven.int16_basis = off"]), ("int16", [])):
+            c = p.connect(autocommit=False)
+            pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+            for g in gucs:
+                c.execute(g)
+            c.commit()
+            # (as the backend's own user: root here may not change another user's limits)
+            owner = pwd.getpwuid(os.stat(f"/proc/{pid}").st_uid).pw_name
+            subprocess.run(["runuser", "-u", owner, "--", "prlimit", f"--pid={pid}", "--memlock=0:0"], check=True)
+            conns[name] = (c, pid)
+        c, pid = conns["f32"]
+        c16, pid16 = conns["int16"]
         memlock = next(l for l in Path(f"/proc/{pid}/limits").read_text().splitlines() if l.startswith("Max locked memory")).split()[3:5]
         bad0, plans0 = exact(p, plan="index", nq=5, conn=c)
         locked0 = vm_locked(pid)
+        bad16a, plans16a = exact(p, plan="index", nq=5, conn=c16)
+        shared16 = any("pg_proven_short" in l for l in Path(f"/proc/{pid16}/maps").read_text().splitlines())
+        locked16 = vm_locked(pid16)
         path = p.cache_files("items_ix")[-1]
-        log0 = len(p.log())
         at, n = damage_basis(path)
+        # (the backend with its own int16 codes first: it reads no byte of the basis, so the file stays)
+        bad16, plans16 = exact(p, plan="index", nq=10, conn=c16)
+        log0 = len(p.log())
         bad1, plans1 = exact(p, plan="index", nq=10, conn=c)
         log = p.log()[log0:]
         warned, removed = "read damaged bytes" in log, "it is removed" in log
         c.close()
+        c16.close()
         b, pl, lk, bl = out["checked"]
         nb, npl, nlk, _ = out["without read checks"]
+        ib, ipl, ilk, ishared = out["int16"]
         ok = (b == 0 and pl == {"index"} and bl > 0 and lk >= bl and nb == 0 and npl == {"index"} and nlk == 0
+              and ib == 0 and ipl == {"index"} and ishared and ilk > lk
               and memlock == ["0", "0"] and bad0 == 0 and plans0 == {"index"} and locked0 == 0 and bad1 == 0 and "index" in plans1
+              and bad16a == 0 and plans16a == {"index"} and not shared16 and locked16 == 0 and bad16 == 0 and "index" in plans16
               and warned and removed and not crashed(p.log()))
         check("V12: a backend locks the basis and checks it once; without the lock it checks the basis at each search",
               ok, f"checked: {b} of 5 differ ({pl}), locked {lk} bytes, basis {bl}; without read checks: {nb} of 5 ({npl}), "
-                  f"locked {nlk}; RLIMIT_MEMLOCK {memlock}: {bad0} of 5 ({plans0}), locked {locked0}; damaged {n} bytes of the basis "
-                  f"at {at}: {bad1} of 10 differ ({plans1}), warned {warned}, removed {removed}; crashed {crashed(p.log())[:1]}")
+                  f"locked {nlk}; int16 on: {ib} of 5 ({ipl}), shared codes mapped {ishared}, locked {ilk}; "
+                  f"RLIMIT_MEMLOCK {memlock}: {bad0} of 5 ({plans0}), locked {locked0}; int16 on: {bad16a} of 5 ({plans16a}), "
+                  f"shared codes mapped {shared16}, locked {locked16}; damaged {n} bytes of the basis at {at}: int16 on {bad16} "
+                  f"of 10 differ ({plans16}); off {bad1} of 10 differ ({plans1}), warned {warned}, removed {removed}; "
+                  f"crashed {crashed(p.log())[:1]}")
     finally:
         p.destroy()
 
