@@ -842,6 +842,24 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   by as much. In the layout before 762872f (JOURNAL P84), an exact search took 15% longer and a
   filtered one 11% to 23% longer. The cache is 25 bytes a row larger (777 against 752).
 
+  One section is checked once in each backend, not at each search: the basis that turns a query
+  into coded coordinates (512 x 768 floats, 1.5 MB, on Cohere's rows). Each exact search, and each
+  approximate search at 1,024 dimensions or fewer, reads all of it, and its check was 12% of a
+  backend's samples under a filter that kept 1 row in 1,000 (JOURNAL P144). When a backend maps a
+  cache, it locks the basis's pages in memory (`mlock`) and checks them once. Linux does not drop
+  locked pages, so it does not read them again from a damaged block, and later searches in that
+  backend skip the check. Under a filter of 1 row in 10,000, one client, a search then used 199 µs
+  of server CPU against 251 µs before: the same as an index without read checks (203 µs). The
+  locked pages are the cache file's own pages: the lock makes no copy, and it keeps them in memory
+  while the backend has the cache mapped. The lock counts against `RLIMIT_MEMLOCK` (8 MB a process
+  by default on Linux: five bases of this size), and a backend locks at most 32 MB of bases. When
+  `mlock` fails or would pass that, the backend checks the basis at each search as before and logs
+  the reason at `DEBUG1`. In a backend that locked it, the read checks no longer cover the basis
+  against bytes changed in memory (a stray write to the file, or a memory fault), as they never
+  covered the half-precision copy of the basis a backend keeps above 1,024 dimensions. A backend
+  that maps the file later checks the basis again, and `proven_verify` checks it with the rest of
+  the file. An insert into a format 4 index still checks the whole model it copies.
+
   `WITH (read_checks = false)` builds an index without them (the PROVEN08 layout): no cost at
   each read, and the cache is still checked whole when a server first maps it and by
   `proven_verify`. Builds before 762872f do not read this layout either (see Upgrading).

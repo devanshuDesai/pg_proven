@@ -5430,6 +5430,76 @@ def t_x45_removed_but_mapped_listed():
         n.destroy()
 
 
+def vm_locked(pid):
+    """A process's memory locked by mlock (VmLck), in bytes."""
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        if line.startswith("VmLck:"):
+            return int(line.split()[1]) * 1024
+    return 0
+
+
+def basis_length(path):
+    """The bytes of a cache file's basis (section 1 of the kernel's header: word 27 its element count, f32)."""
+    with open(path, "rb") as f:
+        _, count = struct.unpack_from("<QQ", f.read(8 * 28), 8 * 26)
+    return 4 * count
+
+
+def t_v12_basis_checked_once():
+    """V12: a backend that maps a cache with read checks locks the basis's pages in memory (mlock) and checks them
+    once, so its searches do not check the basis again (store::lock_basis). A backend's 5 exact searches by the
+    index must match a sequential scan and leave at least the basis's bytes locked (VmLck); for an index WITH
+    (read_checks = false), nothing locked. Then a backend that cannot lock (RLIMIT_MEMLOCK set to 0 before its first
+    search, as a host with a lower limit) must lock nothing and match too, and when 4 KiB in the middle of the basis
+    are inverted through a second mapping, its next 10 exact searches must still match a sequential scan, with a
+    WARNING that names the damage, and the file removed (logged): it checks the basis at each search, as before. No
+    server crash."""
+    import pwd, resource
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
+        out = {}
+        for name, opts in (("checked", ""), ("without read checks", " WITH (read_checks = false)")):
+            p.sql("DROP INDEX IF EXISTS items_ix")
+            p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops){opts}")
+            with p.connect(autocommit=False) as c:
+                pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+                c.commit()
+                bad, plans = exact(p, plan="index", nq=5, conn=c)
+                out[name] = (bad, plans, vm_locked(pid), basis_length(p.cache_files("items_ix")[-1]))
+        p.sql("DROP INDEX items_ix")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        c = p.connect(autocommit=False)
+        pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+        c.commit()
+        # (as the backend's own user: root here may not change another user's limits)
+        owner = pwd.getpwuid(os.stat(f"/proc/{pid}").st_uid).pw_name
+        subprocess.run(["runuser", "-u", owner, "--", "prlimit", f"--pid={pid}", "--memlock=0:0"], check=True)
+        memlock = next(l for l in Path(f"/proc/{pid}/limits").read_text().splitlines() if l.startswith("Max locked memory")).split()[3:5]
+        bad0, plans0 = exact(p, plan="index", nq=5, conn=c)
+        locked0 = vm_locked(pid)
+        path = p.cache_files("items_ix")[-1]
+        log0 = len(p.log())
+        at, n = damage_basis(path)
+        bad1, plans1 = exact(p, plan="index", nq=10, conn=c)
+        log = p.log()[log0:]
+        warned, removed = "read damaged bytes" in log, "it is removed" in log
+        c.close()
+        b, pl, lk, bl = out["checked"]
+        nb, npl, nlk, _ = out["without read checks"]
+        ok = (b == 0 and pl == {"index"} and bl > 0 and lk >= bl and nb == 0 and npl == {"index"} and nlk == 0
+              and memlock == ["0", "0"] and bad0 == 0 and plans0 == {"index"} and locked0 == 0 and bad1 == 0 and "index" in plans1
+              and warned and removed and not crashed(p.log()))
+        check("V12: a backend locks the basis and checks it once; without the lock it checks the basis at each search",
+              ok, f"checked: {b} of 5 differ ({pl}), locked {lk} bytes, basis {bl}; without read checks: {nb} of 5 ({npl}), "
+                  f"locked {nlk}; RLIMIT_MEMLOCK {memlock}: {bad0} of 5 ({plans0}), locked {locked0}; damaged {n} bytes of the basis "
+                  f"at {at}: {bad1} of 10 differ ({plans1}), warned {warned}, removed {removed}; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
 def t_v3_fold_checks_its_source():
     """V3: a fold never seals a cache whose bytes changed under the file system. A backend maps the sound cache (a
     search); 500 rows are inserted (under the fold line); then 1 MiB in the middle of the file is inverted as in V1, its

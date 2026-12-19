@@ -767,6 +767,8 @@ pub(crate) struct Mapped {
     pub(crate) advising: Cell<u32>,
     /// Whether the rows' first level is marked as read at random (`first_level_by_row`).
     first_by_row: Cell<bool>,
+    /// The basis's pages locked in memory, if they are (`lock_basis`).
+    _locked: LockedBasis,
     _map: crate::sigbus::Guarded,
 }
 
@@ -3320,7 +3322,8 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
         return None;
     }
     let (sum, file) = (word(end), (path.to_path_buf(), stat));
-    Some(Rc::new(Mapped { seg, columns, bytes, private, kept: RefCell::new(Vec::new()), signatures: RefCell::new(Vec::new()), orders: RefCell::new(Vec::new()), id, mask: std::cell::OnceCell::new(), sum, file, through: Cell::new(0), advising: Cell::new(0), first_by_row: Cell::new(false), _map: map }))
+    let locked = lock_basis(&seg);
+    Some(Rc::new(Mapped { seg, columns, bytes, private, kept: RefCell::new(Vec::new()), signatures: RefCell::new(Vec::new()), orders: RefCell::new(Vec::new()), id, mask: std::cell::OnceCell::new(), sum, file, through: Cell::new(0), advising: Cell::new(0), first_by_row: Cell::new(false), _locked: locked, _map: map }))
 }
 
 /// The cache file `meta` names on this node, read whole from the file system now, and whether it is
@@ -3464,6 +3467,68 @@ fn check_path(path: &Path, want: &CacheId, pace: &mut dyn FnMut(u64)) -> Option<
 /// with a section read list by list keeps its read-ahead.
 pub(crate) fn read_at_random(seg: &Segment) {
     advise_sections(&seg.read_by_row(), libc::MADV_RANDOM);
+}
+
+/// Bytes of bases this process holds locked in memory (`lock_basis`), and the most it locks: past
+/// that, its searches check each further basis as they read it. (`RLIMIT_MEMLOCK`, 8 MB a process
+/// by default on Linux, is lower; this bound holds where a host raised it, or gave the server
+/// `CAP_IPC_LOCK`, and a backend maps the caches of many partitions.)
+static LOCKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const LOCK_AT_MOST: usize = 32 << 20;
+
+/// A basis's pages that `lock_basis` locked, counted in `LOCKED` until the map that holds them goes
+/// (its `munmap` unlocks them).
+pub(crate) struct LockedBasis(usize);
+
+impl Drop for LockedBasis {
+    fn drop(&mut self) {
+        LOCKED.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Locks the pages of the segment's basis in this process's memory (`mlock`) and has the kernel
+/// check the basis once (`Segment::trust_basis`), so that searches that rotate with it (every exact
+/// search, and every search at 1,024 dimensions or fewer: `proven.half_basis`) read it without
+/// checking it again. The read checks are there for bytes that change under the map after they
+/// were checked: a page the system dropped and then read again from a damaged block. A locked page
+/// is never dropped. The basis is the largest unit such a search reads whole (512 x 768 floats,
+/// 1.5 MB, on Cohere's rows), and its check was 12% of a backend's samples under a filter of 1 in
+/// 1,000 (JOURNAL P144). Where the lock fails (`RLIMIT_MEMLOCK`, 8 MB a process by default on
+/// Linux: five bases of that size) or would pass `LOCK_AT_MOST`, searches check the basis as they
+/// read it, as before. A segment without read checks has nothing to check, and is not locked. The
+/// lock ends when the map does (`munmap`), with the returned guard, which the map keeps; a child
+/// process does not keep it, nor the trust (the kernel keeps it for this process's id). Called
+/// last before the map is made, so that no early return leaves pages locked that `LOCKED` counts
+/// for a map that is gone.
+pub(crate) fn lock_basis(seg: &Segment) -> LockedBasis {
+    use std::sync::atomic::Ordering::Relaxed;
+    if seg.check_kind() == proven::CheckKind::None {
+        return LockedBasis(0);
+    }
+    let basis = seg.basis_bytes();
+    if basis.is_empty() {
+        return LockedBasis(0);
+    }
+    let page = page_size();
+    let (from, to) = (basis.as_ptr() as usize / page * page, (basis.as_ptr() as usize + basis.len()).next_multiple_of(page));
+    let held = LOCKED.load(Relaxed);
+    if held + (to - from) > LOCK_AT_MOST {
+        debug1!("proven: the basis ({} kB) not locked in memory: this backend holds {} kB of bases locked, and locks at most {} MB; searches check it as they read it", basis.len() >> 10, held >> 10, LOCK_AT_MOST >> 20);
+        return LockedBasis(0);
+    }
+    // SAFETY: pages of this map: the basis lies in it, and the map covers whole pages (the file's
+    // last page too). mlock changes no contents; it reads the pages in and keeps them.
+    if unsafe { libc::mlock(from as *const libc::c_void, to - from) } != 0 {
+        let e = io::Error::last_os_error();
+        debug1!("proven: the basis ({} kB) not locked in memory ({e}): searches check it as they read it", basis.len() >> 10);
+        return LockedBasis(0);
+    }
+    LOCKED.fetch_add(to - from, Relaxed);
+    // (a basis that fails its check is not trusted: searches check it, and report the damage)
+    if !seg.trust_basis() {
+        debug1!("proven: the basis failed its check when it was locked in memory");
+    }
+    LockedBasis(to - from)
 }
 
 /// Advice on sections of a map (`madvise`), those that meet as one range, each range narrowed to
