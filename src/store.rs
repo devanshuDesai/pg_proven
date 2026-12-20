@@ -3500,35 +3500,51 @@ impl Drop for LockedBasis {
 /// process does not keep it, nor the trust (the kernel keeps it for this process's id). Called
 /// last before the map is made, so that no early return leaves pages locked that `LOCKED` counts
 /// for a map that is gone.
+///
+/// Experiment: the same for the basis's int16 copy where the cache keeps one (PROVEN10), after the
+/// basis: locked, then checked once (`Segment::trust_short_basis`). Only then may searches rotate
+/// with it (`proven.int16_basis`): unlocked, it is never read, and searches use the basis.
 pub(crate) fn lock_basis(seg: &Segment) -> LockedBasis {
     use std::sync::atomic::Ordering::Relaxed;
     if seg.check_kind() == proven::CheckKind::None {
         return LockedBasis(0);
     }
-    let basis = seg.basis_bytes();
-    if basis.is_empty() {
-        return LockedBasis(0);
-    }
     let page = page_size();
-    let (from, to) = (basis.as_ptr() as usize / page * page, (basis.as_ptr() as usize + basis.len()).next_multiple_of(page));
-    let held = LOCKED.load(Relaxed);
-    if held + (to - from) > LOCK_AT_MOST {
-        debug1!("proven: the basis ({} kB) not locked in memory: this backend holds {} kB of bases locked, and locks at most {} MB; searches check it as they read it", basis.len() >> 10, held >> 10, LOCK_AT_MOST >> 20);
-        return LockedBasis(0);
-    }
-    // SAFETY: pages of this map: the basis lies in it, and the map covers whole pages (the file's
-    // last page too). mlock changes no contents; it reads the pages in and keeps them.
-    if unsafe { libc::mlock(from as *const libc::c_void, to - from) } != 0 {
-        let e = io::Error::last_os_error();
-        debug1!("proven: the basis ({} kB) not locked in memory ({e}): searches check it as they read it", basis.len() >> 10);
-        return LockedBasis(0);
-    }
-    LOCKED.fetch_add(to - from, Relaxed);
+    // The pages of `bytes` locked, if they can be under `LOCK_AT_MOST` and `RLIMIT_MEMLOCK`: their
+    // bytes, or 0. (Pages of this map: the section lies in it, and the map covers whole pages, the
+    // file's last page too. mlock changes no contents; it reads the pages in and keeps them.)
+    let lock = |bytes: &[u8], what: &str| -> usize {
+        if bytes.is_empty() {
+            return 0;
+        }
+        let (from, to) = (bytes.as_ptr() as usize / page * page, (bytes.as_ptr() as usize + bytes.len()).next_multiple_of(page));
+        let held = LOCKED.load(Relaxed);
+        if held + (to - from) > LOCK_AT_MOST {
+            debug1!("proven: the {what} ({} kB) not locked in memory: this backend holds {} kB of bases locked, and locks at most {} MB", bytes.len() >> 10, held >> 10, LOCK_AT_MOST >> 20);
+            return 0;
+        }
+        // SAFETY: as above.
+        if unsafe { libc::mlock(from as *const libc::c_void, to - from) } != 0 {
+            let e = io::Error::last_os_error();
+            debug1!("proven: the {what} ({} kB) not locked in memory ({e})", bytes.len() >> 10);
+            return 0;
+        }
+        LOCKED.fetch_add(to - from, Relaxed);
+        to - from
+    };
+    let mut locked = lock(seg.basis_bytes(), "basis");
     // (a basis that fails its check is not trusted: searches check it, and report the damage)
-    if !seg.trust_basis() {
+    if locked > 0 && !seg.trust_basis() {
         debug1!("proven: the basis failed its check when it was locked in memory");
     }
-    LockedBasis(to - from)
+    let short = lock(seg.short_basis_bytes(), "int16 copy of the basis");
+    locked += short;
+    // (a copy that fails its check is not trusted, and never read: searches use the basis. The
+    // cache file is damaged there, which a whole read of it, as proven_verify makes, reports.)
+    if short > 0 && !seg.trust_short_basis() {
+        log!("proven: the int16 copy of an index's basis failed its check when it was locked in memory: searches use the stored basis");
+    }
+    LockedBasis(locked)
 }
 
 /// Advice on sections of a map (`madvise`), those that meet as one range, each range narrowed to

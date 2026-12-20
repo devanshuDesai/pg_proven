@@ -4655,7 +4655,7 @@ def t_v7_read_checks_option():
         load(p, n=20_000)
         p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
         out, start = [], 20_000
-        for opts, want in (("read_checks = false", b"PROVEN08"), ("read_checks = true", b"PROVEN09"), ("", b"PROVEN09"),
+        for opts, want in (("read_checks = false", b"PROVEN08"), ("read_checks = true", b"PROVEN10"), ("", b"PROVEN10"),
                            ("read_checks = false, codes_in_pages = true", b"PROVEN08"), ("codes_in_pages = true", b"PROVEN09")):
             p.sql("DROP INDEX IF EXISTS items_ix")
             p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops){' WITH (' + opts + ')' if opts else ''}")
@@ -4668,7 +4668,7 @@ def t_v7_read_checks_option():
             magic1 = open(p.cache_files("items_ix")[-1], "rb").read(8)
             out.append((opts or "(default)", want, magic0, magic1, bad0 + bad1, plans0 | plans1))
         ok = all(m0 == want and m1 == want and bad == 0 and plans == {"index"} for _, want, m0, m1, bad, plans in out) and not crashed(p.log())
-        check("V7: read_checks = false builds and folds PROVEN08; the default, PROVEN09; both answer exactly", ok,
+        check("V7: read_checks = false builds and folds PROVEN08; the default, PROVEN10 (format 5, with the int16 copy of the basis) or PROVEN09 (format 4); all answer exactly", ok,
               "; ".join(f"{o}: built {m0.decode(errors='replace')}, folded {m1.decode(errors='replace')}, {bad} of 40 differ ({plans})"
                         for o, _, m0, m1, bad, plans in out) + f"; crashed {crashed(p.log())[:1]}")
     finally:
@@ -4778,7 +4778,7 @@ def damage_column(path, what="values", columns=1):
         n = struct.unpack_from("<Q", m, 8)[0]
         words = (n + 63) // 64
         trailer = 56 if bytes(m[-8:]) == b"PGPVSUM2" else 16
-        end = len(m) - trailer - (256 * columns if magic in (b"PROVEN07", b"PROVEN09") else 0)
+        end = len(m) - trailer - (256 * columns if magic in (b"PROVEN07", b"PROVEN09", b"PROVEN10") else 0)
         values, nulls = end - 8 * columns * (n + words), end - 8 * columns * words
         changed = 0
         if what == "zeroed":
@@ -4942,7 +4942,7 @@ def t_v9_filter_columns_checked():
                             new=sbad(got2) == 0, new_got=(sbad(got2), None), new_plans=(plan2,)))
         checked = [o for o in out if "without" not in o["fmt"]]
         control = [o for o in out if "without" in o["fmt"]]
-        ok = (all(o["before"] and o["magic"] == "PROVEN09" and o["changed"] > 0 and o["right1"] and o["plan1"] == "index" and o["warned"]
+        ok = (all(o["before"] and o["magic"] == checked_magic(o["fmt"]) and o["changed"] > 0 and o["right1"] and o["plan1"] == "index" and o["warned"]
                   and o["removed"] and o["new"] for o in checked)
               and all(o["before"] and o["magic"] == "PROVEN08" and o["changed"] > 0 and o["right1"] == (o["scan"] == "bitmap")
                       and o["plan1"] == "index" and not o["warned"] and o["new"] for o in control)
@@ -5063,9 +5063,9 @@ def t_v10_columns_without_sums_read():
             o["probe_warned"] = "read damaged bytes (the values of filter column 0" in p.log()[log1:]
             o["steps"] = steps
             out.append(o)
-        ok = (all(o["built"] == "PROVEN09" and o["folded"] == "PROVEN09" and o["remade"] == "PROVEN09" and o.get("no_sums", True)
+        ok = (all(o["built"] == checked_magic(o["fmt"]) and o["folded"] == checked_magic(o["fmt"]) and o["remade"] == checked_magic(o["fmt"]) and o.get("no_sums", True)
                   and all(s["right"] and s["index"] for s in o["steps"].values()) and not o["noise"]
-                  and o["reindexed_magic"] == b"PROVEN09" and o["probe_changed"] > 0 and o["probe_right"] and o["probe_warned"] for o in out)
+                  and o["reindexed_magic"] == checked_magic(o["fmt"]).encode() and o["probe_changed"] > 0 and o["probe_right"] and o["probe_warned"] for o in out)
               and not crashed(p.log()))
         check("V10: an index whose build wrote PROVEN07 caches without column sums reads them as such: right after its build, "
               "a fold, VACUUM and a lost cache (formats 5 and 4), with no word of damage; REINDEX gives it column sums", ok,
@@ -5445,6 +5445,45 @@ def basis_length(path):
     return 4 * count
 
 
+def checked_magic(fmt):
+    """The first 8 bytes of a cache with read checks: PROVEN10 in format 5 (the build stores the int16 copy of the
+    basis), PROVEN09 in format 4."""
+    return "PROVEN10" if fmt == "5" else "PROVEN09"
+
+
+def cache_magic(path):
+    """A cache file's first 8 bytes: the kernel's format (PROVEN09, PROVEN10, ...)."""
+    with open(path, "rb") as f:
+        return f.read(8)
+
+
+def short_section(path):
+    """(byte offset, bytes) of a PROVEN10 cache's int16 copy of the basis: the last section of the kernel's table,
+    after the 14 + 4 levels of the layout and the read checks' 4 (word 6 the levels; a section's words at 24 + 2 i)."""
+    with open(path, "rb") as f:
+        head = f.read(8 * 24)
+        levels = struct.unpack_from("<Q", head, 8 * 6)[0]
+        i = 14 + 4 * levels + 4
+        f.seek(8 * (24 + 2 * i))
+        return struct.unpack("<QQ", f.read(16))
+
+
+def damage_short(path):
+    """Inverts 4 KiB in the middle of a PROVEN10 cache's int16 basis codes through a second mapping, and puts its
+    modification time back; returns the offset and the bytes changed."""
+    st = os.stat(path)
+    start, length = short_section(path)
+    with open(path, "r+b") as f:
+        m = mmap.mmap(f.fileno(), 0)
+        at = start + length // 2
+        n = min(4096, length // 4)
+        m[at:at + n] = bytes(b ^ 0xFF for b in m[at:at + n])
+        m.flush()
+        m.close()
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    return at, n
+
+
 def t_v12_basis_checked_once():
     """V12: a backend that maps a cache with read checks locks the basis's pages in memory (mlock) and checks them
     once, so its searches do not check the basis again (store::lock_basis). A backend's 5 exact searches by the
@@ -5453,10 +5492,12 @@ def t_v12_basis_checked_once():
     search, as a host with a lower limit) must lock nothing and match too, and when 4 KiB in the middle of the basis
     are inverted through a second mapping, its next 10 exact searches must still match a sequential scan, with a
     WARNING that names the damage, and the file removed (logged): it checks the basis at each search, as before. No
-    server crash. (Experiment branch: those backends set proven.int16_basis = off, as the searches above read the
-    stored basis only then. With it on, a backend that can lock maps the shared int16 codes and locks them too; one
-    that cannot lock keeps its own codes, made from the basis it checked, and its 10 searches after the damage still
-    match a sequential scan: it reads no byte of the damaged basis.)"""
+    server crash. (Experiment branch: the build stores the basis's int16 copy in the cache, PROVEN10, and without read
+    checks does not, PROVEN08. A backend locks the copy too, after the basis, so it holds at least both locked, with
+    proven.int16_basis on or off; only then does it trust the copy and rotate with it. A backend that cannot lock
+    never reads the copy: with proven.int16_basis on, after 4 KiB in the middle of the copy's codes are inverted, its
+    10 exact searches must still match a sequential scan, with no WARNING and the file kept, before the basis is
+    damaged as above.)"""
     import pwd, resource
     p = Node("pri", 28999).init().start()
     extensions(p)
@@ -5467,19 +5508,17 @@ def t_v12_basis_checked_once():
         for name, opts in (("checked", ""), ("without read checks", " WITH (read_checks = false)")):
             p.sql("DROP INDEX IF EXISTS items_ix")
             p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops){opts}")
-            with p.connect(autocommit=False) as c:
-                pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
-                c.execute("SET proven.int16_basis = off")
-                c.commit()
-                bad, plans = exact(p, plan="index", nq=5, conn=c)
-                out[name] = (bad, plans, vm_locked(pid), basis_length(p.cache_files("items_ix")[-1]))
-            if name == "checked":
+            path = p.cache_files("items_ix")[-1]
+            magic = cache_magic(path)
+            short = short_section(path)[1] if magic == b"PROVEN10" else 0
+            for mode, gucs in (("f32", ["SET proven.int16_basis = off"]), ("int16", [])):
                 with p.connect(autocommit=False) as c:
                     pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+                    for g in gucs:
+                        c.execute(g)
                     c.commit()
                     bad, plans = exact(p, plan="index", nq=5, conn=c)
-                    shared = any("pg_proven_short" in l for l in Path(f"/proc/{pid}/maps").read_text().splitlines())
-                    out["int16"] = (bad, plans, vm_locked(pid), shared)
+                    out[name, mode] = (bad, plans, vm_locked(pid), basis_length(path), short, magic)
         p.sql("DROP INDEX items_ix")
         p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
         conns = {}
@@ -5499,33 +5538,36 @@ def t_v12_basis_checked_once():
         bad0, plans0 = exact(p, plan="index", nq=5, conn=c)
         locked0 = vm_locked(pid)
         bad16a, plans16a = exact(p, plan="index", nq=5, conn=c16)
-        shared16 = any("pg_proven_short" in l for l in Path(f"/proc/{pid16}/maps").read_text().splitlines())
         locked16 = vm_locked(pid16)
         path = p.cache_files("items_ix")[-1]
-        at, n = damage_basis(path)
-        # (the backend with its own int16 codes first: it reads no byte of the basis, so the file stays)
+        # (the copy damaged first: neither backend trusts it, so neither reads it, and the file stays)
+        sat, sn = damage_short(path)
+        log0 = len(p.log())
         bad16, plans16 = exact(p, plan="index", nq=10, conn=c16)
+        log = p.log()[log0:]
+        quiet, kept = "damaged" not in log, path.exists()
+        at, n = damage_basis(path)
         log0 = len(p.log())
         bad1, plans1 = exact(p, plan="index", nq=10, conn=c)
         log = p.log()[log0:]
         warned, removed = "read damaged bytes" in log, "it is removed" in log
         c.close()
         c16.close()
-        b, pl, lk, bl = out["checked"]
-        nb, npl, nlk, _ = out["without read checks"]
-        ib, ipl, ilk, ishared = out["int16"]
-        ok = (b == 0 and pl == {"index"} and bl > 0 and lk >= bl and nb == 0 and npl == {"index"} and nlk == 0
-              and ib == 0 and ipl == {"index"} and ishared and ilk > lk
-              and memlock == ["0", "0"] and bad0 == 0 and plans0 == {"index"} and locked0 == 0 and bad1 == 0 and "index" in plans1
-              and bad16a == 0 and plans16a == {"index"} and not shared16 and locked16 == 0 and bad16 == 0 and "index" in plans16
-              and warned and removed and not crashed(p.log()))
-        check("V12: a backend locks the basis and checks it once; without the lock it checks the basis at each search",
-              ok, f"checked: {b} of 5 differ ({pl}), locked {lk} bytes, basis {bl}; without read checks: {nb} of 5 ({npl}), "
-                  f"locked {nlk}; int16 on: {ib} of 5 ({ipl}), shared codes mapped {ishared}, locked {ilk}; "
-                  f"RLIMIT_MEMLOCK {memlock}: {bad0} of 5 ({plans0}), locked {locked0}; int16 on: {bad16a} of 5 ({plans16a}), "
-                  f"shared codes mapped {shared16}, locked {locked16}; damaged {n} bytes of the basis at {at}: int16 on {bad16} "
-                  f"of 10 differ ({plans16}); off {bad1} of 10 differ ({plans1}), warned {warned}, removed {removed}; "
-                  f"crashed {crashed(p.log())[:1]}")
+        rows = []
+        ok = True
+        for (name, mode), (b, pl, lk, bl, sl, magic) in out.items():
+            want = b"PROVEN08" if name == "without read checks" else b"PROVEN10"
+            good = b == 0 and pl == {"index"} and magic == want and (lk == 0 if want == b"PROVEN08" else bl > 0 and sl > 0 and lk >= bl + sl)
+            ok &= good
+            rows.append(f"{name}, {mode}: {b} of 5 differ ({pl}), {magic.decode()}, locked {lk} bytes, basis {bl}, int16 copy {sl}")
+        ok &= (memlock == ["0", "0"] and bad0 == 0 and plans0 == {"index"} and locked0 == 0
+               and bad16a == 0 and plans16a == {"index"} and locked16 == 0 and bad16 == 0 and "index" in plans16 and quiet and kept
+               and bad1 == 0 and "index" in plans1 and warned and removed and not crashed(p.log()))
+        check("V12: a backend locks the basis (and the int16 copy) and checks it once; without the lock it checks the basis at each search and never reads the copy",
+              ok, "; ".join(rows) + f"; RLIMIT_MEMLOCK {memlock}: int16 off {bad0} of 5 ({plans0}), locked {locked0}; int16 on {bad16a} of 5 "
+                  f"({plans16a}), locked {locked16}; damaged {sn} bytes of the int16 copy at {sat}: int16 on {bad16} of 10 differ ({plans16}), "
+                  f"no warning {quiet}, file kept {kept}; damaged {n} bytes of the basis at {at}: int16 off {bad1} of 10 differ ({plans1}), "
+                  f"warned {warned}, removed {removed}; crashed {crashed(p.log())[:1]}")
     finally:
         p.destroy()
 

@@ -2420,6 +2420,14 @@ this build refuses with an ERROR that says to REINDEX. Caches from 9ed966d have 
 filter columns: this build reads those columns without checks, and checks the rest; a REINDEX
 adds the sums.
 
+Experiment branch (`claude/int16-basis-experiment`): a format 5 index with read checks gets one
+more section in its cache, an int16 copy of the basis with the kernel's proved bound on its error
+(PROVEN10; 0.8 MB at 768 dimensions). Without read checks (PROVEN08) or in format 4, nothing
+changes. This build reads PROVEN09 caches as they are and searches them with the stored basis; a
+build, fold, REINDEX or cache rebuild writes PROVEN10. Builds without this branch refuse PROVEN10
+with the ERROR above, so to go back from this branch, REINDEX each proven index with read checks
+under the earlier build.
+
 Between builds of one layout, a rollback needs no step. `lab/vec/rollback.py` (in
 open-search-bench, JOURNAL P102) ran one cluster under this build, d96aeae, this build, 46d43f0
 (36 commits earlier) and this build again, 30 s under each, while a writer inserted, updated and

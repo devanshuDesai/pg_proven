@@ -1841,6 +1841,9 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
     // before 762872f wrote PROVEN06, which this build still reads). Folds, and a cache made again
     // from the table, keep the build's kind.
     o.checks = opts.read_checks;
+    // Experiment: the basis's int16 copy too, with its proved bound (PROVEN10; only with read
+    // checks, which cover it), in format 5. Format 4 keeps its layout.
+    o.short_basis = !opts.codes_in_pages;
     // The encoding writes the cache file a window of rows at a time, each about
     // maintenance_work_mem of it (but in at most 8 windows, by an estimate of its size that is
     // high), so that where the file does not fit in the memory the system can give it, fewer of
@@ -6025,7 +6028,7 @@ impl ScanState {
                 // Every list: each row dropped is dropped with proof. Some lists: by proven.tail and
                 // proven.hedge, or, when proven.recall chose how many, by the tail and hedge its table
                 // was measured with (`MEASURED`), so that the search finds what the table promised.
-                let short_basis = crate::short_basis(m.seg.dims());
+                let short_basis = crate::short_basis();
                 let tail = if probes == 0 || probes >= m.seg.lists() {
                     proven::Tail { short_basis, ..proven::Tail::from(1.0) }
                 } else if self.measured {
