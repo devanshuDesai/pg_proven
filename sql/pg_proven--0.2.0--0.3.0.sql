@@ -10,11 +10,12 @@
 DROP FUNCTION proven_pin_bench(oid, integer, boolean);
 DROP FUNCTION proven_reencode_bench(oid, integer, boolean);
 
--- What an index's pages hold and which cache file they name (format 4 or 5).
+-- What an index's pages hold, which cache file they name (format 4 or 5), and the layout of the one
+-- this node has.
 CREATE FUNCTION proven_index_info("index" oid) RETURNS TABLE (
     format int, generation text, fold bigint, nonce text, built_rows bigint, built_bytes bigint,
     model_bytes bigint, delta_bytes bigint, folded bigint, cache_file text, build_crowd real,
-    fold_crowd real)
+    fold_crowd real, cache_layout text)
     STRICT STABLE PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_index_info_wrapper';
 
 -- The files this node keeps for the current database's proven indexes (cache, masks, unfolded
@@ -805,19 +806,23 @@ END $$;
 -- A set of vectors against a set of query vectors (late interaction, as ColBERT scores a document):
 -- the sum, over the query's vectors, of each one's distance to the set (to its nearest member). Under
 -- cosine, for vectors of unit length, that is the number of query vectors less the MaxSim score, which
--- proven_maxsim gives. An index of sets orders by it (`ORDER BY doc <<=>> $1 LIMIT 10`).
+-- proven_maxsim gives. An index of sets orders by it (`ORDER BY doc <<=>> $1 LIMIT 10`). The planner
+-- takes a call's cost from proven_sets_support: it reads a whole set and measures each member against
+-- each query vector.
+CREATE FUNCTION proven_sets_support(internal) RETURNS internal
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_support_wrapper';
 CREATE FUNCTION proven_sets_l2_distance(@extschema:vector@.vector[], @extschema:vector@.vector[]) RETURNS float8
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_l2_distance_wrapper';
+    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.proven_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_l2_distance_wrapper';
 CREATE FUNCTION proven_sets_cosine_distance(@extschema:vector@.vector[], @extschema:vector@.vector[]) RETURNS float8
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_cosine_distance_wrapper';
+    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.proven_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_cosine_distance_wrapper';
 CREATE FUNCTION proven_sets_l2_distance(@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) RETURNS float8
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_l2_distance_wrapper';
+    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.proven_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_l2_distance_wrapper';
 CREATE FUNCTION proven_sets_cosine_distance(@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) RETURNS float8
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_cosine_distance_wrapper';
+    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.proven_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_cosine_distance_wrapper';
 CREATE FUNCTION proven_maxsim(@extschema:vector@.vector[], @extschema:vector@.vector[]) RETURNS float8
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_maxsim_wrapper';
+    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.proven_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'proven_maxsim_wrapper';
 CREATE FUNCTION proven_maxsim(@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) RETURNS float8
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_maxsim_wrapper';
+    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.proven_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'proven_maxsim_wrapper';
 CREATE OPERATOR <<->> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema:vector@.vector[], FUNCTION = @extschema@.proven_sets_l2_distance);
 CREATE OPERATOR <<=>> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema:vector@.vector[], FUNCTION = @extschema@.proven_sets_cosine_distance);
 CREATE OPERATOR <<->> (LEFTARG = @extschema:vector@.halfvec[], RIGHTARG = @extschema:vector@.halfvec[], FUNCTION = @extschema@.proven_sets_l2_distance);

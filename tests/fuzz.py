@@ -27,6 +27,13 @@ scan raises where the query vector's length is outside 1e-15 to 1e15 and a seque
 (class A2: counted, not saved). Under SERIALIZABLE a serialization failure (40001) is allowed
 (class A3: counted, not saved): an application retries it.
 
+One case in five (every one with FUZZ_SETS=1) has a column of sets, `vector(d)[]` or `halfvec(d)[]`, and orders by a
+set's nearest member (`embedding <=> q`) or, with several query vectors, by the sum of their nearest members'
+distances (`embedding <<=>> qs`, MaxSim), over an index of sets; some with a fault that ends a MaxSim
+scan with one pass over the table, or that keeps it to its streams. One in five of the cases an index can have it in stores the int16 copy of the
+basis (int16_basis). Both are drawn from a random generator of their own, so the other cases stay what their seeds
+made before.
+
 One throwaway cluster, /root/vecbench/once-fuzz on localhost:28998, run by the pg-F build through
 once.py's Node. A case is a sequence of SQL statements made from a seed; data comes from hash
 functions in SQL (fz_vec, fz_r, fz_h), so a case replays from its statements alone.
@@ -151,6 +158,14 @@ def vec_expr(P, i, s, *, vseed=None, pnull=None, pzero=None, pdup=None, dupsrc=N
         vseed = f"CASE WHEN fz_r({i}, {k(s, 3)}) < {pdup} THEN 1 + fz_h({i}, {k(s, 4)}) % {dupsrc} ELSE {i} + {s * 1000000} END"
     fv = f"fz_vec({vseed}, {d}, {P['nclus']}, {P['sigma']}, {P['quant']}, {normvar}, {P['salt']})"
     zero = f"array_fill(0::float4, ARRAY[{d}])"
+    if P.get("sets"):
+        # the row's own vector as above, then up to `most` - 1 more (some near the first, some a zero vector); an
+        # empty set for some of the rows a NULL would be
+        t = f"{P['typ']}({d})"
+        more = (f"ARRAY(SELECT (CASE WHEN fz_r({i} * 64 + j, {k(s, 50)}) < {pzero} THEN {zero} ELSE fz_vec({i} * 64 + j + {s * 1000000}, {d}, {P['nclus']}, {P['sigma']}, "
+                f"{P['quant']}, {normvar}, {P['salt']}) END)::{t} FROM generate_series(1, fz_h({i}, {k(s, 51)}) % {P['most']}) j)")
+        return (f"(CASE WHEN fz_r({i}, {k(s, 1)}) < {pnull} / 2.0 THEN NULL WHEN fz_r({i}, {k(s, 1)}) < {pnull} THEN '{{}}'::{t}[] "
+                f"WHEN fz_r({i}, {k(s, 2)}) < {pzero} THEN ARRAY[{zero}::{t}] ELSE ARRAY[{fv}::{t}] || {more} END)::{t}[]")
     return (f"(CASE WHEN fz_r({i}, {k(s, 1)}) < {pnull} THEN NULL WHEN fz_r({i}, {k(s, 2)}) < {pzero} THEN {zero} "
             f"ELSE {fv} END)::{P['typ']}({d})")
 
@@ -253,7 +268,31 @@ def gen_params(rng, seed):
         P["ktyp"] = P["typ"]
         P["dexpr"] = "embedding"
     P["op"] = OPS[P["metric"]]
+    extra_params(P, seed)
     return P
+
+
+def extra_params(P, seed):
+    """What cases gained after the seeds noted in this repository were run (red team round 39): sets of vectors, and
+    the int16 copy of the basis."""
+    rng = random.Random(seed ^ 0x39039)
+    if "codes_in_pages" not in P["opts"] and P["opts"].get("read_checks") != "false" and rng.random() < 0.2:
+        P["opts"]["int16_basis"] = "true"
+    P["sets"] = None
+    if rng.random() < (1 if os.environ.get("FUZZ_SETS") else 0.2) and P["d"] <= 512:
+        P["sets"] = rng.choice(["nearest", "maxsim", "maxsim"])
+        P["most"] = rng.choice([1, 3, 6, 12])         # (members a set has, at most)
+        P["N0"] = min(P["N0"], rng.choice([2000, 3000, 5000]))
+        if P["metric"] == "ip":                       # (sets have no inner product)
+            P["metric"] = rng.choice(["l2", "cos"])
+            P["normvar"] = min(P["normvar"], 0.5)
+            P["opts"].pop("norm_headroom", None)
+        if P["expr"]:
+            P["expr"], P["ktyp"], P["dexpr"] = False, P["typ"], "embedding"
+        N = P["N0"]
+        if P["lists"] is not None:
+            P["opts"]["lists"] = P["lists"] = min(P["lists"], max(1, N // 4))
+        P["op"] = {"l2": "<->", "cos": "<=>"}[P["metric"]] if P["sets"] == "nearest" else {"l2": "<<->>", "cos": "<<=>>"}[P["metric"]]
 
 
 def index_sql(P, opts=None):
@@ -262,14 +301,14 @@ def index_sql(P, opts=None):
     cols = "".join(f", {c}" for c in P["filters"])
     w = f" WITH ({', '.join(f'{a} = {b}' for a, b in opts.items())})" if opts else ""
     pred = f" WHERE {P['partial']}" if P["partial"] else ""
-    return f"CREATE INDEX {IDX} ON t USING proven ({key} {P['ktyp']}_{OPCLS[P['metric']]}_ops{cols}){w}{pred}"
+    return f"CREATE INDEX {IDX} ON t USING proven ({key} {P['ktyp']}_{'set_' if P.get('sets') else ''}{OPCLS[P['metric']]}_ops{cols}){w}{pred}"
 
 
 def schema_sql(P):
     return [
         "DROP TABLE IF EXISTS t",
         "DROP TABLE IF EXISTS t_side",
-        f"CREATE TABLE t (id int PRIMARY KEY, embedding {P['typ']}({P['d']}), tenant int, big bigint, tag text, uid uuid, tags int[], meta jsonb, note text, score float8, price numeric(10,2), amt numeric) "
+        f"CREATE TABLE t (id int PRIMARY KEY, embedding {P['typ']}({P['d']}){'[]' if P.get('sets') else ''}, tenant int, big bigint, tag text, uid uuid, tags int[], meta jsonb, note text, score float8, price numeric(10,2), amt numeric) "
         f"WITH (fillfactor = {P['fillfactor']}, autovacuum_enabled = off)",
         f"CREATE TABLE t_side AS SELECT g AS tenant, g % 5 AS grp, 'tag' || (g % {P['K']}) AS tag FROM generate_series(0, {P['T'] + 1}) g",
         "INSERT INTO t_side VALUES (NULL, 0, NULL)",
@@ -280,7 +319,7 @@ def schema_sql(P):
 # Queries: a spec (a dict) renders to the statements of one check
 
 def qlit(P, q):
-    return f"'{q}'::{P['ktyp']}({P['d']})"
+    return f"'{q}'::{P['ktyp']}({P['d']})" + ("[]" if P.get("sets") == "maxsim" else "")
 
 
 def dsql(P, qexpr):
@@ -361,6 +400,10 @@ def mode_sets(mode):
             s.append(f"SET LOCAL proven.tail = {mode['tail']}")
     if mode.get("k"):
         s.append(f"SET LOCAL proven.k = {mode['k']}")
+    if mode.get("depth"):
+        s.append(f"SET LOCAL proven.maxsim_depth = {mode['depth']}")
+    if mode.get("budget") or mode.get("streams"):
+        s.append(f"SET LOCAL proven.inject_fault = 'maxsim_{'budget' if mode.get('budget') else 'streams'}'")
     if mode.get("noseq"):
         s.append("SET LOCAL enable_seqscan = off")
     return s
@@ -398,7 +441,7 @@ def script(P, spec, mode):
     elif form in ("prep_generic", "prep_auto"):
         pr = spec["prep"]
         a(f"SET LOCAL plan_cache_mode = {'force_generic_plan' if form == 'prep_generic' else 'auto'}")
-        ptypes = [P["ktyp"], "int"] + ([pr["ptype"]] if pr.get("patom") else [])
+        ptypes = [P["ktyp"] + ("[]" if P.get("sets") == "maxsim" else ""), "int"] + ([pr["ptype"]] if pr.get("patom") else [])
         conds = list(spec["where"]) + ([pr["patom"]] if pr.get("patom") else [])
         body = f"SELECT id, {dsql(P, '$1')} AS d FROM t{where_sql(conds)} ORDER BY {dsql(P, '$1')} LIMIT $2"
         a(f"PREPARE fzp({', '.join(ptypes)}) AS {body}", "prepare")
@@ -641,6 +684,8 @@ def known_class(spec, mode, r):
         # (an approximate scan under LIMIT ... WITH TIES that leaves out a row is the same loss of recall)
         m = re.match(r"row count (\d+), oracle (\d+)", e) or re.match(r"WITH TIES: (\d+) rows, fewer than min\(n, oracle's held rows\) = (\d+)", e)
         return bool(m) and int(m.group(1)) < int(m.group(2))
+    if mode.get("depth") and errs and all(short(e) for e in errs):
+        return "K5 (allowed, README) proven.maxsim_depth stops a MaxSim scan's streams early: fewer rows than qualify"
     if not is_exact(mode) and not r.get("bitmap") and errs and all(short(e) for e in errs):
         if (spec["form"] == "cursor" and not spec["cursor"]["limit"]) or spec["form"] == "order_id":
             return "K1 no LIMIT reaches an approximate scan (cursor, Incremental Sort): fewer rows than qualify"
@@ -787,7 +832,7 @@ class Case:
             return [f"DELETE FROM t WHERE {sel}"]
         if kind == "delete_hot":
             hot = ",".join(str(h) for h in self.hot) or "1"
-            return [f"DELETE FROM t WHERE embedding = ANY(ARRAY(SELECT fz_vec(h, {P['d']}, {P['nclus']}, {P['sigma']}, {P['quant']}, {P['normvar']}, {P['salt']})::{P['typ']}({P['d']}) "
+            return [f"DELETE FROM t WHERE {'embedding && (ARRAY(' if P.get('sets') else 'embedding = ANY(ARRAY('}SELECT fz_vec(h, {P['d']}, {P['nclus']}, {P['sigma']}, {P['quant']}, {P['normvar']}, {P['salt']})::{P['typ']}({P['d']}) "
                     f"FROM unnest('{{{hot}}}'::bigint[]) h)) AND fz_r(id, {k(s, 9)}) < 0.5 AND {restrict}"]
         if kind == "vacuum":
             return [rng.choice(["VACUUM t", "VACUUM t", "VACUUM (FREEZE) t", "VACUUM (INDEX_CLEANUP ON) t", "VACUUM (TRUNCATE ON) t", "VACUUM ANALYZE t"])]
@@ -922,6 +967,13 @@ class Case:
         return conds
 
     def gen_q(self, rng):
+        """A query literal: a vector's of the index key's type, or, under MaxSim, 1 to 40 of them (one kind for each)."""
+        if self.P.get("sets") != "maxsim":
+            return self.gen_vector(rng)
+        made = [self.gen_vector(rng) for _ in range(rng.choice([1, 2, 3, 3, 5, 8, 40]))]
+        return "{" + ",".join(f'"{q}"' for q, _ in made) + "}", "+".join(sorted({kind for _, kind in made}))
+
+    def gen_vector(self, rng):
         """A query vector literal (of the index key's type)."""
         P = self.P
         d, kt = P["d"], P["ktyp"]
@@ -930,7 +982,8 @@ class Case:
             vs = rng.choice(self.hot)
             kind = "hot"
         elif r < 0.45:
-            row = self.A.execute(f"SELECT {P['dexpr']}::text FROM t WHERE id >= {rng.randint(1, self.next_id)} AND embedding IS NOT NULL ORDER BY id LIMIT 1").fetchone()
+            one, some = ("embedding[1]", "cardinality(embedding) > 0") if P.get("sets") else (P["dexpr"], "embedding IS NOT NULL")
+            row = self.A.execute(f"SELECT {one}::text FROM t WHERE id >= {rng.randint(1, self.next_id)} AND {some} ORDER BY id LIMIT 1").fetchone()
             if row:
                 return row[0], "row"
             vs, kind = rng.randint(1, P["N0"]), "orig"
@@ -1059,6 +1112,15 @@ class Case:
             m["k"] = rng.choice([1, 3, 1000])
         if rng.random() < 0.5:
             m["noseq"] = True
+        if self.P.get("sets") == "maxsim":
+            r = rng.random()
+            if r < 0.2 and m["name"] != "exact_r1":
+                m["depth"] = rng.choice([1, 3, 50])
+                m["name"] = "depth" if m["name"] == "exact" else m["name"]
+            elif r < 0.4:
+                m["budget"] = True
+            elif r < 0.6:
+                m["streams"] = True
         return m
 
     # -- running one check -------------------------------------------------------------------
@@ -1343,7 +1405,7 @@ class Run:
             cseed = self.seed * 1000 + self.case_no
             rng = random.Random(cseed)
             P = gen_params(rng, cseed)
-            desc = (f"case {cseed}: {P['typ']}({P['d']}) {P['metric']} N={P['N0']} build={P['build']} filters={P['filters']} "
+            desc = (f"case {cseed}: {P['typ']}({P['d']}){'[] ' + P['sets'] + ' up to ' + str(P['most']) if P.get('sets') else ''} {P['metric']} N={P['N0']} build={P['build']} filters={P['filters']} "
                     f"expr={P['expr']} partial={P['partial']} opts={P['opts']} dup={P['pdup']} null={P['pnull']} zero={P['pzero']} quant={P['quant']}")
             print(desc, flush=True)
             info = {"seed": cseed, "desc": desc, "t0": round(time.time() - t0, 1)}

@@ -355,9 +355,35 @@ unsafe fn make_view(index: pg_sys::Relation, meta: &Meta, from: &Mapped, id: &Ca
     Some((keep, rows))
 }
 
+/// A cache file, opened, if its segment is of a layout this build reads, by its first 8 bytes. One of
+/// a later build's layout counts as no file on this node (it stays until this build makes the cache again): the planner
+/// then leaves the index out and the table answers, where a map of it gave an ERROR at every search
+/// of a standby taken back to an earlier build, or cloned with its cache from a primary on a later
+/// one (round 39, C1). So does a file whose first bytes are damaged, which is then made again.
+fn open_readable(path: &Path) -> Option<File> {
+    use std::os::unix::fs::FileExt;
+    let file = File::open(path).ok()?;
+    let mut head = [0; proven::HEAD_BYTES];
+    (file.read_exact_at(&mut head, 0).is_ok() && proven::ids_at(&head).is_ok()).then_some(file)
+}
+
+/// The layout of the cache file this node has for the index (PROVEN09, or PROVEN10 with the int16
+/// copy of its basis, ...), by its first 8 bytes: the file `meta` names, or the newest of its build in
+/// the fold history. `None` where the node has no such file.
+pub(crate) fn layout(index: pg_sys::Relation, meta: &Meta) -> Option<String> {
+    use std::os::unix::fs::FileExt;
+    let mut files: Vec<_> = files_of(index, meta.generation).into_iter().filter(|&(_, f, n)| (f, n) == (meta.fold, meta.fold_nonce) || meta.in_history(f, n).is_some()).collect();
+    files.sort_by_key(|f| std::cmp::Reverse(f.1));
+    files.iter().find_map(|(path, ..)| {
+        let mut head = [0; 8];
+        File::open(path).ok()?.read_exact_at(&mut head, 0).ok()?;
+        Some(head.iter().map(|&b| if b.is_ascii_graphic() { b as char } else { '?' }).collect())
+    })
+}
+
 /// The cache file `meta` names, in `path`, if it verifies and says it is that cache.
 fn open_named(path: &Path, meta: &Meta) -> Option<Rc<Mapped>> {
-    let file = File::open(path).ok()?;
+    let file = open_readable(path)?;
     let stat = file.metadata().ok()?;
     let Some(m) = map_cache(path, meta, &file, Check::Sum(stat.clone()), false) else {
         damaged(path, &stat);
@@ -420,9 +446,9 @@ fn is_own(index: pg_sys::Relation, path: &Path) -> bool {
 
 /// Does this node have a file that may give the index the cache `meta` names without reading the
 /// table: that file, or one of the same build in the metapage's fold history? (By the files'
-/// names: whether they verify is found when they are mapped.)
+/// names and layouts, `open_readable`: whether they verify is found when they are mapped.)
 pub(crate) fn has_cache_file(index: pg_sys::Relation, meta: &Meta) -> bool {
-    files_of(index, meta.generation).iter().any(|&(_, fold, nonce)| meta.in_history(fold, nonce).is_some() || (fold, nonce) == (meta.fold, meta.fold_nonce))
+    files_of(index, meta.generation).iter().any(|(path, fold, nonce)| (meta.in_history(*fold, *nonce).is_some() || (*fold, *nonce) == (meta.fold, meta.fold_nonce)) && open_readable(path).is_some())
 }
 
 /// The index's cache for `meta` (format 5), mapped: the file the metapage names, or (`Find::Forward`)
@@ -507,7 +533,7 @@ unsafe fn forward(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>
     // older file tried after it)
     let mut viewed = false;
     for (from_path, fold, nonce) in candidates {
-        let Ok(file) = File::open(&from_path) else { continue };
+        let Some(file) = open_readable(&from_path) else { continue };
         let Ok(stat) = file.metadata() else { continue };
         let Some(from) = map_cache(&from_path, meta, &file, Check::Sum(stat.clone()), false) else {
             damaged(&from_path, &stat);
@@ -610,7 +636,7 @@ fn masked(index: pg_sys::Relation, meta: &Meta) -> Option<Rc<Mapped>> {
         }
         for base_root in roots() {
             let path = cache_path(&base_root, index, meta.generation, fold, nonce);
-            let Ok(file) = File::open(&path) else { continue };
+            let Some(file) = open_readable(&path) else { continue };
             let Ok(stat) = file.metadata() else { continue };
             let Some(m) = map_cache(&path, meta, &file, Check::Sum(stat.clone()), false) else {
                 damaged(&path, &stat);
@@ -702,7 +728,7 @@ unsafe fn overlay_by(index: pg_sys::Relation, meta: &Meta, worker: bool) -> Opti
     let mut candidates: Vec<(PathBuf, u64, u64)> = files_of(index, meta.generation).into_iter().filter(|(p, f, n)| meta.in_history(*f, *n).is_some() && is_own(index, p)).collect();
     candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
     for (path, fold, nonce) in candidates {
-        let Ok(file) = File::open(&path) else { continue };
+        let Some(file) = open_readable(&path) else { continue };
         let Ok(stat) = file.metadata() else { continue };
         // (a file this server has not read whole since it started: a scan does not read 7 GB for
         // its checksum, as a worker that folds it forward does, and waits for the worker)

@@ -257,7 +257,7 @@ def info(node, index, db="postgres"):
         raise LookupError(f"proven_index_info({index}) gave no row: the index was dropped after its name was looked up")
     r = rows[0]
     return dict(zip(["format", "generation", "fold", "nonce", "built_rows", "built_bytes", "model_bytes", "delta_bytes", "folded", "cache_file",
-                     "build_crowd", "fold_crowd"], r))
+                     "build_crowd", "fold_crowd", "cache_layout"], r))
 
 
 def extensions(node, db="postgres"):
@@ -5483,6 +5483,27 @@ def damage_short(path):
     return at, n
 
 
+def damage_silently(path, at, n, seen, change=lambda b: bytes(x ^ 0xFF for x in b)):
+    """Changes `n` bytes of a cache file at `at` with no change of its times, as a fault below the file system does: a
+    map of the file whose pages there are already dirty, then `seen()` (a search in a new backend, which reads the file
+    whole again, since the first write moved its times, and notes it sound), then the change through that map. (With
+    `os.utime` after the change instead, the time of the file's last status change moves, and the next backend reads the
+    file whole.) Returns whether the times stayed."""
+    for _ in range(3):  # (the kernel writes dirty pages back on its own, and the next write moves the times again)
+        with open(path, "r+b") as f, mmap.mmap(f.fileno(), 0) as m:
+            for o in range(at // 4096 * 4096, at + n, 4096):
+                m[o] = m[o]
+            seen()
+            st = os.stat(path)
+            was = m[at:at + n]
+            m[at:at + n] = change(was)
+            now = os.stat(path)
+            if (st.st_mtime_ns, st.st_ctime_ns, st.st_ino) == (now.st_mtime_ns, now.st_ctime_ns, now.st_ino):
+                return True
+            m[at:at + n] = was
+    return False
+
+
 def t_v12_basis_checked_once():
     """V12: a backend that maps a cache with read checks locks the basis's pages in memory (mlock) and checks them
     once, so its searches do not check the basis again (store::lock_basis). A backend's 5 exact searches by the
@@ -5494,9 +5515,13 @@ def t_v12_basis_checked_once():
     server crash. The index is built WITH (int16_basis = true), so that its cache keeps the basis's int16 copy
     (PROVEN10; without read checks it does not, PROVEN08). With proven.int16_basis off a backend locks the basis alone;
     the same backend, once it searches with it on, locks the copy too, and only then does it trust the copy and rotate
-    with it. A backend that cannot lock never reads the copy: with proven.int16_basis on, after 4 KiB in the middle of
+    with it. A backend that has it on from the start locks the copy alone, not the basis it does not read: so at 1,536
+    dimensions, where the two together are past the default RLIMIT_MEMLOCK of 8 MB, the copy is used (round 39, C2).
+    At 3,072 no copy is kept, and the build says so, as it does for read_checks = false. A backend that cannot lock never reads the copy: with proven.int16_basis on, after 4 KiB in the middle of
     the copy's codes are inverted, its 10 exact searches must still match a sequential scan, with no WARNING and the
-    file kept, before the basis is damaged as above."""
+    file kept, before the basis is damaged as above. Last, the copy is damaged in the cache made again, and a new
+    backend that can lock searches: 10 exact searches match, the log names the file, and the file is removed and made
+    again with a sound copy (round 39, C5)."""
     import pwd, resource
     p = Node("pri", 28999).init().start()
     extensions(p)
@@ -5557,23 +5582,80 @@ def t_v12_basis_checked_once():
         warned, removed = "read damaged bytes" in log, "it is removed" in log
         c.close()
         c16.close()
+        # (the copy damaged in the cache made again, and a backend that may lock it)
+        p.sql("SELECT proven_rebuild('items_ix'::regclass)")
+        path = p.cache_files("items_ix")[-1]
+        log0 = len(p.log())
+        silent = damage_silently(path, short_section(path)[0] + short_section(path)[1] // 2, 4096, lambda: exact(p, plan="index", nq=1))
+        with p.connect(autocommit=False) as c:
+            bad2, plans2 = exact(p, plan="index", nq=10, conn=c)
+        log = p.log()[log0:]
+        named = any("int16 copy" in l and "failed its check" in l and path.name in l for l in log.splitlines())
+        removed2 = "it is removed" in log
+        p.sql("SELECT proven_rebuild('items_ix'::regclass)")
+        with p.connect(autocommit=False) as c:
+            pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+            c.commit()
+            bad3, plans3 = exact(p, plan="index", nq=5, conn=c)
+            again = (bad3, plans3, vm_locked(pid), short_section(p.cache_files("items_ix")[-1])[1])
+        # (large vectors: with a basis of 1,024 rows at 1,536 dimensions, 6.3 MB, and the default at 3,072)
+        rng, wide = np.random.default_rng(39), {}
+        for d, coded in ((1536, ", coded_dims = 1024"), (3072, "")):
+            vs = rng.standard_normal((6000, d)).astype(np.float32)
+            wide_rows(p, vs)
+            with p.connect(autocommit=False) as c:
+                notes = []
+                c.add_notice_handler(lambda n: notes.append(n.message_primary))
+                c.execute(f"CREATE INDEX wide_ix ON wide USING proven (embedding halfvec_cosine_ops) WITH (int16_basis = true{coded})")
+                pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+                c.commit()
+                bad, plans = exact(p, table="wide", d=d, plan="index", conn=c, qs=vs[:5] + 0.1 * vs[5:10])
+                path = p.cache_files("wide_ix")[-1]
+                magic = cache_magic(path)
+                wide[d] = (bad, plans, magic, vm_locked(pid), basis_length(path), short_section(path)[1] if magic == b"PROVEN10" else 0,
+                           [n[:90] for n in notes if "int16 copy" in n], info(p, "wide_ix")["cache_layout"])
+        with p.connect() as c:
+            notes = []
+            c.add_notice_handler(lambda n: notes.append(n.message_primary))
+            c.execute("CREATE INDEX wide_ix2 ON wide USING proven (embedding halfvec_l2_ops) WITH (int16_basis = true, read_checks = false)")
         rows = []
         ok = True
         for (name, mode), (b, pl, lk, bl, sl, magic) in out.items():
             want = b"PROVEN08" if name == "without read checks" else b"PROVEN10"
-            good = b == 0 and pl == {"index"} and magic == want and (lk == 0 if want == b"PROVEN08" else bl > 0 and sl > 0 and (bl <= lk < bl + sl if mode == "f32" else lk >= bl + sl))
+            good = b == 0 and pl == {"index"} and magic == want and (lk == 0 if want == b"PROVEN08" else bl > 0 and sl > 0 and {"f32": bl <= lk < bl + sl, "int16": sl <= lk < bl, "f32, then int16": lk >= bl + sl}[mode])
             ok &= good
             rows.append(f"{name}, {mode}: {b} of 5 differ ({pl}), {magic.decode()}, locked {lk} bytes, basis {bl}, int16 copy {sl}")
         ok &= (memlock == ["0", "0"] and bad0 == 0 and plans0 == {"index"} and locked0 == 0
                and bad16a == 0 and plans16a == {"index"} and locked16 == 0 and bad16 == 0 and "index" in plans16 and quiet and kept
                and bad1 == 0 and "index" in plans1 and warned and removed and not crashed(p.log()))
+        ok &= silent and bad2 == 0 and "index" in plans2 and named and removed2 and again[0] == 0 and again[1] == {"index"} and again[2] >= again[3] > 0
+        w = wide[1536]
+        ok &= w[0] == 0 and w[1] == {"index"} and w[2] == b"PROVEN10" and w[4] + w[5] > 8 << 20 and w[5] <= w[3] < w[4] and not w[6] and w[7] == "PROVEN10"
+        w = wide[3072]
+        ok &= w[0] == 0 and w[1] == {"index"} and w[2] == b"PROVEN09" and len(w[6]) == 1 and w[7] == "PROVEN09"
+        ok &= any("read_checks is off" in n for n in notes)
         check("V12: a backend locks the basis (and the int16 copy, once it may use it) and checks it once; without the lock it checks the basis at each search and never reads the copy",
               ok, "; ".join(rows) + f"; RLIMIT_MEMLOCK {memlock}: int16 off {bad0} of 5 ({plans0}), locked {locked0}; int16 on {bad16a} of 5 "
                   f"({plans16a}), locked {locked16}; damaged {sn} bytes of the int16 copy at {sat}: int16 on {bad16} of 10 differ ({plans16}), "
                   f"no warning {quiet}, file kept {kept}; damaged {n} bytes of the basis at {at}: int16 off {bad1} of 10 differ ({plans1}), "
-                  f"warned {warned}, removed {removed}; crashed {crashed(p.log())[:1]}")
+                  f"warned {warned}, removed {removed}; the copy damaged (times unchanged {silent}) before a backend that locks it: {bad2} of 10 differ ({plans2}), file named "
+                  f"{named}, removed {removed2}, made again {again}; large vectors (differ, plans, layout, locked, basis, copy, notices) {wide}; "
+                  f"without read checks {[n[:90] for n in notes]}; crashed {crashed(p.log())[:1]}")
     finally:
         p.destroy()
+
+
+def wide_rows(node, vs, table="wide"):
+    """A table (id, embedding halfvec, cat) of the rows of `vs`, of any dimension."""
+    with node.connect() as c:
+        c.execute(f"DROP TABLE IF EXISTS {table}")
+        c.execute(f"CREATE TABLE {table} (id int, embedding halfvec({vs.shape[1]}), cat int)")
+        register_vector(c)
+        with c.cursor().copy(f"COPY {table} (id, embedding, cat) FROM STDIN WITH (FORMAT BINARY)") as cp:
+            cp.set_types(["int4", "halfvec", "int4"])
+            for i, v in enumerate(vs):
+                cp.write_row((i, HalfVector(v), i % 10))
+        c.execute(f"ANALYZE {table}")
 
 
 def t_v13_int16_basis_option():
@@ -5582,7 +5664,7 @@ def t_v13_int16_basis_option():
     PROVEN09; REINDEX writes PROVEN10. After ALTER INDEX RESET (int16_basis), a fold and a cache made again keep
     PROVEN10; REINDEX CONCURRENTLY writes PROVEN09, and with the option set again, PROVEN10. An index created empty with
     the option gets a PROVEN10 cache with its segment. At each step 10 exact searches by the index, with
-    proven.int16_basis on and off, must match a sequential scan."""
+    proven.int16_basis on and off, must match a sequential scan, and proven_index_info must show the file's layout."""
     p = Node("pri", 28999).init().start()
     extensions(p)
     try:
@@ -5600,7 +5682,9 @@ def t_v13_int16_basis_option():
                     c.commit()
                     b, pl = exact(p, table=table, plan="index", nq=10, conn=c)
                     bad, plans = bad + b, plans | pl
-            out.append((name, want, cache_magic(p.cache_files(index)[-1]), bad, plans))
+            magic = cache_magic(p.cache_files(index)[-1])
+            shown = info(p, index)["cache_layout"]
+            out.append((name, want, magic if shown == magic.decode() else f"{magic} but proven_index_info shows {shown}".encode(), bad, plans))
 
         def fold():
             load(p, n=500, start_id=start[0], create=False)
@@ -5648,10 +5732,16 @@ def t_v14_int16_basis_and_the_build_before():
     one. Two tables of the same rows, one index with the default options and one WITH (int16_basis = true), made by this
     build on the primary. (a) A streaming standby on the build before: the default index must answer exactly. It cannot
     make the other's cache (its worker says so), so searches of that table, with proven.rebuild_wait at 0 and at its
-    default, -1, must be exact through a sequential scan, with no error. (b) The standby stopped and started on this build: both exact.
+    default, -1, must be exact through a sequential scan, with no error. That is a standby without the primary's cache
+    files. One made by an ordinary base backup, which copies them, has the PROVEN10 file: there each search of that
+    table gives an ERROR that names the file, until the file is deleted on the standby, and then it answers as above;
+    the default index answers exactly by the index throughout. (b) The standby stopped and started on this build: both exact.
     (c) The primary stopped and started on the build before (a rollback): the default index exact, still written to and
-    folded; searches of the other table give an ERROR or the exact answer, no wrong rows (what an insert into it does is reported), and after REINDEX under that build (its option still set) it is PROVEN09 and
-    exact. (d) The primary back on this build: both exact. No crash. Skipped where ONCE_PREV is missing or for another
+    folded; searches of the other table, an insert into it and a VACUUM of it give an ERROR, and after REINDEX under that
+    build (its option still set) it is PROVEN09 and exact, though that build refuses to set another option of it until
+    the option is reset. (d) The primary back on this build: both exact. (e) The steps the README gives before a
+    rollback: ALTER INDEX RESET (int16_basis) and REINDEX, after which proven_index_info shows PROVEN09; then on the
+    build before, with no other step, both are exact, take inserts, and are folded. No crash. Skipped where ONCE_PREV is missing or for another
     Postgres major version."""
     major = lambda b: run([b / "pg_config", "--version"]).stdout.split()[1].split(".")[0]
     if not (PREV / "pg_config").exists() or major(PREV) != major(BIN):
@@ -5693,6 +5783,16 @@ def t_v14_int16_basis_and_the_build_before():
         p.sql("SELECT proven_fold('items_ix'::regclass)")
         s.caught_up(p)
         out["a, after a fold"] = ask(s, "items")
+        # (an ordinary base backup: the cache files come with it)
+        s.destroy()
+        s = Node("sby", 28998, bin=PREV).standby_of(p, cache=True).start()
+        s.caught_up(p)
+        out["a, with the files"] = ask(s, "items")
+        out["a, with the files and the option"] = [ask(s, "short", w) for w in ("0", "-1")]
+        gone = s.cache_files("short_ix")
+        for f in gone:
+            f.unlink()
+        out["a, the option's file deleted"] = [ask(s, "short", w) for w in ("0", "-1")]
         # (b)
         s.stop()
         s.bin = BIN
@@ -5714,6 +5814,11 @@ def t_v14_int16_basis_and_the_build_before():
                 out[f"c, an insert into {t}"] = "taken"
             except psycopg.Error as e:
                 out[f"c, an insert into {t}"] = str(e).strip().splitlines()[0]
+        try:
+            p.sql("VACUUM short")
+            out["c, a VACUUM of short"] = "done"
+        except psycopg.Error as e:
+            out["c, a VACUUM of short"] = str(e).strip().splitlines()[0]
         load(p, n=500, start_id=20_500, create=False)
         p.sql("SELECT proven_fold('items_ix'::regclass)")
         out["c, after a fold"] = ask(p, "items")
@@ -5733,17 +5838,133 @@ def t_v14_int16_basis_and_the_build_before():
         p.sql("REINDEX INDEX short_ix")
         out["d, reindexed"] = ask(p, "short")
         out["d magic"] = cache_magic(p.cache_files("short_ix")[-1]).decode()
+        # (e)
+        p.sql("ALTER INDEX short_ix RESET (int16_basis)")
+        before = info(p, "short_ix")["cache_layout"]
+        p.sql("REINDEX INDEX short_ix")
+        out["e, layout before and after REINDEX"] = [before, info(p, "short_ix")["cache_layout"]]
+        p.stop()
+        p.bin = PREV
+        p.start()
+        out["e"] = ask(p, "items"), ask(p, "short")
+        load(p, table="short", n=500, start_id=60_000, create=False)
+        p.sql("SELECT proven_fold('short_ix'::regclass)")
+        p.sql("VACUUM short")
+        out["e, after a fold"] = ask(p, "short")
+        refused = lambda e: "another format version" in e
         exactly = lambda o: o[0] == 0 and o[1] and not o[2]
         ok = (out["made"] == ["PROVEN09", "PROVEN10"] and good(out["a"]) and good(out["a, after a fold"])
               and all(map(exactly, out["a, with the option"])) and out["a, worker"] and all(map(good, out["b"])) and good(out["c"])
-              and all(exactly(o) or o[2] for o in out["c, with the option"]) and out["c, an insert into items"] == "taken" and good(out["c, after a fold"])
+              and good(out["a, with the files"]) and all(refused(o[2]) and ".seg" in o[2] for o in out["a, with the files and the option"])
+              and gone and all(map(exactly, out["a, the option's file deleted"]))
+              and all(refused(o[2]) for o in out["c, with the option"]) and out["c, an insert into items"] == "taken" and good(out["c, after a fold"])
+              and refused(out["c, an insert into short"]) and refused(out["c, a VACUUM of short"]) and "int16_basis" in out["another option set"]
+              and out["e, layout before and after REINDEX"] == ["PROVEN10", "PROVEN09"] and all(map(good, out["e"])) and good(out["e, after a fold"])
               and good(out["c, reindexed"]) and out["reindexed magic"] == "PROVEN09" and all(map(good, out["d"]))
               and good(out["d, reindexed"]) and out["d magic"] == "PROVEN10" and not crashed(p.log()) and not crashed(slog))
         check("V14: with the default options, a standby and a rollback on the build before int16_basis search the index exactly; an index "
-              "with the option gives no wrong rows there, and REINDEX under that build mends it", ok, "; ".join(f"{k}: {v}" for k, v in out.items()))
+              "with the option gives errors there, or the table's rows, but no wrong rows, and a REINDEX under either build mends it", ok, "; ".join(f"{k}: {v}" for k, v in out.items()))
     finally:
         if s is not None:
             s.destroy()
+        p.destroy()
+
+
+def t_v15_damaged_or_unknown_header():
+    """V15: a cache file whose header changed after the server found the file sound, or whose layout this build does not
+    know, gives no ERROR (round 39, C1 and C6). For format 5 with read checks, without them, and format 4: an index of
+    20,000 rows is searched, then one part of the file's start is changed with the file's times unchanged
+    (`damage_silently`), so that no backend reads it whole: (a) the first 8 bytes, made PROVEN11, as a later build's layout on a standby taken back to this one; (b) 8
+    bytes of the header (the number of rows); (c) of the section table; (d) of the read checks' slot. After each, in new
+    backends, 5 exact searches, an insert, a VACUUM and 5 exact searches must run with no error and match a sequential
+    scan; and once the cache is made again (proven_rebuild), 5 exact searches go through the index and match. No crash."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
+        out, at_id = [], 30_000
+        for name, opts in (("format 5", ""), ("without read checks", " WITH (read_checks = false)"), ("format 4", " WITH (codes_in_pages = true)")):
+            for part in ("layout", "rows", "section table", "check slot"):
+                if part == "check slot" and "without" in name:
+                    continue
+                p.sql("DROP INDEX IF EXISTS items_ix")
+                p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops){opts}")
+                path = p.cache_files("items_ix")[-1]
+                # (word 1 the rows; the table from word 24, two words a section; the read checks' small slots: the first
+                # of their sections, 8 bytes a slot, the seventh the header's own)
+                with open(path, "rb") as f:
+                    head = f.read(8192)
+                levels = struct.unpack_from("<Q", head, 8 * 6)[0]
+                at = {"layout": 0, "rows": 8, "section table": 8 * (24 + 2 * 1), "check slot": struct.unpack_from("<Q", head, 8 * (24 + 2 * (14 + 4 * levels)))[0] + 8 * 6}[part]
+                first = []
+                silent = damage_silently(path, at, 8, lambda: first.append(exact(p, plan="index", nq=1)),
+                                         (lambda b: b"PROVEN11") if part == "layout" else (lambda b: bytes(x ^ 0x5A for x in b)))
+                b0, pl0 = first[-1]
+                log0, err, bad, plans = len(p.log()), "", 0, set()
+                try:
+                    b, pl = exact(p, plan="index", nq=5)
+                    bad, plans = bad + b, plans | pl
+                    p.sql(f"INSERT INTO items SELECT id + {at_id}, embedding, cat FROM items WHERE id < 50")
+                    at_id += 50
+                    p.sql("VACUUM items")
+                    b, pl = exact(p, plan="index", nq=5)
+                    bad, plans = bad + b, plans | pl
+                    p.sql("SELECT proven_rebuild('items_ix'::regclass)")
+                    b, pl2 = exact(p, plan="index", nq=5)
+                    bad += b
+                except psycopg.Error as e:
+                    err, pl2 = str(e).strip().splitlines()[0], set()
+                errors = [l for l in p.log()[log0:].splitlines() if " ERROR: " in l]
+                out.append((name, part, silent and b0 == 0 and pl0 == {"index"}, bad, plans, pl2, err, errors[:1]))
+        ok = all(sound and bad == 0 and pl2 == {"index"} and not err and not errors for _, _, sound, bad, _, pl2, err, errors in out) and not crashed(p.log())
+        check("V15: a cache file with a damaged header, section table or check slot, or of a layout this build does not know, gives the "
+              "table's rows and no ERROR, and is made again", ok,
+              "; ".join(f"{n}, {part}: {'' if sound else 'not sound before, or the times moved; '}{bad} of 15 differ ({pl}, then {pl2}){', ' + err if err else ''}{errors or ''}"
+                        for n, part, sound, bad, pl, pl2, err, errors in out)
+              + f"; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
+def t_v16_rows_and_queries_of_any_size():
+    """V16: exact searches over rows of 1e-9 to 1e3 by queries of 1 to 3e37, L2 and inner product, with the basis's int16
+    copy in use and not (proven.int16_basis), must return what a sequential scan returns, distances and row count. With
+    the copy, kernels before 68cedbb returned no row at all for a query of 1e34 against rows of 1e-6: the rotation's
+    sums passed the float range (red team round 39, B1)."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        n, d, bad, short, ran = 1500, 48, [], 0, 0
+        with p.connect(autocommit=True) as c:
+            c.execute("SET synchronize_seqscans = off")
+            for size in ("1e-9", "1e-6", "1e-3", "1", "1e3"):
+                c.execute("DROP TABLE IF EXISTS m")
+                c.execute(f"""CREATE TABLE m AS SELECT i AS id, (SELECT array_agg((sin(i * 1.7 + j * j * 0.31) + 0.3 * cos(i * j * 0.77)) * {size}
+                              ORDER BY j)::real[] FROM generate_series(1, {d}) j)::vector({d}) AS v FROM generate_series(1, {n}) i""")
+                for op, ops in (("<->", "vector_l2_ops"), ("<#>", "vector_ip_ops")):
+                    c.execute(f"CREATE INDEX m_ix ON m USING proven (v {ops}) WITH (lists = 20, int16_basis = true)")
+                    short += info(p, "m_ix")["cache_layout"] == "PROVEN10"
+                    for far in ("1", "1e10", "1e18", "1e28", "1e34", "3e37"):
+                        # (pgvector's own sums overflow for L2 past about 1e18: every distance is Infinity, and any rows are right)
+                        q = c.execute(f"SELECT (SELECT array_agg((cos(j * 2.3) * {far}) ORDER BY j)::real[] FROM generate_series(1, {d}) j)::vector({d})::text").fetchone()[0]
+                        sql = f"SELECT v {op} '{q}' FROM m ORDER BY v {op} '{q}' LIMIT 5"
+                        with c.transaction():
+                            c.execute("SET LOCAL enable_indexscan = off")
+                            want = [r[0] for r in c.execute(sql).fetchall()]
+                        for guc in ("on", "off"):
+                            with c.transaction():
+                                c.execute("SET LOCAL enable_seqscan = off")
+                                c.execute(f"SET LOCAL proven.int16_basis = {guc}")
+                                plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + sql).fetchall())
+                                got = [r[0] for r in c.execute(sql).fetchall()]
+                            ran += 1
+                            if "Index Scan" not in plan or str(got) != str(want):  # (as text: NaN is not equal to itself)
+                                bad.append((size, op, far, guc, got[:3], want[:3]))
+                    c.execute("DROP INDEX m_ix")
+        check("V16: exact searches of rows of 1e-9 to 1e3 by queries of 1 to 3e37 equal a sequential scan, with the basis's int16 copy and without",
+              not bad and short == 10 and ran == 120 and not crashed(p.log()), f"{ran} searches, {short} of 10 indexes with the copy, {len(bad)} differ {bad[:4]}")
+    finally:
         p.destroy()
 
 
@@ -12849,14 +13070,15 @@ def t_x81_maxsim():
     """X81: MaxSim. An index of sets orders by `doc <<=>> query` and `doc <<->> query` (a set of query vectors on the
     right: the sum of each query vector's distance to its nearest member) as the operator does, at proven.recall 1:
     (a) the same rows and distances as a sequential scan and a sort, for 40 query sets of 1 to 9 vectors (one with a
-    zero vector, one of 40 vectors), at LIMIT 1, 10 and 60, by cosine (vector[]) and by L2 (halfvec[]); (b) under a
+    zero vector, one of 40 vectors), at LIMIT 1, 10 and 60, by cosine (vector[]) and by L2 (halfvec[]), as the scan runs
+    and kept to its streams (fault maxsim_streams: a scan that has cost a table pass takes one); (b) under a
     filter column, under a distance bound with no LIMIT, and through a LATERAL join (rescans); (c) the rows of this
     transaction's deletes and updates, and not another's uncommitted ones; (d) `doc <=> q` and `doc <<=>> ARRAY[q]`
     agree to the bit, and proven_maxsim is the number of query vectors less `<<=>>`; (e) proven.maxsim_depth and
     proven.recall 0.9 still hand out rows in order, as many as the LIMIT asks (streams stopped at the depth go
     deeper); (f) more than 1,024 query vectors, other dimensions, an empty
-    table, and SERIALIZABLE."""
-    import math, random
+    table, and SERIALIZABLE; (g) both operators, over vector[] and halfvec[], give the distance that Python works out."""
+    import math, random, struct
     n = Node("m", 28949).init().start()
     extensions(n)
     rng = random.Random(81)
@@ -12880,9 +13102,9 @@ def t_x81_maxsim():
         with c.cursor().copy("COPY docs (id, tenant, emb) FROM STDIN") as cp:
             for r in rows:
                 cp.write_row(r)
-        z = vec([0.0] * D)
+        z, vec3003 = vec([0.0] * D), vec(near(3))
         c.execute(f"INSERT INTO docs (id, tenant, emb) VALUES (3001, 1, NULL), (3002, 1, '{{}}'), (3003, 1, %s), (3004, 1, %s)",
-                  ("{" + f'"{z}","{vec(near(3))}"' + "}", "{" + f'NULL,"{vec(near(5))}"' + "}"))
+                  ("{" + f'"{z}","{vec3003}"' + "}", "{" + f'NULL,"{vec(near(5))}"' + "}"))
         c.execute("INSERT INTO docs (id, tenant, emb) SELECT 3004 + g, 2, emb FROM docs, generate_series(1, 6) g WHERE id = 10")
         c.execute(f"UPDATE docs SET half = emb::halfvec({D})[]")
         c.execute("CREATE INDEX docs_c ON docs USING proven (emb vector_set_cosine_ops, tenant) WITH (lists = 20)")
@@ -12922,8 +13144,11 @@ def t_x81_maxsim():
                     c.execute("SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_indexscan = on")
                     plans.add("Index Scan using " + ix in "\n".join(r[0] for r in c.execute("EXPLAIN " + sql, (q, q)).fetchall()))
                     checked += 1
-                    if not same(got, want) or len(got) != k:
-                        bad_a.append((qi, op, k, got[:3], want[:3]))
+                    c.execute("SET proven.inject_fault = 'maxsim_streams'")
+                    streams = run(c, sql, (q, q), True)
+                    c.execute("RESET proven.inject_fault")
+                    if not same(got, want) or not same(streams, want) or len(got) != k:
+                        bad_a.append((qi, op, k, got[:3], streams[:3], want[:3]))
     a_ok = not bad_a and plans == {True} and checked == 240
     # (b) a filter column; a bound; rescans.
     bad_b = []
@@ -13008,15 +13233,394 @@ def t_x81_maxsim():
         f4 = run(c, sql, (queries[4], queries[4]), True)
         c.commit()
     f_ok = "1024" in f1 and "dimensions" in f2 and f3 == [] and len(f4) == 20
+    # (g) against Python's own arithmetic
+    def read(text, code):
+        return [[struct.unpack(code, struct.pack(code, float(x)))[0] for x in v.strip("[]").split(",")] for v in re.findall(r"\[[^\]]*\]", text)]
+
+    def own(doc, query, cosine):
+        unit = lambda v: [x / math.sqrt(sum(y * y for y in v)) for x in v]
+        square = lambda a, b: math.fsum((x - y) ** 2 for x, y in zip(a, b))
+        if cosine:
+            doc = [unit(v) for v in doc if any(v)]
+            return math.fsum(min(square(unit(q), v) for v in doc) / 2 if any(q) else 0.5 for q in query)
+        return math.fsum(math.sqrt(min(square(q, v) for v in doc)) for q in query)
+
+    g_bad, g_checked = [], 0
+    with n.connect() as c:
+        for ty, code in (("vector", "f"), ("halfvec", "e")):
+            for op in ("<<=>>", "<<->>"):
+                for q in queries[2:7]:
+                    for i, d in c.execute(f"SELECT id, emb::{ty}({D})[] {op} %s::{ty}({D})[] FROM docs WHERE id <= 60 OR id = 3003", (q,)).fetchall():
+                        doc = rows[i - 1][2] if i <= 3000 else "{" + f'"{z}","{vec3003}"' + "}"
+                        mine = own(read(doc, code), read(q, code), op == "<<=>>")
+                        g_checked += 1
+                        if abs(mine - d) > 1e-9 * (1 + mine):
+                            g_bad.append((ty, op, i, d, mine))
+    g_ok = not g_bad and g_checked == 1200  # (one of the 61 rows went in (c))
     alive = "terminated by signal" not in n.log() and "PANIC" not in n.log()
     check("X81: MaxSim: an index of sets orders by a set of query vectors (<<=>>, <<->>) exactly as the operator does, "
           "under filters, bounds, rescans and writes; one query vector agrees with <=>; depth and recall caps stay in order",
-          a_ok and b_ok and c_ok and d_ok and e_ok and f_ok and alive,
-          f"(a) {checked} queries, {len(bad_a)} differ {bad_a[:2]}, index plans {plans}; (b) {bad_b[:3]}, lateral index "
+          a_ok and b_ok and c_ok and d_ok and e_ok and f_ok and g_ok and alive,
+          f"(a) {checked} queries, {len(bad_a)} differ {bad_a[:2]}, index plans {plans}; (g) {g_checked} distances, {len(g_bad)} off {g_bad[:2]}; (b) {bad_b[:3]}, lateral index "
           f"{'Index Scan using docs_c' in lateral_plan}; (c) mine {same(mine_g, mine_w)}, other {same(other_g, other_w)}, after "
           f"{same(after_g, after_w)}; (d) differ from <=> {d1}, maxsim error {d2}; (e) {e_bad[:3]}, explain "
           f"{[l.strip() for l in explain.splitlines() if 'Proven' in l][:6]}; (f) {f1[:80]!r}, {f2[:60]!r}, empty {f3}, "
           f"serializable rows {len(f4)}; no crash {alive}")
+    n.destroy()
+
+
+def _topic_sets(rng, count, most, dims, topics=40, noise=0.15):
+    """Sets of 1 to `most` vectors of `dims` dimensions near `topics` directions, as lists of lists."""
+    import math
+    near = lambda t, by: [math.sin(t * 0.37 + d * 0.71) + rng.uniform(-by, by) for d in range(dims)]
+    return [[near(rng.randrange(topics), noise) for _ in range(rng.randint(1, most))] for _ in range(count)]
+
+
+def _vec(v):
+    return "[" + ",".join(f"{x:.5f}" for x in v) + "]"
+
+
+def _set(vs):
+    return "{" + ",".join(f'"{_vec(v)}"' for v in vs) + "}"
+
+
+def t_x82_maxsim_limits():
+    """X82: MaxSim at its edges (red team round 39, A1 to A7). (a) A query set of zero vectors only, under cosine:
+    every row that has a member, at 1/2 a query vector, as a sequential scan gives them, alone, with a LIMIT and under
+    a filter; and beside other vectors; one zero vector by `<=>` too, on an expression's index and at proven.probes 1. (b) The planner's price: with every list searched, 32 query vectors take a
+    sequential scan and one vector the index, at proven.probes 2 too; a generic plan is priced for 32
+    vectors; the function's cost follows the query's size. (c) 200 query vectors on 120,000 members hold no more than the
+    session's budget (256 MB) more than one does, kept to their streams (fault maxsim_streams), and give the same rows. (d) Past the memory budget (fault maxsim_budget) one
+    pass over the table hands out the rest: the same rows, alone, under a filter, with an update of this transaction
+    not committed, and in a cursor that had handed rows out; and a node whose cache is gone reads the table once, not once
+    a query vector. (e) With no memory left, a set of 40 MB, a set of query vectors, a scan by 200 vectors and a scan by one
+    vector to the end of 120,000 rows give an ERROR of this session or the answer, and the server stays up. (f) proven.maxsim_depth 1 to 50 gives as many rows as
+    LIMIT 1 to 60 asks, in order. (g) A table whose only index is on an expression answers, by a sequential scan. (h)
+    proven.probes 1 to 8: LIMIT rows, in order, each at the operator's distance. (i) A scan by 32 vectors, whose streams go deep
+    on this data, takes a pass over the table once it has cost as much as one, and gives the same rows. At proven.probes 1,
+    kept to its streams, it finds nearly every nearest row: a row that a stream finds late is not taken to be far. (j) At
+    proven.probes 1 to 4, a LIMIT past the rows that a filter the index does not hold keeps gives all of them."""
+    import random
+    n = Node("m2", 28951).init().start()
+    extensions(n)
+    rng, D = random.Random(82), 16
+    sets = _topic_sets(rng, 3000, 10, D)
+    pg18 = n.one("SELECT current_setting('server_version_num')::int >= 180000")
+    with n.connect() as c:
+        c.execute(f"CREATE TABLE docs (id int PRIMARY KEY, tenant int, emb vector({D})[], half halfvec({D})[]) WITH (autovacuum_enabled = off)")
+        with c.cursor().copy("COPY docs (id, tenant, emb) FROM STDIN") as cp:
+            for i, vs in enumerate(sets):
+                cp.write_row((i, i % 5, _set(vs)))
+        c.execute(f"INSERT INTO docs (id, tenant, emb) VALUES (9001, 1, NULL), (9002, 1, '{{}}'), (9003, 1, %s)", (_set([[0.0] * D]),))
+        c.execute(f"UPDATE docs SET half = emb::halfvec({D})[]")
+        c.execute("CREATE INDEX docs_c ON docs USING proven (emb vector_set_cosine_ops, tenant) WITH (lists = 40)")
+        c.execute("CREATE INDEX docs_h ON docs USING proven (half halfvec_set_cosine_ops) WITH (lists = 40)")
+        c.execute("VACUUM ANALYZE docs")
+
+    def run(c, sql, args, index):
+        c.execute("SET enable_seqscan = %s; SET enable_bitmapscan = off; SET enable_indexscan = %s" % (("off", "on") if index else ("on", "off")))
+        return c.execute(sql, args).fetchall()
+
+    def same(a, b):
+        if [r[1] for r in a] != [r[1] for r in b]:
+            return False
+        last = a[-1][1] if a else None
+        return sorted(r[0] for r in a if r[1] != last) == sorted(r[0] for r in b if r[1] != last)
+
+    def told(c, sql, args, what):
+        lines = [r[0] for r in c.execute("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) " + sql, args).fetchall()]
+        return next((int(l.split(":")[1]) for l in lines if what in l), 0)
+
+    zero = [0.0] * D
+    a_bad = []
+    with n.connect() as c:
+        for q in ([zero], [zero, zero, zero], [zero, sets[5][0], zero]):
+            for col, ty in (("emb", f"vector({D})[]"), ("half", f"halfvec({D})[]")):
+                for tail in ("LIMIT 7", "", "OFFSET 2990"):
+                    for where in ("", "WHERE tenant = 3 " if col == "emb" else "WHERE id > 2900 "):
+                        sql = f"SELECT id, {col} <<=>> %s::{ty} AS d FROM docs {where}ORDER BY {col} <<=>> %s::{ty} {tail}"
+                        # (rows with no member: a plan without our index gives them too)
+                        g = [r for r in run(c, sql, (_set(q), _set(q)), True) if r[1] is not None]
+                        w = [r for r in run(c, sql, (_set(q), _set(q)), False) if r[1] is not None]
+                        if not same(g, w) or not g and "OFFSET" not in tail:
+                            a_bad.append((len(q), col, tail, where, len(g), len(w)))
+        half = run(c, f"SELECT DISTINCT 0, emb <<=>> %s::vector({D})[] FROM docs WHERE id < 100", (_set([zero, zero]),), False)
+        if half != [(0, 1.0)]:
+            a_bad.append(("not 1/2 a vector", half))
+        # (one zero vector, by `<=>`: as far from every set, 1/2; the index gave no row, round 39's fuzzer)
+        c.execute(f"CREATE INDEX docs_e ON docs USING proven ((emb::halfvec({D})[]) halfvec_set_cosine_ops) WITH (lists = 40) WHERE id < 1000")
+        for col, ty in (("emb", f"vector({D})"), ("half", f"halfvec({D})"), (f"(emb::halfvec({D})[])", f"halfvec({D})")):
+            for tail in ("LIMIT 7", "", "OFFSET 990"):
+                for where in (["", "WHERE tenant = 3 "] if col == "emb" else [""] if col == "half" else ["WHERE id < 1000 "]):
+                    for probes in (0, 1):
+                        c.execute(f"SET proven.probes = {probes}")
+                        sql = f"SELECT id, {col} <=> %s::{ty} AS d FROM docs {where}ORDER BY {col} <=> %s::{ty} {tail}"
+                        g = [r for r in run(c, sql, (_vec(zero),) * 2, True) if r[1] is not None]
+                        w = [r for r in run(c, sql, (_vec(zero),) * 2, False) if r[1] is not None]
+                        if len(g) != len(w) or not g and "OFFSET" not in tail or any(r[1] != 0.5 for r in g + w) or len({r[0] for r in g}) != len(g):
+                            a_bad.append(("<=>", col, tail, where, probes, len(g), len(w)))
+        c.execute("DROP INDEX docs_e; RESET proven.probes")
+    # (b) plans
+    q32, q1 = [rng.choice(sets)[0] for _ in range(32)], [sets[3][0]]
+    sql_of = lambda q: f"SELECT id FROM docs ORDER BY emb <<=>> '{_set(q)}'::vector({D})[] LIMIT 10"
+    with n.connect() as c:
+        node = lambda sql: next(w for w in ("Index Scan using docs_c", "Seq Scan") if w in "\n".join(r[0] for r in c.execute("EXPLAIN " + sql).fetchall()))
+        cost = lambda sql: float(c.execute("EXPLAIN " + sql).fetchone()[0].split("..")[1].split()[0])
+        plans = {"32": node(sql_of(q32)), "1": node(sql_of(q1))}
+        c.execute("SET proven.probes = 2")
+        plans["1, 2 lists"] = node(sql_of(q1))
+        c.execute(f"RESET proven.probes; SET plan_cache_mode = force_generic_plan; PREPARE g(vector({D})[]) AS SELECT id FROM docs ORDER BY emb <<=>> $1 LIMIT 10")
+        plans["generic"] = node(f"EXECUTE g('{_set(q1)}')")
+        c.execute("SET enable_indexscan = off")
+        costs = cost(sql_of(q1)), cost(sql_of(q32))
+    b_ok = plans == {"32": "Seq Scan", "1": "Index Scan using docs_c", "1, 2 lists": "Index Scan using docs_c", "generic": "Seq Scan"} and costs[1] > 1.1 * costs[0] > 0
+    # (c) memory
+    n.sql("CREATE TABLE many (id int, e vector(8)[])")
+    n.sql("INSERT INTO many SELECT g, ARRAY(SELECT array_agg(sin(g * 13 + j * 7 + d * d))::vector(8) FROM generate_series(1, 2) j, generate_series(1, 8) d GROUP BY j) FROM generate_series(1, 60000) g")
+    n.sql("CREATE INDEX many_i ON many USING proven (e vector_set_cosine_ops)")
+    n.sql("ANALYZE many")
+    q200 = [[rng.uniform(-1, 1) for _ in range(8)] for _ in range(200)]
+    grew = {}
+    for k in (1, 200):
+        with n.connect() as c:
+            c.execute("SET enable_seqscan = off; SET proven.inject_fault = 'maxsim_streams'")
+            sql = f"SELECT id, e <<=>> '{_set(q200[:k])}'::vector(8)[] AS d FROM many ORDER BY 2 LIMIT 10"
+            got, grew[k] = peak_anon(c, sql)
+            if k == 200:
+                c_same = same(got, run(c, sql, (), False))
+    c_ok = c_same and grew[200] - grew[1] < 290
+    # (d) one pass over the table
+    d_bad, passes = [], {}
+    q9 = [rng.choice(sets)[0] for _ in range(9)]
+    base = f"SELECT id, emb <<=>> '{_set(q9)}'::vector({D})[] AS d FROM docs %sORDER BY emb <<=>> '{_set(q9)}'::vector({D})[]"
+    with n.connect() as c:
+        c.execute("SET proven.inject_fault = 'maxsim_budget'")
+        for name, where, tail in (("limit", "", " LIMIT 40"), ("all", "", ""), ("filter", "WHERE tenant = 2 ", " LIMIT 40")):
+            sql = base % where + tail
+            g, w = run(c, sql, (), True), [r for r in run(c, sql, (), False) if r[1] is not None]
+            if not same(g, w):
+                d_bad.append((name, len(g), len(w)))
+            c.execute("SET enable_seqscan = off; SET enable_indexscan = on")
+            passes[name] = told(c, sql, (), "MaxSim Table Passes")
+    with n.connect(autocommit=False) as c:
+        c.execute("SET proven.inject_fault = 'maxsim_budget'")
+        c.execute(f"UPDATE docs SET emb = '{_set(q9)}' WHERE id = 77")
+        c.execute("DELETE FROM docs WHERE id % 50 = 1")
+        sql = base % "" + " LIMIT 40"
+        g, w = run(c, sql, (), True), run(c, sql, (), False)
+        if not same(g, w) or g[0][0] != 77:
+            d_bad.append(("own writes", g[:2], w[:2]))
+        c.rollback()
+        c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off")
+        c.execute("DECLARE cur CURSOR FOR " + base % "")
+        first = c.execute("FETCH 4 FROM cur").fetchall()
+        c.execute("SET LOCAL proven.inject_fault = 'maxsim_budget'")
+        rest = c.execute("FETCH ALL FROM cur").fetchall()
+        c.rollback()
+        w = [r for r in run(c, base % "", (), False) if r[1] is not None]
+        if not same(first + rest, w) or len({r[0] for r in first + rest}) != len(w):
+            d_bad.append(("cursor", len(first), len(rest), len(w)))
+        c.rollback()
+    # (a node with no cache: a generic plan made, and its locks held, before the cache went; the rows added and folded
+    # leave the backend's own map of the old cache behind)
+    with n.connect() as c:
+        run_p = f"EXECUTE p('{_set(q9)}')"
+        c.execute("SET enable_seqscan = off; SET enable_bitmapscan = off; SET plan_cache_mode = force_generic_plan")
+        c.execute(f"PREPARE p(vector({D})[]) AS SELECT id, emb <<=>> $1 AS d FROM docs ORDER BY emb <<=>> $1 LIMIT 15")
+        c.execute(run_p).fetchall()
+        c.execute("BEGIN")
+        c.execute("EXPLAIN " + run_p).fetchall()
+        n.sql("INSERT INTO docs (id, tenant, emb) SELECT 9100 + id, 1, emb FROM docs WHERE id BETWEEN 1 AND 300")
+        n.sql("SELECT proven_fold('docs_c'::regclass)")
+        for f in n.cache_files("docs_c"):
+            f.unlink()
+        n.flag("proven_pause_after_read")
+        g1 = c.execute(run_p).fetchall()
+        gone = [l for l in (r[0].strip() for r in c.execute("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) " + run_p).fetchall()) if "Table" in l or "Scan" in l]
+        c.execute("ROLLBACK")
+        g0 = run(c, base % "" + " LIMIT 15", (), False)
+    n.flag("proven_pause_after_read", False)
+    if not same(g0, g1):
+        d_bad.append(("no cache", g0[:2], g1[:2]))
+    if pg18 and (passes != {"limit": 1, "all": 1, "filter": 1} or not any("Proven MaxSim Table Passes: 1" in l for l in gone) or any("Table Searches" in l for l in gone)):
+        d_bad.append(("passes", passes, gone))
+    # (e) no memory
+    n.sql("CREATE TABLE longd (id int, e halfvec(500)[])")
+    n.sql("ALTER TABLE longd ALTER e SET STORAGE EXTERNAL")
+    n.sql("INSERT INTO longd SELECT 1, array_agg(array_fill(1 + g % 7, ARRAY[500])::real[]::halfvec(500)) FROM generate_series(1, 40000) g")
+    n.sql("CREATE TABLE single AS SELECT row_number() OVER () AS id, v FROM many, unnest(e) v")
+    n.sql("CREATE INDEX single_i ON single USING proven (v vector_cosine_ops)")
+    n.sql("ANALYZE single")
+    one = "[" + ",".join(["1"] * 500) + "]"
+    said = {}
+    cases = {"set, vector": (f"SELECT e <=> '{one}'::halfvec(500) FROM longd", 110), "set, set": (f"SELECT e <<=>> ARRAY['{one}'::halfvec(500)] FROM longd", 110),
+             "long query": ("SELECT '{\"[1,2,3]\"}'::vector(3)[] <<=>> array_agg('[1,2,3]'::vector(3)) FROM generate_series(1, 1500000)", 160),
+             "scan": (f"SELECT count(*) FROM (SELECT id FROM many ORDER BY e <<=>> '{_set(q200)}'::vector(8)[] LIMIT 3000) s", 12),
+             "tight scan": (f"SELECT count(*) FROM (SELECT id FROM many ORDER BY e <<=>> '{_set(q200)}'::vector(8)[] LIMIT 3000) s", 3),
+             "deep scan": (f"SELECT count(*) FROM (SELECT id FROM single ORDER BY v <=> '{_vec(q200[0])}'::vector(8)) s", 6)}
+    for name, (sql, room) in cases.items():
+        with n.connect() as c:
+            c.execute("SET enable_seqscan = off")
+            # (both caches mapped, so that the limit falls on the searches)
+            c.execute(f"SELECT id FROM many ORDER BY e <<=>> '{_set(q200[:1])}'::vector(8)[] LIMIT 1").fetchall()
+            c.execute(f"SELECT id FROM single ORDER BY v <=> '{_vec(q200[0])}'::vector(8) LIMIT 1").fetchall()
+            pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+            size = int(re.search(r"VmSize:\s+(\d+)", open(f"/proc/{pid}/status").read()).group(1)) // 1024
+            subprocess.run([*AS, "prlimit", f"--pid={pid}", f"--as={(size + room) << 20}"], check=True)
+            try:
+                said[name] = "answered " + str(c.execute(sql).fetchall())[:30]
+            except psycopg.Error as e:
+                said[name] = (e.sqlstate or "connection lost") + " " + str(e).splitlines()[0][:60]
+    e_ok = (all(v.startswith("answered") or v.startswith("53200") for v in said.values()) and said["tight scan"].startswith("53200") and
+            said["deep scan"].startswith("53200") and "terminated by signal" not in n.log())
+    # (f) the depth, and (h) some lists
+    f_bad, h_bad = [], []
+    with n.connect() as c:
+        for q in [[rng.choice(sets)[0] for _ in range(rng.randint(2, 8))] for _ in range(6)]:
+            true = dict(run(c, f"SELECT id, emb <<=>> '{_set(q)}'::vector({D})[] FROM docs", (), False))
+            c.execute("SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_indexscan = on")
+            for setting, values, bad in (("maxsim_depth", (1, 2, 7, 50), f_bad), ("probes", (1, 3, 8), h_bad)):
+                for v in values:
+                    c.execute(f"SET proven.{setting} = {v}")
+                    for k in (1, 5, 20, 60):
+                        g = c.execute(f"SELECT id, emb <<=>> '{_set(q)}'::vector({D})[] AS d FROM docs ORDER BY 2 LIMIT {k}").fetchall()
+                        if len(g) != k or [r[1] for r in g] != sorted(r[1] for r in g) or any(true[r[0]] != r[1] for r in g):
+                            bad.append((setting, v, k, len(g)))
+                c.execute(f"RESET proven.{setting}")
+    # (i) deep streams
+    i_bad, deep, hits = [], {}, {}
+    with n.connect() as c:
+        for q in [[rng.choice(sets)[0] for _ in range(32)] for _ in range(4)]:
+            sql = f"SELECT id, emb <<=>> '{_set(q)}'::vector({D})[] AS d FROM docs ORDER BY emb <<=>> '{_set(q)}'::vector({D})[] LIMIT 10"
+            true = run(c, sql, (), False)
+            for probes, fault in ((0, ""), (0, "maxsim_streams"), (1, ""), (1, "maxsim_streams")):
+                c.execute(f"SET proven.probes = {probes}; SET proven.inject_fault = '{fault}'")
+                g = run(c, sql, (), True)
+                if probes == 0 and not same(g, true) or len(g) != 10 or [r[1] for r in g] != sorted(r[1] for r in g):
+                    i_bad.append((probes, fault, len(g)))
+                hits[probes, fault] = hits.get((probes, fault), 0) + len({r[0] for r in g} & {r[0] for r in true})
+                deep[probes, fault] = deep.get((probes, fault), 0) + told(c, sql, (), "MaxSim Table Passes")
+            c.execute("RESET proven.probes; RESET proven.inject_fault")
+    i_ok = not i_bad and hits[1, "maxsim_streams"] >= 34 and (not pg18 or deep[0, ""] > 0 and deep[0, "maxsim_streams"] == deep[1, "maxsim_streams"] == 0)
+    # (j) a large LIMIT under a filter that the index does not hold (before: as few as 8 of 20 rows)
+    j_bad = []
+    with n.connect() as c:
+        c.execute("SET enable_seqscan = off; SET enable_bitmapscan = off")
+        for probes in (1, 2, 4):
+            c.execute(f"SET proven.probes = {probes}")
+            for mod, k in ((13, 215), (54, 60), (54, 1000), (150, 60), (150, 215)):
+                have = min(k, c.execute(f"SELECT count(emb) FROM docs WHERE id < 3000 AND id % {mod} = 0").fetchone()[0])
+                for nq in (2, 5, 16):
+                    q = _set([rng.choice(sets)[0] for _ in range(nq)])
+                    got = c.execute(f"SELECT id FROM docs WHERE id < 3000 AND id % {mod} = 0 ORDER BY emb <<=>> '{q}'::vector({D})[] LIMIT {k}").fetchall()
+                    if len({r[0] for r in got}) != have or len(got) != have:
+                        j_bad.append((probes, mod, k, nq, len(got), have))
+    # (g) an expression index
+    n.sql("CREATE TABLE ex AS SELECT id, emb FROM docs WHERE id < 500")
+    n.sql(f"CREATE INDEX ex_i ON ex USING proven ((emb::halfvec({D})[]) halfvec_set_cosine_ops)")
+    n.sql("ANALYZE ex")
+    g_said = []
+    with n.connect() as c:
+        for off in ("SET enable_seqscan = on", "SET enable_seqscan = off"):
+            c.execute(off)
+            for k in (1, 9):
+                try:
+                    g_said.append(len(c.execute(f"SELECT id FROM ex ORDER BY (emb::halfvec({D})[]) <<=>> '{_set(q9[:k])}'::halfvec({D})[] LIMIT 5").fetchall()))
+                except psycopg.Error as e:
+                    g_said.append(str(e).splitlines()[0][:90])
+    alive = "terminated by signal" not in n.log() and "PANIC" not in n.log()
+    check("X82: MaxSim's edges: zero query vectors, the planner's price, 200 query vectors' memory, one table pass past the budget or with no "
+          "cache, no memory, the depth's LIMIT, an expression index, some lists, deep streams, a large LIMIT under a filter",
+          not a_bad and b_ok and c_ok and not d_bad and e_ok and not f_bad and g_said == [5] * 4 and not h_bad and i_ok and not j_bad and alive,
+          f"(a) {len(a_bad)} differ {a_bad[:3]}; (b) {plans}, sequential costs {costs}; (c) MB with 1 and 200 vectors {grew}, same rows {c_same}; "
+          f"(d) {d_bad[:3]}, passes {passes}, no cache {gone}; (e) {said}; (f) {len(f_bad)} {f_bad[:3]}; (g) {g_said}; (h) {len(h_bad)} {h_bad[:3]}; (i) {i_bad[:3]}, passes {deep}, of 40 nearest {hits}; (j) {len(j_bad)} {j_bad[:4]}; no crash {alive}")
+    n.destroy()
+
+
+def t_x83_approximate_searches_of_sets():
+    """X83: a search of some lists over an index of sets, by one vector (red team round 39, E1). A set's nearest member
+    can lie in a list the search did not read: the set went out under too high a distance, and the executor raised "index
+    returned tuples in wrong order". For each operator class of sets, at proven.probes 1, 2 and 8, LIMIT 1, 10 and 60, for 25
+    queries, and to a cursor's end: no error, as many rows as asked, each once, at the operator's distance, in order; after
+    deletes, updates and inserts too, and in a prepared statement's generic plan, under a filter and at proven.tail 1.
+    At every list the rows are exact."""
+    import random
+    n = Node("m3", 28952).init().start()
+    extensions(n)
+    rng, D = random.Random(83), 24
+    sets = _topic_sets(rng, 4000, 14, D, noise=0.4)
+    with n.connect() as c:
+        c.execute(f"CREATE TABLE docs (id int PRIMARY KEY, tenant int, emb vector({D})[], half halfvec({D})[]) WITH (autovacuum_enabled = off)")
+        with c.cursor().copy("COPY docs (id, tenant, emb) FROM STDIN") as cp:
+            for i, vs in enumerate(sets):
+                cp.write_row((i, i % 4, _set(vs)))
+        c.execute(f"UPDATE docs SET half = emb::halfvec({D})[]")
+        c.execute("VACUUM ANALYZE docs")
+    queries = [vs[0] for vs in _topic_sets(rng, 25, 1, D, noise=0.6)]
+    bad, checked, found, errors = [], 0, {}, 0
+    for op, col, ty, cls in (("<=>", "emb", "vector", "vector_set_cosine_ops"), ("<->", "emb", "vector", "vector_set_l2_ops"),
+                             ("<=>", "half", "halfvec", "halfvec_set_cosine_ops"), ("<->", "half", "halfvec", "halfvec_set_l2_ops")):
+        n.sql(f"CREATE INDEX docs_i ON docs USING proven ({col} {cls}, tenant) WITH (lists = 60)")
+        for state in ("built", "changed"):
+            if state == "changed":
+                n.sql("DELETE FROM docs WHERE id % 9 = 4")
+                n.sql(f"UPDATE docs SET tenant = tenant WHERE id % 7 = 3")
+                n.sql(f"INSERT INTO docs SELECT id + 10000 + (SELECT max(id) FROM docs), tenant, emb, half FROM docs WHERE id % 40 = 5")
+            with n.connect() as c:
+                c.execute("SET enable_seqscan = off; SET enable_bitmapscan = off")
+                for qi, q in enumerate(queries if state == "built" else queries[:8]):
+                    true = dict(c.execute(f"SELECT id, {col} {op} '{_vec(q)}'::{ty}({D}) FROM docs").fetchall())
+                    order = sorted(true.values())
+                    for setting, probes in (("", 1), ("", 2), ("", 8), ("SET proven.tail = 1", 2), ("", 0)):
+                        c.execute(f"RESET proven.tail; SET proven.probes = {probes}; {setting}")
+                        for k in (1, 10, 60) if setting == "" else (10,):
+                            for where in ("", "WHERE tenant = 2 ") if k == 10 else ("",):
+                                checked += 1
+                                try:
+                                    g = c.execute(f"SELECT id, {col} {op} '{_vec(q)}'::{ty}({D}) AS d FROM docs {where}ORDER BY {col} {op} '{_vec(q)}'::{ty}({D}) LIMIT {k}").fetchall()
+                                except psycopg.Error as e:
+                                    errors += 1
+                                    bad.append((cls, state, probes, k, str(e).splitlines()[0][:60]))
+                                    continue
+                                ds = [r[1] for r in g]
+                                if len(g) != k or ds != sorted(ds) or len({r[0] for r in g}) != k or any(true[r[0]] != r[1] for r in g):
+                                    bad.append((cls, state, probes, k, len(g)))
+                                if where == "":
+                                    hit = sum(d <= order[k - 1] for d in ds)
+                                    f = found.setdefault(probes, [0, 0])
+                                    f[0], f[1] = f[0] + hit, f[1] + k
+                                    if probes == 0 and hit != k:
+                                        bad.append((cls, state, "exact", k, hit))
+                c.execute("RESET proven.tail; SET proven.probes = 1")
+                c.execute(f"SET plan_cache_mode = force_generic_plan; PREPARE p({ty}({D})) AS SELECT id, {col} {op} $1 AS d FROM docs ORDER BY {col} {op} $1 LIMIT 30")
+                for q in queries[:6]:
+                    try:
+                        ds = [r[1] for r in c.execute(f"EXECUTE p('{_vec(q)}')").fetchall()]
+                        if len(ds) != 30 or ds != sorted(ds):
+                            bad.append((cls, state, "prepared", len(ds)))
+                    except psycopg.Error as e:
+                        errors += 1
+                        bad.append((cls, state, "prepared", str(e).splitlines()[0][:60]))
+            with n.connect(autocommit=False) as c:
+                c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL proven.probes = 2")
+                try:
+                    c.execute(f"DECLARE cur CURSOR FOR SELECT id, {col} {op} '{_vec(queries[0])}'::{ty}({D}) AS d FROM docs ORDER BY {col} {op} '{_vec(queries[0])}'::{ty}({D})")
+                    rows = []
+                    while got := c.execute("FETCH 500 FROM cur").fetchall():
+                        rows += got
+                    ds = [r[1] for r in rows]
+                    # (rows nearer than one handed out before stay out of a search that guesses: most come)
+                    if ds != sorted(ds) or len({r[0] for r in rows}) != len(rows) or len(rows) < 0.5 * n.one("SELECT count(*) FROM docs"):
+                        bad.append((cls, state, "cursor", len(rows)))
+                except psycopg.Error as e:
+                    errors += 1
+                    bad.append((cls, state, "cursor", str(e).splitlines()[0][:60]))
+                c.rollback()
+        n.sql("DROP INDEX docs_i")
+    share = {p: round(a / b, 3) for p, (a, b) in found.items()}
+    check("X83: searches of some lists over sets of vectors, by one vector: in order at the operator's distances, no wrong-order error, as many rows as asked",
+          not bad and checked > 1000 and share[0] == 1.0 and share[8] > 0.8 and "terminated by signal" not in n.log(),
+          f"{checked} searches, {errors} errors, {len(bad)} wrong {bad[:4]}; share of the nearest found by lists read {share}")
     n.destroy()
 
 

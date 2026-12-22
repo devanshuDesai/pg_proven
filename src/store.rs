@@ -297,6 +297,15 @@ impl Meta {
     pub(crate) fn mark(&self) -> Mark {
         Mark { generation: self.generation, delta_start: self.delta_start, delta_bytes: self.delta_bytes }
     }
+    /// Rows the cache holds.
+    fn held(&self) -> usize {
+        if self.cached_rows > 0 { self.cached_rows as usize } else { self.rows() + (self.folded as usize).checked_div(self.record_len()).unwrap_or(0) }
+    }
+    /// Rows the index holds, folded and not (one a vector in an index of sets), vacuum's removals since the
+    /// last fold among them.
+    pub(crate) fn entries(&self) -> usize {
+        self.held() + self.unfolded()
+    }
     /// Delta records not folded into the cache.
     pub(crate) fn unfolded(&self) -> usize {
         ((self.delta_bytes - self.folded) as usize).checked_div(self.record_len()).unwrap_or(0)
@@ -767,10 +776,11 @@ pub(crate) struct Mapped {
     pub(crate) advising: Cell<u32>,
     /// Whether the rows' first level is marked as read at random (`first_level_by_row`).
     first_by_row: Cell<bool>,
-    /// The basis's pages locked in memory, if they are (`lock_basis`).
-    _locked: LockedBasis,
+    /// The basis's pages locked in memory, if they are, once a search of this map rotates with it
+    /// (`lock_basis`).
+    basis_locked: std::cell::OnceCell<LockedBasis>,
     /// The same for the basis's int16 copy, once a search of this map may use it (`lock_short`).
-    short_locked: std::cell::OnceCell<LockedBasis>,
+    short_locked: std::cell::OnceCell<(LockedBasis, bool)>,
     _map: crate::sigbus::Guarded,
 }
 
@@ -2194,8 +2204,7 @@ pub(crate) fn fold_room(meta: &Meta) -> (bool, u64, u64) {
     if meta.cache_bytes == 0 {
         return (true, 0, 0);
     }
-    let held = if meta.cached_rows > 0 { meta.cached_rows as usize } else { meta.rows() + (meta.folded as usize).checked_div(meta.record_len()).unwrap_or(0) };
-    let need = meta.cache_bytes + meta.cache_bytes / held.max(1) as u64 * meta.unfolded() as u64;
+    let need = meta.cache_bytes + meta.cache_bytes / meta.held().max(1) as u64 * meta.unfolded() as u64;
     let need = need + need / 16;
     let free = roots().into_iter().map(free_at).max().unwrap_or(u64::MAX);
     (free >= need, need, free)
@@ -3287,6 +3296,10 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
     let seg = match Segment::from_bytes(bytes) {
         Ok(seg) => seg,
         Err(_) if failed(&map).is_some() => return None,
+        // (bytes of the header or its table that changed after this server found the file sound: the
+        // file is read whole again, and is damaged if it fails its checksum now, not an ERROR at
+        // every search, insert and VACUUM until something reads it whole; round 39, C6)
+        Err(_) if sealed_sum(checksum_ticked(bytes, || pgrx::check_for_interrupts()), id.as_ref()) != word(end) || map.failed().is_some() => return None,
         Err(e) => error!("proven: {e} ({})", path.display()),
     };
     read_at_random(&seg);
@@ -3324,8 +3337,7 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
         return None;
     }
     let (sum, file) = (word(end), (path.to_path_buf(), stat));
-    let locked = lock_basis(&seg);
-    Some(Rc::new(Mapped { seg, columns, bytes, private, kept: RefCell::new(Vec::new()), signatures: RefCell::new(Vec::new()), orders: RefCell::new(Vec::new()), id, mask: std::cell::OnceCell::new(), sum, file, through: Cell::new(0), advising: Cell::new(0), first_by_row: Cell::new(false), _locked: locked, short_locked: std::cell::OnceCell::new(), _map: map }))
+    Some(Rc::new(Mapped { seg, columns, bytes, private, kept: RefCell::new(Vec::new()), signatures: RefCell::new(Vec::new()), orders: RefCell::new(Vec::new()), id, mask: std::cell::OnceCell::new(), sum, file, through: Cell::new(0), advising: Cell::new(0), first_by_row: Cell::new(false), basis_locked: std::cell::OnceCell::new(), short_locked: std::cell::OnceCell::new(), _map: map }))
 }
 
 /// The cache file `meta` names on this node, read whole from the file system now, and whether it is
@@ -3490,8 +3502,8 @@ impl Drop for LockedBasis {
 
 /// Locks the pages of the segment's basis in this process's memory (`mlock`) and has the kernel
 /// check the basis once (`Segment::trust_basis`), so that searches that rotate with it (every exact
-/// search, and every search at 1,024 dimensions or fewer: `proven.half_basis`) read it without
-/// checking it again. The read checks are there for bytes that change under the map after they
+/// search, and every search at 1,024 dimensions or fewer: `proven.half_basis`; not those that rotate
+/// with its int16 copy, `lock_short`) read it without checking it again. The read checks are there for bytes that change under the map after they
 /// were checked: a page the system dropped and then read again from a damaged block. A locked page
 /// is never dropped. The basis is the largest unit such a search reads whole (512 x 768 floats,
 /// 1.5 MB, on Cohere's rows), and its check was 12% of a backend's samples under a filter of 1 in
@@ -3499,10 +3511,8 @@ impl Drop for LockedBasis {
 /// Linux: five bases of that size) or would pass `LOCK_AT_MOST`, searches check the basis as they
 /// read it, as before. A segment without read checks has nothing to check, and is not locked. The
 /// lock ends when the map does (`munmap`), with the returned guard, which the map keeps; a child
-/// process does not keep it, nor the trust (the kernel keeps it for this process's id). Called
-/// last before the map is made, so that no early return leaves pages locked that `LOCKED` counts
-/// for a map that is gone.
-pub(crate) fn lock_basis(seg: &Segment) -> LockedBasis {
+/// process does not keep it, nor the trust (the kernel keeps it for this process's id).
+fn lock_basis(seg: &Segment) -> LockedBasis {
     if seg.check_kind() == proven::CheckKind::None {
         return LockedBasis(0);
     }
@@ -3515,22 +3525,35 @@ pub(crate) fn lock_basis(seg: &Segment) -> LockedBasis {
 }
 
 impl Mapped {
+    /// Before a search of this map: locks what it rotates its query with, the first time one does.
+    /// That is the basis's int16 copy where the search may use it (`short`) and the copy can be
+    /// locked and passes its check (`lock_short`), and otherwise the basis (`lock_basis`). Never
+    /// both for one kind of search, so that `RLIMIT_MEMLOCK` holds more indexes: at 1,536
+    /// dimensions the basis takes 6.4 MB and its copy 3.2 of the default 8 MB (round 39, C2). Not
+    /// as the map is made: a backend that maps a cache and never searches it locks nothing.
+    pub(crate) fn lock_for(&self, short: bool) {
+        if !(short && self.lock_short()) {
+            self.basis_locked.get_or_init(|| lock_basis(&self.seg));
+        }
+    }
+
     /// Where the cache keeps the basis's int16 copy (PROVEN10, `WITH (int16_basis = true)`), locks
     /// its pages as `lock_basis` does the basis's and has the kernel check it once
-    /// (`Segment::trust_short_basis`), the first time a search of this map may rotate with it
-    /// (`proven.int16_basis`, on a machine with a kernel that reads it). Only then do searches read
-    /// it: where the lock or the check fails they use the basis, and this map does not try again.
-    /// Not as the map is made, so that a backend that never uses the copy locks nothing for it.
-    pub(crate) fn lock_short(&self) {
-        self.short_locked.get_or_init(|| {
+    /// (`Segment::trust_short_basis`); whether searches may read it. Where the lock or the check
+    /// fails they use the basis, and this map does not try again. A copy that fails its check is
+    /// damage to the cache file, which is then removed and made again (`damaged`), as for any other
+    /// part of it; this search goes on with the basis.
+    fn lock_short(&self) -> bool {
+        let (_, trusted) = self.short_locked.get_or_init(|| {
             let locked = lock_pages(self.seg.short_basis_bytes(), "int16 copy of the basis");
-            // (the cache file is damaged there, which a whole read of it, as proven_verify makes,
-            // reports; the copy is never read, so it gives no answer)
-            if locked.0 > 0 && !self.seg.trust_short_basis() {
-                log!("proven: the int16 copy of an index's basis failed its check when it was locked in memory: searches use the stored basis");
+            let trusted = locked.0 > 0 && self.seg.trust_short_basis();
+            if locked.0 > 0 && !trusted {
+                log!("proven: the int16 copy of the basis in the cache file {} failed its check: this search uses the stored basis, and the cache is made again", self.file.0.display());
+                self.damaged();
             }
-            locked
+            (locked, trusted)
         });
+        *trusted
     }
 }
 

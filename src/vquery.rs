@@ -529,16 +529,23 @@ unsafe fn nearest(fcinfo: pg_sys::FunctionCallInfo, metric: Metric) -> Option<f6
     // SAFETY: two non-null arguments, a vector[] and a vector or a halfvec[] and a halfvec.
     unsafe {
         let args = (*fcinfo).args.as_slice(2);
-        let kind = crate::am::kind_of(pg_sys::get_fn_expr_argtype((*fcinfo).flinfo, 1));
+        set_distance(args[0].value, args[1].value, crate::am::kind_of(pg_sys::get_fn_expr_argtype((*fcinfo).flinfo, 1)), metric)
+    }
+}
+
+/// `nearest`, for a set and a query vector of `kind`.
+pub(crate) unsafe fn set_distance(set: pg_sys::Datum, query: pg_sys::Datum, kind: crate::am::Kind, metric: Metric) -> Option<f64> {
+    // SAFETY: two non-null datums, an array of vectors of `kind` and a vector of `kind`.
+    unsafe {
         let mut q = Vec::new();
-        crate::am::floats(args[1].value, kind, &mut q);
+        crate::am::floats(query, kind, &mut q);
         // (as a set of one query vector: the same arithmetic as `<<->>` and `<<=>>`, so that
         // `doc <=> q` and `doc <<=>> ARRAY[q]` agree to the last bit)
-        let mut query = crate::maxsim::Prepared::new(metric);
-        query.push(&q);
-        let mut doc = Vec::new();
-        let n = crate::maxsim::members(args[0].value, kind, metric, q.len(), &mut doc);
-        crate::maxsim::sum(&doc, n, &query)
+        let mut prepared = crate::maxsim::Prepared::new(metric);
+        prepared.push(&q);
+        let mut near = crate::maxsim::Near::default();
+        near.read(set, kind, &prepared);
+        near.sum(&prepared)
     }
 }
 

@@ -5,7 +5,7 @@ kernel, whose answers come with bounds. With the default settings an index scan 
 return the rows `ORDER BY embedding <-> $1 LIMIT k` returns without an index, and with a sound
 cache file did on every query tested, on the builds tested; a setting trades some of them for
 speed. Which tests ran on which build is in open-search-bench's JOURNAL: the full suites
-(tests/check.sql and every test of tests/once.py) did not run on every build, and a change is
+(sql/check.sql and every test of tests/once.py) did not run on every build, and a change is
 committed after the tests it touches pass, so a commit can be newer than the last full run.
 It is much faster than a sequential scan on most queries, not all: under a filter on a column the
 index was not given, one that keeps almost no rows, or 1% to 3% of them under an index of its own,
@@ -849,9 +849,12 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   cache, it locks the basis's pages in memory (`mlock`) and checks them once. Linux does not drop
   locked pages, so it does not read them again from a damaged block, and later searches in that
   backend skip the check. Under a filter of 1 row in 10,000, one client, a search then used 199 µs
-  of server CPU against 251 µs before: the same as an index without read checks (203 µs). The
-  locked pages are the cache file's own pages: the lock makes no copy, and it keeps them in memory
-  while the backend has the cache mapped. The lock counts against `RLIMIT_MEMLOCK` (8 MB a process
+  of server CPU, about the same as an index without read checks (203 µs). The runs before the change
+  gave 251 µs, but the index without read checks also ran slower in them (243 µs), so the change
+  itself took about 12 µs (5%). The locked pages are the cache file's own pages: the lock makes no
+  copy, and it keeps them in memory while the backend has the cache mapped. An idle backend keeps
+  the map of the cache it last searched, and so its locked pages, until it next searches the index
+  or ends, even after a fold or a REINDEX has removed the file. The lock counts against `RLIMIT_MEMLOCK` (8 MB a process
   by default on Linux: five bases of this size), and a backend locks at most 32 MB of bases. When
   `mlock` fails or would pass that, the backend checks the basis at each search as before and logs
   the reason at `DEBUG1`. In a backend that locked it, the read checks no longer cover the basis
@@ -868,16 +871,22 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   read checks, x86 with AVX2) also keeps the basis in the cache in 16-bit integers, half the
   bytes (0.8 MB at 768 dimensions), with a proved bound on what the copy changes in the rotated
   query. Searches add that bound to every row's bounds, so an exact search still proves its
-  answer. On Cohere 1M (768 dimensions, one client, 16 pairs of connections in turns of 200
-  queries) it took 6% off a backend's time a query under a filter that keeps 1 row in 1,000 (95%
-  interval 2% to 10%) and 15% at 1 in 10,000 (7% to 22%). Exact searches of all rows took the
-  same time (within 2.5%), as did the others measured (JOURNAL P146 and P147 in
-  open-search-bench). Set it for an index with many small tenants. It is taken at CREATE INDEX
+  answer. On Cohere 1M (768 dimensions, one client, two runs) it took 5% to 6% off a backend's time a
+  query under a filter that keeps 1 row in 1,000, and 8% to 15% at 1 in 10,000. Exact searches of
+  all rows took the same time (within 2.5%). Other searches showed no clear difference, in single
+  pairs of runs (JOURNAL P146 and P147 in open-search-bench). Set it for an index with many small tenants. It is taken at CREATE INDEX
   and REINDEX; a fold, and a cache made again from the table, keep what the last build made. A
   backend locks the copy's pages in memory and checks them the first time it searches with it;
   `proven.int16_basis = off` makes a session search with the stored basis, and lock none for the
-  copy. On a machine that cannot use the copy, a build keeps none. Only 200 and 768 dimensions
-  were measured. Earlier builds cannot read an index with the copy (see Upgrading).
+  copy. Only 200 and 768 dimensions were timed. At 1,536 the copy takes 3.2 MB, and under the
+  default 8 MB of `RLIMIT_MEMLOCK` a backend has room to lock it unless it has locked the stored
+  basis too (6.4 MB), as it does after a search with `proven.int16_basis` off. At 3,072 a build
+  keeps none. A build that is asked for a copy and keeps none says so in a NOTICE, and why
+  (too many dimensions, no AVX2, or an index without read checks or with `codes_in_pages`), and
+  `proven_index_info` shows each index's `cache_layout` (PROVEN10 has the copy). Before kernel
+  68cedbb an exact search with the copy could return no rows: where a query's values were near the
+  end of the float range and the rows' near zero (rows of 1e-6, a query of 1e34), the bound
+  overflowed (red team round 39). Earlier builds cannot read an index with the copy (see Upgrading).
 - **Giving the disk back.** An index's cache file is removed as the transaction commits (or
   prepares) that drops the index (`DROP INDEX`, `TABLE`, `SCHEMA`, `EXTENSION`, `OWNED`, a
   temporary table's `ON COMMIT DROP`, and `REINDEX CONCURRENTLY`'s old index), gives it a new file
@@ -1703,8 +1712,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   Postgres guesses LangChain's `collection_id = $2` keeps a quarter of the rows (one of four
   collections) where one collection holds 90%, and a forced generic plan of its category filter
   took 1.7 to 2.5 times the time of plans for the values, with a higher share found (P97). The
-  plan cache in auto mode keeps plans for the values for that statement: with its LIMIT a
-  parameter, the generic plan costs 200 times more. On Cohere 1M, four framework queries with JSONB filters bound as parameters took 17
+  plan cache in auto mode kept plans for the values for that statement, before P140's price: with
+  its LIMIT a parameter, the generic plan cost 200 times more. On Cohere 1M, four framework queries with JSONB filters bound as parameters took 17
   to 64 ms at `proven.recall` 0.9 to 0.99, and found at least the target less 0.02 (P94). Priced as
   reading every row before pg_proven 7c2a81b, they got a parallel sequential scan: 364 to 447 ms.
   Where the share test cannot run (no LIMIT reaches the scan, as under an Incremental Sort or in a
@@ -2169,10 +2178,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   `doc <<->> query` take a set of vectors on each side (`vector[]` or `halfvec[]`). They give the
   sum, over the query's vectors, of each one's distance (`<=>` or `<->`) to its nearest member of
   `doc`. For vectors of unit length, `<<=>>` is the number of query vectors less ColBERT's MaxSim
-  score, so `ORDER BY tokens <<=>> $1 LIMIT 10` gives the ten documents of the highest MaxSim.
+  score, so `ORDER BY tokens <<=>> $1 LIMIT 10` gives the ten documents of the highest MaxSim. An
+  index orders by the operator of its class only: a cosine class by `<<=>>`, an L2 class by `<<->>`.
   `proven_maxsim(doc, query)` gives the score itself (the sum of each query vector's largest cosine
   with a member; a zero query vector adds nothing). An index of sets (`vector_set_cosine_ops`,
-  `vector_set_l2_ops`, `halfvec_set_cosine_ops`, `halfvec_set_l2_ops`) orders by both operators; an
+  `vector_set_l2_ops`, `halfvec_set_cosine_ops`, `halfvec_set_l2_ops`) orders by its operator; an
   index made before 0.3.0 takes them after `ALTER EXTENSION pg_proven UPDATE`.
 
   The scan runs one ordered scan of the same index for each query vector (a stream: rows by their
@@ -2184,14 +2194,48 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   has no recall table, so the streams search every list. `proven.maxsim_depth` (default 0) stops
   each stream after that many rows; the rows met then come out in their exact order, a row no stream
   met is missed, and a scan that runs out of rows met before its LIMIT reads each stream twice as
-  deep. A query takes at most 1,024 vectors (an error names the number); an empty query set gives
-  no rows; vectors of another dimension give an error; an index on an expression cannot order by a
+  deep. Rows met late can be nearer than rows handed out, and are left out then: under a filter that
+  the index does not hold, or with no LIMIT in reach (an Incremental Sort, a cursor), a scan with a
+  depth can return fewer rows than qualify, as other approximate scans do.
+
+  How deep the streams must go depends on the data. Where the query's vectors are far from every
+  member, or many rows are at about one distance, no plan can tell it before. So once the streams'
+  rows have cost what one pass over the table would, the scan takes that pass, scores every row, and
+  hands out the rest in order: the same rows. It does so too where the streams would hold more than
+  the session's memory budget (`work_mem` times `hash_mem_multiplier`, at least 256 MB, shared with
+  the lists of the session's `==>` scans), and where the server has no cache of the index yet. A pass
+  holds 16 bytes a row. `EXPLAIN ANALYZE` shows it as `Proven MaxSim Table Passes`. An index whose
+  predicate calls code of the table's owner takes no pass in another user's session: past the budget
+  its scan stops with an ERROR.
+
+  A zero query vector is 1/2 from every member under cosine (`<=>` from a set to a zero vector too;
+  between two vectors pgvector gives NaN). A query takes at most 1,024 vectors (an error names the number); an empty query set gives
+  no rows; vectors of another dimension give an error; an index on an expression is not used to order by a
   set (index the column); and the scan needs an MVCC snapshot. Under `SERIALIZABLE` each stream takes
   the predicate locks an ordered scan takes. On Postgres 18, `EXPLAIN ANALYZE` shows `Proven MaxSim
-  Streams`, `Proven MaxSim Stream Rows`, `Proven MaxSim Rows Scored`, `Rows Not Visible` and `Rows
-  Dropped`. `tests/once.py` X81 checks 240 queries against a sequential scan's order, the operators
-  and function against a computation in Python, the depth, and the errors.
+  Streams`, `Proven MaxSim Stream Rows`, `Proven MaxSim Rows Scored`, `Rows Not Visible`, `Rows
+  Dropped` and `Table Passes`. `tests/once.py` X81 checks 240 queries against a sequential scan's
+  order, and both operators, over `vector[]` and `halfvec[]`, against a computation in Python; X82
+  checks the limits above, the planner's choice and a session with no memory left; X83 checks
+  approximate searches of sets by one vector.
 
+  Which plan is faster depends on the number of query vectors. On ColBERT-sized data (25,000 rows,
+  805,130 vectors of 128 dimensions in `halfvec[]`, made for the test; 4 cores; medians in ms,
+  LIMIT 10):
+
+  | Query vectors | 1 | 2 | 4 | 8 | 16 | 32 |
+  |---|---|---|---|---|---|---|
+  | Index, every list (exact) | 104 | 388 | 392 | 1,084 | 1,827 | 2,746 |
+  | Sequential scan (exact) | 496 | 385 | 430 | 532 | 756 | 1,440 |
+  | Sequential scan, 3 workers (exact) | 122 | 125 | 132 | 167 | 247 | 371 |
+
+  So an exact search by a whole ColBERT query (32 vectors) is a sequential scan's work, and the
+  planner chose the faster plan, or one of about the same time, in each case. For that work give the
+  table workers: sets are stored out of line, so Postgres sees a small table and plans none until
+  you run `ALTER TABLE docs SET (parallel_workers = 3)`. The index's use is approximate search. With
+  32 query vectors, `proven.probes = 1` took 21 to 24 ms and found 0.98 of the true ten over 60
+  queries, and 4 took 32 to 36 ms and found 1.000. The best number of lists depends on your data: measure
+  it on your own queries.
 
 `sql/check.sql` runs index scans against sequential scans through a row's whole life
 (build, inserts, folds, updates, deletes, vacuum, reindex; both operators; with and without
@@ -2344,11 +2388,21 @@ output folder).
   there, so a build that would just fit may be refused. The check reserves nothing: two builds
   or rebuilds that start together (two rebuild workers after a restart with `proven.preload`, or
   `pg_restore -j`) each see the whole room, and past it the second's arrays fail with the ERROR
-  but its threads' buffers end the backend. Other allocations, smaller and not sized by rows, can
-  still end the backend if the limit is reached at one of them. `tests/once.py` X62 (it fails on
-  the code before: three crash restarts) and X64 (a mask made from the pages under a fault that
+  but its threads' buffers end the backend. A search's arrays grow in the kernel, where a failed
+  allocation does end the backend, so a search that asks for many rows (a LIMIT of about 2,300 or
+  more, a filter that keeps about 3,300 rows or more and at most an eighth of the index, and each
+  query vector's stream of a MaxSim scan) first asks the system for that much memory and gives it
+  back: refused, the search is the same ERROR (round 39, A3: before, a search to the end of 120,000
+  rows, or a MaxSim of 200 query vectors, ended every session where memory ran out). This check
+  reserves nothing either, and a `==>` search by radius does not make it. Other allocations, smaller
+  and not sized by rows, can still end the backend if the limit is reached at one of them. `tests/once.py` X62 (it fails on
+  the code before: three crash restarts), X82 (part (e)) and X64 (a mask made from the pages under a fault that
   fails its arrays). Under the default overcommit, and in
   Kubernetes, memory exhaustion ends in the OOM killer whatever the index.
+- One crash restart of the server has no known cause. On 2026-12-18 one run of `tests/once.py` W2 on
+  Postgres 18 ended in one, while the test ended fold workers with `pg_terminate_backend` at random
+  points of their folds. The server's log was not kept, and the
+  test passed in each run after it.
 - Concurrent inserts take turns on the metapage (eight clients: 10,000 to 15,000 rows a second
   on 100k rows). At 1M rows, three clients inserted 2,679 to 3,006 rows a second against
   VectorChord's 3,710 to 4,210 (two runs). The difference is CPU: an insert takes 0.41 ms to
@@ -2443,22 +2497,39 @@ adds the sums.
 section, an int16 copy of the basis, in its cache and in the model its pages keep (PROVEN10).
 Builds before the option cannot read such an index:
 
-- A standby on an earlier build answers from a sequential scan: the same rows, but slowly. Its
-  worker cannot make the cache, says so in the log ("a model's kind of read checks is unknown"),
-  and tries again after growing pauses. A session there that sets `proven.rebuild_wait` above 0
-  waits that long at each search.
-- A primary taken back to an earlier build stops each search that uses the index, and each insert
-  into its table, with the ERROR above, until you REINDEX it. That build ignores the option at
-  REINDEX and writes PROVEN09, but it refuses to `SET` another option of the index until you
-  `RESET (int16_basis)`.
+- A standby on an earlier build that has the index's cache file stops each search of that index with
+  the ERROR above, which names the file. An ordinary base backup copies the file, so most standbys
+  have it; so does a standby that ran this build and was taken back. You cannot REINDEX on a standby:
+  delete the file it names there (`$PGDATA/pg_proven/5/...seg`), or REINDEX the index on the primary
+  without the option.
+- A standby on an earlier build without the file answers from a sequential scan: the same rows, but
+  slowly. Its worker cannot make the cache, says so in the log ("a model's kind of read checks is
+  unknown"), and tries again after growing pauses. A session there that sets `proven.rebuild_wait`
+  above 0 waits that long at each search.
+- A primary taken back to an earlier build stops each search that uses the index, each insert
+  into its table and each VACUUM of the table with the ERROR above, until you REINDEX it. That build
+  ignores the option at REINDEX and writes PROVEN09, but until you `RESET (int16_basis)` it refuses
+  to `SET` another option of the index, and `ALTER TABLE ... ALTER COLUMN ... TYPE` and `CREATE
+  TABLE ... (LIKE ... INCLUDING INDEXES)` fail with `unrecognized parameter "int16_basis"`.
 
 So upgrade every standby before you build an index with the option. Before you go back to an
-earlier build, `ALTER INDEX ... RESET (int16_basis)` and REINDEX the index. Without the option
-this build writes PROVEN09, as the builds before it do, and a rollback or a standby on an earlier
-build needs no step for this. `tests/once.py` V14 checks all of this against the build before the
-option (c2bc9ce) on Postgres 17 and 18.
+earlier build, for each index with the option:
 
-Between builds of one layout, a rollback needs no step. `lab/vec/rollback.py` (in
+1. Run `ALTER INDEX ... RESET (int16_basis)`.
+2. Run `REINDEX INDEX CONCURRENTLY ...`.
+3. Check that `cache_layout` in `proven_index_info` is PROVEN09. (The option shows what the next
+   build makes, not what the index has.)
+
+Postgres cannot RESET an option of a partitioned index. Reset and REINDEX the index of each
+partition; a partition added later still takes the option from the parent, so drop the partitioned
+index and make it again without the option, or make no partition under the earlier build. Without
+the option this build writes PROVEN09, as the builds before it do, and a rollback or a standby on an
+earlier build needs no step for this. `tests/once.py` V14 checks the standby with and without the
+file, the rollback's searches, inserts, VACUUM and REINDEX, and steps 1 to 3 on a plain index,
+against the build before the option (c2bc9ce) on Postgres 17 and 18; the partitioned index and the
+two ALTER and CREATE TABLE errors were checked by hand.
+
+Between builds of one layout, a rollback needs no step (but see MaxSim below). `lab/vec/rollback.py` (in
 open-search-bench, JOURNAL P102) ran one cluster under this build, d96aeae, this build, 46d43f0
 (36 commits earlier) and this build again, 30 s under each, while a writer inserted, updated and
 deleted rows of two 50,000-row tables of Cohere 1M (format 5 `vector`, format 4 `halfvec`). Each
@@ -2473,7 +2544,10 @@ A library does not change the catalog. The SQL functions of an install are those
 it was created or updated to. Functions added later within one version are missing after only
 the library is replaced, and `ALTER EXTENSION pg_proven UPDATE` adds nothing while the version
 is the same (between b3a0f16 and 4cf1a30: `proven_verify`, `proven_check_cache` and
-`proven_recalibrate`). So each release that adds SQL objects gets a new version and an update
+`proven_recalibrate`; from f859e69: the MaxSim operators). The other way fails too: after a rollback
+to a library from before MaxSim, or from before its planner support function
+(`proven_sets_support`), each MaxSim query of an install made with the later SQL stops with `could
+not find function`. Other queries are not affected. So each release that adds SQL objects gets a new version and an update
 script. 0.3.0 is not released yet: its install script is final only at its release.
 
 ## License

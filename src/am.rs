@@ -195,19 +195,23 @@ CREATE OPERATOR CLASS halfvec_set_cosine_ops FOR TYPE @extschema:vector@.halfvec
 -- A set of vectors against a set of query vectors (late interaction, as ColBERT scores a document):
 -- the sum, over the query's vectors, of each one's distance to the set (to its nearest member). Under
 -- cosine, for vectors of unit length, that is the number of query vectors less the MaxSim score, which
--- proven_maxsim gives. An index of sets orders by it (`ORDER BY doc <<=>> $1 LIMIT 10`).
+-- proven_maxsim gives. An index of sets orders by it (`ORDER BY doc <<=>> $1 LIMIT 10`). The planner
+-- takes a call's cost from proven_sets_support: it reads a whole set and measures each member against
+-- each query vector.
+CREATE FUNCTION proven_sets_support(internal) RETURNS internal
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_support_wrapper';
 CREATE FUNCTION proven_sets_l2_distance(@extschema:vector@.vector[], @extschema:vector@.vector[]) RETURNS float8
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_l2_distance_wrapper';
+    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.proven_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_l2_distance_wrapper';
 CREATE FUNCTION proven_sets_cosine_distance(@extschema:vector@.vector[], @extschema:vector@.vector[]) RETURNS float8
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_cosine_distance_wrapper';
+    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.proven_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_cosine_distance_wrapper';
 CREATE FUNCTION proven_sets_l2_distance(@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) RETURNS float8
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_l2_distance_wrapper';
+    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.proven_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_l2_distance_wrapper';
 CREATE FUNCTION proven_sets_cosine_distance(@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) RETURNS float8
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_cosine_distance_wrapper';
+    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.proven_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_cosine_distance_wrapper';
 CREATE FUNCTION proven_maxsim(@extschema:vector@.vector[], @extschema:vector@.vector[]) RETURNS float8
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_maxsim_wrapper';
+    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.proven_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'proven_maxsim_wrapper';
 CREATE FUNCTION proven_maxsim(@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) RETURNS float8
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_maxsim_wrapper';
+    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.proven_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'proven_maxsim_wrapper';
 CREATE OPERATOR <<->> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema:vector@.vector[], FUNCTION = @extschema@.proven_sets_l2_distance);
 CREATE OPERATOR <<=>> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema:vector@.vector[], FUNCTION = @extschema@.proven_sets_cosine_distance);
 CREATE OPERATOR <<->> (LEFTARG = @extschema:vector@.halfvec[], RIGHTARG = @extschema:vector@.halfvec[], FUNCTION = @extschema@.proven_sets_l2_distance);
@@ -1202,6 +1206,45 @@ pub(crate) fn room_for<T>(v: &mut Vec<T>, what: &str) {
     }
 }
 
+/// An ERROR "out of memory" in this session only, before a search, where the system will not give the
+/// memory the search is about to take. The kernel's search makes its arrays (a bound and a hit for
+/// each row it returns; under a filter, the rows the filter keeps) as Rust does by default: a failed
+/// allocation there ends the backend, and with it every session. So the memory is asked for in one
+/// piece and given back, untouched, just before: two system calls. (It holds nothing: under a
+/// commit limit another process can take the room in between.) `k`: the rows the search returns,
+/// at most; `kept`: the rows it goes through one by one, if a filter keeps few. A search that takes
+/// less than `ROOM_CHECKED` is not checked, but as one of a scan's many streams (`stream`), whose
+/// hits stay held while the others search.
+fn room_to_search(k: usize, kept: usize, stream: bool) {
+    // 16 bytes a row kept and 24 a hit, whose array doubles as it grows (the old and the new held at
+    // once) and can hold somewhat more than k; 40 a row of a sparse filter, in arrays that double too
+    let need = k.saturating_mul(112).saturating_add(kept.saturating_mul(80));
+    if need < ROOM_CHECKED && !stream {
+        return;
+    }
+    let need = need.max(1 << 20);
+    // SAFETY: a private map of no file at an address the system picks, given back before use.
+    let given = unsafe {
+        let p = libc::mmap(std::ptr::null_mut(), need, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+        p != libc::MAP_FAILED && libc::munmap(p, need) == 0
+    };
+    if !given {
+        out_of_memory("a search's rows", need);
+    }
+}
+
+/// The least memory a search takes for which `room_to_search` asks the system first (that is a LIMIT of
+/// about 2,300, or a filter that keeps 3,300 rows).
+const ROOM_CHECKED: usize = 256 << 10;
+
+/// Room for `more` values past those `v` holds, or an ERROR "out of memory" in this session only
+/// (`room_for`).
+pub(crate) fn reserve<T>(v: &mut Vec<T>, more: usize, what: &str) {
+    if v.try_reserve(more).is_err() {
+        out_of_memory(what, more.saturating_mul(std::mem::size_of::<T>()));
+    }
+}
+
 /// A Vec of `n` copies of `x`, or an ERROR "out of memory" in this session only (`room_for`).
 pub(crate) fn filled<T: Clone>(n: usize, x: T, what: &str) -> Vec<T> {
     let mut v = Vec::new();
@@ -1843,8 +1886,8 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
     o.checks = opts.read_checks;
     // WITH (int16_basis = true): the basis's int16 copy too, with its proved bound (PROVEN10; only
     // with read checks, which cover it), in format 5; format 4 keeps its layout. Off by default:
-    // builds before the option cannot read such an index (a standby on one answers from a sequential
-    // scan, a primary gives an ERROR). Not where this machine has no kernel that reads the copy.
+    // builds before the option cannot read such an index (each search there gives an ERROR while the
+    // cache file is there: README, Upgrading). Not where this machine has no kernel that reads the copy.
     // Folds, and a cache made again from the table, keep the build's choice.
     o.short_basis = opts.int16_basis && !opts.codes_in_pages && proven::rotates_short();
     // The encoding writes the cache file a window of rows at a time, each about
@@ -2203,6 +2246,19 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
         if let Some(m) = made {
             generation = m.generation;
             let cache_bytes = m.map.len() as u64;
+            let opts = options(index);
+            if opts.int16_basis && &m.map[..8] != b"PROVEN10" {
+                let why = if opts.codes_in_pages {
+                    "codes_in_pages is on"
+                } else if !opts.read_checks {
+                    "read_checks is off"
+                } else if !proven::rotates_short() {
+                    "this machine has no AVX2 instructions to read it"
+                } else {
+                    "its basis is too large for the bound on the copy's error to be proved at a build (at 3,072 dimensions, for example)"
+                };
+                notice!("proven: the index keeps no int16 copy of its basis, as {why}; searches use the stored basis");
+            }
             // (for tests: a read of the map that faults while its bytes go to the pages, as a page
             // written back and read again from a bad sector does; round 30, A1)
             if crate::fault("cache_map_late_copy") {
@@ -3213,6 +3269,7 @@ unsafe extern "C-unwind" fn amcostestimate(
         let dims = PgTupleDesc::from_pg_unchecked((*rel).rd_att).get(0).map_or(-1, |a| a.atttypmod);
         let dims = if dims > 0 { dims as f64 } else { 768.0 };
         pg_sys::index_close(rel, pg_sys::NoLock as pg_sys::LOCKMODE);
+        let maxsim = crate::maxsim::order_by((*path).indexorderbys, *(*info).opfamily);
         let price_out = move |startup: *mut pg_sys::Cost, total: *mut pg_sys::Cost| {
             if !ready {
                 // (round 25, A8: the queries of a node with no cache take other plans;
@@ -3226,10 +3283,13 @@ unsafe extern "C-unwind" fn amcostestimate(
                 }
             }
         };
-        if (*path).indexorderbys.is_null() {
+        // (a MaxSim scan reads each row's set from the table's own column: `maxsim::rescan`; red team round
+        // 39, A6: an index on an expression took such a query, which then failed)
+        let cannot = maxsim.is_some() && *(*info).indexkeys == 0;
+        if (*path).indexorderbys.is_null() || cannot {
             // Without an ORDER BY the index answers a ==> query on its first column, and nothing else.
             let asked = pgrx::PgList::<pg_sys::IndexClause>::from_pg((*path).indexclauses).iter_ptr().any(|c| (*c).indexcol == 0);
-            if !asked {
+            if !asked || cannot {
                 // (A finite price: a bitmap scan's arithmetic does not survive an infinite one.)
                 (*startup, *total, *selectivity, *correlation, *pages) = (1e12, 1e12, 1.0, 0.0, 0.0);
                 #[cfg(feature = "pg18")]
@@ -3384,6 +3444,15 @@ unsafe extern "C-unwind" fn amcostestimate(
             pg_sys::get_tablespace_page_costs((*rel).reltablespace, &mut random, std::ptr::null_mut());
             let fetched = pg_sys::index_pages_fetched(chanced, (*rel).pages, (*info).pages as f64, root);
             *total += fetched * random + chanced * (pg_sys::cpu_tuple_cost + 2.0 * pg_sys::cpu_operator_cost);
+        }
+        // A MaxSim scan runs one ordered scan for each query vector, and scores rows from the table: far
+        // more than the price above (red team round 39, A2: with every list searched, 32 query vectors on
+        // 25,000 documents took 2.3 s, priced at 2, where a sequential scan took 1.2 s).
+        if let Some(query) = maxsim {
+            let handed = if limit > 0.0 { limit / passes } else { 10.0 };
+            let (before, each) = crate::maxsim::scan_price(query, (*rel).relid, root, (*info).indexoid, kept, handed, dims);
+            *startup += before;
+            *total += before + each * rows * kept;
         }
         (*selectivity, *correlation, *pages) = (kept, 0.0, (*info).pages as f64);
         price_out(startup, total);
@@ -4940,6 +5009,32 @@ impl Nearest {
     }
 }
 
+/// Whether this session may make a pass over the table for the index (`each_table_row`, whose rule it is).
+pub(crate) unsafe fn may_read_table(index: pg_sys::Relation) -> bool {
+    // SAFETY: an open index; its table is locked by the query that scans it.
+    unsafe { trusted_code(index) || pg_sys::GetUserId() == owner_of(pg_sys::IndexGetRelation((*index).rd_id, false)) }
+}
+
+/// The owner of a relation (invalid for none).
+unsafe fn owner_of(relation: pg_sys::Oid) -> pg_sys::Oid {
+    // SAFETY: a syscache lookup, released once read.
+    unsafe { class_field(relation, |c| c.relowner).unwrap_or(pg_sys::InvalidOid) }
+}
+
+/// A field of a relation's row in pg_class; None if there is no such relation.
+pub(crate) unsafe fn class_field<T>(relation: pg_sys::Oid, f: impl FnOnce(&pg_sys::FormData_pg_class) -> T) -> Option<T> {
+    // SAFETY: a syscache lookup, released once `f` has copied what it needs.
+    unsafe {
+        let tuple = pg_sys::SearchSysCache1(pg_sys::SysCacheIdentifier::RELOID as std::ffi::c_int, relation.into());
+        if tuple.is_null() {
+            return None;
+        }
+        let out = f(&*pg_sys::GETSTRUCT!(tuple).get().cast::<pg_sys::FormData_pg_class>());
+        pg_sys::ReleaseSysCache(tuple);
+        Some(out)
+    }
+}
+
 /// What `each_table_row`'s callback works with.
 struct TableRows<'a> {
     memory: pg_sys::MemoryContext, // what a row's reading allocates, freed after each row
@@ -5125,6 +5220,13 @@ fn spare_scratch() -> Scratch {
     s
 }
 
+/// Gives search buffers back for the next search or scan of this backend (`SPARE`), unless they are large.
+fn keep_scratch(s: Scratch) {
+    if s.bytes() <= SPARE_MOST {
+        SPARE.with(|p| *p.borrow_mut() = Some(s));
+    }
+}
+
 /// What a pass over the table (`ScanState::pass`) came to.
 enum Pass {
     /// The rows that pass and were not handed out yet, nearest first.
@@ -5208,6 +5310,11 @@ struct ScanState {
     held_keys: Option<HeldRows>,          // `asked`'s count in `VQUERY_HELD`, in entries of 16 bytes
     due: Option<usize>,                   // `matching` to be made at the first fetch, for vectors of this many dimensions
     guessed: bool,   // did a search drop rows without proof (some lists only, a tail below 1)?
+    is_set: bool,    // an index of sets of vectors (`vector[]`, `halfvec[]`)?
+    /// Ordered over sets by a zero vector under cosine: every set is as far (`maxsim::ZERO_TERM`), and the
+    /// search, by another vector, only names them.
+    flat: bool,
+    measured_sets: bool, // are `hits` rows of sets with their own distances, in the operator's units (`measure_sets`)?
     scratch: Scratch,
     dim: usize,
     /// This node has no cache of the index, and the scan was planned before that was known (a
@@ -5256,10 +5363,62 @@ struct ScanState {
     multi: Option<Box<crate::maxsim::Multi>>,
 }
 
-/// Marks a scan begun by a MaxSim scan as one of its streams (`maxsim::rescan`).
+/// Marks a scan begun by a MaxSim scan as one of its streams (`maxsim::rescan`). It gives back its search
+/// buffers, and takes the backend's for each search: its streams search one after another, and the buffers
+/// (some bytes a row of the index) of a stream each took 6 MB a stream on an index of 800,000 vectors (red
+/// team round 39, A3).
 pub(crate) unsafe fn mark_inner(desc: pg_sys::IndexScanDesc) {
     // SAFETY: a scan of a proven index, just begun: its state is ours.
-    unsafe { (*(*desc).opaque.cast::<ScanState>()).inner = true }
+    unsafe {
+        let st = &mut *(*desc).opaque.cast::<ScanState>();
+        st.inner = true;
+        keep_scratch(std::mem::take(&mut st.scratch));
+    }
+}
+
+/// About how many bytes a stream of a MaxSim scan holds: its rows found and handed out, its query and its
+/// mask of the rows its quals keep.
+pub(crate) unsafe fn stream_bytes(desc: pg_sys::IndexScanDesc) -> usize {
+    // SAFETY: an open scan of a proven index begun by a MaxSim scan: its state is ours.
+    let st = unsafe { &*(*desc).opaque.cast::<ScanState>() };
+    let mask = st.include.as_ref().filter(|m| std::rc::Rc::strong_count(m) == 1).map_or(0, |m| m.len() * 8);
+    let added: usize = st.added.iter().flatten().map(|a| a.capacity() * 8).sum();
+    std::mem::size_of::<ScanState>()
+        + st.hits.capacity() * std::mem::size_of::<Hit>()
+        + st.returned.capacity() * 11 // (8 bytes a row and 1 of control, in a table at most 7/8 full)
+        + st.given_ids.capacity() * 8
+        + st.query.capacity() * 4
+        + st.scratch.bytes()
+        + st.measured_delta.as_ref().map_or(0, |d| d.capacity() * std::mem::size_of::<Hit>())
+        + mask
+        + added
+}
+
+/// Does this stream of a MaxSim scan read the table, as this node has no cache of the index?
+pub(crate) unsafe fn stream_reads_table(desc: pg_sys::IndexScanDesc) -> bool {
+    // SAFETY: as `stream_bytes`.
+    unsafe { (*(*desc).opaque.cast::<ScanState>()).table.is_some() }
+}
+
+/// Lets go of the rows a stream of a MaxSim scan holds: it hands out no more until it is rescanned.
+pub(crate) unsafe fn stream_let_go(desc: pg_sys::IndexScanDesc) {
+    // SAFETY: as `stream_bytes`.
+    let st = unsafe { &mut *(*desc).opaque.cast::<ScanState>() };
+    (st.hits, st.returned, st.given_ids, st.measured_delta) = (Vec::new(), HashSet::new(), Vec::new(), None);
+    (st.include, st.added, st.at, st.done) = (None, Vec::new(), 0, true);
+}
+
+/// Each member of each set the table holds and this stream's quals keep, under its snapshot, a set's
+/// members one after another (`each_table_row`): what a MaxSim scan reads in place of its streams.
+pub(crate) unsafe fn each_set_member(desc: pg_sys::IndexScanDesc, f: &mut dyn FnMut(u64, &[f32])) {
+    // SAFETY: as `stream_bytes`; its keys were read when it was rescanned, and its index and snapshot
+    // are open while it is.
+    unsafe {
+        let st = &mut *(*desc).opaque.cast::<ScanState>();
+        st.table_pass((*desc).indexRelation);
+        each_table_row((*desc).indexRelation, (*desc).xs_snapshot, &st.quals, st.dim, st.order == Order::Cosine, f);
+        st.pass = None;
+    }
 }
 
 /// The rows a stream of a MaxSim scan prepares for at first, as a LIMIT above it would set them
@@ -5525,9 +5684,9 @@ impl ScanState {
     /// scan's snapshot as the executor reads it: the plan's own ORDER BY expression, evaluated as
     /// the executor's recheck evaluates it (`EvalOrderByExpressions`), where the scan has its plan
     /// state node (`plan_scans`); else the operator through the scan key, on the indexed column
-    /// (not for an index on an expression, nor over sets of vectors, whose operator takes the
-    /// element type from its call's expression, which the scan key's function has not got: it read
-    /// a `halfvec` query as a `vector` and raised an error). None where no version of the row is
+    /// (not for an index on an expression; and over sets of vectors, whose operator takes the
+    /// element type from its call's expression, which the scan key's function has not got, the
+    /// operator's own work: `vquery::set_distance`). None where no version of the row is
     /// visible to the snapshot (the executor drops it too), the distance is NULL, or the snapshot is
     /// not MVCC.
     unsafe fn exact_distance(&mut self, scan: pg_sys::IndexScanDesc, id: u64) -> Option<f64> {
@@ -5547,7 +5706,7 @@ impl ScanState {
                 pgrx::PgList::<pg_sys::ExprState>::from_pg((*node).indexorderbyorig).get_ptr(0).unwrap_or(std::ptr::null_mut())
             };
             let column = (*(*(*scan).indexRelation).rd_index).indkey.values.as_slice(1)[0] as std::ffi::c_int;
-            if expr.is_null() && (key.is_null() || (*scan).numberOfOrderBys < 1 || column <= 0 || is_set((*scan).indexRelation)) {
+            if expr.is_null() && (key.is_null() || (*scan).numberOfOrderBys < 1 || column <= 0) {
                 return None;
             }
             let am = (*heap).rd_tableam;
@@ -5582,8 +5741,13 @@ impl ScanState {
                 pg_sys::slot_getsomeattrs_int(slot, column);
                 let at = column as usize - 1;
                 if !*(*slot).tts_isnull.add(at) {
-                    let value = pg_sys::FunctionCall2Coll(&raw mut (*key).sk_func, (*key).sk_collation, *(*slot).tts_values.add(at), (*key).sk_argument);
-                    distance = Some(f64::from_bits(value.value() as u64));
+                    let row = *(*slot).tts_values.add(at);
+                    distance = if self.is_set {
+                        crate::vquery::set_distance(row, (*key).sk_argument, kind((*scan).indexRelation), self.order.metric())
+                    } else {
+                        let value = pg_sys::FunctionCall2Coll(&raw mut (*key).sk_func, (*key).sk_collation, row, (*key).sk_argument);
+                        Some(f64::from_bits(value.value() as u64))
+                    };
                 }
             }
             pg_sys::ExecDropSingleTupleTableSlot(slot);
@@ -6000,9 +6164,33 @@ impl ScanState {
         }
     }
 
+    /// The rows a guessed search of an index of sets found, by their own distances, nearest first. Such a
+    /// search measures a set by the members it read, and the set's nearest member can lie in a list it
+    /// did not read (or be one it dropped without proof): the set is then nearer than the bound it would
+    /// go out under, and the executor raised "index returned tuples in wrong order" (red team round 39,
+    /// E1: at proven.probes 1, 21 of 100 queries at LIMIT 10 on 25,000 sets of 12 to 52 vectors, and 83 of
+    /// 100 at LIMIT 100). So each row's distance is computed here, from the table, once: the executor takes
+    /// it as it is. A row the snapshot does not see is left out.
+    unsafe fn measure_sets(&mut self, scan: pg_sys::IndexScanDesc) {
+        let found = std::mem::take(&mut self.hits);
+        let mut hits = with_room(found.len(), "a search's rows");
+        for h in found {
+            if self.returned.contains(&h.id) {
+                continue;
+            }
+            pgrx::check_for_interrupts();
+            // SAFETY: the scan this state is of, open.
+            if let Some(d) = unsafe { self.exact_distance(scan, h.id) }.filter(|d| !d.is_nan()) {
+                hits.push(Hit { id: h.id, lower: d, upper: d });
+            }
+        }
+        hits.sort_unstable_by(|a, b| a.lower.total_cmp(&b.lower).then(a.id.cmp(&b.id)));
+        (self.hits, self.at, self.measured_sets) = (hits, 0, true);
+    }
+
     /// Searches for `k` rows: the segment by its bounds, the delta exactly, merged nearest lower bound first.
     fn search(&mut self, k: usize, mut probes: usize) {
-        (self.handed, self.dead, self.dead_at) = (0, 0, f64::NAN);
+        (self.handed, self.dead, self.dead_at, self.measured_sets) = (0, 0, f64::NAN, false);
         if let Some((index, snapshot)) = self.table {
             // (each pass reads the whole table; keeping a thousand rows costs little beside that,
             // and saves the passes a larger LIMIT than the planner saw would take)
@@ -6030,15 +6218,16 @@ impl ScanState {
         // (every row the search could keep: the cache's and the delta's)
         let rows = self.mapped.as_ref().map_or(0, |m| m.rows()) + self.live.as_ref().map_or(self.delta_rows, |l| l.rows);
         let mut damaged = false;
+        if self.inner {
+            self.scratch = spare_scratch(); // (`mark_inner`)
+        }
         let mut hits = match &self.mapped {
             Some(m) => loop {
                 // Every list: each row dropped is dropped with proof. Some lists: by proven.tail and
                 // proven.hedge, or, when proven.recall chose how many, by the tail and hedge its table
                 // was measured with (`MEASURED`), so that the search finds what the table promised.
                 let short_basis = crate::short_basis();
-                if short_basis {
-                    m.lock_short();
-                }
+                m.lock_for(short_basis);
                 let tail = if probes == 0 || probes >= m.seg.lists() {
                     proven::Tail { short_basis, ..proven::Tail::from(1.0) }
                 } else if self.measured {
@@ -6058,6 +6247,8 @@ impl ScanState {
                 m.first_level_by_row(ask);
                 self.scratch.advise = ask.then_some(advise as fn(&[u8]));
                 let faults = if some { major_faults() } else { 0 }; // (`waited`: a search of some lists)
+                // (a filter that keeps more than one row in eight is read list by list, not row by row)
+                room_to_search(need.min(rows), if self.include.is_some() && self.kept_rows <= rows / 8 { self.kept_rows } else { 0 }, self.inner);
                 let hits = m.seg.search_also(&self.query, need, probes, self.tol, self.include.as_deref(), tail, &also, &mut self.scratch);
                 self.shown.searches += 1;
                 self.shown.lists = m.seg.lists() as u64;
@@ -6127,6 +6318,9 @@ impl ScanState {
             },
             None => Vec::new(),
         };
+        if self.inner {
+            keep_scratch(std::mem::take(&mut self.scratch));
+        }
         if damaged {
             // (as a scan planned before its node had a cache: a pass under the scan's snapshot,
             // which locks the whole index under SERIALIZABLE; rows already handed out are not again)
@@ -6241,6 +6435,9 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             handed_at: f64::NAN,
             searches: 0,
             guessed: false,
+            is_set: is_set(index),
+            flat: false,
+            measured_sets: false,
             levels: 0,
             added: Vec::new(),
             asked: Vec::new(),
@@ -6375,7 +6572,8 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         }
         if maxsim {
             (st.active, st.every_page) = (false, false);
-            st.multi = crate::maxsim::rescan(scan, st.multi.take(), st.bound);
+            let want = if st.limit >= 1.0 { (st.limit / st.passes.max(1e-6)).ceil().min(1e9) as usize } else { 10 };
+            st.multi = crate::maxsim::rescan(scan, st.multi.take(), st.bound, want);
             return;
         }
         (st.active, st.mapped, st.live, st.include, st.k, st.at, st.done, st.last) = (false, None, None, None, 0, 0, true, f64::NEG_INFINITY);
@@ -6392,7 +6590,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         st.returned.clear();
         st.given = 0;
         st.given_ids.clear();
-        st.past = false;
+        (st.past, st.flat) = (false, false);
         (st.drain_at, st.drained, st.drain_pos) = (0, None, 0);
         st.query.clear();
         st.quals.clear();
@@ -6448,6 +6646,11 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             0 if target < 1.0 => (reached(&table), true),
             p => (p.max(0) as usize, false),
         };
+        // (over sets, a search of some lists measures each row it hands out (`measure_sets`): where it
+        // cannot, for an index on an expression whose plan the scan does not know, every list)
+        if st.is_set && st.node.is_null() && (*(*index).rd_index).indkey.values.as_slice(1)[0] <= 0 {
+            (st.probes, st.measured) = (0, false);
+        }
         // What pgvector's float4 arithmetic can add to or take from the squared distance: its sums
         // run in single precision over `dim` terms. A sum of k terms in any order is within
         // gamma(k) = k u / (1 - k u) of the true sum's magnitude (u = 2^-24, the unit roundoff;
@@ -6480,7 +6683,12 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             Order::Cosine => {
                 if ordered {
                     if st.query.iter().all(|&x| x == 0.0) {
-                        return; // cosine distance to a zero vector is undefined
+                        if !st.is_set {
+                            return; // cosine distance to a zero vector is undefined: NaN
+                        }
+                        // (from a set it is 1/2, as in `<<=>>`: round 39's fuzzer, where the index gave
+                        // no row and a sequential scan every row)
+                        (st.flat, st.query[0]) = (true, 1.0);
                     }
                     check_norm(&st.query);
                 }
@@ -7005,6 +7213,10 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 pgrx::check_for_interrupts();
                 continue;
             }
+            if st.is_set && st.guessed && !st.inner && !st.flat && !st.measured_sets && st.at < st.hits.len() {
+                st.measure_sets(scan); // (a stream of a MaxSim scan hands out bounds: that scan measures its rows)
+                continue;
+            }
             if let Some(&h) = st.hits.get(st.at) {
                 // Past the rows this search's lists find at the target, while the plan keeps far
                 // fewer of them than it expected: the rest come from a wider search (`short_of_share`).
@@ -7019,6 +7231,8 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 // In the operator's units, and never below a value already handed out (rows new to
                 // a larger search are all farther than the ones the smaller search returned).
                 let mut lower = match st.order {
+                    _ if st.flat => crate::maxsim::ZERO_TERM,
+                    _ if st.measured_sets => h.lower, // (in the operator's units already)
                     Order::L2 => h.lower.sqrt().next_down().max(0.0),
                     Order::Hamming => h.lower.max(0.0),
                     Order::Cosine => h.lower / 2.0,
@@ -7034,9 +7248,20 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 // goes out under the value. Before, every such row was left out, and a scan came
                 // back with fewer rows than its LIMIT though the table held many more: 85 of 300
                 // where every row tied at one distance, and 297 of 300 under a filter, at
-                // proven.recall 0.9 (a fuzzer's finds).
+                // proven.recall 0.9 (a fuzzer's finds). A stream of a MaxSim scan need not hand its
+                // rows out in order: it gives such a row its own bound (`maxsim::Multi::step`), or that
+                // scan would take a near row for one at least as far as the stream has come.
+                if st.inner && st.guessed && lower < st.last {
+                    st.given += 1;
+                    (*scan).xs_heaptid = unpack(h.id);
+                    *(*scan).xs_orderbyvals = lower.into_datum().unwrap();
+                    *(*scan).xs_orderbynulls = false;
+                    ((*scan).xs_recheck, (*scan).xs_recheckorderby) = (false, false);
+                    return true;
+                }
                 if st.guessed && st.searches > 1 && lower < st.last {
                     let upper = match st.order {
+                        _ if st.measured_sets => h.upper,
                         Order::L2 => h.upper.sqrt().next_up(),
                         Order::Hamming => h.upper,
                         Order::Cosine => (h.upper / 2.0).next_up(),
@@ -7085,7 +7310,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 // filter columns do) when queries that match few rows are also ordered.
                 // The filter columns' quals are answered from the cache, and checked on the heap too:
                 // a safety net should the cache ever hold a row whose ctid was given to another.
-                ((*scan).xs_recheck, (*scan).xs_recheckorderby) = (!st.asked.is_empty() || !st.quals.is_empty(), true);
+                ((*scan).xs_recheck, (*scan).xs_recheckorderby) = (!st.asked.is_empty() || !st.quals.is_empty(), !st.measured_sets);
                 return true;
             }
             if st.done {
@@ -7479,9 +7704,9 @@ unsafe extern "C-unwind" fn amendscan(scan: pg_sys::IndexScanDesc) {
         }
         // (the list of rows too, now rather than with the scan's memory at the query's end: red team round 37, W1)
         (st.matching, st.held_rows, st.held_keys, st.due) = (None, None, None, None);
-        let s = std::mem::take(&mut st.scratch);
-        if s.bytes() <= SPARE_MOST {
-            SPARE.with(|p| *p.borrow_mut() = Some(s));
+        // (a MaxSim scan's stream has none between its searches: `mark_inner`)
+        if !st.inner {
+            keep_scratch(std::mem::take(&mut st.scratch));
         }
     }
 }
@@ -8275,18 +8500,21 @@ $$;
 /// file alone), its build and fold, the rows built, the bytes written at build (and of them the
 /// model's), the delta's bytes and how many are folded, the name of the cache file it names, and
 /// how long the lists are that the build's rows and the last measured fold's rows are in
-/// (`store::Meta::build_crowd`, `fold_crowd`: 0 where not measured). An index not built yet (see
+/// (`store::Meta::build_crowd`, `fold_crowd`: 0 where not measured), and the layout of the cache
+/// file this node has for it (`once::layout`: PROVEN10 with the int16 copy of the basis, PROVEN09
+/// without it, PROVEN08 without read checks; NULL where the node has none), which its reloptions
+/// do not say once they changed without a REINDEX. An index not built yet (see
 /// `with_index_or_unbuilt`) gives format 0 and zeros, and an oid with no index (one dropped since
 /// the caller read the catalog) no row, not an error.
 #[pg_extern(stable, parallel_safe)]
-fn proven_index_info(index: pg_sys::Oid) -> TableIterator<'static, (name!(format, i32), name!(generation, String), name!(fold, i64), name!(nonce, String), name!(built_rows, i64), name!(built_bytes, i64), name!(model_bytes, i64), name!(delta_bytes, i64), name!(folded, i64), name!(cache_file, String), name!(build_crowd, f32), name!(fold_crowd, f32))> {
+fn proven_index_info(index: pg_sys::Oid) -> TableIterator<'static, (name!(format, i32), name!(generation, String), name!(fold, i64), name!(nonce, String), name!(built_rows, i64), name!(built_bytes, i64), name!(model_bytes, i64), name!(delta_bytes, i64), name!(folded, i64), name!(cache_file, String), name!(build_crowd, f32), name!(fold_crowd, f32), name!(cache_layout, Option<String>))> {
     // SAFETY: one of our indexes, open.
     let row = match with_index_or_unbuilt(index, |rel| unsafe {
         let m = store::read_meta(rel);
-        (if m.v5() { 5 } else { 4 }, format!("{:016x}", m.generation), m.fold() as i64, format!("{:016x}", m.fold_nonce()), m.rows() as i64, m.bytes as i64, m.model_bytes as i64, m.delta_bytes as i64, m.folded as i64, store::cache_name(rel, &m), m.build_crowd, m.fold_crowd)
+        (if m.v5() { 5 } else { 4 }, format!("{:016x}", m.generation), m.fold() as i64, format!("{:016x}", m.fold_nonce()), m.rows() as i64, m.bytes as i64, m.model_bytes as i64, m.delta_bytes as i64, m.folded as i64, store::cache_name(rel, &m), m.build_crowd, m.fold_crowd, store::once::layout(rel, &m))
     }) {
         Ok(row) => Some(row),
-        Err(Unusable::Unbuilt(_)) => Some((0, format!("{:016x}", 0), 0, format!("{:016x}", 0), 0, 0, 0, 0, 0, String::new(), 0.0, 0.0)),
+        Err(Unusable::Unbuilt(_)) => Some((0, format!("{:016x}", 0), 0, format!("{:016x}", 0), 0, 0, 0, 0, 0, String::new(), 0.0, 0.0, None)),
         Err(Unusable::Gone) => None,
     };
     TableIterator::new(row.into_iter().collect::<Vec<_>>())
@@ -8431,6 +8659,9 @@ pub(crate) mod explain {
                 }
                 if c.dropped > 0 {
                     pg_sys::ExplainPropertyInteger(c"Proven MaxSim Rows Dropped".as_ptr(), std::ptr::null(), c.dropped as i64, es);
+                }
+                if c.passes > 0 {
+                    pg_sys::ExplainPropertyInteger(c"Proven MaxSim Table Passes".as_ptr(), std::ptr::null(), c.passes as i64, es);
                 }
                 shown.guessed |= c.capped || c.dropped > 0;
             }

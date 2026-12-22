@@ -2063,7 +2063,7 @@ DROP TABLE proven_wait, proven_wait8, proven_wait_seen;
 -- proven.recall reads in place of the build's (measured on the index's own rows) until the index
 -- is built again; a fold keeps it. The queries here lie off the rows (each coordinate shifted), as
 -- queries of another source than the rows' do.
-CREATE TABLE proven_cal AS SELECT i AS id, pg_temp.vec(i) AS embedding FROM generate_series(1, 8000) i;
+CREATE TABLE proven_cal WITH (autovacuum_enabled = off) AS SELECT i AS id, pg_temp.vec(i) AS embedding FROM generate_series(1, 8000) i;
 CREATE INDEX proven_cal_l2 ON proven_cal USING proven (embedding vector_l2_ops, (id % 10));
 CREATE INDEX proven_cal_cos ON proven_cal USING proven (embedding vector_cosine_ops);
 CREATE FUNCTION pg_temp.off_row(i int) RETURNS vector LANGUAGE sql VOLATILE AS
@@ -2342,14 +2342,14 @@ SELECT pg_temp.cal_refused($$SELECT * FROM proven_verify('proven_ver_bits_ix', N
 DROP TABLE proven_ver_z, proven_ver_bits;
 -- A generic plan (a prepared statement's after five runs) has a parameter where a qual the index
 -- does not hold has a value. It is priced as if the qual kept one row. The plan cache then keeps
--- custom plans, which have the value, or the generic one, by the table's statistics: with them (as
--- here, ANALYZE), a custom plan is priced with the rows its qual drops, and can cost more. A plan
+-- custom plans, which have the value, or the generic one, by the table's statistics: without any
+-- (first below: autovacuum is off for this table) it keeps custom plans; with them (ANALYZE), a
+-- custom plan is priced with the rows its qual drops, and can cost more than the generic one. A plan
 -- forced generic is priced from the planner's guess at the share the qual keeps (a third for
 -- `id < $2`; 5% pass). Either generic plan's first search is sized by that guess, and the share
 -- test searches wider, so it finds proven.recall's share less 0.02.
 -- (Sequential scans are off for the first checks: on 8,000 rows a sequential scan and sort costs
 -- less than the index's plans.)
-ANALYZE proven_cal;
 SET proven.recall = 0.9;
 SET enable_seqscan = off;
 PREPARE proven_gen(vector, int) AS SELECT id FROM proven_cal WHERE id < $2 ORDER BY embedding <=> $1 LIMIT 10;
@@ -2365,6 +2365,12 @@ BEGIN
   FOR r IN EXECUTE format('EXPLAIN (COSTS OFF) EXECUTE proven_gen(%L, 400)', pg_temp.vec(i)) LOOP plan := plan || r."QUERY PLAN" || ' '; END LOOP;
   RETURN plan;
 END $$;
+SELECT count(pg_temp.gen_run(pg_temp.vec(i))) AS runs FROM generate_series(1, 8) i;
+SELECT pg_temp.check(plan LIKE '%proven_cal_cos%' AND plan LIKE '%(id < 400)%' AND plan NOT LIKE '%$2%',
+  'after 8 runs on a table without statistics, the plan cache still makes custom plans: ' || plan) AS generic FROM pg_temp.gen_plan(9) plan;
+DEALLOCATE proven_gen;
+ANALYZE proven_cal;
+PREPARE proven_gen(vector, int) AS SELECT id FROM proven_cal WHERE id < $2 ORDER BY embedding <=> $1 LIMIT 10;
 SELECT count(pg_temp.gen_run(pg_temp.vec(i))) AS runs FROM generate_series(1, 8) i;
 SELECT pg_temp.check(plan LIKE '%proven_cal_cos%', 'after 8 runs, the plan cache''s plan goes through the index: ' || plan) AS generic FROM pg_temp.gen_plan(9) plan;
 SELECT pg_temp.check(sum(cardinality(ARRAY(SELECT unnest(pg_temp.gen_run(q)) INTERSECT
