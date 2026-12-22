@@ -1,0 +1,414 @@
+diff -ruN a/lab/Cargo.toml b/lab/Cargo.toml
+--- a/lab/Cargo.toml	2026-12-06 00:44:26.491180919 +0000
++++ b/lab/Cargo.toml	2026-12-06 00:54:49.143113957 +0000
+@@ -9,6 +9,7 @@
+ 
+ [dependencies]
+ memmap2 = "0.9"
++rayon = "1.10"
+ proven = { path = ".." }
+ 
+ [profile.release]
+diff -ruN a/lab/src/bin/reenc.rs b/lab/src/bin/reenc.rs
+--- a/lab/src/bin/reenc.rs	1970-01-01 00:00:00.000000000 +0000
++++ b/lab/src/bin/reenc.rs	2026-12-06 01:18:30.261761378 +0000
+@@ -0,0 +1,223 @@
++//! PROTOTYPE (store-once design study): how long it takes to encode a segment's rows again from
++//! their vectors with the segment's own model, whether the bytes come out the same, and what a
++//! segment re-encoded the insert's way (f32 rotation, nearest list) costs a search.
++//!
++//! Usage: reenc <dataset dir> [--load seg] [--save seg] [--threads 1,4] [--nq 200] [--probes 0,64,256] [--passes 2]
++
++use memmap2::Mmap;
++use proven::{build, Added, BuildOptions, Encoded, Extra, Metric, Rows, Scratch, Segment, Tail, Tolerance};
++use rayon::prelude::*;
++use std::{env, fs, fs::File, path::Path, time::Instant};
++
++fn floats(b: &[u8]) -> &[f32] {
++    // SAFETY: page-aligned (or allocator-aligned) bytes of little-endian f32s.
++    unsafe { std::slice::from_raw_parts(b.as_ptr().cast::<f32>(), b.len() / 4) }
++}
++
++/// An 8-aligned zeroed buffer of `len` bytes.
++fn aligned(len: usize) -> Vec<u64> {
++    vec![0u64; len.div_ceil(8)]
++}
++struct Al(Vec<u64>, usize);
++impl AsMut<[u8]> for Al {
++    fn as_mut(&mut self) -> &mut [u8] {
++        // SAFETY: plain data viewed as bytes.
++        unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast::<u8>(), self.1) }
++    }
++}
++fn bytes(v: &[u64], len: usize) -> &[u8] {
++    // SAFETY: plain data viewed as bytes.
++    unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), len) }
++}
++
++struct ByPlace<'a> {
++    base: &'a [f32],
++    ids: &'a [u64],
++    d: usize,
++}
++impl Rows for ByPlace<'_> {
++    fn len(&self) -> usize {
++        self.ids.len()
++    }
++    fn dim(&self) -> usize {
++        self.d
++    }
++    fn row(&self, p: usize, out: &mut [f32]) {
++        out.copy_from_slice(&self.base[self.ids[p] as usize * self.d..][..self.d]);
++    }
++}
++
++fn main() {
++    let args: Vec<String> = env::args().collect();
++    let opt = |name: &str, default: &str| args.iter().position(|a| a == name).map(|i| args[i + 1].clone()).unwrap_or(default.into());
++    let dir = Path::new(&args[1]);
++    let d = 768;
++    // SAFETY: read-only maps of files nothing rewrites meanwhile.
++    let base_map = unsafe { Mmap::map(&File::open(dir.join("base.f32")).unwrap()).unwrap() };
++    let base = floats(&base_map);
++    let n = base.len() / d;
++    let qraw = fs::read(dir.join("queries.f32")).unwrap();
++    let queries = floats(&qraw).to_vec();
++    let gt: Vec<i32> = fs::read(dir.join("gt.i32")).unwrap().chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect();
++    let ids: Vec<u64> = (0..n as u64).collect();
++    let t = Instant::now();
++    let orig_bytes: Vec<u8> = match args.iter().position(|a| a == "--load") {
++        Some(i) => fs::read(&args[i + 1]).unwrap(),
++        None => {
++            let mut o = BuildOptions::default();
++            o.metric = Metric::Cosine;
++            build(base, d, &ids, &o).unwrap()
++        }
++    };
++    println!("segment: {} bytes, {:.1} s (build or load)", orig_bytes.len(), t.elapsed().as_secs_f64());
++    if let Some(i) = args.iter().position(|a| a == "--save") {
++        fs::write(&args[i + 1], &orig_bytes).unwrap();
++    }
++    let orig_al = {
++        let mut v = aligned(orig_bytes.len());
++        // SAFETY: as `bytes`, mutably.
++        unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), orig_bytes.len()) }.copy_from_slice(&orig_bytes);
++        v
++    };
++    drop(orig_bytes);
++    let orig = bytes(&orig_al, orig_al.len() * 8);
++    let seg = Segment::from_bytes(orig).unwrap();
++    let (lists, (nl, dp)) = (seg.lists(), seg.shape());
++    println!("rows={} lists={lists} levels={nl} coded={dp} sketch_bytes={} bytes/row={:.1} model_bytes={} ({:.2} MB) ids={} MB", seg.rows(), seg.sketch_bytes(), orig.len() as f64 / n as f64, seg.model_bytes(), seg.model_bytes() as f64 / 1e6, 8 * n >> 20);
++    let rows = ByPlace { base, ids: seg.ids(), d };
++    let sections = Segment::row_sections(orig);
++
++    // 1. The build's arithmetic (f64 rotation, blocks of 4096 rows), rows in segment order, each kept in its list.
++    let mut re64 = Vec::new();
++    for threads in opt("--threads", "1,4").split(',').map(|s| s.parse::<usize>().unwrap()) {
++        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
++        // (rows read once beforehand so the page cache holds them: this times the arithmetic)
++        let t = Instant::now();
++        let mut len = 0;
++        let out = pool.install(|| seg.reencode_to(&rows, |l| { len = l; Ok(Al(aligned(l), l)) })).unwrap().0;
++        let secs = t.elapsed().as_secs_f64();
++        let re = bytes(&out, len);
++        let same = re == orig;
++        let mut diffs = Vec::new();
++        for (name, off, l) in &sections {
++            let differ = re[*off..off + l].iter().zip(&orig[*off..off + l]).filter(|(a, b)| a != b).count();
++            diffs.push(format!("{name}:{differ}/{l}"));
++        }
++        let head_same = re[..8 * 24] == orig[..8 * 24];
++        println!("reencode f64 threads={threads}: {secs:.2} s ({:.0} rows/s), identical={same} header_identical={head_same} differing bytes: {}", n as f64 / secs, diffs.join(" "));
++        re64 = out;
++    }
++    let re64_len = orig.len();
++    if args.iter().any(|a| a == "--only-f64") {
++        return;
++    }
++
++    // 2. The insert's arithmetic (`Segment::encode`: f32 rotation, the nearest list), rows in segment order.
++    let mut encoded: Vec<Encoded> = Vec::new();
++    for threads in opt("--f32-threads", "4").split(',').map(|s| s.parse::<usize>().unwrap()) {
++        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
++        let t = Instant::now();
++        encoded = pool.install(|| (0..n).into_par_iter().map_init(|| vec![0f32; d], |v, p| { rows.row(p, v); seg.encode(v).unwrap() }).collect());
++        let secs = t.elapsed().as_secs_f64();
++        println!("encode f32 threads={threads}: {secs:.2} s ({:.0} rows/s)", n as f64 / secs);
++    }
++    // how it compares with the build's encoding, row by row
++    let list_of = |p: usize| -> u32 {
++        let off_sec = 5;
++        let h = |i: usize| u64::from_le_bytes(orig[8 * i..8 * i + 8].try_into().unwrap()) as usize;
++        let at = h(24 + 2 * off_sec);
++        let off = |l: usize| u64::from_le_bytes(orig[at + 8 * l..at + 8 * l + 8].try_into().unwrap()) as usize;
++        let (mut lo, mut hi) = (0usize, lists);
++        while hi - lo > 1 {
++            let mid = (lo + hi) / 2;
++            if off(mid) <= p { lo = mid } else { hi = mid }
++        }
++        lo as u32
++    };
++    let (mut same_list, mut same_codes, mut code_bytes_differ) = (0usize, 0usize, 0usize);
++    for (p, e) in encoded.iter().enumerate() {
++        same_list += (e.list == list_of(p)) as usize;
++        let mut lo = 0;
++        let mut all = true;
++        for (name, off, _) in sections.iter().filter(|s| s.0.starts_with("codes")) {
++            let i: usize = name[5..].parse().unwrap();
++            let w = { let h = |k: usize| u64::from_le_bytes(orig[8 * k..8 * k + 8].try_into().unwrap()) as usize; h(8 + i) };
++            let built = &orig[off + p * w..][..w];
++            let mine: &[u8] = bytemuck(&e.codes[lo..lo + w]);
++            let differ = built.iter().zip(mine).filter(|(a, b)| a != b).count();
++            code_bytes_differ += differ;
++            all &= differ == 0;
++            lo += w;
++        }
++        same_codes += all as usize;
++    }
++    println!("encode f32 vs build: same list {same_list}/{n}, identical codes {same_codes}/{n}, code bytes differing {code_bytes_differ}/{}", n * dp);
++    // laid out as a segment (as a fold would lay them out: each under the list encode chose)
++    let extra = Extra::new(&seg, n, |i| { let e = &encoded[i]; Added { id: seg.ids()[i], list: e.list, norm: e.norm, codes: &e.codes, numbers: &e.numbers, sketch: &e.sketch, sketch_numbers: e.sketch_numbers } });
++    let none = vec![0u64; n.div_ceil(64)];
++    let fold = seg.fold(Some(&none), &[(&extra, None)]);
++    let mut re32 = aligned(fold.len());
++    let re32_len = fold.len();
++    // SAFETY: as `bytes`, mutably.
++    fold.write(unsafe { std::slice::from_raw_parts_mut(re32.as_mut_ptr().cast::<u8>(), re32_len) });
++    drop(fold);
++    drop(extra);
++    drop(encoded);
++
++    // 3. Searches over each: the build's segment, the f64 re-encoding, the f32 one.
++    let segs = [("build", Segment::from_bytes(orig).unwrap()), ("reenc64", Segment::from_bytes(bytes(&re64, re64_len)).unwrap()), ("reenc32", Segment::from_bytes(bytes(&re32, re32_len)).unwrap())];
++    let nq: usize = opt("--nq", "200").parse().unwrap();
++    let passes: usize = opt("--passes", "2").parse().unwrap();
++    let tol = Tolerance { relative: 0.0, absolute: 4.0 * (d as f64 + 8.0) / (1u64 << 24) as f64 };
++    let cos = |a: &[f32], b: &[f32]| -> f64 {
++        let (mut ab, mut aa, mut bb) = (0f64, 0f64, 0f64);
++        for (x, y) in a.iter().zip(b) {
++            ab += *x as f64 * *y as f64;
++            aa += *x as f64 * *x as f64;
++            bb += *y as f64 * *y as f64;
++        }
++        1.0 - ab / (aa.sqrt() * bb.sqrt())
++    };
++    for probes in opt("--probes", "0,64,256").split(',').map(|s| s.parse::<usize>().unwrap()) {
++        let tail = if probes == 0 { Tail::from(1.0) } else { Tail { share: 0.5, hedge: 0.4 } };
++        let mut ms: Vec<Vec<f64>> = vec![Vec::new(); segs.len()];
++        let mut found = vec![0usize; segs.len()];
++        let mut counts = vec![(0u64, 0u64, 0u64, 0u64, 0usize); segs.len()];
++        for pass in 0..=passes {
++            // alternate the order each pass
++            let order: Vec<usize> = if pass % 2 == 0 { (0..segs.len()).collect() } else { (0..segs.len()).rev().collect() };
++            for &si in &order {
++                let seg = &segs[si].1;
++                let mut times = Vec::with_capacity(nq);
++                for qi in 0..nq {
++                    let q = &queries[qi * d..][..d];
++                    let mut s = Scratch::default();
++                    let t = Instant::now();
++                    let hits = seg.search_with(q, 10, probes, tol, None, tail, &mut s);
++                    times.push(t.elapsed().as_secs_f64() * 1e3);
++                    if pass == 0 {
++                        let mut scored: Vec<(f64, u64)> = hits.iter().map(|h| (cos(q, &base[h.id as usize * d..][..d]), h.id)).collect();
++                        scored.sort_by(|a, b| a.partial_cmp(b).unwrap());
++                        let top: Vec<u64> = scored.iter().take(10).map(|x| x.1).collect();
++                        found[si] += gt[qi * 100..qi * 100 + 10].iter().filter(|&&g| top.contains(&(g as u64))).count();
++                        let c = &mut counts[si];
++                        (c.0, c.1, c.2, c.3, c.4) = (c.0 + s.swept as u64, c.1 + s.passed as u64, c.2 + s.outlasted as u64, c.3 + s.finished as u64, c.4 + hits.len());
++                    }
++                }
++                if pass > 0 {
++                    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
++                    ms[si].push(times[nq / 2]);
++                }
++            }
++        }
++        for (si, (name, _)) in segs.iter().enumerate() {
++            let c = counts[si];
++            println!("probes={probes} {name}: recall@10={:.4} median_ms={:?} per query: swept={} passed={} outlasted={} finished={} returned={:.1}", found[si] as f64 / (10 * nq) as f64, ms[si].iter().map(|m| (m * 1000.0).round() / 1000.0).collect::<Vec<_>>(), c.0 / nq as u64, c.1 / nq as u64, c.2 / nq as u64, c.3 / nq as u64, c.4 as f64 / nq as f64);
++        }
++    }
++}
++
++fn bytemuck(v: &[i8]) -> &[u8] {
++    // SAFETY: i8 as u8.
++    unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len()) }
++}
+diff -ruN a/src/build.rs b/src/build.rs
+--- a/src/build.rs	2026-12-06 00:44:26.493064257 +0000
++++ b/src/build.rs	2026-12-06 00:53:27.498404615 +0000
+@@ -70,7 +70,7 @@
+     if stopped(cancel) { Err(io::Error::new(io::ErrorKind::Interrupted, "the build was cancelled")) } else { Ok(()) }
+ }
+ 
+-const BLOCK: usize = 4096; // rows rotated at a time
++pub(crate) const BLOCK: usize = 4096; // rows rotated at a time
+ const KM_DIMS: usize = 128; // leading rotated coordinates the partition is trained on
+ const KM_ITERS: usize = 10;
+ const ROWS_PER_LIST: usize = 64;
+@@ -144,7 +144,7 @@
+ 
+ /// `rows` of `x` as f64, scaled to unit length for cosine, minus `mean` if given; an error if one
+ /// is not finite. `v` holds a row as it is read.
+-fn block(x: &(impl Rows + ?Sized), rows: impl IntoIterator<Item = usize>, metric: Metric, mean: Option<&[f32]>, v: &mut [f32], out: &mut Vec<f64>) -> io::Result<()> {
++pub(crate) fn block(x: &(impl Rows + ?Sized), rows: impl IntoIterator<Item = usize>, metric: Metric, mean: Option<&[f32]>, v: &mut [f32], out: &mut Vec<f64>) -> io::Result<()> {
+     out.clear();
+     for r in rows {
+         x.row(r, v);
+@@ -167,7 +167,7 @@
+ /// `x` (rows x d, row-major) times the transpose of `b` (k x d, row-major), into `out` (rows x k).
+ macro_rules! times_transposed {
+     ($name:ident, $t:ty) => {
+-        fn $name(x: &[$t], b: &[$t], d: usize, out: &mut [$t]) {
++        pub(crate) fn $name(x: &[$t], b: &[$t], d: usize, out: &mut [$t]) {
+             let (rows, k) = (x.len() / d, b.len() / d);
+             matmul(MatMut::from_row_major_slice_mut(out, rows, k), Accum::Replace, MatRef::from_row_major_slice(x, rows, d), MatRef::from_row_major_slice(b, k, d).transpose(), 1.0, Par::rayon(0));
+         }
+diff -ruN a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs	2026-12-06 00:44:26.493298172 +0000
++++ b/src/lib.rs	2026-12-06 00:53:27.504838196 +0000
+@@ -13,6 +13,7 @@
+ //! reads a segment from bytes the host owns, and names rows by the host's ids.
+ 
+ mod build;
++mod reencode;
+ mod fold;
+ mod scan;
+ 
+diff -ruN a/src/reencode.rs b/src/reencode.rs
+--- a/src/reencode.rs	1970-01-01 00:00:00.000000000 +0000
++++ b/src/reencode.rs	2026-12-06 01:05:39.399152610 +0000
+@@ -0,0 +1,131 @@
++//! PROTOTYPE (store-once design study): a segment's rows encoded again from their vectors with the
++//! segment's own model (mean, basis, steps, centres, lists), as the build's second pass encodes
++//! them. What a host that keeps only the model and the rows' ids would run on a node that has lost
++//! the codes. Not the kernel's API yet.
++
++use crate::build::{block, bytes_of, encode, layout, sketch, times_transposed_f64, Rows, BLOCK};
++use crate::{Segment, FIXED, MAGIC};
++use rayon::prelude::*;
++use std::io;
++
++impl Segment<'_> {
++    /// The model alone: every section but the rows' own (ids, codes, numbers, sketches), in bytes.
++    pub fn model_bytes(&self) -> usize {
++        let sk = self.sketch.as_ref().map_or(0, |s| s.off.len() * 8);
++        4 * (self.mean.len() + self.basis.len() + self.step.len()) + self.cent.codes.len() + 16 * self.cent.meta.len() + 8 * self.off.len() + sk + 8 * 24
++    }
++
++    /// This segment again, row `p` (in `ids()` order) encoded from `input.row(p)`, kept under the
++    /// list it is under here, with this segment's ids. Byte for byte what the build wrote, if the
++    /// vectors are the build's and the arithmetic is.
++    pub fn reencode_to<R: Rows + ?Sized, B: AsMut<[u8]>>(&self, input: &R, make: impl FnOnce(usize) -> io::Result<B>) -> io::Result<B> {
++        let (n, d, cd, lists) = (self.n, self.d, self.cd, self.lists());
++        assert!(input.len() == n && input.dim() == d, "the segment's rows");
++        let levels: Vec<usize> = self.levels.iter().map(|l| l.hi - l.lo).collect();
++        let (nl, dp) = (levels.len(), levels.iter().sum::<usize>());
++        let sk = self.sketch.as_ref().map_or(0, |s| s.dims);
++        let sk_off: Vec<u64> = self.sketch.as_ref().map_or(vec![0u64; lists + 1], |s| s.off.to_vec());
++        let (blocks, block_bytes) = (sk_off[lists] as usize, 2 * sk + 128);
++        let (mut words, len) = layout([MAGIC, n as u64, d as u64, dp as u64, lists as u64, cd as u64, nl as u64, self.metric as u64], &levels, n, 0, blocks * block_bytes);
++        let (copies_at, sketch_at) = (7 + 2 * nl, 10 + 4 * nl);
++        let start = |section: usize| words[FIXED + 2 * section] as usize;
++        let mut made = make(len)?;
++        let out = &mut made.as_mut()[..len];
++        let small: [&[u8]; 6] = [bytes_of(self.mean), bytes_of(self.basis), bytes_of(self.step), bytes_of(self.cent.codes), bytes_of(self.cent.meta), bytes_of(self.off)];
++        for (i, b) in small.iter().enumerate() {
++            out[start(i)..][..b.len()].copy_from_slice(b);
++        }
++        out[start(copies_at)..][..8 * (lists + 1)].copy_from_slice(bytes_of(&vec![0u64; lists + 1]));
++        out[start(sketch_at)..][..8 * (lists + 1)].copy_from_slice(bytes_of(&sk_off));
++        let basis64: Vec<f64> = self.basis.iter().map(|&v| v as f64).collect();
++        let decoded: Vec<f32> = self.cent.codes.iter().enumerate().map(|(i, &c)| c as f32 * self.step[i % cd]).collect();
++        let mut list_of = vec![0u32; n];
++        (0..lists).for_each(|l| list_of[self.off[l] as usize..self.off[l + 1] as usize].fill(l as u32));
++        let (mut buf, mut v, mut rot) = (Vec::with_capacity(BLOCK * d), vec![0f32; d], vec![0f64; BLOCK * dp]);
++        let (mut row_codes, mut row_numbers) = (vec![0i8; BLOCK * dp], vec![0f32; BLOCK * (3 * nl + 1)]);
++        let (mut row_bits, mut row_sketch) = (vec![0u8; BLOCK * (sk / 8)], vec![[0f32; 4]; BLOCK]);
++        let mut sk_numbers = vec![[0f32; 4]; if sk > 0 { n } else { 0 }];
++        let mut bmax = 0f64;
++        let mut spent = [0f64; 5];
++        let mut tick = std::time::Instant::now();
++        let mut lap = |i: usize, spent: &mut [f64; 5]| { spent[i] += tick.elapsed().as_secs_f64(); tick = std::time::Instant::now(); };
++        for s in (0..n).step_by(BLOCK) {
++            let rows = s..(s + BLOCK).min(n);
++            lap(4, &mut spent);
++            block(input, rows.clone(), self.metric, Some(self.mean), &mut v, &mut buf)?;
++            let norms: Vec<f64> = buf.chunks_exact(d).map(|a| a.iter().map(|v| v * v).sum()).collect();
++            bmax = norms.iter().fold(bmax, |m, n2| m.max(n2.sqrt()));
++            lap(0, &mut spent);
++            let y = &mut rot[..rows.len() * dp];
++            times_transposed_f64(&buf, &basis64, d, y);
++            lap(1, &mut spent);
++            let kappa = self.kappa;
++            (y.par_chunks_exact(dp), &norms, row_codes.par_chunks_exact_mut(dp), row_numbers.par_chunks_exact_mut(3 * nl + 1)).into_par_iter().for_each(|(y, &n2, c, m)| encode(y, n2, kappa, 0.0, self.step, &levels, c, m));
++            lap(2, &mut spent);
++            if sk > 0 {
++                (y.par_chunks_exact(dp), &norms, &list_of[rows.clone()], row_bits.par_chunks_exact_mut(sk / 8), &mut row_sketch[..rows.len()]).into_par_iter().for_each(|(y, &n2, &l, bits, numbers)| {
++                    *numbers = sketch(y, n2, kappa, &decoded[l as usize * cd..][..cd], self.cent.meta[l as usize][3], sk, bits);
++                });
++            }
++            lap(3, &mut spent);
++            for (i, p) in rows.enumerate() {
++                let (c, m) = (&row_codes[i * dp..][..dp], &row_numbers[i * (3 * nl + 1)..][..3 * nl + 1]);
++                if sk > 0 {
++                    let l = list_of[p] as usize;
++                    let at = p - self.off[l] as usize;
++                    let blk = start(sketch_at + 1) + (sk_off[l] as usize + at / 16) * block_bytes;
++                    (0..sk / 8).for_each(|b| out[blk + 16 * b + at % 16] = row_bits[i * (sk / 8) + b]);
++                    sk_numbers[p] = row_sketch[i];
++                }
++                out[start(6) + 8 * p..][..8].copy_from_slice(&self.ids[p].to_ne_bytes());
++                let mut lo = 0;
++                for (li, &w) in levels.iter().enumerate() {
++                    let numbers = [m[3 * li], m[3 * li + 1], m[3 * li + 2], m[3 * nl]];
++                    out[start(7 + 2 * li) + p * w..][..w].copy_from_slice(bytes_of(&c[lo..lo + w]));
++                    out[start(8 + 2 * li) + 16 * p..][..16].copy_from_slice(bytes_of(&numbers));
++                    lo += w;
++                }
++            }
++        }
++        lap(4, &mut spent);
++        eprintln!("reencode_to: read+centre {:.2} s, rotate (f64 GEMM) {:.2} s, encode {:.2} s, sketch {:.2} s, place {:.2} s", spent[0], spent[1], spent[2], spent[3], spent[4]);
++        if sk > 0 {
++            let top = |i: usize| sk_numbers.iter().fold(0f32, |m, v| m.max(v[i].abs())).max(f32::MIN_POSITIVE) as f64;
++            let units = [top(0) / 65535.0, top(1) / 32767.0, top(2) / 65535.0, top(3) / 65535.0];
++            for l in 0..lists {
++                let len = (self.off[l + 1] - self.off[l]) as usize;
++                for at in 0..len.div_ceil(16) * 16 {
++                    let slot = start(sketch_at + 1) + (sk_off[l] as usize + at / 16) * block_bytes + 2 * sk + 2 * (at % 16);
++                    let raw = sk_numbers.get(self.off[l] as usize + at).filter(|_| at < len).map_or([0, i16::MIN as u16, 0, 0], |v| {
++                        let unit = |i: usize| v[i] as f64 / units[i];
++                        [unit(0).round() as u16, unit(1).round() as i16 as u16, unit(2).ceil() as u16, unit(3).ceil() as u16]
++                    });
++                    (0..4).for_each(|i| out[slot + 32 * i..][..2].copy_from_slice(&raw[i].to_ne_bytes()));
++                }
++            }
++            (0..4).for_each(|i| words[20 + i] = units[i].to_bits());
++        }
++        (words[16], words[17], words[18], words[19]) = (self.kappa.to_bits(), bmax.to_bits(), 0, sk as u64);
++        out[..8 * words.len()].copy_from_slice(bytes_of(&words));
++        Ok(made)
++    }
++
++    /// The byte ranges of the per-row sections (ids, each level's codes and numbers, sketches), by name.
++    pub fn row_sections(bytes: &[u8]) -> Vec<(String, usize, usize)> {
++        let h = |i: usize| u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap()) as usize;
++        let nl = h(6);
++        let t = |s: usize| (h(FIXED + 2 * s), h(FIXED + 2 * s + 1));
++        let mut out = Vec::new();
++        let (off, len) = t(6);
++        out.push(("ids".into(), off, 8 * len));
++        for i in 0..nl {
++            let (o, l) = t(7 + 2 * i);
++            out.push((format!("codes{i}"), o, l));
++            let (o, l) = t(8 + 2 * i);
++            out.push((format!("numbers{i}"), o, 16 * l));
++        }
++        let (o, l) = t(10 + 4 * nl + 1);
++        out.push(("sketches".into(), o, l));
++        out
++    }
++}
