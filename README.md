@@ -59,13 +59,15 @@ pgvector's distance functions; a library upgraded without `ALTER EXTENSION vecto
 indexes built before an upgrade, are not checked, so run `proven_verify` on each index after
 upgrading pgvector), and
 cargo-pgrx 0.20.1. It builds and runs
-on Postgres 17 too (`--features pg17`). At ffeab06 (2026-12-16) the whole `tests/once.py` passed on
-17.12: 260 checks, 0 failed. P3/P4 was skipped, as its 0.2.0 library is built for Postgres 18 only.
+on Postgres 17 too (`--features pg17`). The code of 0.3.0 passed the whole `tests/once.py` on both: 310
+checks on 18.7 and 304 on 17.12, where P3/P4 and X68 are skipped (P3/P4's 0.2.0 library is built for
+Postgres 18 only, and X68 tests a hook that only 18 has).
 On 17 the planner never takes a scan with only filter-column quals (Postgres 18 counts disabled
 plan nodes before cost; 17 does not), so the tests that read the cache through one check only the
 answers there:
 
 ```bash
+git clone --branch v0.3.0 https://github.com/devanshuDesai/pg_proven && cd pg_proven
 cargo install --locked cargo-pgrx --version 0.20.1
 cargo pgrx init --pg18 $(which pg_config)
 cargo pgrx install --release --pg-config $(which pg_config)
@@ -2400,7 +2402,7 @@ output folder).
   fails its arrays). Under the default overcommit, and in
   Kubernetes, memory exhaustion ends in the OOM killer whatever the index.
 - Builds of 798c198 (2026-12-10) to 517c772 (2026-12-22) could restart every session when a fold
-  worker was terminated (`pg_terminate_backend`, a fast shutdown); `main` never had this fault. The last
+  worker was terminated (`pg_terminate_backend`, a fast shutdown); no release has this fault. The last
   step of a fold ran on threads that did not block signals. If the signal came while such a thread
   started, the thread ran the worker's signal handler, which aborted the worker, and Postgres then
   restarted all sessions. No committed row was at risk: Postgres recovered from its WAL, as after any
@@ -2458,9 +2460,10 @@ output folder).
 
 ## Upgrading
 
-`ALTER EXTENSION pg_proven UPDATE` takes an install of 0.1.0 to 0.2.0 and 0.2.0 to 0.3.0
-(`sql/pg_proven--*--*.sql`, installed by `cargo pgrx install` beside the generated
-`pg_proven--0.3.0.sql`); `tests/once.py` P3 checks that each operator class's operators and the
+`ALTER EXTENSION pg_proven UPDATE` takes an install of 0.2.0 to 0.3.0 (`sql/pg_proven--*--*.sql`,
+installed by `cargo pgrx install` beside the generated `pg_proven--0.3.0.sql`). An install of 0.1.0
+cannot be updated under the 0.3.0 library: drop the extension, which drops its indexes, and create
+both again. `tests/once.py` P3 checks that each operator class's operators and the
 names of the extension's functions and views then match a fresh `CREATE EXTENSION` (not their
 bodies, volatility or privileges).
 Indexes built by 0.1.0 and 0.2.0 (format 4) go on answering, and the 0.3.0 library reads them
@@ -2553,7 +2556,8 @@ is the same (between b3a0f16 and 4cf1a30: `proven_verify`, `proven_check_cache` 
 to a library from before MaxSim, or from before its planner support function
 (`proven_sets_support`), each MaxSim query of an install made with the later SQL stops with `could
 not find function`. Other queries are not affected. So each release that adds SQL objects gets a new version and an update
-script. 0.3.0 is not released yet: its install script is final only at its release.
+script. 0.3.0's SQL is final as of its tag, `v0.3.0`. An install made from an earlier commit, whose
+version is 0.3.0 too, can lack some of its objects: drop the extension and create it again.
 
 ## License
 
