@@ -67,7 +67,7 @@ plan nodes before cost; 17 does not), so the tests that read the cache through o
 answers there:
 
 ```bash
-git clone --branch v0.3.0 https://github.com/devanshuDesai/pg_proven && cd pg_proven
+git clone https://github.com/devanshuDesai/pg_proven && cd pg_proven
 cargo install --locked cargo-pgrx --version 0.20.1
 cargo pgrx init --pg18 $(which pg_config)
 cargo pgrx install --release --pg-config $(which pg_config)
@@ -2556,8 +2556,9 @@ is the same (between b3a0f16 and 4cf1a30: `proven_verify`, `proven_check_cache` 
 to a library from before MaxSim, or from before its planner support function
 (`proven_sets_support`), each MaxSim query of an install made with the later SQL stops with `could
 not find function`. Other queries are not affected. So each release that adds SQL objects gets a new version and an update
-script. 0.3.0's SQL is final as of its tag, `v0.3.0`. An install made from an earlier commit, whose
-version is 0.3.0 too, can lack some of its objects: drop the extension and create it again.
+script. 0.3.0's SQL is final since 2026-12-22, when it was merged into `main` (#2). An install made
+from an earlier commit, whose version is 0.3.0 too, can lack some of its objects: drop the extension
+and create it again.
 
 ## License
 
