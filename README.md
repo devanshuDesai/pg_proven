@@ -863,6 +863,21 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   `WITH (read_checks = false)` builds an index without them (the PROVEN08 layout): no cost at
   each read, and the cache is still checked whole when a server first maps it and by
   `proven_verify`. Builds before 762872f do not read this layout either (see Upgrading).
+- **An int16 copy of the basis (`int16_basis`, off by default).** Before it reads a row, a
+  search rotates the query with the index's basis. `WITH (int16_basis = true)` (format 5 with
+  read checks, x86 with AVX2) also keeps the basis in the cache in 16-bit integers, half the
+  bytes (0.8 MB at 768 dimensions), with a proved bound on what the copy changes in the rotated
+  query. Searches add that bound to every row's bounds, so an exact search still proves its
+  answer. On Cohere 1M (768 dimensions, one client, 16 pairs of connections in turns of 200
+  queries) it took 6% off a backend's time a query under a filter that keeps 1 row in 1,000 (95%
+  interval 2% to 10%) and 15% at 1 in 10,000 (7% to 22%). Exact searches of all rows took the
+  same time (within 2.5%), as did the others measured (JOURNAL P146 and P147 in
+  open-search-bench). Set it for an index with many small tenants. It is taken at CREATE INDEX
+  and REINDEX; a fold, and a cache made again from the table, keep what the last build made. A
+  backend locks the copy's pages in memory and checks them the first time it searches with it;
+  `proven.int16_basis = off` makes a session search with the stored basis, and lock none for the
+  copy. On a machine that cannot use the copy, a build keeps none. Only 200 and 768 dimensions
+  were measured. Earlier builds cannot read an index with the copy (see Upgrading).
 - **Giving the disk back.** An index's cache file is removed as the transaction commits (or
   prepares) that drops the index (`DROP INDEX`, `TABLE`, `SCHEMA`, `EXTENSION`, `OWNED`, a
   temporary table's `ON COMMIT DROP`, and `REINDEX CONCURRENTLY`'s old index), gives it a new file
@@ -1663,10 +1678,14 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   value, and the planner guesses the share it keeps (one row in 3 for `price < $1`). A scan sized
   by that guess read too few lists: forced generic at 0.9 to 0.99, `price < $1` found 0.57 to 0.66
   of the true 10 at one row in 100, and 0.78 to 0.84 at one in 10. So a plan with such a parameter
-  is priced as if its quals kept one row. It then costs more than the plans made for the values,
-  and the plan cache (`plan_cache_mode` auto, the default) keeps making those: on Cohere 1M,
+  is priced as if its quals kept one row. Where it then costs more than the plans made for the
+  values, the plan cache (`plan_cache_mode` auto, the default) keeps making those: on Cohere 1M,
   statements prepared as drivers prepare them found what plans for the values found (0.942 to
-  0.998), in 1.9 to 11 ms. A plan forced generic (`plan_cache_mode = force_generic_plan`, or a
+  0.998), in 1.9 to 11 ms. That was before plans for the values were priced with the work of the
+  rows their filter drops (JOURNAL P140). Since then a filter that keeps few rows can make them
+  cost more, and the plan cache keeps the generic plan: so for `id < $2` at 1% and 5% of an
+  analyzed table of 8,000 rows, where it found 0.998 to 1.000 at targets of 0.9 to 0.99, in 1.0
+  to 1.3 times the time (JOURNAL P147). A plan forced generic (`plan_cache_mode = force_generic_plan`, or a
   generic plan its caller asks for: `EXPLAIN (GENERIC_PLAN)`, SPI's CURSOR_OPT_GENERIC_PLAN) has no
   plans for values to fall back on. It is priced at a tenth of the share the planner guessed,
   unless a B-tree or hash index on the column serves that qual as an equality (`category = $1`,
@@ -2420,13 +2439,24 @@ this build refuses with an ERROR that says to REINDEX. Caches from 9ed966d have 
 filter columns: this build reads those columns without checks, and checks the rest; a REINDEX
 adds the sums.
 
-Experiment branch (`claude/int16-basis-experiment`): a format 5 index with read checks gets one
-more section in its cache, an int16 copy of the basis with the kernel's proved bound on its error
-(PROVEN10; 0.8 MB at 768 dimensions). Without read checks (PROVEN08) or in format 4, nothing
-changes. This build reads PROVEN09 caches as they are and searches them with the stored basis; a
-build, fold, REINDEX or cache rebuild writes PROVEN10. Builds without this branch refuse PROVEN10
-with the ERROR above, so to go back from this branch, REINDEX each proven index with read checks
-under the earlier build.
+`WITH (int16_basis = true)` (off by default) gives a format 5 index with read checks one more
+section, an int16 copy of the basis, in its cache and in the model its pages keep (PROVEN10).
+Builds before the option cannot read such an index:
+
+- A standby on an earlier build answers from a sequential scan: the same rows, but slowly. Its
+  worker cannot make the cache, says so in the log ("a model's kind of read checks is unknown"),
+  and tries again after growing pauses. A session there that sets `proven.rebuild_wait` above 0
+  waits that long at each search.
+- A primary taken back to an earlier build stops each search that uses the index, and each insert
+  into its table, with the ERROR above, until you REINDEX it. That build ignores the option at
+  REINDEX and writes PROVEN09, but it refuses to `SET` another option of the index until you
+  `RESET (int16_basis)`.
+
+So upgrade every standby before you build an index with the option. Before you go back to an
+earlier build, `ALTER INDEX ... RESET (int16_basis)` and REINDEX the index. Without the option
+this build writes PROVEN09, as the builds before it do, and a rollback or a standby on an earlier
+build needs no step for this. `tests/once.py` V14 checks all of this against the build before the
+option (c2bc9ce) on Postgres 17 and 18.
 
 Between builds of one layout, a rollback needs no step. `lab/vec/rollback.py` (in
 open-search-bench, JOURNAL P102) ran one cluster under this build, d96aeae, this build, 46d43f0

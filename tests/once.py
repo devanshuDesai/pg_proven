@@ -18,6 +18,8 @@ from pgvector.psycopg import register_vector
 
 BIN = Path(os.environ.get("ONCE_BIN", "/root/vecbench/pg-F/bin"))
 OLD = Path(os.environ.get("ONCE_OLD", "/root/vecbench/once-pg020/bin"))
+# (a build before the index option int16_basis: pg_proven c2bc9ce. V14)
+PREV = Path(os.environ.get("ONCE_PREV", "/root/vecbench/once-pgprev/bin"))
 ROOT = Path(os.environ.get("ONCE_ROOT", "/root/vecbench"))
 DATA = Path(os.environ.get("ONCE_DATA", "/home/user/open-search-bench/data/vec"))
 AS = ["runuser", "-u", "vecbench", "--"] if os.geteuid() == 0 else []
@@ -792,7 +794,7 @@ def t_r8_cancel_and_full():
     check("R8: a cancelled rebuild leaves no temporary file; the next attempt succeeds", paused and tmp_during and not tmp_after and bad == 0, f"during {tmp_during}, after {tmp_after}; slot {state}; {bad} differ")
     # A full cache_dir: a tmpfs that holds the cache once, not twice.
     size = sum(f.stat().st_size for f in n.cache_files("items_ix"))
-    fs = Path("/root/vecbench/once-tmpfs")
+    fs = ROOT / "once-tmpfs"
     fs.mkdir(exist_ok=True)
     subprocess.run(["mount", "-t", "tmpfs", "-o", f"size={int(size * 1.5) >> 10}k,uid=vecbench", "tmpfs", str(fs)], check=True)
     try:
@@ -4648,15 +4650,18 @@ def t_v7_read_checks_option():
     """V7: WITH (read_checks = false) builds a cache without read checks (PROVEN06, the layout earlier builds read), and
     a fold keeps it; the default builds PROVEN07, and a fold keeps that. For each, in formats 5 and 4: the cache file's
     first 8 bytes after the build and after 500 inserts and proven_fold, and 40 exact searches by the index, which must
-    match a sequential scan."""
+    match a sequential scan. The option int16_basis builds PROVEN10, and a fold keeps it; without read checks or in
+    format 4 it changes nothing. (On an x86 machine with AVX2; elsewhere it changes nothing either.)"""
     p = Node("pri", 28999).init().start()
     extensions(p)
     try:
         load(p, n=20_000)
         p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
         out, start = [], 20_000
-        for opts, want in (("read_checks = false", b"PROVEN08"), ("read_checks = true", b"PROVEN10"), ("", b"PROVEN10"),
-                           ("read_checks = false, codes_in_pages = true", b"PROVEN08"), ("codes_in_pages = true", b"PROVEN09")):
+        for opts, want in (("read_checks = false", b"PROVEN08"), ("read_checks = true", b"PROVEN09"), ("", b"PROVEN09"),
+                           ("read_checks = false, codes_in_pages = true", b"PROVEN08"), ("codes_in_pages = true", b"PROVEN09"),
+                           ("int16_basis = true", b"PROVEN10"), ("int16_basis = true, read_checks = false", b"PROVEN08"),
+                           ("int16_basis = true, codes_in_pages = true", b"PROVEN09")):
             p.sql("DROP INDEX IF EXISTS items_ix")
             p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops){' WITH (' + opts + ')' if opts else ''}")
             bad0, plans0 = exact(p, plan="index", nq=20)
@@ -4668,7 +4673,7 @@ def t_v7_read_checks_option():
             magic1 = open(p.cache_files("items_ix")[-1], "rb").read(8)
             out.append((opts or "(default)", want, magic0, magic1, bad0 + bad1, plans0 | plans1))
         ok = all(m0 == want and m1 == want and bad == 0 and plans == {"index"} for _, want, m0, m1, bad, plans in out) and not crashed(p.log())
-        check("V7: read_checks = false builds and folds PROVEN08; the default, PROVEN10 (format 5, with the int16 copy of the basis) or PROVEN09 (format 4); all answer exactly", ok,
+        check("V7: read_checks = false builds and folds PROVEN08; the default, PROVEN09; int16_basis = true, PROVEN10 (format 5 with read checks only); all answer exactly", ok,
               "; ".join(f"{o}: built {m0.decode(errors='replace')}, folded {m1.decode(errors='replace')}, {bad} of 40 differ ({plans})"
                         for o, _, m0, m1, bad, plans in out) + f"; crashed {crashed(p.log())[:1]}")
     finally:
@@ -4942,7 +4947,7 @@ def t_v9_filter_columns_checked():
                             new=sbad(got2) == 0, new_got=(sbad(got2), None), new_plans=(plan2,)))
         checked = [o for o in out if "without" not in o["fmt"]]
         control = [o for o in out if "without" in o["fmt"]]
-        ok = (all(o["before"] and o["magic"] == checked_magic(o["fmt"]) and o["changed"] > 0 and o["right1"] and o["plan1"] == "index" and o["warned"]
+        ok = (all(o["before"] and o["magic"] == "PROVEN09" and o["changed"] > 0 and o["right1"] and o["plan1"] == "index" and o["warned"]
                   and o["removed"] and o["new"] for o in checked)
               and all(o["before"] and o["magic"] == "PROVEN08" and o["changed"] > 0 and o["right1"] == (o["scan"] == "bitmap")
                       and o["plan1"] == "index" and not o["warned"] and o["new"] for o in control)
@@ -5063,9 +5068,9 @@ def t_v10_columns_without_sums_read():
             o["probe_warned"] = "read damaged bytes (the values of filter column 0" in p.log()[log1:]
             o["steps"] = steps
             out.append(o)
-        ok = (all(o["built"] == checked_magic(o["fmt"]) and o["folded"] == checked_magic(o["fmt"]) and o["remade"] == checked_magic(o["fmt"]) and o.get("no_sums", True)
+        ok = (all(o["built"] == "PROVEN09" and o["folded"] == "PROVEN09" and o["remade"] == "PROVEN09" and o.get("no_sums", True)
                   and all(s["right"] and s["index"] for s in o["steps"].values()) and not o["noise"]
-                  and o["reindexed_magic"] == checked_magic(o["fmt"]).encode() and o["probe_changed"] > 0 and o["probe_right"] and o["probe_warned"] for o in out)
+                  and o["reindexed_magic"] == b"PROVEN09" and o["probe_changed"] > 0 and o["probe_right"] and o["probe_warned"] for o in out)
               and not crashed(p.log()))
         check("V10: an index whose build wrote PROVEN07 caches without column sums reads them as such: right after its build, "
               "a fold, VACUUM and a lost cache (formats 5 and 4), with no word of damage; REINDEX gives it column sums", ok,
@@ -5445,12 +5450,6 @@ def basis_length(path):
     return 4 * count
 
 
-def checked_magic(fmt):
-    """The first 8 bytes of a cache with read checks: PROVEN10 in format 5 (the build stores the int16 copy of the
-    basis), PROVEN09 in format 4."""
-    return "PROVEN10" if fmt == "5" else "PROVEN09"
-
-
 def cache_magic(path):
     """A cache file's first 8 bytes: the kernel's format (PROVEN09, PROVEN10, ...)."""
     with open(path, "rb") as f:
@@ -5492,12 +5491,12 @@ def t_v12_basis_checked_once():
     search, as a host with a lower limit) must lock nothing and match too, and when 4 KiB in the middle of the basis
     are inverted through a second mapping, its next 10 exact searches must still match a sequential scan, with a
     WARNING that names the damage, and the file removed (logged): it checks the basis at each search, as before. No
-    server crash. (Experiment branch: the build stores the basis's int16 copy in the cache, PROVEN10, and without read
-    checks does not, PROVEN08. A backend locks the copy too, after the basis, so it holds at least both locked, with
-    proven.int16_basis on or off; only then does it trust the copy and rotate with it. A backend that cannot lock
-    never reads the copy: with proven.int16_basis on, after 4 KiB in the middle of the copy's codes are inverted, its
-    10 exact searches must still match a sequential scan, with no WARNING and the file kept, before the basis is
-    damaged as above.)"""
+    server crash. The index is built WITH (int16_basis = true), so that its cache keeps the basis's int16 copy
+    (PROVEN10; without read checks it does not, PROVEN08). With proven.int16_basis off a backend locks the basis alone;
+    the same backend, once it searches with it on, locks the copy too, and only then does it trust the copy and rotate
+    with it. A backend that cannot lock never reads the copy: with proven.int16_basis on, after 4 KiB in the middle of
+    the copy's codes are inverted, its 10 exact searches must still match a sequential scan, with no WARNING and the
+    file kept, before the basis is damaged as above."""
     import pwd, resource
     p = Node("pri", 28999).init().start()
     extensions(p)
@@ -5505,7 +5504,7 @@ def t_v12_basis_checked_once():
         load(p, n=20_000)
         p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
         out = {}
-        for name, opts in (("checked", ""), ("without read checks", " WITH (read_checks = false)")):
+        for name, opts in (("checked", " WITH (int16_basis = true)"), ("without read checks", " WITH (int16_basis = true, read_checks = false)")):
             p.sql("DROP INDEX IF EXISTS items_ix")
             p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops){opts}")
             path = p.cache_files("items_ix")[-1]
@@ -5519,8 +5518,13 @@ def t_v12_basis_checked_once():
                     c.commit()
                     bad, plans = exact(p, plan="index", nq=5, conn=c)
                     out[name, mode] = (bad, plans, vm_locked(pid), basis_length(path), short, magic)
+                    if gucs:  # (then with the copy, in the same backend and map)
+                        c.execute("RESET proven.int16_basis")
+                        c.commit()
+                        bad, plans = exact(p, plan="index", nq=5, conn=c)
+                        out[name, "f32, then int16"] = (bad, plans, vm_locked(pid), basis_length(path), short, magic)
         p.sql("DROP INDEX items_ix")
-        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops) WITH (int16_basis = true)")
         conns = {}
         for name, gucs in (("f32", ["SET proven.int16_basis = off"]), ("int16", [])):
             c = p.connect(autocommit=False)
@@ -5557,18 +5561,189 @@ def t_v12_basis_checked_once():
         ok = True
         for (name, mode), (b, pl, lk, bl, sl, magic) in out.items():
             want = b"PROVEN08" if name == "without read checks" else b"PROVEN10"
-            good = b == 0 and pl == {"index"} and magic == want and (lk == 0 if want == b"PROVEN08" else bl > 0 and sl > 0 and lk >= bl + sl)
+            good = b == 0 and pl == {"index"} and magic == want and (lk == 0 if want == b"PROVEN08" else bl > 0 and sl > 0 and (bl <= lk < bl + sl if mode == "f32" else lk >= bl + sl))
             ok &= good
             rows.append(f"{name}, {mode}: {b} of 5 differ ({pl}), {magic.decode()}, locked {lk} bytes, basis {bl}, int16 copy {sl}")
         ok &= (memlock == ["0", "0"] and bad0 == 0 and plans0 == {"index"} and locked0 == 0
                and bad16a == 0 and plans16a == {"index"} and locked16 == 0 and bad16 == 0 and "index" in plans16 and quiet and kept
                and bad1 == 0 and "index" in plans1 and warned and removed and not crashed(p.log()))
-        check("V12: a backend locks the basis (and the int16 copy) and checks it once; without the lock it checks the basis at each search and never reads the copy",
+        check("V12: a backend locks the basis (and the int16 copy, once it may use it) and checks it once; without the lock it checks the basis at each search and never reads the copy",
               ok, "; ".join(rows) + f"; RLIMIT_MEMLOCK {memlock}: int16 off {bad0} of 5 ({plans0}), locked {locked0}; int16 on {bad16a} of 5 "
                   f"({plans16a}), locked {locked16}; damaged {sn} bytes of the int16 copy at {sat}: int16 on {bad16} of 10 differ ({plans16}), "
                   f"no warning {quiet}, file kept {kept}; damaged {n} bytes of the basis at {at}: int16 off {bad1} of 10 differ ({plans1}), "
                   f"warned {warned}, removed {removed}; crashed {crashed(p.log())[:1]}")
     finally:
+        p.destroy()
+
+
+def t_v13_int16_basis_option():
+    """V13: the index option int16_basis (the basis's int16 copy in the cache, PROVEN10) is taken by a build alone. An
+    index built without it, then ALTER INDEX SET (int16_basis = true): a fold and a cache made again from the table keep
+    PROVEN09; REINDEX writes PROVEN10. After ALTER INDEX RESET (int16_basis), a fold and a cache made again keep
+    PROVEN10; REINDEX CONCURRENTLY writes PROVEN09, and with the option set again, PROVEN10. An index created empty with
+    the option gets a PROVEN10 cache with its segment. At each step 10 exact searches by the index, with
+    proven.int16_basis on and off, must match a sequential scan."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        load(p, n=20_000)
+        p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat)")
+        out, start = [], [20_000]
+
+        def step(name, want, table="items", index="items_ix"):
+            bad, plans = 0, set()
+            for guc in ("on", "off"):
+                with p.connect(autocommit=False) as c:
+                    c.execute(f"SET proven.int16_basis = {guc}")
+                    c.execute("SET proven.rebuild_wait = '600s'")
+                    c.commit()
+                    b, pl = exact(p, table=table, plan="index", nq=10, conn=c)
+                    bad, plans = bad + b, plans | pl
+            out.append((name, want, cache_magic(p.cache_files(index)[-1]), bad, plans))
+
+        def fold():
+            load(p, n=500, start_id=start[0], create=False)
+            start[0] += 500
+            p.sql("SELECT proven_fold('items_ix'::regclass)")
+
+        def lose():
+            for f in p.cache_files("items_ix"):
+                f.unlink()
+
+        step("default", b"PROVEN09")
+        p.sql("ALTER INDEX items_ix SET (int16_basis = true)")
+        fold()
+        step("set, folded", b"PROVEN09")
+        lose()
+        step("cache lost", b"PROVEN09")
+        p.sql("REINDEX INDEX items_ix")
+        step("REINDEX", b"PROVEN10")
+        p.sql("ALTER INDEX items_ix RESET (int16_basis)")
+        fold()
+        step("reset, folded", b"PROVEN10")
+        lose()
+        step("cache lost", b"PROVEN10")
+        p.sql("REINDEX INDEX CONCURRENTLY items_ix")
+        step("REINDEX CONCURRENTLY", b"PROVEN09")
+        p.sql("ALTER INDEX items_ix SET (int16_basis = true)")
+        p.sql("REINDEX INDEX CONCURRENTLY items_ix")
+        step("set, REINDEX CONCURRENTLY", b"PROVEN10")
+        p.sql("CREATE TABLE grown (LIKE items)")
+        p.sql("CREATE INDEX grown_ix ON grown USING proven (embedding halfvec_cosine_ops) WITH (int16_basis = true)")
+        p.sql("INSERT INTO grown SELECT * FROM items WHERE id < 15000")
+        p.sql("SELECT proven_fold('grown_ix'::regclass)")
+        p.sql("ANALYZE grown")
+        step("created empty, filled and folded", b"PROVEN10", "grown", "grown_ix")
+        ok = all(m == want and bad == 0 and plans == {"index"} for _, want, m, bad, plans in out) and not crashed(p.log())
+        check("V13: int16_basis is taken by a build (CREATE INDEX, REINDEX, an empty index's first segment) and kept by folds and "
+              "rebuilt caches; exact at every step, with the copy and without", ok,
+              "; ".join(f"{n}: {m.decode(errors='replace')}, {bad} of 20 differ ({plans})" for n, _, m, bad, plans in out) + f"; crashed {crashed(p.log())[:1]}")
+    finally:
+        p.destroy()
+
+
+def t_v14_int16_basis_and_the_build_before():
+    """V14: a server on the build before the option int16_basis (ONCE_PREV, pg_proven c2bc9ce), beside and after this
+    one. Two tables of the same rows, one index with the default options and one WITH (int16_basis = true), made by this
+    build on the primary. (a) A streaming standby on the build before: the default index must answer exactly. It cannot
+    make the other's cache (its worker says so), so searches of that table, with proven.rebuild_wait at 0 and at its
+    default, -1, must be exact through a sequential scan, with no error. (b) The standby stopped and started on this build: both exact.
+    (c) The primary stopped and started on the build before (a rollback): the default index exact, still written to and
+    folded; searches of the other table give an ERROR or the exact answer, no wrong rows (what an insert into it does is reported), and after REINDEX under that build (its option still set) it is PROVEN09 and
+    exact. (d) The primary back on this build: both exact. No crash. Skipped where ONCE_PREV is missing or for another
+    Postgres major version."""
+    major = lambda b: run([b / "pg_config", "--version"]).stdout.split()[1].split(".")[0]
+    if not (PREV / "pg_config").exists() or major(PREV) != major(BIN):
+        skip("V14", f"no build before int16_basis for this Postgres at {PREV}")
+        return
+    p = Node("pri", 28999).init().start()
+    s = None
+    extensions(p)
+    out = {}
+
+    def ask(node, table, wait="600s"):
+        """(searches that differ from a sequential scan, plans, the first error) of 10 exact searches with sequential
+        scans priced out."""
+        c = node.connect(autocommit=False)
+        try:
+            c.execute(f"SET proven.rebuild_wait = '{wait}'")
+            c.execute("SET statement_timeout = '90s'")
+            c.commit()
+            return (*exact(node, table=table, plan="index", nq=10, conn=c), "")
+        except psycopg.Error as e:
+            return 0, set(), str(e).strip().splitlines()[0]
+        finally:
+            c.close()
+
+    good = lambda o: o[0] == 0 and o[1] == {"index"} and not o[2]
+    try:
+        for t, opts in (("items", ""), ("short", " WITH (int16_basis = true)")):
+            load(p, table=t, n=20_000)
+            p.sql(f"ALTER TABLE {t} SET (autovacuum_enabled = off)")
+            p.sql(f"CREATE INDEX {t}_ix ON {t} USING proven (embedding halfvec_cosine_ops){opts}")
+        out["made"] = [cache_magic(p.cache_files(f"{t}_ix")[-1]).decode() for t in ("items", "short")]
+        # (a)
+        s = Node("sby", 28998, bin=PREV).standby_of(p).start()
+        s.caught_up(p)
+        out["a"] = ask(s, "items")
+        out["a, with the option"] = [ask(s, "short", w) for w in ("0", "-1")]
+        out["a, worker"] = s.wait_log("model is damaged", 60)
+        load(p, n=500, start_id=20_000, create=False)
+        p.sql("SELECT proven_fold('items_ix'::regclass)")
+        s.caught_up(p)
+        out["a, after a fold"] = ask(s, "items")
+        # (b)
+        s.stop()
+        s.bin = BIN
+        s.start()
+        s.caught_up(p)
+        out["b"] = ask(s, "items"), ask(s, "short")
+        slog = s.log()
+        s.destroy()
+        s = None
+        # (c)
+        p.stop()
+        p.bin = PREV
+        p.start()
+        out["c"] = ask(p, "items")
+        out["c, with the option"] = [ask(p, "short", w) for w in ("0", "-1")]
+        for t in ("items", "short"):
+            try:
+                p.sql(f"INSERT INTO {t} SELECT id + 50000, embedding, cat FROM {t} WHERE id < 3")
+                out[f"c, an insert into {t}"] = "taken"
+            except psycopg.Error as e:
+                out[f"c, an insert into {t}"] = str(e).strip().splitlines()[0]
+        load(p, n=500, start_id=20_500, create=False)
+        p.sql("SELECT proven_fold('items_ix'::regclass)")
+        out["c, after a fold"] = ask(p, "items")
+        p.sql("REINDEX INDEX short_ix")
+        out["c, reindexed"] = ask(p, "short")
+        out["reindexed magic"] = cache_magic(p.cache_files("short_ix")[-1]).decode()
+        try:
+            p.sql("ALTER INDEX short_ix SET (build_threads = 2)")
+            out["another option set"] = "taken"
+        except psycopg.Error as e:
+            out["another option set"] = str(e).strip().splitlines()[0]
+        # (d)
+        p.stop()
+        p.bin = BIN
+        p.start()
+        out["d"] = ask(p, "items"), ask(p, "short")
+        p.sql("REINDEX INDEX short_ix")
+        out["d, reindexed"] = ask(p, "short")
+        out["d magic"] = cache_magic(p.cache_files("short_ix")[-1]).decode()
+        exactly = lambda o: o[0] == 0 and o[1] and not o[2]
+        ok = (out["made"] == ["PROVEN09", "PROVEN10"] and good(out["a"]) and good(out["a, after a fold"])
+              and all(map(exactly, out["a, with the option"])) and out["a, worker"] and all(map(good, out["b"])) and good(out["c"])
+              and all(exactly(o) or o[2] for o in out["c, with the option"]) and out["c, an insert into items"] == "taken" and good(out["c, after a fold"])
+              and good(out["c, reindexed"]) and out["reindexed magic"] == "PROVEN09" and all(map(good, out["d"]))
+              and good(out["d, reindexed"]) and out["d magic"] == "PROVEN10" and not crashed(p.log()) and not crashed(slog))
+        check("V14: with the default options, a standby and a rollback on the build before int16_basis search the index exactly; an index "
+              "with the option gives no wrong rows there, and REINDEX under that build mends it", ok, "; ".join(f"{k}: {v}" for k, v in out.items()))
+    finally:
+        if s is not None:
+            s.destroy()
         p.destroy()
 
 
@@ -8664,7 +8839,12 @@ def t_x32_standby_view_edges():
     fold_2 = info(p, "items_ix")["fold"]
     forwarded_early = f"to fold {fold_1} " in s.log()[log0:]
     t2, err_d = ask(s, qs[1])
-    by_worker = [l for l in views(s, log0, fold_2) if "made by a view worker" in l]
+    by_worker = []
+    for _ in range(20):  # (the query can answer just before the view worker writes its log line)
+        by_worker = [l for l in views(s, log0, fold_2) if "made by a view worker" in l]
+        if by_worker:
+            break
+        time.sleep(0.1)
     done_d = False
     for _ in range(120):  # (queries go on, as on a standby in service: a scan has the cache of fold_2 folded forward)
         ask(s, qs[2], timeout="10s")

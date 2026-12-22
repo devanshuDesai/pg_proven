@@ -821,12 +821,16 @@ DO $$ BEGIN
 EXCEPTION WHEN internal_error OR raise_exception THEN
   IF SQLERRM NOT LIKE '%not something a vector query can say%' AND SQLERRM NOT LIKE '%no embedding for%' THEN RAISE; END IF;
 END $$;
--- A query nested past the parser's cap is an error, not a crash.
-DO $$ BEGIN
-  PERFORM 1 FROM proven_photos WHERE faces ==> vquery(repeat('(', 100000) || 'p3' || repeat(')', 100000), 'pg_temp.people', 0.1);
-  RAISE EXCEPTION 'deep nesting was not refused';
-EXCEPTION WHEN internal_error OR raise_exception THEN
-  IF SQLERRM NOT LIKE '%nests deeper than%' THEN RAISE; END IF;
+-- A query past one of the parser's caps is an error, not a crash: 64 levels, 4,096 words and signs, 65,536 bytes.
+DO $$ DECLARE c record; BEGIN
+  FOR c IN SELECT * FROM (VALUES (1000, 'nests deeper than 64'), (32000, 'has more than 4096 words and signs'), (100000, 'is longer than 65536 bytes')) v(n, says) LOOP
+    BEGIN
+      PERFORM 1 FROM proven_photos WHERE faces ==> vquery(repeat('(', c.n) || 'p3' || repeat(')', c.n), 'pg_temp.people', 0.1);
+      RAISE EXCEPTION 'a query nested % deep was not refused', c.n;
+    EXCEPTION WHEN internal_error OR raise_exception OR data_exception OR program_limit_exceeded THEN
+      IF strpos(SQLERRM, c.says) = 0 THEN RAISE; END IF;
+    END;
+  END LOOP;
 END $$;
 -- Index options are checked, and a build reports its phases by name.
 DO $$ BEGIN
@@ -2249,11 +2253,11 @@ SELECT pg_temp.check(count(*) = 0, 'an empty array clears what it stored') AS ca
 CREATE INDEX proven_cal_half ON proven_cal USING proven ((embedding::halfvec(64)) halfvec_l2_ops);
 SELECT pg_temp.check(count(*) > 0 AND bool_and(recall BETWEEN 0 AND mean) AND bool_and(mean > 0),
   format('an index on (embedding::halfvec(64)) is calibrated (%s)', string_agg(lists || ':' || recall || '/' || mean, ' ' ORDER BY lists))) AS calibrated
-  FROM proven_calibrate('proven_cal_half', ARRAY(SELECT q FROM proven_cal_q ORDER BY i));
-DROP INDEX proven_cal_half;
+  FROM proven_calibrate('proven_cal_half', ARRAY(SELECT q::halfvec(64) FROM proven_cal_q ORDER BY i));
 CREATE TABLE proven_cal_set AS SELECT i AS id, ARRAY[pg_temp.vec(i), pg_temp.vec(i + 20000)] AS members FROM generate_series(1, 4000) i;
 CREATE INDEX proven_cal_set_l2 ON proven_cal_set USING proven (members vector_set_l2_ops);
--- What it refuses: a table from another build (the generation it was measured on), list counts
+-- What it refuses: queries of another type than the index's (a cast of that type would run as the
+-- caller), a table from another build (the generation it was measured on), list counts
 -- that do not increase, shares out of [0, 1], a k below 1, a relation that is not an index, an
 -- index of sets, an index that is not valid, and a role that does not own the table (MAINTAIN,
 -- which lets a role REINDEX, is not enough: the table changes what every role's searches find).
@@ -2266,18 +2270,20 @@ EXCEPTION WHEN raise_exception THEN RAISE;
     IF SQLERRM NOT LIKE '%' || want || '%' THEN RAISE EXCEPTION 'failed: % refused with "%", not "%"', call, SQLERRM, want; END IF;
     RETURN SQLERRM;
 END $$;
+SELECT pg_temp.cal_refused($$SELECT * FROM proven_calibrate('proven_cal_half', ARRAY(SELECT q FROM proven_cal_q))$$, 'the queries must be an array of') AS refused;
+DROP INDEX proven_cal_half;
 SELECT pg_temp.cal_refused($$SELECT proven_set_calibration('proven_cal_l2'::regclass, '0000000000000001', '{1}', '{1}', 1, 10)$$, 'built again') AS refused;
 SELECT pg_temp.cal_refused(format($$SELECT proven_set_calibration('proven_cal_l2'::regclass, %L, '{4, 2}', '{0.5, 1}', 1, 10)$$, generation), 'positive and increase') AS refused FROM proven_index_info('proven_cal_l2'::regclass);
 SELECT pg_temp.cal_refused(format($$SELECT proven_set_calibration('proven_cal_l2'::regclass, %L, '{1}', '{1.5}', 1, 10)$$, generation), 'lie in [0, 1]') AS refused FROM proven_index_info('proven_cal_l2'::regclass);
 SELECT pg_temp.cal_refused(format($$SELECT proven_set_calibration('proven_cal_l2'::regclass, %L, '{1, 2}', '{1}', 1, 10)$$, generation), 'as many shares') AS refused FROM proven_index_info('proven_cal_l2'::regclass);
 SELECT pg_temp.cal_refused(format($$SELECT proven_set_calibration('proven_cal_l2'::regclass, %L, '{1}', '{1}', 1, 0)$$, generation), 'a k of at least 1') AS refused FROM proven_index_info('proven_cal_l2'::regclass);
 SELECT pg_temp.cal_refused($$SELECT * FROM proven_calibrate('proven_cal_l2', ARRAY(SELECT q FROM proven_cal_q), 0)$$, 'k must be at least 1') AS refused;
-SELECT pg_temp.cal_refused($$SELECT * FROM proven_calibrate('proven_cal', ARRAY(SELECT q FROM proven_cal_q))$$, 'is not an index') AS refused;
+SELECT pg_temp.cal_refused($$SELECT * FROM proven_calibrate('proven_cal', ARRAY(SELECT q FROM proven_cal_q))$$, 'is not a proven index') AS refused;
 SELECT pg_temp.cal_refused($$SELECT * FROM proven_calibrate('proven_cal_set_l2', ARRAY(SELECT q FROM proven_cal_q))$$, 'sets of vectors') AS refused;
 -- proven_verify: each index's cache file, read whole, has the checksum it ends with, and exact
 -- answers through the index (with a filter column too) match
--- a sequential scan in one snapshot. The index of sets of vectors has no distance to order by; a
--- b-tree is not a proven index.
+-- a sequential scan in one snapshot. The index of sets of vectors is checked by the distance between
+-- two sets (MaxSim); a b-tree is not a proven index.
 CREATE FUNCTION pg_temp.verified(idx regclass, want_answers bool) RETURNS text LANGUAGE plpgsql AS $$
 DECLARE r record; out text := ''; want bool;
 BEGIN
@@ -2292,7 +2298,7 @@ BEGIN
 END $$;
 SELECT pg_temp.verified('proven_cal_l2', true) AS verified;
 SELECT pg_temp.verified('proven_cal_cos', true) AS verified;
-SELECT pg_temp.verified('proven_cal_set_l2', false) AS verified;
+SELECT pg_temp.verified('proven_cal_set_l2', true) AS verified;
 SELECT pg_temp.check(ok AND detail ~ '^0 of 60 queries', 'proven_verify asks 60 queries of a small table, and none differs') AS verified
   FROM proven_verify('proven_cal_l2', 60) WHERE "check" = 'exact answers';
 CREATE INDEX proven_cal_btree ON proven_cal (id);
@@ -2302,15 +2308,17 @@ DROP INDEX proven_cal_btree;
 DROP TABLE proven_cal_set;
 -- An index whose first key is an expression, with a predicate: checked for the table's owner, not
 -- for another role (a superuser too), which would run the owner's functions as itself;
--- proven_calibrate refuses that role too. A filter column's expression is not run, so an index
--- whose first key is a column is checked for any role that may read the table.
+-- proven_calibrate refuses that role too. So is an index with an expression only in a filter
+-- column. An index with neither is checked for any role that may read the table.
 CREATE INDEX proven_ver_half ON proven_cal USING proven ((embedding::halfvec(64)) halfvec_l2_ops) WHERE id % 2 = 0;
 SELECT pg_temp.verified('proven_ver_half', true) AS verified;
 ALTER TABLE proven_cal OWNER TO proven_cal_owner;
 SELECT pg_temp.check(ok IS NULL AND detail LIKE '%only the owner may check it', 'proven_verify does not run the owner''s expression as another role') AS refused
   FROM proven_verify('proven_ver_half', 20) WHERE "check" = 'exact answers';
-SELECT pg_temp.cal_refused($$SELECT * FROM proven_calibrate('proven_ver_half', ARRAY(SELECT q FROM proven_cal_q))$$, 'only the owner may calibrate it') AS refused;
-SELECT pg_temp.verified('proven_cal_l2', true) AS verified;
+SELECT pg_temp.cal_refused($$SELECT * FROM proven_calibrate('proven_ver_half', ARRAY(SELECT q::halfvec(64) FROM proven_cal_q))$$, 'only the owner may calibrate it') AS refused;
+SELECT pg_temp.check(ok IS NULL AND detail LIKE '%only the owner may check it', 'nor an expression of a filter column') AS refused
+  FROM proven_verify('proven_cal_l2', 20) WHERE "check" = 'exact answers';
+SELECT pg_temp.verified('proven_cal_cos', true) AS verified;
 SET ROLE proven_cal_owner;
 SELECT pg_temp.verified('proven_ver_half', true) AS verified;
 RESET ROLE;
@@ -2333,13 +2341,15 @@ SELECT pg_temp.verified('proven_ver_bits_ix', true) AS verified;
 SELECT pg_temp.cal_refused($$SELECT * FROM proven_verify('proven_ver_bits_ix', NULL)$$, 'queries must be 0 or more') AS refused;
 DROP TABLE proven_ver_z, proven_ver_bits;
 -- A generic plan (a prepared statement's after five runs) has a parameter where a qual the index
--- does not hold has a value. It is priced as if the qual kept one row, so the plan cache keeps
--- making custom plans, which have the value. A plan forced generic is priced from the planner's
--- guess at the share the qual keeps (a third for `id < $2`; 4% pass); its first search is sized by
--- that guess, and the share test searches wider, so it finds proven.recall's share less 0.02.
--- (Sequential scans are off for the first check: on 8,000 rows a sequential scan and sort costs
--- less than the index's custom plan too, since the rows a scan hands out are priced with their work,
--- and the check is of the plan cache's choice between the index's plans.)
+-- does not hold has a value. It is priced as if the qual kept one row. The plan cache then keeps
+-- custom plans, which have the value, or the generic one, by the table's statistics: with them (as
+-- here, ANALYZE), a custom plan is priced with the rows its qual drops, and can cost more. A plan
+-- forced generic is priced from the planner's guess at the share the qual keeps (a third for
+-- `id < $2`; 5% pass). Either generic plan's first search is sized by that guess, and the share
+-- test searches wider, so it finds proven.recall's share less 0.02.
+-- (Sequential scans are off for the first checks: on 8,000 rows a sequential scan and sort costs
+-- less than the index's plans.)
+ANALYZE proven_cal;
 SET proven.recall = 0.9;
 SET enable_seqscan = off;
 PREPARE proven_gen(vector, int) AS SELECT id FROM proven_cal WHERE id < $2 ORDER BY embedding <=> $1 LIMIT 10;
@@ -2356,8 +2366,10 @@ BEGIN
   RETURN plan;
 END $$;
 SELECT count(pg_temp.gen_run(pg_temp.vec(i))) AS runs FROM generate_series(1, 8) i;
-SELECT pg_temp.check(plan LIKE '%proven_cal_cos%' AND plan LIKE '%(id < 400)%' AND plan NOT LIKE '%$2%',
-  'after 8 runs, the plan cache still makes custom plans: ' || plan) AS generic FROM pg_temp.gen_plan(9) plan;
+SELECT pg_temp.check(plan LIKE '%proven_cal_cos%', 'after 8 runs, the plan cache''s plan goes through the index: ' || plan) AS generic FROM pg_temp.gen_plan(9) plan;
+SELECT pg_temp.check(sum(cardinality(ARRAY(SELECT unnest(pg_temp.gen_run(q)) INTERSECT
+         SELECT id FROM (SELECT id FROM proven_cal WHERE id < 400 ORDER BY (embedding <=> q) + 0 LIMIT 10) t))) >= 176,
+  'the plan the plan cache keeps finds at least 0.88 of the 10 rows of 20 queries at proven.recall 0.9') AS generic FROM (SELECT pg_temp.vec(i) AS q FROM generate_series(1001, 1020) i) qs;
 RESET enable_seqscan;
 DEALLOCATE proven_gen;
 PREPARE proven_gen(vector, int) AS SELECT id FROM proven_cal WHERE id < $2 ORDER BY embedding <=> $1 LIMIT 10;

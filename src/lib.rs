@@ -144,16 +144,17 @@ pub(crate) fn half_basis(d: usize) -> bool {
     }
 }
 
-/// Experiment: whether a search rotates the query with the basis's int16 copy
-/// (`proven::Tail::short_basis`), whose error is proved, so searches of every list may use it too.
-/// The copy is in the cache file where the build stored it (`BuildOptions::short_basis`,
-/// PROVEN10), and a backend reads it only once it has locked its pages and the kernel has checked
-/// it (`store::lock_basis`); elsewhere the search rotates with the stored f32 basis.
+/// Whether a search rotates the query with the basis's int16 copy (`proven::Tail::short_basis`),
+/// whose error is proved, so searches of every list may use it too. The copy is in the cache file
+/// where the build stored it (`WITH (int16_basis = true)`, PROVEN10), and a backend reads it only
+/// once it has locked its pages and the kernel has checked it (`store::Mapped::lock_short`);
+/// elsewhere the search rotates with the stored f32 basis.
 pub(crate) static INT16_BASIS: GucSetting<bool> = GucSetting::<bool>::new(true);
 
-/// Whether a search rotates with the int16 copy where the cache has one (`proven.int16_basis`).
+/// Whether a search rotates with the int16 copy where the cache has one (`proven.int16_basis`, on a
+/// machine with a kernel that reads it).
 pub(crate) fn short_basis() -> bool {
-    INT16_BASIS.get()
+    INT16_BASIS.get() && proven::rotates_short()
 }
 
 /// The tail and hedge the build measures its table with (`MEASURED`), and the copy of the basis as
@@ -321,8 +322,8 @@ pub extern "C-unwind" fn _PG_init() {
     );
     GucRegistry::define_bool_guc(
         c"proven.int16_basis",
-        c"Experiment: rotate the query with the int16 copy of the index's basis (error proved) that the build stored in the cache.",
-        c"Before it reads a row, a search rotates the query with the index's basis. A build on this branch also stores the basis in 16-bit integers with one scale a row (half the bytes: 0.8 MB at 768 dimensions) and a proved bound on what the copy changes in the rotated query, in the cache file (PROVEN10). With this on, a search rotates with that copy and adds the bound to every row's bounds, so a search of every list still proves its answer. A backend uses it only once it has locked the copy's pages in memory and checked it (as it does the stored basis); where the lock fails (RLIMIT_MEMLOCK), or for an index built without the copy, searches use the stored basis. Where proven.half_basis applies, the 16-bit float copy is used instead. Only on x86 machines with AVX2; elsewhere it does nothing.",
+        c"Rotate the query with the int16 copy of the index's basis where the index was built WITH (int16_basis = true).",
+        c"Before it reads a row, a search rotates the query with the index's basis. An index built WITH (int16_basis = true) also keeps the basis in 16-bit integers with one scale a row (half the bytes: 0.8 MB at 768 dimensions) and a proved bound on what the copy changes in the rotated query, in its cache file. With this on, a search rotates with that copy and adds the bound to every row's bounds, so a search of every list still proves its answer. A backend uses it only once it has locked the copy's pages in memory and checked it, which its first search with this on does (off, it locks none for it); where the lock fails (RLIMIT_MEMLOCK), or for an index built without the copy, searches use the stored basis. Where proven.half_basis applies, the 16-bit float copy is used instead. Only on x86 machines with AVX2; elsewhere it does nothing.",
         &INT16_BASIS,
         GucContext::Userset,
         GucFlags::default(),
@@ -648,6 +649,13 @@ pub extern "C-unwind" fn _PG_init() {
             c"read_checks".as_ptr(),
             c"Keep checksums of each part of the cache a search reads (a row's codes, a list's sketches and offsets, the model) and check them at each read. If bytes change on the disk under a running server (bad media, a lost write, a fault below the file system), a search that reads them warns, answers from the table, and has the cache made again, rather than return wrong rows. The cache is 2% larger, and searches cost more (see the README). Off: the cache has the layout of builds before read checks, which they can read, and is checked whole only when a server maps it and by proven_verify. Folds keep the build's choice. Taken at CREATE INDEX, REINDEX, and when an index built empty gets its segment".as_ptr(),
             true,
+            pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE,
+        );
+        pg_sys::add_bool_reloption(
+            RELOPT_KIND as pg_sys::bits32,
+            c"int16_basis".as_ptr(),
+            c"Keep a 16-bit integer copy of the index's basis in the cache too, with a proved bound on its error, for searches to rotate the query with (proven.int16_basis): less of a backend's time a query under filters that keep few rows, and nothing to measure elsewhere (the README has the figures); 0.8 MB more of cache, and of locked memory in each backend that uses it. pg_proven builds before this option cannot read such an index (a standby on one answers from a sequential scan; a primary gives an ERROR): upgrade every standby first, and REINDEX without it before going back to one. Format 5 with read checks only, and only on x86 machines with AVX2; elsewhere no copy is kept. Folds keep the build's choice. Taken at CREATE INDEX, REINDEX, and when an index built empty gets its segment".as_ptr(),
+            false,
             pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE,
         );
         pg_sys::add_bool_reloption(

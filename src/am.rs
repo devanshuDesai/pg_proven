@@ -1841,9 +1841,12 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
     // before 762872f wrote PROVEN06, which this build still reads). Folds, and a cache made again
     // from the table, keep the build's kind.
     o.checks = opts.read_checks;
-    // Experiment: the basis's int16 copy too, with its proved bound (PROVEN10; only with read
-    // checks, which cover it), in format 5. Format 4 keeps its layout.
-    o.short_basis = !opts.codes_in_pages;
+    // WITH (int16_basis = true): the basis's int16 copy too, with its proved bound (PROVEN10; only
+    // with read checks, which cover it), in format 5; format 4 keeps its layout. Off by default:
+    // builds before the option cannot read such an index (a standby on one answers from a sequential
+    // scan, a primary gives an ERROR). Not where this machine has no kernel that reads the copy.
+    // Folds, and a cache made again from the table, keep the build's choice.
+    o.short_basis = opts.int16_basis && !opts.codes_in_pages && proven::rotates_short();
     // The encoding writes the cache file a window of rows at a time, each about
     // maintenance_work_mem of it (but in at most 8 windows, by an estimate of its size that is
     // high), so that where the file does not fit in the memory the system can give it, fewer of
@@ -3844,6 +3847,9 @@ struct Options {
     /// Checksums of each unit of the cache a search reads, checked at each read (the kernel's
     /// `BuildOptions::checks`, PROVEN09); off for a segment without them (PROVEN08).
     read_checks: bool,
+    /// Keep an int16 copy of the basis in the cache, with a proved bound on its error (the kernel's
+    /// `BuildOptions::short_basis`, PROVEN10; format 5 with read checks only; off by default).
+    int16_basis: bool,
 }
 
 /// The index's options, or the defaults.
@@ -3851,7 +3857,7 @@ unsafe fn options(index: pg_sys::Relation) -> Options {
     // SAFETY: an open index; rd_options is NULL or what amoptions made.
     unsafe {
         let o = (*index).rd_options.cast::<Options>();
-        if o.is_null() { Options { vl_len_: 0, build_threads: 0, norm_headroom: NORM_HEADROOM, lists: 0, coded_dims: 0, codes_in_pages: false, four_bit_levels: false, sketch_dims: 0, calibrate_with: 0, calibrate_k: 10, read_checks: true } } else { o.read() }
+        if o.is_null() { Options { vl_len_: 0, build_threads: 0, norm_headroom: NORM_HEADROOM, lists: 0, coded_dims: 0, codes_in_pages: false, four_bit_levels: false, sketch_dims: 0, calibrate_with: 0, calibrate_k: 10, read_checks: true, int16_basis: false } } else { o.read() }
     }
 }
 
@@ -3929,6 +3935,7 @@ unsafe extern "C-unwind" fn amoptions(reloptions: pg_sys::Datum, validate: bool)
         option(c"calibrate_with", pg_sys::relopt_type::RELOPT_TYPE_STRING, std::mem::offset_of!(Options, calibrate_with)),
         option(c"calibrate_k", pg_sys::relopt_type::RELOPT_TYPE_INT, std::mem::offset_of!(Options, calibrate_k)),
         option(c"read_checks", pg_sys::relopt_type::RELOPT_TYPE_BOOL, std::mem::offset_of!(Options, read_checks)),
+        option(c"int16_basis", pg_sys::relopt_type::RELOPT_TYPE_BOOL, std::mem::offset_of!(Options, int16_basis)),
     ];
     // SAFETY: Postgres's arguments passed on, with our options' layout.
     unsafe { pg_sys::build_reloptions(reloptions, validate, crate::relopt_kind(), size_of::<Options>(), table.as_ptr(), table.len() as i32).cast() }
@@ -6029,6 +6036,9 @@ impl ScanState {
                 // proven.hedge, or, when proven.recall chose how many, by the tail and hedge its table
                 // was measured with (`MEASURED`), so that the search finds what the table promised.
                 let short_basis = crate::short_basis();
+                if short_basis {
+                    m.lock_short();
+                }
                 let tail = if probes == 0 || probes >= m.seg.lists() {
                     proven::Tail { short_basis, ..proven::Tail::from(1.0) }
                 } else if self.measured {
