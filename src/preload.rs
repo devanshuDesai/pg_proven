@@ -187,7 +187,7 @@ pub extern "C-unwind" fn proven_preload_launcher(_arg: pg_sys::Datum) {
     // would restart it and lose its schedule (round 32, A4).
     // SAFETY: this worker's own signal handlers, set before it waits on anything.
     unsafe {
-        crate::set_signal(pg_sys::SIGTERM, Some(crate::fold::on_sigterm));
+        crate::set_signal(pg_sys::SIGTERM, crate::fold::ON_SIGTERM);
         crate::set_signal(pg_sys::SIGINT, Some(ignore_signal));
         pg_sys::BackgroundWorkerUnblockSignals();
     }
@@ -318,7 +318,7 @@ pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
     // pgrx's handler a SIGTERM only set a flag that the reads never looked at: a fast shutdown, or
     // pg_terminate_backend, waited for a check's whole startup read (round 29, A1).
     unsafe {
-        crate::set_signal(pg_sys::SIGTERM, Some(crate::fold::on_sigterm));
+        crate::set_signal(pg_sys::SIGTERM, crate::fold::ON_SIGTERM);
         pg_sys::BackgroundWorkerUnblockSignals();
     }
     // SAFETY: a worker connects once, to the database it was started for (as the bootstrap

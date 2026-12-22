@@ -13624,6 +13624,102 @@ def t_x83_approximate_searches_of_sets():
     n.destroy()
 
 
+def t_x84_threads_hold_signals():
+    """X84: no thread the extension starts takes a signal, and none outlives the step it was started for (the crash restart
+    of W2, red team round 39). A signal sent to a process goes to any of its threads that does not hold it, and a new
+    thread takes one that came while it started. The last step of a fold and of a build, a segment's read checks, ran on
+    rayon's global pool, whose threads held none: a fold worker ended at that moment ran our handler there, which
+    aborted it, and the postmaster restarted every session. (a) While folds run in a session and in workers, an index is
+    built and a cache is made again, every thread but a process's first is read in /proc: each holds the signals
+    Postgres handles. (b) A session has one thread again after its build and after each fold. (c) A session that may
+    start no thread (RLIMIT_NPROC) folds all the same, twice, and answers exactly."""
+    n = Node("th", 28954).init(conf="autovacuum = off\nproven.max_fold_workers = 3").start()
+    extensions(n)
+    load(n, n=60_000)
+    held = {1: "HUP", 2: "INT", 10: "USR1", 12: "USR2", 14: "ALRM", 15: "TERM"}
+    postmaster = lambda: int((n.dir / "postmaster.pid").read_text().split()[0])
+    stop, seen, takes, pm = threading.Event(), {}, {}, [postmaster()]
+
+    def sample():
+        for d in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                if int(Path(f"/proc/{d}/stat").read_text().rsplit(") ", 1)[1].split()[1]) != pm[0]:
+                    continue
+                what = Path(f"/proc/{d}/cmdline").read_text().split("\0")[0].strip()
+                for tid in os.listdir(f"/proc/{d}/task"):
+                    if tid != d:
+                        status = Path(f"/proc/{d}/task/{tid}/status").read_text()
+                        if re.search(r"Threads:\s*0\b", status):  # (it has ended: Linux shows an empty mask then)
+                            continue
+                        mask = int(re.search(r"SigBlk:\s*(\w+)", status)[1], 16)
+                        seen[tid] = what
+                        if free := [s for k, s in held.items() if not mask >> (k - 1) & 1]:
+                            takes[tid] = (what, free)
+            except (OSError, IndexError, TypeError):  # (gone meanwhile)
+                pass
+
+    def watch():
+        while not stop.is_set():
+            sample()
+            time.sleep(0.001)
+
+    def left(pid):
+        """The process's threads, once the ones that are ending have had a second."""
+        for _ in range(100):
+            if (k := len(os.listdir(f"/proc/{pid}/task"))) == 1:
+                break
+            time.sleep(0.01)
+        return k
+
+    w = threading.Thread(target=watch)
+    w.start()
+    lefts, folds, bads = [], [], []
+    more = "INSERT INTO items SELECT id + %s, embedding, cat FROM items WHERE id < %s"
+    with n.connect() as c:
+        pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+        c.execute("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops)")
+        lefts.append(left(pid))
+        for i in range(12):
+            c.execute(more, (10**6 * (i + 1), 300))
+            c.execute("SELECT proven_fold('items_ix'::regclass)")
+            lefts.append(left(pid))
+    fold0 = info(n, "items_ix")["fold"]
+    for i in range(4):  # (past the fold line, 10,000 rows: a worker's fold each)
+        n.sql(more, 10**8 * (i + 1), 10_500)
+        t0 = time.time()
+        while info(n, "items_ix")["fold"] <= fold0 + i and time.time() - t0 < 20:
+            time.sleep(0.02)
+    in_workers = info(n, "items_ix")["fold"] - fold0
+    n.stop()
+    shutil.rmtree(n.dir / "pg_proven")
+    n.start()
+    pm[0] = postmaster()
+    n.sql("SET enable_seqscan = off; SET proven.rebuild_wait = -1; SELECT id FROM items ORDER BY embedding <=> (SELECT embedding FROM items WHERE id = 5) LIMIT 5")
+    bads.append(exact(n, plan="index", nq=10)[0])
+    stop.set()
+    w.join()
+    kinds = {k: sum(k in what for what in seen.values()) for k in ("proven fold", "proven rebuild", "postgres 1")}
+    check("X84: every thread beside a process's own, in builds, folds by hand, fold workers and a cache made again, holds the signals Postgres handles",
+          not takes and kinds["proven fold"] >= 4 and kinds["postgres 1"] >= 12 and in_workers == 4 and sum(bads) == 0,
+          f"{len(seen)} threads seen {kinds}; {len(takes)} took signals {list(takes.values())[:2]}; {in_workers} folds in workers; {bads} of 10 differ")
+    check("X84: a session has one thread again after its build and each of 12 folds", set(lefts) == {1}, f"threads left {lefts}")
+
+    with n.connect() as c:
+        pid = c.execute("SELECT pg_backend_pid()").fetchone()[0]
+        subprocess.run([*AS, "prlimit", f"--pid={pid}", "--nproc=1:1"], check=True)
+        for i in range(2):
+            c.execute(more, (10**9 + 10**6 * i, 300))
+            try:
+                c.execute("SELECT proven_fold('items_ix'::regclass)")
+                folds.append(left(pid))
+            except psycopg.Error as e:
+                folds.append(str(e).splitlines()[0][:120])
+    bad = exact(n, plan="index", nq=10)[0]
+    check("X84: a session that may start no thread folds, twice, and the answers are exact", folds == [1, 1] and bad == 0 and not crashed(n.log()),
+          f"threads after each fold {folds}; {bad} of 10 differ; crash lines {crashed(n.log())[:2]}")
+    n.destroy()
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":

@@ -2656,6 +2656,28 @@ pub(crate) fn quiet<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Runs `step`, a step of the kernel over `bytes` bytes that shares its work between the threads of
+/// the rayon pool it runs in, on a pool of its own that ends with it. Outside a pool the kernel
+/// would start rayon's global one, whose threads take signals (a new thread takes one that arrives
+/// while it starts, as this thread holds its own meanwhile), are as many as the machine's
+/// processors, and stay as long as the backend. Here they hold every signal (`quiet`), and are one
+/// for each 16 MB, 8 at most. With no thread to be had (a limit of the system's), this thread does
+/// all of it.
+pub(crate) fn on_threads<R: Send>(bytes: usize, step: impl FnOnce() -> R + Send) -> R {
+    // (a pool of this thread alone, which starts none. Rayon keeps a thread's place in such a pool
+    // as long as the thread lives, and allows it one: made once, and kept)
+    static ALONE: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    let most = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let threads = bytes.div_ceil(16 << 20).clamp(1, most);
+    match quiet(|| rayon::ThreadPoolBuilder::new().num_threads(threads).build()) {
+        Ok(pool) => pool.install(step),
+        Err(e) => match ALONE.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(1).use_current_thread().build().ok()) {
+            Some(alone) => alone.install(step),
+            None => error!("proven: could not start threads: {e}"),
+        },
+    }
+}
+
 /// Writes the dirty pages of the file's first `len` bytes to the disk 8 MB at a time, waiting for
 /// each piece, until done, `stop` is set or a write fails (its errno goes to `failed`). A file
 /// system that cannot do it (`EINVAL`, `ENOSYS`, `ESPIPE`) leaves the writing to the final sync.
@@ -4052,11 +4074,11 @@ fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], 
     // (A write that faults, as on a full copy-on-write file system, ends it at the next 8,192 rows
     // too, so that it holds no more than that in memory: `sigbus::Watch`.)
     write_mapped(to, len, id.as_ref(), |out, watch| {
-        fold.write_with(&mut out[..fold.len()], || {
+        let every = || {
             pgrx::check_for_interrupts();
             watch.stop_if_failed(to);
-        })
-        .unwrap_or_else(|e| error!("proven: {e}"));
+        };
+        fold.write_on(&mut out[..fold.len()], every, |last| on_threads(fold.len(), last)).unwrap_or_else(|e| error!("proven: {e}"));
         if sums_columns(out) != sums_columns(from.bytes) {
             error!("proven: a fold's segment does not keep the read checks its source keeps");
         }

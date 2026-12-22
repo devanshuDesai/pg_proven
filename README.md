@@ -2399,10 +2399,15 @@ output folder).
   the code before: three crash restarts), X82 (part (e)) and X64 (a mask made from the pages under a fault that
   fails its arrays). Under the default overcommit, and in
   Kubernetes, memory exhaustion ends in the OOM killer whatever the index.
-- One crash restart of the server has no known cause. On 2026-12-18 one run of `tests/once.py` W2 on
-  Postgres 18 ended in one, while the test ended fold workers with `pg_terminate_backend` at random
-  points of their folds. The server's log was not kept, and the
-  test passed in each run after it.
+- Builds of 798c198 (2026-12-10) to 517c772 (2026-12-22) could restart every session when a fold
+  worker was terminated (`pg_terminate_backend`, a fast shutdown); `main` never had this fault. The last
+  step of a fold ran on threads that did not block signals. If the signal came while such a thread
+  started, the thread ran the worker's signal handler, which aborted the worker, and Postgres then
+  restarted all sessions. No committed row was at risk: Postgres recovered from its WAL, as after any
+  crash. In a test that ends workers at random points, 7 runs of 7 crashed, after 7 to 194 workers
+  ended. Now each thread the extension starts blocks signals and ends with its step, and the handlers
+  are Postgres's own functions: the same test ended 5,004 workers with no crash and no wrong answer.
+  `tests/once.py` X84 checks the threads.
 - Concurrent inserts take turns on the metapage (eight clients: 10,000 to 15,000 rows a second
   on 100k rows). At 1M rows, three clients inserted 2,679 to 3,006 rows a second against
   VectorChord's 3,710 to 4,210 (two runs). The difference is CPU: an insert takes 0.41 ms to

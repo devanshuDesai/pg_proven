@@ -444,8 +444,8 @@ pub extern "C-unwind" fn proven_reindex_main(arg: pg_sys::Datum) {
     // SAFETY: a background worker's start, as the fold worker's.
     unsafe {
         pg_sys::before_shmem_exit(Some(on_exit), pg_sys::Datum::from(i));
-        crate::set_signal(pg_sys::SIGTERM, Some(crate::fold::on_sigterm));
-        crate::set_signal(pg_sys::SIGHUP, Some(on_sighup));
+        crate::set_signal(pg_sys::SIGTERM, crate::fold::ON_SIGTERM);
+        crate::set_signal(pg_sys::SIGHUP, Some(crate::handlers::SignalHandlerForConfigReload));
         pg_sys::BackgroundWorkerUnblockSignals();
     }
     // SAFETY: our own process id.
@@ -477,7 +477,7 @@ pub extern "C-unwind" fn proven_reindex_main(arg: pg_sys::Datum) {
         pg_sys::BackgroundWorkerInitializeConnectionByOid(pg_sys::Oid::from(db), pg_sys::Oid::from(owner), pg_sys::BGWORKER_BYPASS_ROLELOGINCHECK);
         catalog_search_path();
         yield_as_autovacuum();
-        RECHECK.set(Some((pg_sys::RegisterTimeout(pg_sys::TimeoutId::USER_TIMEOUT, Some(recheck)), period)));
+        RECHECK.set(Some((pg_sys::RegisterTimeout(pg_sys::TimeoutId::USER_TIMEOUT, Some(crate::handlers::CheckDeadLockAlert)), period)));
         // A cancel acts only inside a statement (`top_level`): one that comes between them is
         // for the next, or, if the worker holds nothing, for none.
         pg_sys::QueryCancelHoldoffCount = 1;
@@ -572,12 +572,6 @@ unsafe fn settings() {
     set(c"log_lock_waits", c"off");
 }
 
-/// The worker's repeating timeout: has the lock wait under way (if any) check for a deadlock again.
-unsafe extern "C-unwind" fn recheck() {
-    // SAFETY: Postgres's own handler for its deadlock timeout, which sets a flag and the latch.
-    unsafe { pg_sys::CheckDeadLockAlert() }
-}
-
 /// Waits `ms` milliseconds; SIGTERM ends the worker, and SIGHUP rereads the configuration (so
 /// that a `proven.reindex_growth` of 0 set meanwhile holds).
 unsafe fn pause(ms: u64) {
@@ -599,11 +593,6 @@ unsafe fn pause(ms: u64) {
             }
         }
     }
-}
-
-unsafe extern "C-unwind" fn on_sighup(arg: std::ffi::c_int) {
-    // SAFETY: Postgres's own handler, which sets a flag and the latch.
-    unsafe { pg_sys::SignalHandlerForConfigReload(arg) }
 }
 
 #[pg_guard]

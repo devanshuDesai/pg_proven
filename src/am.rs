@@ -2013,8 +2013,8 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
         slot.copy_from_slice(&ids[i].to_ne_bytes());
         order.push(i as u32);
     }
-    // (a row's read check covers its id: made again over the ids written in)
-    proven::reseal(seg_part).unwrap_or_else(|e| error!("proven: {e}"));
+    // (a row's read check covers its id: made again over the ids written in, on the build's threads)
+    pool.install(|| proven::reseal(seg_part)).unwrap_or_else(|e| error!("proven: {e}"));
     let seg = Segment::from_bytes(seg_part).unwrap_or_else(|e| error!("proven: {e}"));
     let shape = (seg.shape().0, seg.shape().1, seg.sketch_bytes());
     let crowd = store::crowd(seg.off());

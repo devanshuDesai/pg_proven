@@ -33,6 +33,22 @@ mod vquery;
 /// finds what the table says. (They are proven.tail's and proven.hedge's defaults.)
 pub(crate) const MEASURED: proven::Tail = proven::Tail { share: 0.5, hedge: 0.4, half_basis: true, short_basis: false };
 
+/// Postgres's own signal and timer handlers, bound as they are in the server, not through pgrx's
+/// wrappers. A wrapper checks that it runs on the thread that first called Postgres and panics
+/// where it does not, and a panic in a signal handler aborts the process: the postmaster then
+/// restarts every session. The kernel gives a signal to any thread that does not hold it, so a
+/// handler of ours must hold on any of them. (These do: they set flags and the process's latch.)
+pub(crate) mod handlers {
+    unsafe extern "C-unwind" {
+        /// A termination (SIGTERM): sets a flag the process acts on at its next check for interrupts.
+        pub(crate) fn die(signo: std::ffi::c_int);
+        /// SIGHUP: sets a flag that has the process read the configuration again.
+        pub(crate) fn SignalHandlerForConfigReload(signo: std::ffi::c_int);
+        /// Has a lock wait under way check for a deadlock.
+        pub(crate) fn CheckDeadLockAlert();
+    }
+}
+
 /// Sets a background worker's handler for `signo`: Postgres 18 calls the backend's function
 /// `pqsignal_be`, Postgres 17 `pqsignal`.
 ///

@@ -124,10 +124,9 @@ fn now() -> i64 {
 /// for interrupts (never inside a critical section). The default handler for background workers
 /// exits inside the signal handler, wherever the worker is: in a critical section (a WAL insert
 /// or flush) that is a PANIC, and in the allocator or holding a lock, a worker that never exits.
-pub(crate) unsafe extern "C-unwind" fn on_sigterm(arg: std::ffi::c_int) {
-    // SAFETY: Postgres's own handler for a backend.
-    unsafe { pg_sys::die(arg) }
-}
+/// (Bound without pgrx's wrapper, which aborted the worker where the signal came to a thread of the
+/// kernel's just started: `crate::handlers`.)
+pub(crate) const ON_SIGTERM: pg_sys::pqsigfunc = Some(crate::handlers::die);
 
 /// For the insert that found the index's unfolded rows at the fold line: has a background worker
 /// fold them (or finds one at it already). `false` if the caller should fold them itself. `grow`:
@@ -225,7 +224,7 @@ pub extern "C-unwind" fn proven_fold_main(arg: pg_sys::Datum) {
     // shutdown). Then its signals: SIGTERM ends it at its next check for interrupts, SIGINT cancels.
     unsafe {
         pg_sys::before_shmem_exit(Some(on_exit), pg_sys::Datum::from(i));
-        crate::set_signal(pg_sys::SIGTERM, Some(on_sigterm));
+        crate::set_signal(pg_sys::SIGTERM, ON_SIGTERM);
         pg_sys::BackgroundWorkerUnblockSignals();
     }
     // SAFETY: our own process id.

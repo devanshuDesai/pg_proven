@@ -457,8 +457,8 @@ pub extern "C-unwind" fn proven_view_main(arg: pg_sys::Datum) {
     let Some(t) = shared() else { return };
     // SAFETY: a background worker's start: its signals, as `proven_rebuild_main` sets them.
     unsafe {
-        crate::set_signal(pg_sys::SIGTERM, Some(crate::fold::on_sigterm));
-        crate::set_signal(pg_sys::SIGHUP, Some(on_sighup));
+        crate::set_signal(pg_sys::SIGTERM, crate::fold::ON_SIGTERM);
+        crate::set_signal(pg_sys::SIGHUP, Some(crate::handlers::SignalHandlerForConfigReload));
         pg_sys::BackgroundWorkerUnblockSignals();
     }
     let s = &t.slots[i];
@@ -1154,11 +1154,11 @@ pub extern "C-unwind" fn proven_rebuild_main(arg: pg_sys::Datum) {
     // claimed: marks it failed should the worker exit without finishing (an ERROR, a cancel,
     // pg_terminate_backend). Then its signals: SIGINT cancels and SIGUSR1 carries recovery
     // conflicts, as Postgres sets them for a worker with a database connection; SIGTERM ends it at
-    // its next check for interrupts (`fold::on_sigterm`); SIGHUP rereads the configuration.
+    // its next check for interrupts (`fold::ON_SIGTERM`); SIGHUP rereads the configuration.
     unsafe {
         pg_sys::before_shmem_exit(Some(on_exit), pg_sys::Datum::from(i));
-        crate::set_signal(pg_sys::SIGTERM, Some(crate::fold::on_sigterm));
-        crate::set_signal(pg_sys::SIGHUP, Some(on_sighup));
+        crate::set_signal(pg_sys::SIGTERM, crate::fold::ON_SIGTERM);
+        crate::set_signal(pg_sys::SIGHUP, Some(crate::handlers::SignalHandlerForConfigReload));
         pg_sys::BackgroundWorkerUnblockSignals();
     }
     // SAFETY: our own process id.
@@ -1221,11 +1221,6 @@ pub extern "C-unwind" fn proven_rebuild_main(arg: pg_sys::Datum) {
 pub(crate) unsafe fn catalog_search_path() {
     // SAFETY: a connected worker's own setting.
     unsafe { pg_sys::SetConfigOption(c"search_path".as_ptr(), c"".as_ptr(), pg_sys::GucContext::PGC_SUSET, pg_sys::GucSource::PGC_S_OVERRIDE) };
-}
-
-unsafe extern "C-unwind" fn on_sighup(arg: std::ffi::c_int) {
-    // SAFETY: Postgres's own handler, which sets a flag and the latch.
-    unsafe { pg_sys::SignalHandlerForConfigReload(arg) }
 }
 
 #[pg_guard]
