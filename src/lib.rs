@@ -14,6 +14,7 @@ use pgrx::prelude::*;
 
 mod am;
 mod fold;
+mod hide;
 mod maxsim;
 mod policy;
 mod preload;
@@ -288,6 +289,7 @@ pub extern "C-unwind" fn _PG_init() {
     sigbus::install();
     #[cfg(feature = "pg18")]
     am::explain::install();
+    hide::install();
     GucRegistry::define_int_guc(
         c"proven.probes",
         c"Lists a proven index scan searches, nearest first; 0 searches all of them.",

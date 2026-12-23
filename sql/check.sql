@@ -9,6 +9,8 @@ CREATE EXTENSION IF NOT EXISTS pg_proven;
 -- check_keep.sql, at the end, checks how long the file stays otherwise.)
 LOAD 'pg_proven';
 ALTER SYSTEM SET proven.replaced_cache_keep = 0;
+-- (A worker for each index of a table: one that finds the workers busy waits for a later insert, and some checks make none.)
+ALTER SYSTEM SET proven.max_fold_workers = 4;
 SELECT pg_reload_conf() AS reloaded, pg_sleep(0.5) AS slept;
 DROP TABLE IF EXISTS proven_check;
 SELECT setseed(0.42);
@@ -2683,4 +2685,5 @@ DROP DATABASE proven_ci_check;
 \echo 'skipped (no ICU): a text filter column under a nondeterministic collation'
 \endif
 ALTER SYSTEM RESET proven.replaced_cache_keep;
+ALTER SYSTEM RESET proven.max_fold_workers;
 SELECT pg_reload_conf() AS reloaded;
