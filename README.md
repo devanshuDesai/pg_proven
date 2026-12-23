@@ -27,7 +27,7 @@ sequential scan returns rows with a NULL distance, and so does pgvector's HNSW. 
 of one raises an error, and so does an ordered scan with one as its query, where a sequential scan
 answers. pgvector computes cosine distance from float4 sums of squares, which lose their accuracy
 near those lengths, and the index's bounds would not hold against them.) Measurements, and what it
-does worse than other indexes, are in the benchmark repository's [`research/vec/REPORT.md`](https://github.com/devanshuDesai/open-search-bench/blob/main/research/vec/REPORT.md) (private for now).
+does worse than other indexes, are in the benchmark repository's [`research/vec/REPORT.md`](https://github.com/devanshuDesai/open-search-bench/blob/main/research/vec/REPORT.md).
 
 ```sql
 CREATE EXTENSION vector;
