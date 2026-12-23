@@ -23,7 +23,8 @@ Do not move for these. Postgres with this extension does not have them:
 
 ## What to expect
 
-Measured on one machine with 4 cores, on 1 million vectors of 768 dimensions (Cohere), `LIMIT 10`, all of it in memory.
+Measured on one machine with 4 cores, on 1 million vectors of 768 dimensions (Cohere) unless a row says otherwise, `LIMIT 10`, all of it in memory.
+HNSW is pgvector 0.8.7's; the library of 1.0.0 was not faster on the same index.
 Your data will differ: run `compare` or `check` on it. The runs, their settings and what went worse are in the
 [report](https://github.com/devanshuDesai/open-search-bench/blob/main/research/vec/REPORT.md).
 
@@ -32,7 +33,9 @@ Your data will differ: run `compare` or `check` on it. The runs, their settings 
 | pgvector HNSW | At its default (`ef_search` 40): 0.976 of the true nearest in 0.76 ms, against 0.950 in 1.46. At `ef_search` 200: 0.995 in 1.0 ms, against 0.990 in 4.9. With 8 clients near 0.99, 3.4 to 3.9 times the queries a second. | A tenant of 1,000 rows: exact in 0.7 ms, against 4.4 ms for a B-tree on the tenant and a sort, and 227 ms for 0.98 with HNSW's iterative scan. |
 | Qdrant 1.20.3 | On its server: 18% to 27% less CPU near 0.98, 1.6 to 1.7 times less near 0.99, 2.7 to 3.1 times less near 0.995. The same near 0.85. | **Not less CPU.** Qdrant set up for tenants uses 27% less at 1 in 1,000 and 13% less at 1 in 100 near 0.98. The two are even near 0.99. One client waits less with proven at 1 in 100 (0.6 ms against 1.0). |
 | Weaviate 1.41.3 | 1.9 to 4.3 times faster for one client, 1.4 to 4.4 times the queries a second with 8. | Exact in 1.8 ms at 1 in 100, against 10.5 ms. |
-| Milvus, Chroma, Pinecone, OpenSearch, Elasticsearch, others | Not measured. | Not measured. |
+| OpenSearch 3.10.1, 250,000 vectors | At its default: 0.993 in 0.6 to 0.7 ms, against 0.969 in 1.2 to 1.4. At like recall (0.993), 6.1 to 7.9 times the queries a second with 8 clients. | Both exact at 1 in 100: about 0.5 ms against 1.0, and 1.9 to 2.4 times the queries a second. |
+| Milvus 3.0.8, 250,000 vectors | At like recall (0.993): 0.6 to 0.7 ms against 4.9 to 5.4, and 6.9 to 9.7 times the queries a second with 8 clients. | Both exact at 1 in 100: about 0.5 ms against 2.4 to 2.9, and 5.7 to 6.6 times the queries a second. |
+| Chroma, Pinecone, Elasticsearch, others | Not measured. | Not measured. |
 
 A search that reads the index from disk is slower, and at 10 million vectors the slowest searches in 20 take longer than
 with some other indexes. The report has both.
