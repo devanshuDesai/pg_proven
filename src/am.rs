@@ -2092,8 +2092,8 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
     Ok(Made { map, tmp, path, generation, segment_bytes, shape, recall, filtered, recall100, order, crowd })
 }
 
-/// The pgvector series pg_proven's tests ran (every test since round 3: 0.8.7).
-const PGVECTOR_TESTED: &[&str] = &["0.8."];
+/// The pgvector series pg_proven's tests ran (0.8.7 since round 3, 1.0.0 since 0.3.1).
+const PGVECTOR_TESTED: &[&str] = &["0.8.", "1.0."];
 
 /// Warns, once a backend, when the database's pgvector is of a series the tests never ran (red team
 /// round 22, C2). An exact search is exact because its bounds hold the distance pgvector's own
@@ -3346,10 +3346,17 @@ unsafe extern "C-unwind" fn amcostestimate(
         // CURSOR_OPT_GENERIC_PLAN) has no plans for values either (`policy::planning_generic`).
         // (Postgres keeps a saved plan when plan_cache_mode changes: a generic plan made in auto
         // mode keeps its price under force_generic_plan until the statement is prepared again.)
-        let seen = (*path).path.rows * in_subquery_correction(root, rel);
+        // A qual that bounds the ORDER BY distance (`d < t`, `1 - d > s`: Supabase's match_documents) is no
+        // such qual: the rows come nearest first, so every row passes it up to the first that does not,
+        // where the scan ends (`distance_bound`). The planner takes one to keep a third of the rows, and
+        // counted so, LIMIT 100 was priced (and its first search sized) as 300 rows handed out: on 20,000
+        // rows with two halfvec(768) columns the sequential scan won, 85 ms against 7 (docs/switch.md's
+        // table, tests/switch.py), and with one, a generic plan's did, 7 ms against 1.7 (once.py X87).
+        let d = pgrx::PgList::<pg_sys::Node>::from_pg((*path).indexorderbys).get_ptr(0).unwrap_or(std::ptr::null_mut());
+        let seen = (*path).path.rows * in_subquery_correction(root, rel) * distance_bound_correction(root, rel, d);
         let passes = if seen.is_finite() && seen < own - 1.0 { (seen / own).clamp(1e-6, 1.0) } else { 1.0 };
         let forced = pg_sys::plan_cache_mode == pg_sys::PlanCacheMode::PLAN_CACHE_MODE_FORCE_GENERIC_PLAN as std::ffi::c_int || crate::policy::planning_generic();
-        let out = match executor_params(info, (*path).indexclauses) {
+        let out = match executor_params(info, (*path).indexclauses, d) {
             true if forced && !served_elsewhere(root, info, (*path).indexclauses) => ((*path).path.rows / 10.0).max(1.0),
             true => 1.0,
             false => (*path).path.rows,
@@ -3461,14 +3468,144 @@ unsafe extern "C-unwind" fn amcostestimate(
 
 /// Whether a qual the executor checks on the rows an index path hands out (one that is not among
 /// the path's index clauses) holds a parameter whose value the plan does not have (a generic plan's).
-unsafe fn executor_params(info: *mut pg_sys::IndexOptInfo, indexclauses: *mut pg_sys::List) -> bool {
+/// One that bounds the path's ORDER BY distance `d` does not count: the share it keeps matters to no
+/// price (`distance_bound_correction`).
+unsafe fn executor_params(info: *mut pg_sys::IndexOptInfo, indexclauses: *mut pg_sys::List, d: *mut pg_sys::Node) -> bool {
     // SAFETY: the planner's lists of the path being priced.
     unsafe {
         let answered: Vec<*mut pg_sys::RestrictInfo> = pgrx::PgList::<pg_sys::IndexClause>::from_pg(indexclauses).iter_ptr().map(|c| (*c).rinfo).collect();
         pgrx::PgList::<pg_sys::RestrictInfo>::from_pg((*info).indrestrictinfo)
             .iter_ptr()
-            .filter(|r| !answered.contains(r))
+            .filter(|r| !answered.contains(r) && !bounds_distance((**r).clause.cast(), d))
             .any(|r| has_extern_param((*r).clause.cast(), std::ptr::null_mut()))
+    }
+}
+
+/// How many times more of a relation's rows its quals keep, as the planner estimates them, without
+/// those that bound the ORDER BY distance `d` (`bounds_distance`): 3 for one alone. 1 where there is none.
+unsafe fn distance_bound_correction(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, d: *mut pg_sys::Node) -> f64 {
+    // SAFETY: the planner's structures for this relation, during its planning; the list made here is of
+    // its RestrictInfos, whose cached selectivities stay their own.
+    unsafe {
+        let all = pgrx::PgList::<pg_sys::RestrictInfo>::from_pg((*rel).baserestrictinfo);
+        let mut others = pgrx::PgList::<pg_sys::RestrictInfo>::new();
+        for info in all.iter_ptr() {
+            if !bounds_distance((*info).clause.cast(), d) {
+                others.push(info);
+            }
+        }
+        if others.len() == all.len() {
+            return 1.0;
+        }
+        let share = |quals: *mut pg_sys::List| pg_sys::clauselist_selectivity(root, quals, (*rel).relid as i32, pg_sys::JoinType::JOIN_INNER, std::ptr::null_mut());
+        let (with, without) = (share((*rel).baserestrictinfo), share(others.as_ptr()));
+        if with > 0.0 && without.is_finite() { (without / with).max(1.0) } else { 1.0 }
+    }
+}
+
+/// Whether a qual, as the planner has it, is one from which `bound_of` reads a bound on the ORDER BY
+/// distance `d` when the scan starts. (Two parameters of one type are taken for the same query vector,
+/// which a driver may bind twice; where they are not, the scan sets no bound, and takes the qual for one
+/// of unknown share: `plan_scans`.)
+unsafe fn bounds_distance(qual: *mut pg_sys::Node, d: *mut pg_sys::Node) -> bool {
+    // SAFETY: expressions of the query being planned, or null.
+    unsafe {
+        let Some((f, a, b)) = binary_op(qual) else { return false };
+        let (less, more) = match f {
+            pg_sys::F_FLOAT8LT | pg_sys::F_FLOAT8LE => (a, b),
+            pg_sys::F_FLOAT8GT | pg_sys::F_FLOAT8GE => (b, a),
+            _ => return false,
+        };
+        if d.is_null() {
+            return false;
+        }
+        if same_when_run(less, d) {
+            return known_when_run(more, 0);
+        }
+        matches!(binary_op(more), Some((pg_sys::F_FLOAT8MI, c, x)) if same_when_run(x, d) && known_when_run(c, 0) && known_when_run(less, 0))
+    }
+}
+
+/// The function and arguments of an operator of two arguments.
+unsafe fn binary_op(node: *mut pg_sys::Node) -> Option<(u32, *mut pg_sys::Node, *mut pg_sys::Node)> {
+    // SAFETY: a node of an expression, or null.
+    unsafe {
+        if node.is_null() || (*node).type_ != pg_sys::NodeTag::T_OpExpr {
+            return None;
+        }
+        let op = node.cast::<pg_sys::OpExpr>();
+        let args = pgrx::PgList::<pg_sys::Node>::from_pg((*op).args);
+        if args.len() != 2 {
+            return None;
+        }
+        Some((u32::from(pg_sys::get_opcode((*op).opno)), args.get_ptr(0)?, args.get_ptr(1)?))
+    }
+}
+
+/// Whether `known_at_start` gives such an expression's value (unless a parameter is NULL).
+unsafe fn known_when_run(expr: *mut pg_sys::Node, depth: usize) -> bool {
+    // SAFETY: an expression of the query being planned, or null.
+    unsafe {
+        if expr.is_null() || depth > 32 {
+            return false;
+        }
+        let args = |list: *mut pg_sys::List| {
+            let args = pgrx::PgList::<pg_sys::Node>::from_pg(list);
+            let known = args.iter_ptr().all(|a| known_when_run(a, depth + 1));
+            known
+        };
+        match (*expr).type_ {
+            pg_sys::NodeTag::T_RelabelType => known_when_run((*expr.cast::<pg_sys::RelabelType>()).arg.cast(), depth + 1),
+            pg_sys::NodeTag::T_Const => !(*expr.cast::<pg_sys::Const>()).constisnull,
+            pg_sys::NodeTag::T_Param => (*expr.cast::<pg_sys::Param>()).paramkind == pg_sys::ParamKind::PARAM_EXTERN,
+            pg_sys::NodeTag::T_OpExpr => {
+                let op = expr.cast::<pg_sys::OpExpr>();
+                matches!(u32::from(pg_sys::get_opcode((*op).opno)), pg_sys::F_FLOAT8UM | pg_sys::F_FLOAT8PL | pg_sys::F_FLOAT8MI) && args((*op).args)
+            }
+            pg_sys::NodeTag::T_FuncExpr => {
+                let func = expr.cast::<pg_sys::FuncExpr>();
+                matches!(u32::from((*func).funcid), pg_sys::F_FLOAT8_INT4 | pg_sys::F_FLOAT8_INT8 | pg_sys::F_FLOAT8_FLOAT4) && args((*func).args)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// `same_at_start` as far as a plan can tell: equal, but for parameters, of which any two of a type may
+/// have equal values.
+unsafe fn same_when_run(a: *mut pg_sys::Node, b: *mut pg_sys::Node) -> bool {
+    // SAFETY: expressions of the query being planned, or null.
+    unsafe {
+        if pg_sys::equal(a.cast(), b.cast()) {
+            return true;
+        }
+        if a.is_null() || b.is_null() || (*a).type_ != (*b).type_ {
+            return false;
+        }
+        let same_args = |x: *mut pg_sys::List, y: *mut pg_sys::List| {
+            let (x, y) = (pgrx::PgList::<pg_sys::Node>::from_pg(x), pgrx::PgList::<pg_sys::Node>::from_pg(y));
+            x.len() == y.len() && (0..x.len()).all(|i| same_when_run(x.get_ptr(i).unwrap_or(std::ptr::null_mut()), y.get_ptr(i).unwrap_or(std::ptr::null_mut())))
+        };
+        match (*a).type_ {
+            pg_sys::NodeTag::T_OpExpr => {
+                let (x, y) = (a.cast::<pg_sys::OpExpr>(), b.cast::<pg_sys::OpExpr>());
+                (*x).opno == (*y).opno && (*x).inputcollid == (*y).inputcollid && same_args((*x).args, (*y).args)
+            }
+            pg_sys::NodeTag::T_FuncExpr => {
+                let (x, y) = (a.cast::<pg_sys::FuncExpr>(), b.cast::<pg_sys::FuncExpr>());
+                (*x).funcid == (*y).funcid && (*x).inputcollid == (*y).inputcollid && same_args((*x).args, (*y).args)
+            }
+            pg_sys::NodeTag::T_RelabelType => {
+                let (x, y) = (a.cast::<pg_sys::RelabelType>(), b.cast::<pg_sys::RelabelType>());
+                (*x).resulttype == (*y).resulttype && same_when_run((*x).arg.cast(), (*y).arg.cast())
+            }
+            pg_sys::NodeTag::T_Param => {
+                let (x, y) = (a.cast::<pg_sys::Param>(), b.cast::<pg_sys::Param>());
+                let extern_ = pg_sys::ParamKind::PARAM_EXTERN;
+                (*x).paramkind == extern_ && (*y).paramkind == extern_ && (*x).paramtype == (*y).paramtype
+            }
+            _ => false,
+        }
     }
 }
 
@@ -3662,18 +3799,7 @@ unsafe fn distance_bound(scan: *mut pg_sys::IndexScanState) -> (Option<(f64, boo
 unsafe fn bound_of(scan: *mut pg_sys::IndexScanState, qual: *mut pg_sys::Node, d: *mut pg_sys::Node) -> Option<(f64, bool)> {
     // SAFETY: a qual of the scan's plan; `d` its ORDER BY expression.
     unsafe {
-        let opexpr = |node: *mut pg_sys::Node| -> Option<(u32, *mut pg_sys::Node, *mut pg_sys::Node)> {
-            if node.is_null() || (*node).type_ != pg_sys::NodeTag::T_OpExpr {
-                return None;
-            }
-            let op = node.cast::<pg_sys::OpExpr>();
-            let args = pgrx::PgList::<pg_sys::Node>::from_pg((*op).args);
-            if args.len() != 2 {
-                return None;
-            }
-            Some((u32::from(pg_sys::get_opcode((*op).opno)), args.get_ptr(0)?, args.get_ptr(1)?))
-        };
-        let (f, a, b) = opexpr(qual)?;
+        let (f, a, b) = binary_op(qual)?;
         // (the lesser side first: a < b, a <= b; b > a, b >= a)
         let (less, more, inclusive) = match f {
             pg_sys::F_FLOAT8LT => (a, b, false),
@@ -3687,7 +3813,7 @@ unsafe fn bound_of(scan: *mut pg_sys::IndexScanState, qual: *mut pg_sys::Node, d
         }
         // s < c - d. The executor computes c - d and compares it with s; d >= c - s may still give
         // c - d a hair above s in floating point, so the bound is a little higher (and inclusive).
-        match opexpr(more) {
+        match binary_op(more) {
             Some((pg_sys::F_FLOAT8MI, c, x)) if same_at_start(scan, x, d) => {
                 let (c, s) = (known_at_start(scan, c)?, known_at_start(scan, less)?);
                 let t = c - s;

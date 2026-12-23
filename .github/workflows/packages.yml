@@ -1,0 +1,101 @@
+# Builds the packages for Postgres 17 and 18 on x86-64 and ARM, installs each in a fresh container and searches with it. When a
+# release is published, it attaches them to that release.
+name: packages
+on:
+  pull_request:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+permissions:
+  contents: read
+concurrency:
+  group: packages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [17, 18]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    container: debian:bookworm  # (the oldest C library served: 2.36)
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git gcc g++ make libc6-dev pkg-config clang libclang-dev postgresql-common
+          /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          apt-get install -y --no-install-recommends postgresql-server-dev-${{ matrix.pg }}
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --component rustfmt --default-toolchain 1.100.1
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+      - name: The release's tag is the version in Cargo.toml
+        if: github.event_name == 'release'
+        run: grep -qx "version = \"${TAG#v}\"" Cargo.toml
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+      - name: cargo-pgrx
+        run: |
+          cargo install --locked cargo-pgrx --version 0.20.1
+          cargo pgrx init --pg${{ matrix.pg }} /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+      - name: Build and pack
+        run: packaging/build.sh /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config packages
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.pg }}-${{ matrix.runner }}
+          path: packages/*
+          if-no-files-found: error
+
+  install:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [17, 18]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        debian: [bookworm, trixie]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages-${{ matrix.pg }}-${{ matrix.runner }}
+          path: packages
+      - name: Install in a new container, and search
+        run: |
+          docker run -d --name db -e POSTGRES_PASSWORD=x -v "$PWD:/src:ro" pgvector/pgvector:pg${{ matrix.pg }}-${{ matrix.debian }}
+          for i in $(seq 60); do docker exec db pg_isready -h localhost -U postgres && break; sleep 1; done
+          docker exec db sh -c 'dpkg -i /src/packages/*.deb'
+          docker exec db psql -h localhost -U postgres -v ON_ERROR_STOP=1 -f /src/packaging/smoke.sql
+      - name: The same from the tar file
+        run: |
+          docker exec db sh -c 'dpkg -r postgresql-${{ matrix.pg }}-pg-proven && cd /tmp && tar xzf /src/packages/*.tar.gz && ./pg_proven-*/install.sh'
+          docker exec db createdb -h localhost -U postgres two
+          docker exec db psql -h localhost -U postgres -d two -v ON_ERROR_STOP=1 -f /src/packaging/smoke.sql
+      - if: failure()
+        run: docker logs db
+
+  attach:
+    if: github.event_name == 'release'
+    needs: install
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Attach the packages, the migration tool and their checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          cp tools/proven_migrate.py packages/
+          cd packages && sha256sum * > SHA256SUMS && gh release upload "$TAG" * --clobber

@@ -1,0 +1,1289 @@
+#!/usr/bin/env python3
+"""Moves embeddings to a proven index, and checks the move.
+
+From pgvector, in the same table, while the application runs:
+
+    proven_migrate.py pgvector --dsn DSN --table items --column embedding --filter tenant_id build
+    proven_migrate.py pgvector --dsn DSN --table items --column embedding compare
+    proven_migrate.py pgvector --dsn DSN --table items --column embedding switch   # every session uses proven
+    proven_migrate.py pgvector --dsn DSN --table items --column embedding back     # every session uses the old index again
+    proven_migrate.py pgvector --dsn DSN --table items --column embedding finish   # drops the old index
+
+From Qdrant, Weaviate, Chroma, Milvus, Pinecone, OpenSearch or Elasticsearch, into a new table:
+
+    proven_migrate.py qdrant --url http://localhost:6333 --name docs --dsn DSN --table docs look
+    proven_migrate.py qdrant --url http://localhost:6333 --name docs --dsn DSN --table docs --filter tenant_id:bigint copy
+    proven_migrate.py qdrant --url http://localhost:6333 --name docs --dsn DSN --table docs prune
+    proven_migrate.py qdrant --url http://localhost:6333 --name docs --dsn DSN --table docs check
+
+`copy` can be stopped and run again: it goes on from the last batch it committed. A row that is in the table already
+stays as it is, so an application that writes to both stores while the copy runs keeps its newer rows. Without such an
+application, stop the writes and run `copy --overwrite`, which gives every row that differs the source's value. `prune`
+deletes the rows whose record the source no longer has: run it before the application stops writing to the source, not
+after. It needs psycopg (3), and pymilvus for Milvus. API keys come
+from the environment variable SOURCE_API_KEY. See docs/switch.md.
+"""
+import argparse, base64, hashlib, json, math, os, re, statistics, struct, sys, time, urllib.error, urllib.parse, urllib.request, uuid
+
+import psycopg
+from psycopg import sql
+
+OPS = {"cosine": ("cosine_ops", "<=>"), "l2": ("l2_ops", "<->"), "ip": ("ip_ops", "<#>")}
+CASTS = {"text", "bigint", "integer", "float8", "numeric", "boolean", "uuid"}
+
+
+def stop(message):
+    sys.exit(f"proven_migrate: {message}")
+
+
+# ---- the stores to read from ----
+
+
+class Http:
+    def __init__(self, url, headers=()):
+        self.url, self.headers = url.rstrip("/"), {"Content-Type": "application/json", **dict(headers)}
+
+    def __call__(self, method, path, body=None, missing=False):
+        data = None if body is None else json.dumps(body).encode()
+        for attempt in range(6):
+            try:
+                with urllib.request.urlopen(urllib.request.Request(self.url + path, data, self.headers, method=method), timeout=120) as r:
+                    return json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                if e.code == 404 and missing:
+                    return None
+                if e.code not in (429, 500, 502, 503, 504) or attempt == 5:
+                    stop(f"{method} {path.split('?')[0]}: HTTP {e.code}: {e.read()[:300].decode(errors='replace')}")
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+                if attempt == 5:
+                    stop(f"{method} {path.split('?')[0]}: {e}")
+            time.sleep(2**attempt / 2)
+
+
+class Row:
+    """One record: its namespace ('' where the store has none), its id, its vectors by name, its metadata and its text."""
+
+    __slots__ = ("ns", "id", "vectors", "meta", "text")
+
+    def __init__(self, ns, id, vectors, meta, text=None):
+        self.ns, self.id, self.vectors, self.meta, self.text = ns, str(id), vectors, meta or {}, text
+
+
+def as_uuid(i):
+    try:
+        return str(uuid.UUID(i))
+    except ValueError:
+        return None
+
+
+class Store:
+    """A store to read from: what `look`, `copy`, `prune` and `check` need of it."""
+
+    namespaces, sparse, text = False, (), False  # (are records in namespaces; names of sparse vectors; is there a text beside the metadata)
+
+    def canonical(self, i):
+        """An id as the store gives it back; None if the store cannot hold it."""
+        return i
+
+
+class Qdrant(Store):
+    def __init__(self, a):
+        key = os.environ.get("SOURCE_API_KEY")
+        self.http, self.name = Http(a.url or "http://localhost:6333", [("api-key", key)] if key else []), urllib.parse.quote(a.name, safe="")
+        info = self.http("GET", f"/collections/{self.name}")["result"]
+        params, metric = info["config"]["params"], {"Cosine": "cosine", "Dot": "ip", "Euclid": "l2"}
+        v = params.get("vectors") or {}
+        dense = {"": v} if "size" in v else v
+        self.vectors = {n: (p["size"], metric.get(p["distance"], p["distance"]), bool(p.get("multivector_config"))) for n, p in dense.items()}
+        self.sparse, self.namespaces = list(params.get("sparse_vectors") or {}), False
+
+    def count(self):
+        return self.http("POST", f"/collections/{self.name}/points/count", {"exact": True})["result"]["count"]
+
+    def row(self, p):
+        v = p.get("vector")
+        v = v if isinstance(v, dict) else {"": v}
+        return Row("", p["id"], {n: x for n, x in v.items() if n in self.vectors}, p.get("payload"))
+
+    def batches(self, cursor, size):
+        while True:
+            r = self.http("POST", f"/collections/{self.name}/points/scroll", {"limit": size, "offset": cursor, "with_payload": True, "with_vector": True})["result"]
+            cursor = r.get("next_page_offset")
+            yield [self.row(p) for p in r["points"]], cursor
+            if cursor is None:
+                return
+
+    def canonical(self, i):  # (unsigned 64-bit integers, and UUIDs)
+        return (str(int(i)) if int(i) < 2**64 else None) if re.fullmatch("[0-9]{1,20}", i) else as_uuid(i)
+
+    def fetch(self, keys):
+        ids = [int(i) if i.isdigit() else i for _, i in keys if self.canonical(i) == i]
+        return [self.row(p) for p in self.http("POST", f"/collections/{self.name}/points", {"ids": ids, "with_payload": True, "with_vector": True})["result"]]
+
+    def search(self, ns, name, q, k):
+        body = {"query": q, "limit": k, **({"using": name} if name else {})}
+        return [str(p["id"]) for p in self.http("POST", f"/collections/{self.name}/points/query", body)["result"]["points"]]
+
+
+class Weaviate(Store):
+    def __init__(self, a):
+        key = os.environ.get("SOURCE_API_KEY")
+        self.http, self.name = Http(a.url or "http://localhost:8080", [("Authorization", f"Bearer {key}")] if key else []), a.name
+        s = self.http("GET", f"/v1/schema/{a.name}")
+        metric = {"cosine": "cosine", "dot": "ip", "l2-squared": "l2"}
+        self.namespaces, self.sparse = bool((s.get("multiTenancyConfig") or {}).get("enabled")), []
+        self.list_tenants()
+        conf = {n: c.get("vectorIndexConfig") or {} for n, c in (s.get("vectorConfig") or {}).items()}
+        if s.get("vectorIndexConfig") or not conf:  # (a class can have the vector with no name beside named ones)
+            conf[""] = s.get("vectorIndexConfig") or {}
+        # (the schema does not give the dimensions: they are read from an object that has the vector)
+        found, looked = {}, 0
+        for t in self.tenants:
+            for r in self.page(t, "", 200):
+                looked += 1
+                for n, x in r.vectors.items():
+                    found.setdefault(n, x)
+            if set(conf) <= set(found) or looked >= 20_000:
+                break
+        self.vectors = {}
+        for n, c in conf.items():
+            x = found.get(n) or stop(f"none of the {looked} objects looked at has a vector {n!r}: its dimensions are not known")
+            multi = isinstance(x[0], list)
+            d = c.get("distance", "cosine")
+            self.vectors[n] = (len(x[0]) if multi else len(x), metric.get(d, d), multi)
+
+    def list_tenants(self):
+        # (sorted: Weaviate lists them in another order at each call, and a copy goes on from a tenant by its name)
+        tenants = self.http("GET", f"/v1/schema/{self.name}/tenants") if self.namespaces else [{"name": ""}]
+        asleep = [t["name"] for t in tenants if t.get("activityStatus", "ACTIVE") not in ("ACTIVE", "HOT")]
+        if asleep:
+            stop(f"{len(asleep)} tenants are not active ({', '.join(asleep[:5])}), and Weaviate gives no records of such a tenant: activate them first")
+        self.tenants = sorted(t["name"] for t in tenants)
+
+    def canonical(self, i):
+        return as_uuid(i)
+
+    def page(self, tenant, after, size):
+        t = f"&tenant={urllib.parse.quote(tenant)}" if tenant else ""
+        r = self.http("GET", f"/v1/objects?class={self.name}&limit={size}&after={after}&include=vector{t}")
+        return [self.row(tenant, o) for o in r["objects"]]
+
+    def row(self, tenant, o):
+        v = {**(o.get("vectors") or {}), **({"": o["vector"]} if o.get("vector") else {})}
+        return Row(tenant, o["id"], v, o.get("properties"))
+
+    def count(self):
+        self.list_tenants()
+        n = 0
+        for t in self.tenants:
+            arg = f"(tenant: {json.dumps(t)})" if t else ""
+            r = self.http("POST", "/v1/graphql", {"query": f"{{Aggregate{{{self.name}{arg}{{meta{{count}}}}}}}}"})
+            n += r["data"]["Aggregate"][self.name][0]["meta"]["count"]
+        return n
+
+    def batches(self, cursor, size):
+        first, after = cursor or ["", ""]
+        left = [t for t in self.tenants if t >= first]
+        if left and left[0] != first:
+            after = ""
+        while left:
+            rows = self.page(left[0], after, size)
+            after = rows[-1].id if rows else ""
+            left = left if rows else left[1:]
+            yield rows, [left[0], after] if left else None
+
+    def fetch(self, keys):
+        t = lambda ns: f"&tenant={urllib.parse.quote(ns)}" if ns else ""
+        if not {ns for ns, _ in keys} <= set(self.tenants):  # (a tenant made since)
+            self.list_tenants()
+        got = [(ns, self.http("GET", f"/v1/objects/{self.name}/{i}?include=vector{t(ns)}", missing=True)) for ns, i in keys if ns in self.tenants and self.canonical(i) == i]
+        return [self.row(ns, o) for ns, o in got if o]
+
+    def search(self, ns, name, q, k):
+        target = f", targetVectors: [{json.dumps(name)}]" if name else ""
+        tenant = f"tenant: {json.dumps(ns)}, " if ns else ""
+        g = f"{{Get{{{self.name}({tenant}limit: {k}, nearVector: {{vector: {json.dumps(q)}{target}}}){{_additional{{id}}}}}}}}"
+        return [o["_additional"]["id"] for o in self.http("POST", "/v1/graphql", {"query": g})["data"]["Get"][self.name]]
+
+
+class Chroma(Store):
+    def __init__(self, a):
+        key = os.environ.get("SOURCE_API_KEY")
+        self.http = Http(a.url or "http://localhost:8000", [("x-chroma-token", key)] if key else [])
+        base = f"/api/v2/tenants/{a.tenant}/databases/{a.database}/collections"
+        c = self.http("GET", f"{base}/{urllib.parse.quote(a.name, safe='')}")
+        self.at, conf = f"{base}/{c['id']}", c.get("configuration_json") or {}
+        space = ((conf.get("hnsw") or conf.get("spann") or {}).get("space")) or "l2"
+        self.vectors = {"": (c.get("dimension") or stop("the collection is empty"), space, False)}
+        self.text = True
+
+    def rows(self, body):
+        r = self.http("POST", f"{self.at}/get", {"include": ["embeddings", "metadatas", "documents"], **body})
+        return [Row("", i, {"": e}, m, d) for i, e, m, d in zip(r["ids"], r["embeddings"], r["metadatas"], r["documents"])]
+
+    def count(self):
+        return self.http("GET", f"{self.at}/count")
+
+    def batches(self, cursor, size):
+        cursor = cursor or 0
+        while True:
+            rows = self.rows({"limit": size, "offset": cursor})
+            cursor = cursor + len(rows) if len(rows) == size else None
+            yield rows, cursor
+            if cursor is None:
+                return
+
+    def ids(self, size=2000):
+        """Every record's key. (Chroma pages by offset only, so a record deleted meanwhile moves the pages after it: each page
+        starts halfway through the one before, and a page of ids is quick to read.)"""
+        at, seen = 0, set()
+        while True:
+            got = self.http("POST", f"{self.at}/get", {"include": [], "limit": size, "offset": at})["ids"]
+            seen |= {("", i) for i in got}
+            if len(got) < size // 2:
+                return seen
+            at += size // 2
+
+    def fetch(self, keys):
+        return self.rows({"ids": [i for _, i in keys]})
+
+    def search(self, ns, name, q, k):
+        return self.http("POST", f"{self.at}/query", {"query_embeddings": [q], "n_results": k, "include": ["distances"]})["ids"][0]
+
+
+class Milvus(Store):
+    def __init__(self, a):
+        try:
+            from pymilvus import MilvusClient
+        except ImportError:
+            stop("Milvus needs its client: pip install pymilvus")
+        self.c, self.name = MilvusClient(uri=a.url or "http://localhost:19530", token=os.environ.get("SOURCE_API_KEY", "")), a.name
+        fields = self.c.describe_collection(a.name)["fields"]
+        kind = lambda f: getattr(f["type"], "name", str(f["type"]))
+        self.pk, self.integer = next((f["name"], kind(f) == "INT64") for f in fields if f.get("is_primary"))
+        dense = [f for f in fields if kind(f) in ("FLOAT_VECTOR", "FLOAT16_VECTOR", "BFLOAT16_VECTOR")]
+        self.kinds = {f["name"]: kind(f) for f in dense}
+        self.sparse = [f["name"] for f in fields if kind(f) == "SPARSE_FLOAT_VECTOR"]
+        other = [f["name"] for f in fields if kind(f).endswith("VECTOR") and f not in dense and f["name"] not in self.sparse]
+        if other:
+            stop(f"vector fields of a kind this tool does not copy: {', '.join(other)}")
+        metric = {"COSINE": "cosine", "IP": "ip", "L2": "l2"}
+        self.vectors = {}
+        for f in dense:
+            m = next((self.c.describe_index(a.name, i).get("metric_type") for i in self.c.list_indexes(a.name) if self.c.describe_index(a.name, i).get("field_name") == f["name"]), "COSINE")
+            self.vectors[f["name"]] = (int(f["params"]["dim"]), metric.get(m, m), False)
+        self.c.load_collection(a.name)
+
+    def floats(self, name, v):
+        """A vector as Milvus's client gives it: numbers, or for the 2-byte types their bytes."""
+        if v is None:
+            return None
+        if self.kinds[name] == "FLOAT_VECTOR":
+            return [float(x) for x in v]
+        b = v if isinstance(v, bytes) else b"".join(v)
+        if self.kinds[name] == "FLOAT16_VECTOR":
+            return list(struct.unpack(f"<{len(b) // 2}e", b))
+        return [struct.unpack("<f", b"\0\0" + b[i : i + 2])[0] for i in range(0, len(b), 2)]
+
+    def row(self, e):
+        e = dict(e)
+        i, v = e.pop(self.pk), {n: self.floats(n, e.pop(n, None)) for n in self.vectors}
+        return Row("", i, v, {k: x for k, x in e.items() if k not in self.sparse})
+
+    def count(self):
+        return self.c.query(self.name, filter="", output_fields=["count(*)"], consistency_level="Strong")[0]["count(*)"]
+
+    def after(self, cursor):
+        return "" if cursor is None else f"{self.pk} > {json.dumps(cursor, ensure_ascii=False)}"
+
+    def canonical(self, i):
+        return (str(int(i)) if re.fullmatch("-?[0-9]{1,19}", i) else None) if self.integer else i
+
+    def batches(self, cursor, size):
+        it = self.c.query_iterator(self.name, batch_size=size, filter=self.after(cursor), output_fields=["*"], consistency_level="Strong")
+        try:
+            while True:
+                got = it.next()
+                # (the client's iterator puts the last key in quotes as it is, to go on after it)
+                if odd := [e[self.pk] for e in got if not self.integer and re.search(r'["\\]', e[self.pk])]:
+                    stop(f"the key {odd[0]!r} has a double quote or a backslash, with which Milvus's own client does not page: this tool cannot copy the collection")
+                yield [self.row(e) for e in got], got[-1][self.pk] if got else None
+                if not got:
+                    return
+        finally:
+            it.close()
+
+    def fetch(self, keys):
+        ids = [int(i) if self.integer else i for _, i in keys if self.canonical(i) == i]
+        want = f"{self.pk} in {json.dumps(ids, ensure_ascii=False)}"  # (not the client's get, which leaves quotes in a key as they are)
+        return [self.row(e) for e in self.c.query(self.name, filter=want, output_fields=["*"], consistency_level="Strong")] if ids else []
+
+    def search(self, ns, name, q, k):
+        return [str(h.get("id", h.get(self.pk))) for h in self.c.search(self.name, data=[q], anns_field=name, limit=k)[0]]
+
+
+class Pinecone(Store):
+    """A vector index (list and fetch). An index of the newer documents API is not read."""
+
+    def __init__(self, a):
+        key = os.environ.get("SOURCE_API_KEY") or stop("set SOURCE_API_KEY to the Pinecone API key")
+        head = [("Api-Key", key), ("X-Pinecone-Api-Version", "2025-10")]
+        d = Http(a.control, head)("GET", f"/indexes/{urllib.parse.quote(a.name, safe='')}")
+        self.http = Http(a.url or f"https://{d['host']}", head)
+        metric = {"cosine": "cosine", "dotproduct": "ip", "euclidean": "l2"}
+        self.vectors, self.sparse = {"": (d["dimension"], metric[d["metric"]], False)}, []
+        self.names, self.namespaces = sorted(self.stats()), True
+
+    def stats(self):
+        r = self.http("POST", "/describe_index_stats", {}).get("namespaces") or {}
+        return {("" if n == "__default__" else n): s["vectorCount"] for n, s in r.items()}
+
+    def count(self):
+        return sum(self.stats().values())
+
+    def fetch_in(self, ns, ids):
+        got = {}
+        for at in range(0, len(ids), 100):  # (the ids go in the address, whose length is bounded)
+            q = urllib.parse.urlencode([("ids", i) for i in ids[at : at + 100]] + ([("namespace", ns)] if ns else []))
+            got |= self.http("GET", f"/vectors/fetch?{q}")["vectors"]
+        if any("sparseValues" in v for v in got.values()):
+            self.sparse = ["sparseValues"]
+        return [Row(ns, i, {"": got[i]["values"]}, got[i].get("metadata")) for i in ids if i in got]
+
+    def batches(self, cursor, size):
+        first, token = cursor or ["", None]
+        left = [n for n in self.names if n >= first]
+        if left and left[0] != first:
+            token = None
+        while left:
+            ns = left[0]
+            q = urllib.parse.urlencode({"namespace": ns, "limit": min(size, 100), **({"paginationToken": token} if token else {})})
+            r = self.http("GET", f"/vectors/list?{q}")
+            ids = [v["id"] for v in r.get("vectors") or []]
+            token = (r.get("pagination") or {}).get("next")
+            left = left if token else left[1:]
+            yield self.fetch_in(ns, ids) if ids else [], [left[0], token] if left else None
+
+    def fetch(self, keys):
+        return [r for ns in {n for n, _ in keys} for r in self.fetch_in(ns, [i for n, i in keys if n == ns])]
+
+    def search(self, ns, name, q, k):
+        return [m["id"] for m in self.http("POST", "/query", {"namespace": ns, "vector": q, "topK": k})["matches"]]
+
+
+class Elastic(Store):
+    """OpenSearch and Elasticsearch: knn_vector and dense_vector fields. The rest of a document is its metadata."""
+
+    def __init__(self, a):
+        key = os.environ.get("SOURCE_API_KEY")
+        kind = "Basic " + base64.b64encode(key.encode()).decode() if key and ":" in key else f"ApiKey {key}"
+        self.http, self.name = Http(a.url or "http://localhost:9200", [("Authorization", kind)] if key else []), urllib.parse.quote(a.name, safe="")
+        v = self.http("GET", "/")["version"]
+        self.opensearch = v.get("distribution") == "opensearch"
+        # (from 9.1 on Elasticsearch can leave the vectors out of what it returns, and from 9.2 on it does, unless asked)
+        self.ask = "" if self.opensearch or tuple(map(int, v["number"].split(".")[:2])) < (9, 1) else "&_source_exclude_vectors=false"
+        indices = self.http("GET", f"/{self.name}")
+        found = [self.fields(i, d["mappings"].get("properties") or {}, d["settings"]["index"]) for i, d in indices.items()]
+        if any(x != found[0] for x in found):
+            stop(f"{a.name} names several indexes whose vector fields differ: copy each to a table of its own")
+        if any((d["mappings"].get("_source") or {}).get("enabled") is False for d in indices.values()):
+            stop("the index does not keep its documents (_source is off): fill the table from where the application makes them")
+        self.vectors = found[0] or stop(f"{a.name} has no vector field")
+
+    def fields(self, index, properties, settings, path=""):
+        """The vector fields of a mapping: path -> (dimensions, distance, is it a set)."""
+        out = {}
+        for n, p in properties.items():
+            at, kind = path + n, p.get("type", "object")
+            if kind == "knn_vector":
+                if p.get("data_type", "float") not in ("float", "half_float", "byte"):
+                    stop(f"{at} holds {p['data_type']} vectors, which this tool does not copy")
+                space = (p.get("method") or {}).get("space_type") or p.get("space_type") or settings.get("knn.space_type") or "l2"
+                metric = {"cosinesimil": "cosine", "l2": "l2", "innerproduct": "ip"}
+                out[at] = (p.get("dimension") or stop(f"{at} takes its dimensions from a model, which this tool does not read"), metric.get(space, space), False)
+            elif kind == "dense_vector":
+                if p.get("element_type", "float") == "bit":
+                    stop(f"{at} holds bit vectors, which this tool does not copy")
+                metric = {"cosine": "cosine", "l2_norm": "l2", "dot_product": "ip", "max_inner_product": "ip"}
+                m = p.get("similarity", "cosine")
+                out[at] = (p.get("dims") or stop(f"{at} has no dimensions yet: the index is empty"), metric.get(m, m), False)
+            elif kind in ("sparse_vector", "rank_features"):
+                self.sparse = [*self.sparse, at]
+            elif kind == "nested" and self.fields(index, p.get("properties") or {}, settings, at + "."):
+                stop(f"{at} is a list of objects with a vector each: a row holds one. Fill a table with a row for each from where the application makes them")
+            elif kind == "object":
+                out |= self.fields(index, p.get("properties") or {}, settings, at + ".")
+        return out
+
+    def row(self, h):
+        meta, vectors = h.get("_source") or {}, {}
+        for path in [*self.vectors, *self.sparse]:
+            at, *rest = path.split(".")
+            into, last = meta, at
+            for n in rest:
+                into, last = into.get(last) if isinstance(into, dict) else None, n
+            v = into.pop(last, None) if isinstance(into, dict) else None
+            if path in self.vectors:
+                if isinstance(v, str):
+                    stop(f"document {h['_id']} keeps {path} as a coded text, which this tool does not read")
+                vectors[path] = v
+        return Row("", h["_id"], vectors, meta)
+
+    def count(self):
+        self.http("POST", f"/{self.name}/_refresh")
+        return self.http("GET", f"/{self.name}/_count")["count"]
+
+    def batches(self, cursor, size):
+        # (a scroll cannot be taken up again where it stopped. So the index is read in slices, which a hash of the id decides, and a
+        # copy goes on from the slice it was in; the rows it has from that slice already stay as they are)
+        part, parts = cursor or [0, min(1024, 1 + self.count() // 50_000)]
+        while part < parts:
+            body = {"size": size, "sort": ["_doc"], "query": {"match_all": {}}, **({"slice": {"id": part, "max": parts}} if parts > 1 else {})}
+            r = self.http("POST", f"/{self.name}/_search?scroll=10m{self.ask}", body)
+            while r["hits"]["hits"]:
+                failed = r["_shards"].get("failed")
+                if failed or r.get("timed_out"):
+                    stop(f"the store read {failed} of its shards with an error: {json.dumps(r['_shards'])[:500]}")
+                yield [self.row(h) for h in r["hits"]["hits"]], [part, parts]
+                r = self.http("POST", "/_search/scroll", {"scroll": "10m", "scroll_id": r["_scroll_id"]})
+            self.http("DELETE", "/_search/scroll", {"scroll_id": r["_scroll_id"]}, missing=True)
+            part += 1
+            yield [], [part, parts] if part < parts else None
+
+    def fetch(self, keys):
+        ids = [i for _, i in keys]
+        got = [h for h in self.http("POST", f"/{self.name}/_mget?realtime=true{self.ask}", {"ids": ids})["docs"] if h.get("found")] if self.one_index() else []
+        # (a document that was stored with a routing of its own is not found by its id alone: a search finds it)
+        rest = sorted(set(ids) - {h["_id"] for h in got})
+        if rest:
+            self.http("POST", f"/{self.name}/_refresh")
+            r = self.http("POST", f"/{self.name}/_search?{self.ask[1:]}", {"size": len(rest), "query": {"ids": {"values": rest}}})
+            if r["_shards"].get("failed") or r.get("timed_out"):
+                stop(f"the store could not look in all its shards: {json.dumps(r['_shards'])[:500]}")
+            got += r["hits"]["hits"]
+        return [self.row(h) for h in got]
+
+    def one_index(self):
+        """Is the name that of one index? (An _mget takes no name of several.)"""
+        if not hasattr(self, "one"):
+            self.one = len(self.http("GET", f"/{self.name}/_settings")) == 1
+        return self.one
+
+    def search(self, ns, name, q, k):
+        body = {"query": {"knn": {name: {"vector": q, "k": k}}}} if self.opensearch else {"knn": {"field": name, "query_vector": q, "k": k, "num_candidates": max(100, k)}}
+        return [h["_id"] for h in self.http("POST", f"/{self.name}/_search", {"size": k, "_source": False, **body})["hits"]["hits"]]
+
+
+STORES = {"qdrant": Qdrant, "weaviate": Weaviate, "chroma": Chroma, "milvus": Milvus, "pinecone": Pinecone, "opensearch": Elastic, "elasticsearch": Elastic}
+
+
+# ---- the table to write to ----
+
+
+def qualified(name):
+    parts = name.split(".")
+    return parts if len(parts) == 2 else ["public", name]
+
+
+def column(name):
+    return re.sub(r"\W", "_", name) if name else "embedding"
+
+
+def index_name(conn, schema, table, col, ops):
+    """The name for the proven index on a column: one that names it already, or a free one. Postgres keeps 63 bytes of a name, and
+    `a_b`.`c` and `a`.`b_c` would give one name: then a hash of the whole is put in."""
+    whole = f"{table}_{col}_proven"
+    hashed = whole.encode()[:47].decode(errors="ignore") + "_" + hashlib.sha256("\0".join((table, col, ops)).encode()).hexdigest()[:8] + "_proven"
+    for name in ([whole] if len(whole.encode()) <= 63 else []) + [hashed]:
+        got = conn.execute("""SELECT x.indrelid = to_regclass(%s) AND x.indpred IS NULL AND o.opcname = %s AND m.amname = 'proven'
+                AND x.indkey[0] = (SELECT attnum FROM pg_attribute WHERE attrelid = x.indrelid AND attname = %s)
+            FROM pg_class c LEFT JOIN pg_index x ON x.indexrelid = c.oid LEFT JOIN pg_opclass o ON o.oid = x.indclass[0] LEFT JOIN pg_am m ON m.oid = c.relam
+            WHERE c.oid = to_regclass(%s)""", (written([(None, schema, table)]), ops, col, written([(None, schema, name)]))).fetchone()
+        if not got or got[0]:
+            return name
+    stop(f"the names {whole} and {hashed} are of other tables or indexes: rename one of them")
+
+
+def leftover(conn, schema, name, columns):
+    """Is the index there and whole? One of a build that did not end is dropped, unless that build goes on now."""
+    full = written([(None, schema, name)])
+    got = conn.execute("""SELECT x.indisvalid, (SELECT array_agg(attname::text ORDER BY attnum) FROM pg_attribute WHERE attrelid = x.indexrelid),
+            (SELECT pid FROM pg_stat_progress_create_index p WHERE p.index_relid = x.indexrelid) FROM pg_index x WHERE x.indexrelid = to_regclass(%s)""", (full,)).fetchone()
+    if not got:
+        return False
+    if got[2]:
+        stop(f"{name} is being built now, by process {got[2]}")
+    if not got[0]:
+        print(f"index {name}: an earlier build did not end; it is dropped and made again")
+        conn.execute(sql.SQL("DROP INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)))
+        return False
+    if len(got[1]) != len(columns):
+        stop(f"index {name} has other columns ({', '.join(got[1])}) than this run asks for: give the same --filter, or drop it")
+    return True
+
+
+def filters(a):
+    out = []
+    for f in a.filter:
+        key, _, kind = f.partition(":")
+        if kind and kind not in CASTS:
+            stop(f"--filter {f}: the type must be one of {', '.join(sorted(CASTS))}")
+        out.append((key, kind or "text"))
+    return out
+
+
+def dense_type(a, multi, d):
+    return f"{a.type}({d})[]" if multi else f"{a.type}({d})"
+
+
+def pack(v, kind):
+    """A vector as pgvector's binary input takes it."""
+    code = "e" if kind == "halfvec" else "f"
+    try:
+        return struct.pack(f">hh{len(v)}{code}", len(v), 0, *v)
+    except OverflowError:
+        stop("a value does not fit halfvec: use --type vector, in a table of another name")
+
+
+def literal(v):
+    return "[" + ",".join(map(repr, v)) + "]"
+
+
+cleaned = [0]
+
+
+def clean(x):
+    """A JSON value as Postgres can keep it: no zero bytes and no half characters in its texts, no NaN or infinity."""
+    if isinstance(x, str):
+        y = re.sub("[\ud800-\udfff]", "\ufffd", x.replace("\0", ""))
+        cleaned[0] += y != x
+        return y
+    if isinstance(x, float) and not math.isfinite(x):
+        cleaned[0] += 1
+        return None
+    if isinstance(x, dict):
+        return {clean(str(k)): clean(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [clean(v) for v in x]
+    return x if x is None or isinstance(x, (bool, int, float)) else [clean(v) for v in x]  # (a client's own list type)
+
+
+def source_of(a):
+    return " ".join([a.store, a.url or "", a.name] + ([a.tenant, a.database] if a.store == "chroma" else []))
+
+
+def progress(conn, a):
+    """What the last `copy` into the table left: its cursor, the rows written, and whether it ended."""
+    if not conn.execute("SELECT to_regclass('public.proven_migrate_progress')").fetchone()[0]:
+        return None
+    got = conn.execute("SELECT source, cursor, copied, done FROM public.proven_migrate_progress WHERE target = %s", (".".join(qualified(a.table)),)).fetchone()
+    if got and got[0] != source_of(a):
+        stop(f"{a.table} was filled from {got[0]}, not {source_of(a)}")
+    return got and got[1:]
+
+
+def same_source(conn, a):
+    progress(conn, a) or stop(f"{a.table} was not filled by this tool: run copy first, or check --table, --name and --url")
+
+
+def use_type(conn, a, store):
+    """Takes the vectors' type from the table: a later step need not repeat --type."""
+    kinds = {conn.execute("SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = %s::regclass AND attname = %s", (name_of(a), column(n))).fetchone() for n in store.vectors}
+    kinds = {k and k[0].split("(")[0] for k in kinds}
+    if len(kinds) != 1 or kinds & {None}:
+        stop(f"{a.table} does not have the source's vector columns: {', '.join(column(n) for n in store.vectors)}")
+    a.type = kinds.pop()
+
+
+def name_of(a):
+    return ".".join('"' + p.replace('"', '""') + '"' for p in qualified(a.table))
+
+
+def create(conn, a, store):
+    schema, table = qualified(a.table)
+    taken = {"id", "namespace", "metadata", "document"} | {column(n) for n in store.vectors}
+    if len({column(n) for n in store.vectors}) < len(store.vectors):
+        stop(f"two vectors would have one column name: {', '.join(store.vectors)}")
+    cols = [sql.SQL("namespace text NOT NULL")] if store.namespaces else []
+    cols.append(sql.SQL("id text NOT NULL"))
+    for n, (d, _, multi) in store.vectors.items():
+        cols.append(sql.SQL("{} {}").format(sql.Identifier(column(n)), sql.SQL(dense_type(a, multi, d))))
+    cols += [sql.SQL("document text")] if store.text else []
+    cols.append(sql.SQL("metadata jsonb NOT NULL DEFAULT '{}'"))
+    for key, kind in filters(a):
+        if key in taken:
+            stop(f"--filter {key}: the table has a column of that name")
+        cols.append(sql.SQL("{} {} GENERATED ALWAYS AS ((metadata ->> {})::{}) STORED").format(sql.Identifier(key), sql.SQL(kind), sql.Literal(key), sql.SQL(kind)))
+    cols.append(sql.SQL("PRIMARY KEY (namespace, id)" if store.namespaces else "PRIMARY KEY (id)"))
+    conn.execute(sql.SQL("CREATE TABLE IF NOT EXISTS {} ({})").format(sql.Identifier(schema, table), sql.SQL(", ").join(cols)))
+    conn.execute("CREATE TABLE IF NOT EXISTS public.proven_migrate_progress (target text PRIMARY KEY, source text NOT NULL, cursor jsonb, copied bigint NOT NULL, done boolean NOT NULL)")
+    if not conn.execute(sql.SQL("SELECT EXISTS (SELECT FROM {})").format(sql.Identifier(schema, table))).fetchone()[0]:
+        # (a table dropped or emptied since: the copy starts at the first record)
+        conn.execute("DELETE FROM public.proven_migrate_progress WHERE target = %s", (f"{schema}.{table}",))
+    use_type(conn, a, store)
+
+
+def write(conn, a, store, rows):
+    """Adds a batch's rows, leaving rows the table has as they are (with --overwrite, giving those that differ the
+    source's values); the number written."""
+    schema, table = qualified(a.table)
+    names = list(store.vectors)
+    key = ["namespace", "id"] if store.namespaces else ["id"]
+    text = ["document"] if store.text else []
+    cols = key + [column(n) for n in names] + text + ["metadata"]
+    single = [n for n in names if not store.vectors[n][2]]
+    kinds = ["text"] * len(key) + [dense_type(a, False, store.vectors[n][0]) if n in single else "text" for n in names] + ["text"] * (len(text) + 1)
+    ids = sql.SQL(", ").join(map(sql.Identifier, cols))
+    with conn.cursor() as cur:
+        make = [sql.SQL("{} {}").format(sql.Identifier(c), sql.SQL(k)) for c, k in zip(cols, kinds)]
+        cur.execute(sql.SQL("CREATE TEMP TABLE IF NOT EXISTS proven_batch ({}) ON COMMIT DELETE ROWS").format(sql.SQL(", ").join(make)))
+        with cur.copy(sql.SQL("COPY proven_batch ({}) FROM STDIN (FORMAT binary)").format(ids)) as copy:
+            copy.set_types(["text" if k == "text" else "bytea" for k in kinds])
+            for r in rows:
+                vs = []
+                for n in names:
+                    x = r.vectors.get(n)
+                    vs.append(None if x is None else pack(x, a.type) if n in single else "{" + ",".join(f'"{literal(v)}"' for v in x) + "}")
+                said = [None if r.text is None else clean(r.text)] if text else []
+                copy.write_row(([r.ns] if store.namespaces else []) + [r.id] + vs + said + [json.dumps(clean(r.meta), ensure_ascii=False)])
+        cast = {column(n): dense_type(a, True, store.vectors[n][0]) for n in names if n not in single} | {"metadata": "jsonb"}
+        pick = sql.SQL(", ").join(sql.SQL("{}::{}").format(sql.Identifier(c), sql.SQL(cast[c])) if c in cast else sql.Identifier(c) for c in cols)
+        clash = sql.SQL("DO NOTHING")
+        if a.overwrite:
+            rest = [c for c in cols if c not in key]
+            # (compared as text: every type here has one text for a value)
+            was, now = ([sql.SQL("{}.{}::text").format(sql.Identifier(x), sql.Identifier(c)) for c in rest] for x in ("t", "excluded"))
+            clash = sql.SQL("({}) DO UPDATE SET {} WHERE ({}) IS DISTINCT FROM ({})").format(
+                sql.SQL(", ").join(map(sql.Identifier, key)), sql.SQL(", ").join(sql.SQL("{0} = excluded.{0}").format(sql.Identifier(c)) for c in rest),
+                sql.SQL(", ").join(was), sql.SQL(", ").join(now))
+        cur.execute(sql.SQL("INSERT INTO {} AS t ({}) SELECT {} FROM proven_batch ON CONFLICT {}").format(sql.Identifier(schema, table), ids, pick, clash))
+        return cur.rowcount
+
+
+def index(conn, a, store):
+    """Makes each vector's index, with the table open to writes."""
+    schema, table = qualified(a.table)
+    for n, (_, metric, multi) in store.vectors.items():
+        ops = (f"{a.type}_set_" if multi else f"{a.type}_") + OPS[metric][0]
+        rest = (["namespace"] if store.namespaces else []) + [k for k, _ in filters(a)] + ["metadata"]
+        name = index_name(conn, schema, table, column(n), ops)
+        if leftover(conn, schema, name, [n, *rest]):
+            continue
+        t0 = time.time()
+        conn.execute(sql.SQL("CREATE INDEX CONCURRENTLY {} ON {} USING proven ({} {}, {})").format(
+            sql.Identifier(name), sql.Identifier(schema, table), sql.Identifier(column(n)), sql.SQL(ops), sql.SQL(", ").join(map(sql.Identifier, rest))))
+        print(f"index {name}: {time.time() - t0:.0f} s")
+    conn.execute(sql.SQL("ANALYZE {}").format(sql.Identifier(schema, table)))
+
+
+def supported(store, a):
+    for n, (d, metric, multi) in store.vectors.items():
+        if metric not in OPS:
+            stop(f"vector {n or 'embedding'!r} uses the distance {metric}, which a proven index does not serve; pgvector's HNSW serves L1 (vector_l1_ops)")
+        if multi and metric == "ip":
+            stop(f"{n!r} holds a set of vectors for each record, by inner product, which a proven index does not serve")
+    if store.sparse and not a.skip_sparse:
+        stop(f"the source has sparse vectors ({', '.join(store.sparse)}), which this tool does not copy; search the text itself for keywords (docs/switch.md), and pass --skip-sparse")
+
+
+def look(a, store):
+    print(f"{store.count():,} records; namespaces: {'yes' if store.namespaces else 'no'}")
+    for n, (d, metric, multi) in store.vectors.items():
+        print(f"vector {column(n)}: {dense_type(a, multi, d)}, distance {metric}")
+    seen, n = {}, 0
+    for rows, _ in store.batches(None, a.batch):
+        for r in rows:
+            n += 1
+            for k, v in r.meta.items():
+                seen.setdefault(k, ({}, set()))
+                kind = {bool: "boolean", int: "bigint", float: "float8", str: "text"}.get(type(v), "in metadata only")
+                seen[k][0][kind] = seen[k][0].get(kind, 0) + 1
+                if len(seen[k][1]) < 1000:
+                    seen[k][1].add(json.dumps(clean(v), sort_keys=True))
+        if n >= 2000:
+            break
+    if store.sparse:
+        print(f"sparse vectors, not copied: {', '.join(store.sparse)}")
+    print(f"metadata keys in the first {n:,} records. Every key can be filtered for equality (metadata @> '{{\"key\": value}}');")
+    print("a key you filter by range, or by nearly always, is faster as a column: --filter KEY:TYPE")
+    for k, (kinds, values) in sorted(seen.items(), key=lambda s: -sum(s[1][0].values())):
+        kind = next(iter(kinds)) if len(kinds) == 1 else "float8" if set(kinds) == {"bigint", "float8"} else "in metadata only"
+        print(f"  {k}: in {100 * sum(kinds.values()) / n:.0f}%, {len(values)}{'+' if len(values) == 1000 else ''} values, {kind if len(kinds) == 1 or kind == 'float8' else 'mixed types: ' + ', '.join(kinds)}")
+
+
+def make(a, store):
+    """The table alone, so that the application can write to it before the copy starts."""
+    supported(store, a)
+    with psycopg.connect(a.dsn) as conn:
+        create(conn, a, store)
+        cols = [r[0] for r in conn.execute("SELECT attname FROM pg_attribute WHERE attrelid = %s::regclass AND attnum > 0 AND attgenerated = '' AND NOT attisdropped ORDER BY attnum", (name_of(a),)).fetchall()]
+        key = ["namespace", "id"] if store.namespaces else ["id"]
+        quoted = lambda cs: ", ".join(sql.Identifier(c).as_string(conn) for c in cs)
+        print(f"the table {a.table} is there. From now on, write each change to the source, then to Postgres, with the id as the source gives it back:")
+        print(f"  INSERT INTO {name_of(a)} ({quoted(cols)}) VALUES (...)\n  ON CONFLICT ({quoted(key)}) DO UPDATE SET " + ", ".join(f"{quoted([c])} = excluded.{quoted([c])}" for c in cols if c not in key))
+        print(f"  DELETE FROM {name_of(a)} WHERE " + " AND ".join(f"{k} = ..." for k in key))
+        print("Next: copy")
+
+
+def copy(a, store):
+    supported(store, a)
+    with psycopg.connect(a.dsn) as conn:
+        create(conn, a, store)
+        cursor, copied, done = progress(conn, a) or (None, 0, False)
+        conn.commit()
+        t0, first = time.time(), copied
+        if done:
+            print(f"the copy was finished before ({copied:,} rows); this pass {'gives rows that differ the values of the source' if a.overwrite else 'adds records that are not in the table yet'}")
+        if done or a.overwrite:
+            # (a pass that overwrites never goes on from an earlier one: records before that one's end can have changed since)
+            cursor = None
+        elif cursor is not None:
+            print(f"goes on after {copied:,} rows")
+        for rows, cursor in store.batches(cursor, a.batch):
+            supported(store, a)  # (Pinecone tells of sparse values only in the records)
+            copied += write(conn, a, store, rows) if rows else 0
+            conn.execute("INSERT INTO public.proven_migrate_progress VALUES (%s, %s, %s, %s, %s) ON CONFLICT (target) DO UPDATE SET cursor = excluded.cursor, copied = excluded.copied, done = excluded.done",
+                         (".".join(qualified(a.table)), source_of(a), None if cursor is None else json.dumps(cursor), copied, cursor is None))
+            conn.commit()
+            if a.stop_after is not None and copied - first >= a.stop_after and cursor is not None:
+                print(f"stopped after {copied:,} rows")
+                return
+        if hasattr(store, "ids"):
+            missed = sorted(store.ids() - {tuple(r) for r in conn.execute(sql.SQL("SELECT '', id FROM {}").format(sql.Identifier(*qualified(a.table)))).fetchall()})
+            for i in range(0, len(missed), a.batch):
+                copied += write(conn, a, store, store.fetch(missed[i : i + a.batch]))
+            if missed:
+                print(f"{len(missed):,} records read by their ids: others were deleted meanwhile, which moved the source's pages")
+        conn.commit()
+        print(f"{copied - first:,} rows written in {time.time() - t0:.0f} s")
+        if cleaned[0]:
+            print(f"{cleaned[0]:,} values changed, since Postgres does not keep them: zero bytes taken out of a text, half characters replaced, NaN or infinity in the metadata made null")
+        conn.autocommit = True
+        index(conn, a, store)
+
+
+def prune(a, store):
+    """Deletes the rows whose record the source does not have (deleted there while the copy held its batch)."""
+    at = sql.Identifier(*qualified(a.table))
+    ns = sql.Identifier("namespace") if store.namespaces else sql.SQL("''")
+    absent = lambda keys: set(keys) - {(r.ns, r.id) for r in store.fetch(keys)}
+    with psycopg.connect(a.dsn) as conn:
+        same_source(conn, a)
+        gone, foreign, n = {}, [], 0
+        with conn.cursor("proven_prune") as cur:
+            cur.execute(sql.SQL("SELECT {}, id, xmin::text FROM {}").format(ns, at))
+            while rows := cur.fetchmany(a.batch):
+                n += len(rows)
+                for _, i, _ in rows:
+                    if (c := store.canonical(i)) not in (i, None):
+                        stop(f"the row {i!r} has its id in another form than the source gives it back, {c!r}: the record would have two rows. Nothing was deleted. Write ids as the source gives them, and correct these rows")
+                foreign += [i for _, i, _ in rows if store.canonical(i) is None]
+                version = {(r[0], r[1]): r[2] for r in rows if store.canonical(r[1]) is not None}
+                gone |= {k: version[k] for k in absent(list(version))}
+        conn.commit()
+        if foreign:
+            print(f"{len(foreign):,} rows have an id that the source cannot hold, so they did not come from it: they stay ({', '.join(foreign[:5])})")
+        if (len(gone) > max(20, n // 10) or 0 < n == len(gone)) and not a.many:
+            stop(f"{len(gone):,} of {n:,} rows have no record in the source, more than a copy beside an application leaves. Nothing was deleted. Is the source the right one, "
+                 "and does the application still write to it? Pass --many to delete them")
+        # (a row the application wrote to Postgres first, and to the source a moment later, is not gone)
+        time.sleep(a.wait)
+        listed, still = sorted(gone), []
+        for i in range(0, len(listed), a.batch):
+            still += absent(listed[i : i + a.batch])
+        deleted = 0
+        with conn.cursor() as cur:
+            for k in still:  # (as the first look saw the row: one the application wrote again since stays)
+                cur.execute(sql.SQL("DELETE FROM {} WHERE {} = %s AND id = %s AND xmin::text = %s").format(at, ns), (*k, gone[k]))
+                deleted += cur.rowcount
+        conn.commit()
+        print(f"{n:,} rows looked up in the source, {deleted:,} deleted that it does not have{': ' + ', '.join(i for _, i in still[:5]) if still else ''}")
+
+
+def same(x, y):
+    """Are two JSON values equal, with 1 equal to 1.0?"""
+    if isinstance(x, dict) and isinstance(y, dict):
+        return x.keys() == y.keys() and all(same(v, y[k]) for k, v in x.items())
+    if isinstance(x, list) and isinstance(y, list):
+        return len(x) == len(y) and all(map(same, x, y))
+    return x == y and isinstance(x, bool) == isinstance(y, bool)
+
+
+def given_queries(a):
+    """The queries of --queries, one a line: an array, or {"namespace": ..., "vector": [...]}; (namespace or None, vector)."""
+    if not a.queries:
+        return None
+    lines = [json.loads(line) for line in open(a.queries) if line.strip()]
+    return [(q.get("namespace"), q["vector"]) if isinstance(q, dict) else (None, q) for q in lines] or stop(f"{a.queries} holds no query")
+
+
+def show(name, found, times):
+    print(f"  {name}: found {statistics.mean(found):.4f} of the true nearest (worst query {min(found):.2f}); median {1000 * statistics.median(times):.2f} ms, p95 {1000 * sorted(times)[math.ceil(0.95 * len(times)) - 1]:.2f} ms")
+
+
+def alike(x, y, metric, kind):
+    """0: two vectors are the same as stored; 1: the same but for the source's scaling or the rounding of the last bit; 2: not."""
+    if x is None or y is None:
+        return 0 if x is None and y is None else 2
+    if len(x) != len(y):
+        return 2
+    code = "e" if kind == "halfvec" else "f"
+    stored = lambda v: struct.unpack(f"{len(v)}{code}", struct.pack(f"{len(v)}{code}", *v))
+    if stored(x) == stored(y):
+        return 0
+    # (a store may keep a cosine's vector at length 1, so that one the application wrote to both differs in length)
+    nx, ny = math.hypot(*x), math.hypot(*y)
+    if not (nx > 0 < ny):
+        return 2
+    if metric != "cosine":
+        nx = ny = max(nx, ny)
+    return 1 if math.dist([v / nx for v in x], [v / ny for v in y]) < (1e-3 if kind == "halfvec" else 1e-6) else 2
+
+
+def check(a, store):
+    at, bad = sql.Identifier(*qualified(a.table)), 0
+    names = list(store.vectors)
+    ns_col = sql.Identifier("namespace") if store.namespaces else sql.SQL("''")
+    with psycopg.connect(a.dsn, autocommit=True, prepare_threshold=None) as conn:
+        same_source(conn, a)
+        use_type(conn, a, store)
+        part = not progress(conn, a)[2]
+        whole = dict(conn.execute("""SELECT c.attname, i.relname FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_am m ON m.oid = i.relam
+            JOIN pg_attribute c ON c.attrelid = x.indrelid AND c.attnum = x.indkey[0]
+            WHERE x.indrelid = %s::regclass AND m.amname = 'proven' AND x.indisvalid AND x.indpred IS NULL""", (name_of(a),)).fetchall())
+        lacks = [column(n) for n in names if column(n) not in whole]
+        # (an application that writes to both stores is ahead in one for a moment: the count may be the source's before or after)
+        for left in reversed(range(1 if part else 5)):
+            before, here, after = store.count(), conn.execute(sql.SQL("SELECT count(*) FROM {}").format(at)).fetchone()[0], store.count()
+            if min(before, after) <= here <= max(before, after) or not left:
+                break
+            time.sleep(1)
+        ok = min(before, after) <= here <= max(before, after)
+        print(f"records: {after:,} in the source, {here:,} in {a.table}{'' if ok else ' so far' if part else '   DIFFERENT'}")
+        bad += not ok and not part
+
+        cols = [sql.SQL("t.{}{}").format(sql.Identifier(column(n)), sql.SQL("::text[]" if store.vectors[n][2] else "::text")) for n in names]
+        read = sql.SQL("SELECT {}, t.id, t.metadata, {}, {} FROM {} t").format(ns_col, sql.SQL("t.document") if store.text else sql.SQL("NULL"), sql.SQL(", ").join(cols), at)
+
+        def differ(rows, keys):
+            """Of these keys, those whose row and record are not the same; and how many are the same but for scaling or rounding."""
+            mine = {(r[0], r[1]): r for r in rows}
+            theirs = {(r.ns, r.id): r for i in range(0, len(keys), 50) for r in store.fetch(keys[i : i + 50])}
+            wrong, near = [], 0
+            for k in keys:
+                r, t = mine.get(k), theirs.get(k)
+                if r is None and t is None:
+                    continue
+                worst = 2 if r is None or t is None or not same(clean(t.meta), r[2]) or (store.text and (clean(t.text) if t.text else None) != (r[3] or None)) else 0
+                for n, y in zip(names, r[4:] if r else ()):
+                    if worst == 2:
+                        break
+                    x, (_, metric, multi) = t.vectors.get(n), store.vectors[n]
+                    if multi:
+                        x, y = x or [], [json.loads(v) for v in y or []]
+                        worst = max([worst, 2 if len(x) != len(y) else 0] + [alike(p, q, metric, a.type) for p, q in zip(x, y)])
+                    else:
+                        worst = max(worst, alike(x, y and json.loads(y), metric, a.type))
+                near += worst == 1
+                if worst == 2:
+                    wrong.append(k)
+            return wrong, near
+
+        sample = conn.execute(read + sql.SQL(" ORDER BY random() LIMIT %s"), (a.sample,)).fetchall()
+        wrong, near = differ(sample, [(r[0], r[1]) for r in sample])
+        if wrong:  # (one the application wrote between the two reads is the same at a second look)
+            time.sleep(a.wait)
+            again = conn.execute(read + sql.SQL(" JOIN unnest(%s::text[], %s::text[]) AS k (ns, id) ON k.id = t.id AND k.ns = {}").format(sql.SQL("t.namespace") if store.namespaces else sql.SQL("''")),
+                                 ([k[0] for k in wrong], [k[1] for k in wrong])).fetchall()
+            wrong, more = differ(again, wrong)
+            near += more
+        print(f"{len(sample):,} records at random: {len(sample) - len(wrong):,} the same in both (metadata, text, and vectors to the last bit"
+              f"{f', but for {near} which the source scaled to length 1 or rounded' if near else ''}){f'; not: {wrong[:5]}' if wrong else ''}")
+        bad += len(wrong)
+
+        if part:
+            stop("these records are not the same" if bad else "the records so far are the same. The copy has not ended: run copy again, then check")
+        if lacks:
+            stop(f"no whole proven index on {', '.join(lacks)}: run copy again, which makes it")
+        given = given_queries(a) or []
+        if given and not any(len(q) == d for _, q in given for d, _, multi in store.vectors.values() if not multi):
+            stop(f"no query in {a.queries} has the dimensions of a vector here")
+        for i, n in enumerate(names):
+            if store.vectors[n][2]:
+                continue
+            metric = store.vectors[n][1]
+            # (a query is asked of each vector that has its dimensions)
+            rows, asked = [r for r in sample if r[4 + i]], [(ns, q) for ns, q in given if len(q) == store.vectors[n][0]]
+            if not rows:
+                continue
+            # (a query that names no namespace asks in one that a record at random is in)
+            qs = [(rows[j % len(rows)][0] if ns is None else ns, q) for j, (ns, q) in enumerate(asked)] if asked else [(r[0], json.loads(r[4 + i])) for r in rows[: a.queries_from_rows]]
+            old, new, t_old, t_new, plan = [], [], [], [], ""
+            for ns, q in qs:
+                far = sql.SQL("{} " + OPS[metric][1] + " {}::" + a.type).format(sql.Identifier(column(n)), sql.Literal(literal(q)))
+                where = sql.SQL("WHERE namespace = {}").format(sql.Literal(ns)) if store.namespaces else sql.SQL("WHERE true")
+                stmt = sql.SQL("SELECT id, {0} FROM {1} {2} ORDER BY {0} LIMIT {3}").format(far, at, where, sql.Literal(a.k))
+                conn.execute("SET proven.recall = 1")
+                truth = conn.execute(stmt).fetchall()
+                t0 = time.perf_counter()
+                got = store.search(ns, n, q, a.k)
+                t_old.append(time.perf_counter() - t0)
+                conn.execute(sql.SQL("SET proven.recall = {}").format(sql.Literal(a.recall)))
+                plan = plan or "\n".join(x[0] for x in conn.execute(sql.SQL("EXPLAIN (COSTS OFF) ") + stmt).fetchall())
+                t0 = time.perf_counter()
+                close = conn.execute(stmt).fetchall()
+                t_new.append(time.perf_counter() - t0)
+                if truth:  # (a row as near as the last of the true nearest counts: a tie)
+                    last = truth[-1][1]
+                    old.append(min(1, conn.execute(sql.SQL("SELECT count(*) FROM {} {} AND id = ANY({}) AND {} <= {}").format(at, where, sql.Literal(got), far, sql.Literal(last))).fetchone()[0] / len(truth)))
+                    new.append(sum(r[1] <= last for r in close) / len(truth))
+            if not new:
+                stop(f"no query found a row by {column(n)}: do the namespaces in --queries exist?")
+            print(f"{len(new)} searches by {column(n)}, LIMIT {a.k}, against the exact answer ({'your queries' if asked else 'stored vectors as queries: give your own with --queries'}):")
+            show("the source, over its API", old, t_old)
+            show(f"proven at {a.recall}, over the connection", new, t_new)
+            if whole[column(n)] not in plan:  # (on a small table Postgres can rightly take a scan of the table)
+                print(f"  note: Postgres did not take the index for these: {plan.splitlines()[0].strip()}, {plan.splitlines()[-1].strip()}")
+    if bad:
+        stop("the copy is not the same as the source")
+
+
+# ---- pgvector, in place ----
+
+
+def parse_names(value):
+    """The names in proven.hide_indexes, as pg_proven reads them: (database or None, schema or None, index)."""
+    names = []
+    for item in re.findall(r'(?:"(?:[^"]|"")*"|[^,"])+', value or ""):
+        parts = [p[1:-1].replace('""', '"') if p.startswith('"') else re.sub("[A-Z]", lambda m: m[0].lower(), p) for p in re.findall(r'"(?:[^"]|"")*"|[^."\s]+', item)]
+        if parts:
+            names.append((None,) * (3 - len(parts)) + tuple(parts))
+    return names
+
+
+def written(names):
+    return ", ".join(".".join('"' + p.replace('"', '""') + '"' for p in n if p is not None) for n in names)
+
+
+def covers(n, full):
+    """Does a name in the setting mean this index (its database, schema and name)?"""
+    return all(p is None or p == q for p, q in zip(n, full))
+
+
+class InPlace:
+    def __init__(self, a):
+        self.a, (self.schema, self.table) = a, qualified(a.table)
+        self.conn = psycopg.connect(a.dsn, autocommit=True, prepare_threshold=None)
+        self.conn.execute("LOAD 'pg_proven'")
+        self.db = self.conn.execute("SELECT current_database()").fetchone()[0]
+        self.at = sql.Identifier(self.schema, self.table)
+        self.standbys = [psycopg.connect(d, autocommit=True) for d in a.standby]
+        for s in self.standbys:
+            if not s.execute("SELECT pg_is_in_recovery()").fetchone()[0]:
+                stop("a --standby is not a standby")
+            s.execute("LOAD 'pg_proven'")
+        self.partitioned = self.conn.execute("SELECT relkind = 'p' FROM pg_class WHERE oid = %s::regclass", (name_of(a),)).fetchone()[0]
+        rows = self.indexes()
+        proven = [r for r in rows if r[1] == "proven" and not r[6]]
+        found = [r for r in rows if r[1] in ("hnsw", "ivfflat", "vchordrq", "vchordg", "diskann")]  # pgvector's, VectorChord's, pgvectorscale's
+        whole = [r for r in found if not r[6]]
+        # (one move is about one distance: indexes by another stay as they are, in use)
+        kinds = {r[2] for r in whole}
+        if a.old:
+            first = next((r for r in found if r[0] == a.old), None) or stop(f"{a.table}.{a.column} has no index {a.old}")
+            if first[6]:
+                stop(f"{a.old} holds only some rows (WHERE): this tool moves whole indexes. Make the proven index with the same WHERE, hidden by proven.hide_indexes")
+            kinds = {first[2]}
+        elif len(kinds) > 1 and a.step != "build":
+            kinds = {r[2] for r in proven} & kinds or kinds
+        if len(kinds) > 1:
+            stop(f"{a.table}.{a.column} has indexes by several distances ({', '.join(f'{r[0]}: {r[2]}' for r in whole)}): name the one to replace with --old")
+        self.old = sorted((r for r in whole if r[2] in kinds), key=lambda r: r[0] != a.old)
+        self.new = [r for r in proven if r[2] in kinds]
+        self.stay = [r for r in found if r not in self.old]
+
+    def indexes(self):
+        """The column's indexes: name, method, operator class, type of the column, definition, is it whole, does it hold only some rows."""
+        return self.conn.execute(
+            """SELECT i.relname, am.amname, oc.opcname, format_type(at.atttypid, at.atttypmod), pg_get_indexdef(i.oid), x.indisvalid, x.indpred IS NOT NULL
+               FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_am am ON am.oid = i.relam
+               JOIN pg_attribute at ON at.attrelid = x.indrelid AND at.attnum = x.indkey[0] JOIN pg_opclass oc ON oc.oid = x.indclass[0]
+               WHERE x.indrelid = %s::regclass AND at.attname = %s ORDER BY i.relname""", (name_of(self.a), self.a.column)).fetchall()
+
+    def full(self, rows):
+        return [(self.db, self.schema, r[0]) for r in rows]
+
+    # -- the setting, on each server --
+
+    def servers(self):
+        """The primary and the standbys given, after a look for standbys that were not."""
+        all_ = [self.conn, *self.standbys]
+        if self.a.ignore_standbys:
+            return all_
+        n = sum(s.execute("""SELECT count(*) FROM pg_stat_replication r WHERE application_name NOT IN ('pg_basebackup', 'pg_receivewal')
+                             AND NOT EXISTS (SELECT FROM pg_replication_slots s WHERE s.active_pid = r.pid AND s.slot_type = 'logical')""").fetchone()[0] for s in all_)
+        if n > len(self.standbys):
+            stop(f"{n} standbys follow this server or a standby of it, and {len(self.standbys)} were given. The index reaches them, the setting does not: give each with --standby DSN, or pass --ignore-standbys if none serves this table")
+        idle = [r[0] for s in all_ for r in s.execute("SELECT slot_name FROM pg_replication_slots WHERE slot_type = 'physical' AND NOT active").fetchall()]
+        if idle:
+            stop(f"no standby uses the replication slot {', '.join(idle)} now. One that is down would come back with the setting as it was: start it and give it with --standby DSN, or pass --ignore-standbys")
+        return all_
+
+    def files(self, server, name):
+        """What a server's configuration files say of a setting: (file, value, does a reload apply it), the one that counts last."""
+        # (Postgres applies nothing at a reload when a line cannot be read or names no parameter, and pg_reload_conf says true all the same)
+        bad = server.execute("SELECT sourcefile, sourceline, concat_ws(': ', name, error) FROM pg_file_settings WHERE error IS NOT NULL AND error <> 'setting could not be applied'").fetchone()
+        if bad:
+            stop(f"{bad[0]}, line {bad[1]}: {bad[2]}. With this Postgres applies no change of its settings: correct it first")
+        return server.execute("SELECT sourcefile, setting, applied FROM pg_file_settings WHERE name = %s ORDER BY seqno", (name,)).fetchall()
+
+    def set(self, server, name, value):
+        """ALTER SYSTEM and a reload; then waits until the server has the value."""
+        others = [r for r in self.files(server, name) if not r[0].endswith("postgresql.auto.conf")]
+        if value or others:  # (an empty value, where a value in another file would come back)
+            server.execute(sql.SQL("ALTER SYSTEM SET {} = {}").format(sql.SQL(name), sql.Literal(value)))
+        else:
+            server.execute(sql.SQL("ALTER SYSTEM RESET {}").format(sql.SQL(name)))
+        server.execute("SELECT pg_reload_conf()")
+        for _ in range(50):
+            time.sleep(0.1)
+            now, source = server.execute("SELECT setting, source FROM pg_settings WHERE name = %s", (name,)).fetchone()
+            if now == value or (name == "proven.recall" and now and value and float(now) == float(value)):
+                break
+            if source in ("command line", "environment variable"):
+                stop(f"{name} is set on the server's command line, which comes before ALTER SYSTEM: change it there")
+            if source in ("database", "user", "database user", "client"):  # (this session's own value hides the server's: own_settings tells of it)
+                break
+        else:
+            stop(f"the server did not take the new {name}: see its log")
+        time.sleep(0.5)  # (the other sessions read it when their statement ends)
+
+    def hidden(self, server):
+        """The names that a server hides."""
+        r = self.files(server, "proven.hide_indexes")
+        return parse_names(r[-1][1]) if r else []
+
+    def everywhere(self, hide, show=()):
+        """Has every session of each server, those connected now included, hide the indexes `hide` and see those in `show`. Names
+        of other indexes in the setting stay: another table may be on its way too."""
+        servers = self.servers()
+        self.conn.execute("SELECT pg_advisory_lock(hashtext('proven_migrate'))")  # (another run changes the same list)
+        try:
+            for server in servers:
+                self.set(server, "proven.hide_indexes", written([n for n in self.hidden(server) if not any(covers(n, f) for f in [*hide, *show])] + list(hide)))
+        finally:
+            self.conn.execute("SELECT pg_advisory_unlock(hashtext('proven_migrate'))")
+
+    def own_settings(self):
+        """Settings of a role or a database, which come before the server's: (whose, name, value)."""
+        return self.conn.execute("""SELECT concat_ws(' in ', 'role ' || r.rolname, 'database ' || d.datname), split_part(c, '=', 1), substr(c, strpos(c, '=') + 1)
+            FROM pg_db_role_setting s LEFT JOIN pg_roles r ON r.oid = s.setrole LEFT JOIN pg_database d ON d.oid = s.setdatabase, unnest(s.setconfig) c
+            WHERE (c LIKE 'proven.hide_indexes=%' OR c LIKE 'proven.recall=%') AND (s.setdatabase = 0 OR d.datname = current_database())""").fetchall()
+
+    def tell_of_own_settings(self):
+        for whose, name, value in self.own_settings():
+            print(f"note: {whose} has its own {name} ({value}), which this step does not change")
+
+    # -- the steps --
+
+    def kind(self):
+        if self.old:
+            return self.old[0]
+        others = [r[0] for r in self.conn.execute("""SELECT i.relname FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_am am ON am.oid = i.relam
+            WHERE x.indrelid = %s::regclass AND x.indkey[0] = 0 AND am.amname IN ('hnsw', 'ivfflat', 'vchordrq', 'vchordg', 'diskann')""", (name_of(self.a),)).fetchall()]
+        stop(f"no whole HNSW, IVFFlat, VectorChord or DiskANN index is on {self.a.table}.{self.a.column}"
+             + (f". {', '.join(others)} is on an expression, which this tool does not move: make the proven index on it by hand, hidden by proven.hide_indexes" if others else ""))
+
+    def ready(self):
+        if not self.new:
+            stop("no proven index yet: run build")
+        if not self.new[0][5]:
+            stop(f"{self.new[0][0]} is of a build that did not end: run build again")
+
+    def patient(self, statement):
+        """Runs a statement whose lock others wait behind. It waits 2 seconds for the lock at most, lets the others go, and tries again."""
+        self.conn.execute("SET lock_timeout = '2s'")
+        for left in reversed(range(20)):
+            try:
+                self.conn.execute(statement)
+                break
+            except psycopg.errors.LockNotAvailable:
+                if not left:
+                    stop("a transaction that stays open holds a lock on the table: end it, then run this step again, which goes on from here")
+                time.sleep(2)
+        self.conn.execute("SET lock_timeout = 0")
+
+    def build(self):
+        name, method, ops, _, _, _, _ = self.kind()
+        if self.new and self.new[0][5]:
+            stop(f"{self.a.table}.{self.a.column} has a proven index already: {self.new[0][0]}")
+        if not re.fullmatch(r"(vector|halfvec|sparsevec|bit)_(cosine|l2|ip|hamming)_ops", ops):
+            stop(f"{name} uses {ops}, which a proven index does not serve: keep it")
+        mine = self.new[0][0] if self.new else index_name(self.conn, self.schema, self.table, self.a.column, ops)
+        keys = [self.a.column, *(f.partition(":")[0] for f in self.a.filter)]
+        cols = sql.SQL(", ").join([sql.SQL("{} {}").format(sql.Identifier(keys[0]), sql.SQL(ops)), *map(sql.Identifier, keys[1:])])
+        create = lambda how, ix, on: sql.SQL("CREATE INDEX " + how + " {} ON {} USING proven ({})").format(sql.Identifier(ix), on, cols)
+        hide = [(self.db, self.schema, mine)]
+        # (a role's or database's own list comes before the server's: with it the new index would be in use when it is ready)
+        for whose, setting, value in self.own_settings():
+            if setting == "proven.hide_indexes" and not any(covers(n, hide[0]) for n in parse_names(value)):
+                stop(f"{whose} has its own proven.hide_indexes ({value}), which comes before the server's: put {written(hide)} in it too, connect its sessions again, and run build again")
+        self.everywhere(hide)  # (hidden first, so that no query takes the new index the moment it is ready)
+        t0 = time.time()
+        if self.partitioned:
+            self.build_partitions(mine, ops, keys, create)
+        else:
+            leftover(self.conn, self.schema, mine, keys)
+            self.conn.execute(create("CONCURRENTLY", mine, self.at))
+        print(f"built {mine} beside {name} in {time.time() - t0:.0f} s. It is kept up to date and no query uses it yet. Next: compare")
+        for r in self.stay:
+            print(f"note: {r[0]} ({r[2]}) {'holds only some rows' if r[6] else 'serves another distance'}: it stays as it is, in use")
+        self.tell_of_own_settings()
+
+    def build_partitions(self, mine, ops, keys, create):
+        """Postgres does not build a partitioned index CONCURRENTLY. So the partitioned index is made first, with nothing in it
+        (a partition made from then on gets its own index). Then each partition's is built CONCURRENTLY and joined to it."""
+        parent = written([(None, self.schema, mine)])
+        if not self.new:
+            self.patient(create("", mine, sql.SQL("ONLY {}").format(self.at)))
+        while True:
+            left = self.conn.execute("""SELECT n.nspname, c.relname, t.level, t.isleaf FROM pg_partition_tree(%s::regclass) t JOIN pg_class c ON c.oid = t.relid
+                JOIN pg_namespace n ON n.oid = c.relnamespace WHERE t.level > 0 AND NOT EXISTS (SELECT FROM pg_inherits i JOIN pg_index x ON x.indexrelid = i.inhrelid
+                    WHERE i.inhparent = %s::regclass AND x.indrelid = c.oid) ORDER BY 1, 2""", (name_of(self.a), parent)).fetchall()
+            if any(level > 1 or not leaf for _, _, level, leaf in left):
+                stop(f"{self.a.table} has partitions of partitions: run each step for each partition that has them, with --table")
+            if not left:
+                break
+            names = [(s, t, index_name(self.conn, s, t, self.a.column, ops)) for s, t, _, _ in left]
+            self.everywhere([(self.db, s, ix) for s, _, ix in names])
+            for s, t, ix in names:
+                if not leftover(self.conn, s, ix, keys):
+                    self.conn.execute(create("CONCURRENTLY", ix, sql.Identifier(s, t)))
+                self.patient(sql.SQL("ALTER INDEX {} ATTACH PARTITION {}").format(sql.Identifier(self.schema, mine), sql.Identifier(s, ix)))
+            self.everywhere([], [(self.db, s, ix) for s, _, ix in names])  # (the partitioned index's name covers them from now on)
+        if not self.conn.execute("SELECT indisvalid FROM pg_index WHERE indexrelid = %s::regclass", (parent,)).fetchone()[0]:
+            stop(f"{mine} is not whole, though each partition has its index: does one of them have an index that is not? See pg_index.indisvalid")
+
+    def compare(self):
+        name, _, ops, type_, _, _, _ = self.kind()
+        self.ready()
+        op = {"cosine": "<=>", "l2": "<->", "ip": "<#>", "hamming": "<~>"}[ops.split("_")[1]]
+        c, col = self.conn, sql.Identifier(self.a.column)
+        qs = given_queries(self.a)
+        text = (lambda q: "".join(str(int(x)) for x in q)) if type_.startswith("bit") else literal
+        qs = [text(q) for _, q in qs] if qs else [r[0] for r in c.execute(sql.SQL("SELECT {}::text FROM {} WHERE {} IS NOT NULL ORDER BY random() LIMIT %s").format(col, self.at, col), (self.a.queries_from_rows,)).fetchall()]
+        qs or stop("the table has no vector to ask with")
+        c.execute("SET enable_seqscan = off")
+        everything = self.full(self.old + self.new)
+        runs = {"exact": (self.new[0][0], 1), f"{name} (as set now)": (name, None), f"proven at {self.a.recall}": (self.new[0][0], self.a.recall)}
+        used = lambda plan: ({plan["Index Name"]} if "Index Name" in plan else set()).union(*(used(p) for p in plan.get("Plans", ())))
+        answers, times = {}, {}
+        for run, (wanted, recall) in runs.items():
+            c.execute("SELECT set_config('proven.hide_indexes', %s, false)", (written(n for n in everything if n[2] != wanted),))
+            if recall is not None:
+                c.execute(sql.SQL("SET proven.recall = {}").format(sql.Literal(recall)))
+            stmt = lambda q: sql.SQL("SELECT {0} " + op + " {1}::" + type_ + " FROM {2} ORDER BY 1 LIMIT {3}").format(col, sql.Literal(q), self.at, sql.Literal(self.a.k))
+            plan = c.execute(sql.SQL("EXPLAIN (FORMAT JSON) ") + stmt(qs[0])).fetchone()[0][0]["Plan"]
+            may = {wanted} | {r[0] for r in c.execute("SELECT c.relname FROM pg_partition_tree(%s::regclass) t JOIN pg_class c ON c.oid = t.relid", (written([(None, self.schema, wanted)]),)).fetchall()}
+            if not used(plan) or not used(plan) <= may:
+                stop(f"{run}: the plan does not use {wanted}: {json.dumps(plan)[:1000]}")
+            answers[run], times[run] = [], []
+            for q in qs:  # (once to warm, then timed)
+                c.execute(stmt(q)).fetchall()
+            for q in qs:
+                t0 = time.perf_counter()
+                answers[run].append([r[0] for r in c.execute(stmt(q)).fetchall()])
+                times[run].append(time.perf_counter() - t0)
+        print(f"{len(qs)} searches, LIMIT {self.a.k}, no filter ({'your queries' if self.a.queries else 'stored vectors as queries: give your own with --queries'}):")
+        for run in runs:
+            # (a row as near as the last of the true nearest counts: a tie)
+            show(run, [sum(x <= t[-1] for x in g) / len(t) for g, t in zip(answers[run], answers["exact"]) if t], times[run])
+        print("No other session was changed. Next: switch")
+
+    def switch(self):
+        self.kind()
+        self.ready()
+        # (the recall target first: a session that takes the new index without it searches exactly)
+        before = self.files(self.conn, "proven.recall")
+        for server in self.servers():
+            self.set(server, "proven.recall", str(self.a.recall))
+        self.everywhere(self.full(self.old), self.full(self.new))
+        print(f"every session now uses {self.new[0][0]}. Both indexes are kept up to date. To return: back. To drop the old index: finish")
+        print(f"proven.recall is {self.a.recall} for every proven index on the server (it was {before[-1][1] if before else '1, exact'})")
+        self.tell_of_own_settings()
+
+    def back(self):
+        self.kind()
+        if not self.old[0][5]:
+            stop(f"{self.old[0][0]} is not whole any more: a finish began to drop it. Run finish again to end that; to go back, make the index again: {self.old[0][4]}")
+        self.everywhere(self.full(self.new), self.full(self.old))
+        print(f"every session uses {self.old[0][0]} again")
+        now = self.files(self.conn, "proven.recall")
+        if now:
+            print(f"proven.recall stays {now[-1][1]} for the server's other proven indexes; ALTER SYSTEM RESET proven.recall makes their searches exact")
+        self.tell_of_own_settings()
+
+    def finish(self):
+        self.kind()
+        self.ready()
+        for server in self.servers():
+            names = self.hidden(server)
+            if not all(any(covers(n, f) for n in names) for f in self.full(self.old)) or any(covers(n, f) for n in names for f in self.full(self.new)):
+                stop("a server still uses the old index: run switch first")
+        for whose, name, value in self.own_settings():
+            if name == "proven.hide_indexes" and any(covers(n, f) for n in parse_names(value) for f in self.full(self.new)):
+                stop(f"{whose} still hides the new index: ALTER ROLE or DATABASE ... RESET proven.hide_indexes first")
+        self.everywhere(self.full(self.old), self.full(self.new))  # (says the same again, and sees that the servers took it)
+        for r in self.old:
+            print(f"dropping {r[0]}. To make it again: {r[4]}")
+            if self.partitioned:  # (which Postgres cannot do CONCURRENTLY)
+                self.patient(sql.SQL("DROP INDEX {}").format(sql.Identifier(self.schema, r[0])))
+            else:
+                self.conn.execute(sql.SQL("DROP INDEX CONCURRENTLY {}").format(sql.Identifier(self.schema, r[0])))
+        self.everywhere([], self.full(self.old))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("store", choices=["pgvector", *STORES])
+    p.add_argument("step", choices=["look", "create", "copy", "prune", "check", "build", "compare", "switch", "back", "finish"])
+    p.add_argument("--dsn", default="", help="the Postgres to move to (libpq's variables and files apply)")
+    p.add_argument("--table", required=True, help="the table, with its schema if not public")
+    p.add_argument("--column", default="embedding", help="pgvector: the vector column")
+    p.add_argument("--old", help="pgvector: the index in use now, if the column has more than one")
+    p.add_argument("--standby", action="append", default=[], metavar="DSN", help="pgvector: a standby, whose settings each step changes too")
+    p.add_argument("--ignore-standbys", action="store_true", help="pgvector: go on though standbys were not given")
+    p.add_argument("--filter", action="append", default=[], metavar="KEY[:TYPE]", help="a column the index filters by; from another store, a metadata key made a column")
+    p.add_argument("--recall", type=float, default=0.99, help="proven.recall for comparisons and after the switch")
+    p.add_argument("--k", type=int, default=10, help="LIMIT of the searches compared")
+    p.add_argument("--queries", help='a file of query vectors, one a line: a JSON array, or {"namespace": ..., "vector": [...]}')
+    p.add_argument("--queries-from-rows", type=int, default=100, help="without --queries: how many stored vectors to use")
+    p.add_argument("--sample", type=int, default=1000, help="check: records compared one by one")
+    p.add_argument("--url", help="the source's address")
+    p.add_argument("--name", help="the source's collection, class or index")
+    p.add_argument("--type", choices=["vector", "halfvec"], default="vector", help="copy: 4 or 2 bytes a dimension, in a new table")
+    p.add_argument("--batch", type=int, default=500)
+    p.add_argument("--skip-sparse", action="store_true")
+    p.add_argument("--overwrite", action="store_true", help="copy: rows in the table take the source's values where they differ")
+    p.add_argument("--many", action="store_true", help="prune: delete even a large part of the table")
+    p.add_argument("--wait", type=float, default=5, help="prune, check: seconds before a record that differs is looked up again")
+    p.add_argument("--stop-after", type=int, help="stop the copy after about this many rows (to try it)")
+    p.add_argument("--tenant", default="default_tenant", help="Chroma")
+    p.add_argument("--database", default="default_database", help="Chroma")
+    p.add_argument("--control", default="https://api.pinecone.io", help="Pinecone's control plane")
+    a = p.parse_args()
+    in_place = a.step in ("build", "compare", "switch", "back", "finish")
+    if (a.store == "pgvector") != in_place:
+        stop(f"{a.store} takes {'build, compare, switch, back and finish' if a.store == 'pgvector' else 'look, create, copy, prune and check'}")
+    try:
+        if in_place:
+            getattr(InPlace(a), a.step)()
+        else:
+            a.name or stop("--name is needed")
+            {"look": look, "create": make, "copy": copy, "prune": prune, "check": check}[a.step](a, STORES[a.store](a))
+    except psycopg.Error as e:
+        stop(f"Postgres: {str(e).strip()}")
+
+
+if __name__ == "__main__":
+    main()

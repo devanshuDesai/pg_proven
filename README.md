@@ -51,17 +51,35 @@ SELECT id FROM photos ORDER BY faces <=> $1 LIMIT 10;                          -
 SELECT id FROM docs ORDER BY tokens <<=>> $1 LIMIT 10;                         -- MaxSim (ColBERT): $1 is the query's vector[]
 ```
 
+**Moving here** from pgvector's HNSW, or from Qdrant, Weaviate, Chroma, Milvus, Pinecone, OpenSearch or Elasticsearch:
+[`docs/switch.md`](docs/switch.md) has the steps, a tool that does them, the way back, and the features of those
+stores as SQL. If your Postgres is a managed one that cannot have this extension, keep it, and add a
+[search server](docs/switch.md#from-a-managed-postgres-keep-it-and-add-a-search-server) that follows it.
+
 ## Install
 
-Postgres 18 with pgvector (0.8.x; every test ran 0.8.7: `CREATE INDEX` warns when the installed
+**From a package.** Each release after 0.3.0 has packages for Postgres 17 and 18, on x86-64 and ARM: a Debian
+package for the Postgres of apt.postgresql.org, Debian, Ubuntu and the official Docker images, and a tar file with an
+`install.sh` for other Linux systems (glibc 2.36 or newer). In a Dockerfile, with VERSION as the release's:
+
+```dockerfile
+FROM pgvector/pgvector:pg18-trixie
+ADD https://github.com/devanshuDesai/pg_proven/releases/download/vVERSION/postgresql-18-pg-proven_VERSION_amd64.deb /tmp/pg_proven.deb
+RUN dpkg -i /tmp/pg_proven.deb && rm /tmp/pg_proven.deb
+```
+
+Then `CREATE EXTENSION pg_proven CASCADE` in each database. `packaging/build.sh` makes the same packages from the source,
+and `.github/workflows/packages.yml` installs each in a new container and searches with it.
+
+**From source.** Postgres 18 with pgvector (0.8.x or 1.0.x; the tests ran 0.8.7 and 1.0.0: `CREATE INDEX` warns when the installed
 pgvector's SQL version, `pg_extension.extversion`, is of another series, as exact answers rest on
 pgvector's distance functions; a library upgraded without `ALTER EXTENSION vector UPDATE`, and
 indexes built before an upgrade, are not checked, so run `proven_verify` on each index after
 upgrading pgvector), and
 cargo-pgrx 0.20.1. It builds and runs
-on Postgres 17 too (`--features pg17`). The code of 0.3.0 passed the whole `tests/once.py` on both: 310
-checks on 18.7 and 304 on 17.12, where P3/P4 and X68 are skipped (P3/P4's 0.2.0 library is built for
-Postgres 18 only, and X68 tests a hook that only 18 has).
+on Postgres 17 too (`--features pg17`). The code of 0.3.1 passed the whole `tests/once.py`: 325 checks
+on 18.7 with pgvector 1.0.0, 323 on 18.7 with 0.8.7, and 317 on 17.12 with 0.8.7, where P3/P4 and X68 are skipped (P3/P4's 0.2.0 library is built for
+Postgres 18 only, and X68 tests a hook that only 18 has). X89 is newer than those runs, and passed by itself on all three.
 On 17 the planner never takes a scan with only filter-column quals (Postgres 18 counts disabled
 plan nodes before cost; 17 does not), so the tests that read the cache through one check only the
 answers there:
@@ -250,8 +268,8 @@ Not changed:
   (round 35, U7 and U9).
 - An overload with an extra argument that has a default, put in pg_proven's schema, makes pg_proven's
   calls ambiguous: they fail, and run nothing of the role's (U11). Keep the schema to trusted roles.
-- Updating an install of 0.1.0 to 0.3.0 fails (`proven_pin_bench` does not exist): drop it and create
-  0.3.0 (U12).
+- Updating an install of 0.1.0 to 0.3.0 or 0.3.1 fails (`proven_pin_bench` does not exist): drop it and create
+  the new one (U12).
 - A fold worker waits for its index's lock with no time limit, so that a table, its index and a load
   made in one transaction are folded as that transaction commits. A table owner that holds two of its
   own indexes locked therefore holds both of the server's fold workers (`proven.max_fold_workers`) for
@@ -2064,6 +2082,20 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   between the scan and that LIMIT. It prepares for that many rows over that share (`proven.k`
   overrides the count), and searches again if asked for more: for four times as many rows, or for
   the share the rows seen kept where that is less than half the share the last search was sized for.
+- **A new index beside an old one.** Once a proven index exists on a column that has an HNSW index,
+  Postgres takes the one it prices lower for every query, and on 1 million rows that is the proven one from the
+  moment `CREATE INDEX` ends. `proven.hide_indexes` names indexes, of any kind, that the planner leaves out:
+  `SET proven.hide_indexes = 'items_hnsw'` in one session tries the proven index there. In
+  `postgresql.conf`, or by `ALTER SYSTEM`, `ALTER DATABASE` or `ALTER ROLE`, it moves all sessions or some, and
+  back. Names are as in SQL, separated by commas: `index`, `schema.index`, or `database.schema.index`. Give the database
+  in a setting for the whole server, where another database can have an index of that name. A partitioned index's
+  name covers its partitions' indexes. A standby does not get the setting from its primary: set it there too. A change makes the backend's saved plans again, so prepared statements follow
+  a reload. A hidden index is still written to, vacuumed, and checked for uniqueness. The setting acts in
+  sessions that have loaded this library, as every session has once it plans a query on a table with a proven
+  index, its first such query included. In `tests/once.py` X85, an index built hidden changed no session's
+  plan, and one written to while hidden answered exactly when shown; in X86, `tools/proven_migrate.py` moved an
+  application of two readers and a writer from HNSW to proven, back, and over again, with no failed call; in X88 it
+  moved a primary with its standby, and a partitioned table under writes.
 - **A bound on the distance.** Supabase's `match_documents` keeps the rows within a threshold:
   `WHERE embedding <=> q < 1 - match_threshold ORDER BY embedding <=> q LIMIT n`. When fewer than
   n rows pass, a scan that knows only the LIMIT goes on to the end of the table. When the scan
@@ -2073,7 +2105,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   a scan of some lists ends one row later, unless the executor finds that row dead. On Cohere 1M
   (open-search-bench JOURNAL P93), when 0 or 3 rows passed, an exact search took 19 to 32 s before
   and 31 to 34 ms after, as when 10 or 50 pass; at 1,024 lists, 6.5 to 7.1 s before and 2.1 to
-  2.4 ms after.
+  2.4 ms after. Every row passes such a qual up to the first that does not, so it does not count as a
+  filter that drops rows, in the price or in the size of the first search. (Postgres takes it to keep a
+  third of the rows. Up to 0.3.0 the scan was priced so, and on 20,000 rows `LIMIT 100` under a bound took
+  the sequential scan: under a generic plan, 7 ms against 1.7 ms through the index, `tests/once.py` X87; in a
+  table with two `halfvec(768)` columns, with the values in the plan too, 85 ms against 7.)
 - **Windows numbered by distance.** Reciprocal rank fusion numbers each list's rows with a window.
   Supabase's `hybrid_search` writes `row_number() OVER (ORDER BY embedding <#> q) AS rank_ix ...
   ORDER BY rank_ix LIMIT least(match_count, 30) * 2`. Postgres does not know that the numbers come
@@ -2460,9 +2496,13 @@ output folder).
 
 ## Upgrading
 
-`ALTER EXTENSION pg_proven UPDATE` takes an install of 0.2.0 to 0.3.0 (`sql/pg_proven--*--*.sql`,
-installed by `cargo pgrx install` beside the generated `pg_proven--0.3.0.sql`). An install of 0.1.0
-cannot be updated under the 0.3.0 library: drop the extension, which drops its indexes, and create
+**From 0.3.0 to 0.3.1**, replace the library and restart, or let sessions reconnect. The SQL objects, the index and the
+cache formats are the same, so you can go back the same way. `ALTER EXTENSION pg_proven UPDATE` changes only the version
+that the catalog shows.
+
+`ALTER EXTENSION pg_proven UPDATE` takes an install of 0.2.0 to 0.3.1 (`sql/pg_proven--*--*.sql`,
+installed by `cargo pgrx install` beside the generated `pg_proven--0.3.1.sql`). An install of 0.1.0
+cannot be updated under a 0.3 library: drop the extension, which drops its indexes, and create
 both again. `tests/once.py` P3 checks that each operator class's operators and the
 names of the extension's functions and views then match a fresh `CREATE EXTENSION` (not their
 bodies, volatility or privileges).
