@@ -14550,7 +14550,7 @@ def t_x92_hybrid():
             c.execute("VACUUM ANALYZE docs")
             c.execute(block("search"))
             c.execute(block("among"))
-            wrong, plans = 0, set()
+            wrong, wrong_among, plans = 0, 0, set()
             for i in range(20):
                 q, w = HalfVector(np.asarray(base[-1 - i], dtype=np.float32)), f"w{i + 2} OR w{3 * i + 7}"
                 lit = "'" + q.to_text() + "'"
@@ -14567,9 +14567,16 @@ def t_x92_hybrid():
                 wrong += [r[0] for r in got] != [x for x, _ in want] or any(abs(float(r[1]) - v) > 1e-9 for r, (_, v) in zip(got, want))
                 plan = str(c.execute(f"EXPLAIN EXECUTE hybrid('{w}', {lit})").fetchall())
                 plans.add(("docs_embedding" in plan, "docs_words" in plan or "bitbm25" in plan.lower()))
+                w = f"w{i + 2}"
+                near = [r[0] for r in c.execute(f"EXECUTE among('{w}', {lit})").fetchall()]
+                plan = str(c.execute(f"EXPLAIN EXECUTE among('{w}', {lit})").fetchall())
+                plans.add(("docs_embedding" in plan and "id = ANY" in plan, "docs_words" in plan or "bitbm25" in plan.lower()))
+                want = [r[0] for r in c.execute("SELECT id FROM docs WHERE body ~ %s ORDER BY embedding <=> %s, id LIMIT 10", (rf"\m{w}\M", q)).fetchall()]
+                far = lambda ids: sorted(r[0] for r in c.execute("SELECT embedding <=> %s FROM docs WHERE id = ANY(%s)", (q, ids)).fetchall())
+                wrong_among += far(near) != far(want) or len(near) != len(want)
         bad = agree(p, 1)
-        check("X92 (a): docs/hybrid.md: the fused search is the fusion of the two exact lists, by both indexes, and each index agrees with the table",
-              wrong == 0 and plans == {(True, True)} and bad == 0, f"{wrong} of 20 fused searches differ; plans by (vector, keyword) index: {plans}; {bad} of 60 searches differ from the table")
+        check("X92 (a): docs/hybrid.md: the fused search is the fusion of the two exact lists, the search among a word's rows is a scan's, both by both indexes, and each index agrees with the table",
+              wrong == 0 and wrong_among == 0 and plans == {(True, True)} and bad == 0, f"{wrong} of 20 fused searches differ, {wrong_among} of 20 among a word's rows; plans by (vector, keyword) index: {plans}; {bad} of 60 searches differ from the table")
         done, stop, errors = [dict(), dict()], threading.Event(), []
 
         def writer(w):

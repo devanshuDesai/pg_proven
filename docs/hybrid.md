@@ -13,7 +13,7 @@ CREATE EXTENSION IF NOT EXISTS pg_proven;
 CREATE EXTENSION IF NOT EXISTS pg_bitbm25;
 CREATE TABLE docs (id bigint PRIMARY KEY, tenant int NOT NULL, body text NOT NULL, embedding halfvec(768));
 CREATE INDEX docs_words ON docs USING bitbm25 (body, tenant);
-CREATE INDEX docs_embedding ON docs USING proven (embedding halfvec_cosine_ops, tenant);
+CREATE INDEX docs_embedding ON docs USING proven (embedding halfvec_cosine_ops, tenant, id);
 ```
 
 A row and both of its index entries commit together. No second store has to be kept up to date.
@@ -48,12 +48,22 @@ the fused query 2.49 ms (medians; other jobs shared the machine).
 
 ```sql among
 PREPARE among(text, halfvec) AS
-SELECT id FROM docs WHERE body ==> $1 ORDER BY embedding <=> $2 LIMIT 10;
+SELECT id FROM docs WHERE id = ANY (ARRAY(SELECT id FROM docs WHERE body ==> $1)) ORDER BY embedding <=> $2 LIMIT 10;
 ```
 
-The answer is exact. Postgres takes the matching rows from the keyword index and sorts them all by distance, so the time grows with the number of matches. In the same table:
-0.26 ms for 20 matching rows, 0.94 for 200, 10 for 2,000 and 58 for 20,000. pg_proven cannot yet take the keyword matches as its filter. For a common
-word, use the fused search, or keep what you filter by in a column of the vector index (2 ms at 20,000 rows).
+The keyword index finds the ids, and the vector index, which has `id` as a column, searches only those rows. At `proven.recall` 1 the answer is exact.
+
+The shorter `WHERE body ==> $1 ORDER BY embedding <=> $2` gives the same rows, but Postgres then sorts every matching row by distance. Medians in ms on the same
+200,000 rows, one client, other jobs on the machine:
+
+| matching rows | `body ==> $1`, sorted | `id = ANY (...)` | of that, the keyword search |
+|---:|---:|---:|---:|
+| 20 | 0.28 | 0.63 | 0.28 |
+| 200 | 0.61 | 0.64 | 0.28 |
+| 2,000 | 6.6 | 3.0 | 1.2 |
+| 19,809 | 48 | 17 | 13 |
+
+So use the shorter form only where a few hundred rows match at most. The same `id = ANY (...)` form takes the rows of any other index as the filter, such as one of PostGIS.
 
 ## Operations
 
@@ -63,4 +73,4 @@ word, use the fused search, or keep what you filter by in a column of the vector
 - **Update.** One extension at a time: install its files, restart Postgres, then `ALTER EXTENSION ... UPDATE`.
 - **Rebuild.** `REINDEX INDEX CONCURRENTLY` on either index. Searches by the other go on.
 
-`tests/once.py` X92 runs the SQL on this page under writes, over a killed server and on a standby.
+`tests/once.py` X92 runs the SQL on this page, then checks both indexes against the table after a kill of the server under writes and on a standby.
