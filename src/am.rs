@@ -8124,7 +8124,8 @@ BEGIN
     -- (another index could be planned for the same ORDER BY: then this would measure that one. ONLY
     -- above: an index covers its own table's rows, not those of tables that inherit from it)
     FOR plan IN EXECUTE 'EXPLAIN ' || query USING (SELECT u.v FROM unnest(queries) AS u(v) WHERE u.v IS NOT NULL LIMIT 1) LOOP
-        EXIT WHEN plan LIKE '%Index Scan using ' || name || ' on %';
+        -- (strpos, not LIKE: an underscore in a name would stand for any letter, and pass another index's plan)
+        EXIT WHEN strpos(plan, 'Index Scan using ' || name || ' on ') > 0;
         plan := NULL;
     END LOOP;
     IF plan IS NULL THEN
@@ -8329,7 +8330,8 @@ BEGIN
                     col, op, typ, tbl, CASE WHEN pred IS NULL THEN '' ELSE ' WHERE ' || pred END, col, op, typ, k);
     -- (another index could be planned for the same ORDER BY: then this would measure that one)
     FOR plan IN EXECUTE 'EXPLAIN ' || query USING (SELECT u.v FROM unnest(queries) AS u(v) WHERE u.v IS NOT NULL LIMIT 1) LOOP
-        EXIT WHEN plan LIKE '%Index Scan using ' || name || ' on %';
+        -- (strpos, not LIKE: an underscore in a name would stand for any letter, and pass another index's plan)
+        EXIT WHEN strpos(plan, 'Index Scan using ' || name || ' on ') > 0;
         plan := NULL;
     END LOOP;
     IF plan IS NULL THEN

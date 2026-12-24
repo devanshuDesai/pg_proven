@@ -268,7 +268,7 @@ Not changed:
   (round 35, U7 and U9).
 - An overload with an extra argument that has a default, put in pg_proven's schema, makes pg_proven's
   calls ambiguous: they fail, and run nothing of the role's (U11). Keep the schema to trusted roles.
-- Updating an install of 0.1.0 to 0.3.0 or 0.3.1 fails (`proven_pin_bench` does not exist): drop it and create
+- Updating an install of 0.1.0 to any 0.3 version fails (`proven_pin_bench` does not exist): drop it and create
   the new one (U12).
 - A fold worker waits for its index's lock with no time limit, so that a table, its index and a load
   made in one transaction are folded as that transaction commits. A table owner that holds two of its
@@ -2511,12 +2511,26 @@ output folder).
 
 ## Upgrading
 
-**From 0.3.0 to 0.3.1**, replace the library and restart, or let sessions reconnect. The SQL objects, the index and the
+Replace the library first. Then have the server run it, and then update the catalog in each database:
+
+1. **If `shared_preload_libraries` has `pg_proven`, restart the server.** It loaded the library when it started, and every session, a new one too, goes on
+   with that one until the restart. `ALTER EXTENSION` does not change this: the catalog can show the new version while the old code runs.
+   If it is not there, sessions take the new library when they connect again.
+2. Run `ALTER EXTENSION pg_proven UPDATE`.
+
+On Postgres 18, `SELECT version FROM pg_get_loaded_modules() WHERE module_name = 'pg_proven'` tells which library a session runs, once it has loaded
+it (`LOAD 'pg_proven'`). `tools/proven_migrate.py` compares it with the catalog's and stops if the library is the older one. Postgres 17 tells no version: there the
+tool stops at a library from before 0.3.1, and warns if the server preloads a library whose file was replaced after the server started.
+
+**From 0.3.1 to 0.3.2**, `proven_calibrate` and `proven_measure_recall` change: they could measure another index on the same column, if its name differs from the one
+asked for only where that has an underscore (`annx1` for `ann_1`). `proven_calibrate` stored what it measured. If you have two such indexes, run it again.
+
+**From 0.3.0 to 0.3.1**, the SQL objects, the index and the
 cache formats are the same, so you can go back the same way. `ALTER EXTENSION pg_proven UPDATE` changes only the version
 that the catalog shows.
 
-`ALTER EXTENSION pg_proven UPDATE` takes an install of 0.2.0 to 0.3.1 (`sql/pg_proven--*--*.sql`,
-installed by `cargo pgrx install` beside the generated `pg_proven--0.3.1.sql`). An install of 0.1.0
+`ALTER EXTENSION pg_proven UPDATE` takes an install of 0.2.0 or later to 0.3.2 (`sql/pg_proven--*--*.sql`,
+installed by `cargo pgrx install` beside the generated `pg_proven--0.3.2.sql`). An install of 0.1.0
 cannot be updated under a 0.3 library: drop the extension, which drops its indexes, and create
 both again. `tests/once.py` P3 checks that each operator class's operators and the
 names of the extension's functions and views then match a fresh `CREATE EXTENSION` (not their

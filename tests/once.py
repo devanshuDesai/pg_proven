@@ -14738,6 +14738,57 @@ def t_t7_compare():
     n.destroy()
 
 
+def t_t8_index_names_like():
+    """T8 (review V2): proven_calibrate and proven_measure_recall measure the index they are given. `ann_1` is hidden, so the planner takes the HNSW index `annx1`, whose name an underscore in a LIKE
+    pattern matches: both must refuse, and store nothing. Shown again, names with _, % and a backslash are measured. ALTER EXTENSION UPDATE from 0.3.1 gives an install the same functions as a new one."""
+    n = Node("t8", 28974).init().start()
+    extensions(n)
+    small(n, n=12_000)
+    n.sql("CREATE INDEX ann_1 ON items USING proven (embedding vector_l2_ops)")
+    n.sql("CREATE INDEX annx1 ON items USING hnsw (embedding vector_l2_ops)")
+    ask = ["SELECT recall FROM proven_measure_recall(%s, 0.99, ARRAY(SELECT embedding FROM items LIMIT 20))", "SELECT max(recall) FROM proven_calibrate(%s, ARRAY(SELECT embedding FROM items LIMIT 20))"]
+    with n.connect() as c:
+        c.execute("LOAD 'pg_proven'")
+
+        def told(index):
+            """What each function gives for the index, a share or the start of its refusal, and the rows stored for it then."""
+            said = []
+            for sql in ask:
+                try:
+                    said.append(c.execute(sql, (index,)).fetchone()[0])
+                except psycopg.Error as e:
+                    said.append(str(e).splitlines()[0])
+            return said, c.execute("SELECT count(*) FROM proven_calibration(%s::regclass)", (index,)).fetchone()[0]
+
+        c.execute("SET proven.hide_indexes = 'ann_1'")
+        hidden, shown = told("ann_1"), {}
+        c.execute("SET proven.hide_indexes = 'annx1'")
+        for name in ("ann_1", '"100%_a"', '"back\\slash_"'):
+            if name != "ann_1":
+                c.execute(f"ALTER INDEX ann_1 RENAME TO {name}")
+            shown[name] = told(name)
+            if name != "ann_1":
+                c.execute(f"ALTER INDEX {name} RENAME TO ann_1")
+    check("T8: an index that the plan does not use is not measured, though its name is like the other's; names with _, % and a backslash are measured", hidden[1] == 0 and all("does not choose" in str(h) for h in hidden[0])
+          and all(isinstance(s, float) for said, _ in shown.values() for s in said) and all(rows > 0 for _, rows in shown.values()), f"hidden: {hidden}; shown: {shown}")
+
+    bodies = "SELECT oid::regprocedure::text, prosrc, proconfig, provolatile, proparallel FROM pg_proc WHERE oid IN (SELECT objid FROM pg_depend WHERE refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pg_proven') AND classid = 'pg_proc'::regclass) ORDER BY 1"
+    version = n.one("SELECT extversion FROM pg_extension WHERE extname = 'pg_proven'")
+    fresh, old = n.sql(bodies), "plan LIKE '%Index Scan using ' || name || ' on %'"
+    with n.connect() as c:  # (0.3.1's bodies, put back by hand: the package has no install script of 0.3.1)
+        for f in ("proven_calibrate_text(regclass, text[], int)", "proven_measure_recall(regclass, float8, anyarray, int)"):
+            text = c.execute("SELECT pg_get_functiondef(%s::regprocedure)", (f,)).fetchone()[0]
+            made = re.sub(r"EXIT WHEN .*?;", lambda _: f"EXIT WHEN {old};", text)
+            c.execute(made, prepare=False)
+        c.execute("UPDATE pg_extension SET extversion = '0.3.1' WHERE extname = 'pg_proven'")
+        before = c.execute(bodies).fetchall()
+        c.execute("ALTER EXTENSION pg_proven UPDATE")
+    changed = [a[0] for a, b in zip(before, fresh) if a != b]
+    check("T8: ALTER EXTENSION UPDATE from 0.3.1 gives the functions of a new install, in their bodies and settings too", version == n.one("SELECT extversion FROM pg_extension WHERE extname = 'pg_proven'") != "0.3.1" and n.sql(bodies) == fresh and len(changed) == 2,
+          f"to {version}; {changed} were 0.3.1's before it")
+    n.destroy()
+
+
 def t_t9_installer():
     """T9 (review O1): packaging/install.sh ends with an error, and changes nothing, where it cannot copy a file: into directories it may not write to, and where one of
     the two only can be written. Then it installs over an older library."""
