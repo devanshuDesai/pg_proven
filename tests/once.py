@@ -14387,6 +14387,102 @@ def t_x89_search_server():
         s.destroy()
         p.destroy()
 
+# ---------------------------------------------------------------------------------------------
+# tools/proven_migrate.py, pgvector in place: what the outside review of 0.3.1 found (T1 to T8), and with it the installer (T9),
+# a library older than its catalog (T10) and the guide's own commands (T11). ONCE_TOOL names another version of the tool, to see a test fail on it.
+
+TOOL = Path(os.environ.get("ONCE_TOOL", Path(__file__).resolve().parent.parent / "tools" / "proven_migrate.py"))
+
+
+def small(node, name="items", n=3000, d=32, db="postgres", tail="", lengths=(1, 1), seed=1):
+    """A table (id, embedding vector(d), tenant) of random directions, with lengths between two bounds; its vectors."""
+    rng = np.random.default_rng(seed)
+    v = rng.normal(size=(n, d))
+    v = (v / np.linalg.norm(v, axis=1, keepdims=True) * rng.uniform(*lengths, size=(n, 1))).astype(np.float32)
+    with node.connect(db) as c:
+        c.execute(f"CREATE TABLE {name} (id int, embedding vector({d}), tenant int) {tail}")
+        for k in (0, 1, 2) if tail else ():
+            c.execute(f"CREATE TABLE {name}_{k} PARTITION OF {name} FOR VALUES IN ({k})")
+        with c.cursor().copy(f"COPY {name} (id, embedding, tenant) FROM STDIN WITH (FORMAT BINARY)") as cp:
+            cp.set_types(["int4", "vector", "int4"])
+            for i in range(n):
+                cp.write_row((i, Vector(v[i]), i % 3 if tail else i % 20))
+        c.execute(f"ANALYZE {name}")
+    return v
+
+
+def move(node, step, *args, table="items", db="postgres", env=(), before=""):
+    """One step of the tool, as (exit status, what it said). `before`: Python that runs first, with the tool as `m`."""
+    words = ["pgvector", "--dsn", f"host=localhost port={node.port} user=bench dbname={db}", "--table", table, *map(str, args), step]
+    run_ = [str(TOOL)]
+    if before:
+        run_ = ["-c", f"import importlib.util, sys, time\ns = importlib.util.spec_from_file_location('m', {str(TOOL)!r})\nm = importlib.util.module_from_spec(s)\ns.loader.exec_module(m)\n{before}\nsys.argv[0] = 'tool'\nm.main()"]
+    r = subprocess.run([sys.executable, "-I", "-B", *run_, *words], capture_output=True, text=True, timeout=300, env=dict(os.environ) | dict(env))
+    print(f"--- {step} {' '.join(map(str, args))}: {r.returncode}\n{r.stdout}{r.stderr}", flush=True)
+    return r.returncode, r.stdout + r.stderr
+
+
+def methods(node, table="items", db="postgres", conn=None, op="<->", d=32):
+    """The access methods of the indexes that a search of the table takes, in a new session or in `conn`."""
+    c = conn or node.connect(db)
+    c.execute("SET enable_seqscan = off")
+    plan = c.execute(f"EXPLAIN (FORMAT JSON) SELECT id FROM {table} ORDER BY embedding {op} array_fill(1::real, ARRAY[{d}])::vector LIMIT 10", prepare=False).fetchone()[0][0]["Plan"]
+    names = lambda p: ({p["Index Name"]} if "Index Name" in p else set()).union(*(names(x) for x in p.get("Plans", ())))
+    got = sorted({c.execute("SELECT amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE relname = %s", (i,)).fetchone()[0] for i in names(plan)})
+    if conn is None:
+        c.close()
+    return got
+
+
+def proven_of(node, table="items", db="postgres"):
+    return node.one("SELECT i.relname FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_am a ON a.oid = i.relam WHERE x.indrelid = %s::regclass AND a.amname = 'proven'", table, db=db)
+
+
+def set_now(node, name="proven.hide_indexes"):
+    return node.one("SELECT setting FROM pg_file_settings WHERE name = %s ORDER BY seqno DESC LIMIT 1", name)
+
+
+def t_t9_installer():
+    """T9 (review O1): packaging/install.sh ends with an error, and changes nothing, where it cannot copy a file: into directories it may not write to, and where one of
+    the two only can be written. Then it installs over an older library."""
+    text = (Path(__file__).resolve().parent.parent / "packaging" / "install.sh").read_text()
+    top = ROOT / "once-t9"
+    shutil.rmtree(top, ignore_errors=True)
+    tree, lib, ext = top / "package", top / "pg" / "lib", top / "pg" / "share" / "extension"
+    for d in (tree / "lib", tree / "share" / "extension", lib, ext):
+        d.mkdir(parents=True)
+    (tree / "lib" / "pg_proven.so").write_text("new library")
+    for f in ("pg_proven.control", "pg_proven--9.sql"):
+        (tree / "share" / "extension" / f).write_text("new")
+        (ext / f).write_text("old")
+    (lib / "pg_proven.so").write_text("old library")
+    (tree / "install.sh").write_text(text.replace("@MAJOR@", "18").replace("@LIBC@", "2.36"))
+    config = top / "pg_config"
+    config.write_text(f'#!/bin/sh\ncase $1 in --version) echo "PostgreSQL 18.7";; --pkglibdir) echo {lib};; --sharedir) echo {ext.parent};; esac\n')
+    for f in (config, tree / "install.sh"):
+        f.chmod(0o755)
+    subprocess.run(["chmod", "-R", "a+rX", str(top)], check=True)
+    now = lambda: sorted((p.relative_to(top / "pg").as_posix(), p.read_text()) for p in (top / "pg").rglob("*") if p.is_file())
+    before, out = now(), {}
+    owner = "vecbench" if AS else None
+    for name, mine in (("neither", ()), ("the library's only", (lib,)), ("the SQL files' only", (ext,))):
+        for d in (lib, ext):
+            if AS:
+                shutil.chown(d, owner if d in mine else "root")
+            d.chmod(0o755 if AS or d in mine else 0o555)
+        r = run([tree / "install.sh", config], check=False)
+        out[name] = r.returncode, "installed in" in r.stdout, now() == before
+    for d in (lib, ext):
+        if AS:
+            shutil.chown(d, owner)
+        d.chmod(0o755)
+    r = run([tree / "install.sh", config], check=False)
+    after = now()
+    check("T9: the installer fails where it cannot write, says nothing else and leaves the files as they were; then it installs", all(v[0] != 0 and not v[1] and v[2] for v in out.values()) and len(out) == 3 and r.returncode == 0 and "installed in" in r.stdout
+          and [t for _, t in after] == ["new library", "new", "new"], f"(status, said installed, files as before) where it may write to {out}; then {r.returncode} {after}")
+    shutil.rmtree(top)
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":
