@@ -4456,6 +4456,7 @@ def t_v1_verify_finds_damage():
         log0 = len(p.log())
         bad1, plans1 = exact(p, plan="index", nq=40)
         remade = "fails its checksum" in p.log()[log0:]
+        p.wait_log("made the cache of index", after=log0)  # (the planner reads the table until then)
         old_map = c.execute(q).fetchall()
         # Round 2: the file the first round made, damaged too; a new backend's search finds it, then the first
         # backend, which has that file mapped, checks its answers.
@@ -4464,6 +4465,7 @@ def t_v1_verify_finds_damage():
         log1 = len(p.log())
         bad2, plans2 = exact(p, plan="index", nq=40)
         remade2 = "fails its checksum" in p.log()[log1:]
+        p.wait_log("made the cache of index", after=log1)
         old_map2 = c.execute(q).fetchall()
         dropped = p.log()[log0:].count("this backend drops its")
         c.close()
@@ -13914,7 +13916,7 @@ def t_x86_move_from_hnsw():
     def scans():
         n.sql("SELECT pg_stat_force_next_flush()")
         r = dict(n.sql("SELECT indexrelname, idx_scan FROM pg_stat_user_indexes WHERE relname = 'items'"))
-        return r.get("items_hnsw", -1), r.get("items_embedding_proven", -1)
+        return r.get("items_hnsw", -1), next((c for i, c in r.items() if i.startswith("items_embedding_proven")), -1)  # (finish renames it)
 
     def app(seconds=3.0):
         """The application's searches by each index over some seconds. (A backend reports its counts at most once a second.)"""
@@ -13961,7 +13963,7 @@ def t_x86_move_from_hnsw():
     check("X86: a running application moves from HNSW to proven, back, and over again, with no failed call",
           not errors and used["build"][0] > 50 and used["build"][1] == 0 and used["compare"][1] == 0 and used["switch"][0] == 0 and used["switch"][1] > 50
           and used["finish"][1] > 50 and left == ["items_embedding_proven", "items_pkey"] and hidden == '"other_ix", "public"."An, other"' and bad == 0 and found and found[0] >= 0.98
-          and "CREATE INDEX items_hnsw" in after,
+          and "CREATE INDEX CONCURRENTLY items_hnsw" in after,
           f"searches by (HNSW, proven) after each step {used}; {len(took)} searches and {wrote[0]} rounds of writes, errors {errors[:2]}; slowest search {1000 * max(t for _, t in took):.0f} ms; "
           f"proven at 0.99 found {found}; {bad} of 20 differ; indexes left {left}; hidden at the end {hidden}")
     print(said["compare"], flush=True)
@@ -14029,6 +14031,7 @@ def t_x88_move_corners():
         move(step)
         seen[step] = [used(), used(op="<+>"), used(db="other")]
     dropped = move("finish")
+    ix = [r[0] for r in n.sql("SELECT indexname FROM pg_indexes WHERE tablename = %s AND indexdef LIKE '%%USING proven%%'", table)]  # (finish renamed it)
     seen["finish"] = [used(), used(op="<+>"), used(db="other")]
     left = sorted(r[0] for r in n.sql("SELECT indexname FROM pg_indexes WHERE tablename = %s", table))
     hidden = n.one("SELECT setting FROM pg_file_settings WHERE name = 'proven.hide_indexes'")
@@ -14102,7 +14105,7 @@ def t_x88_move_corners():
           f"{seen}; the later partition has {ams}; {wrote[0]} inserts during the build, slowest {1000 * waits[0]:.0f} ms, errors {errors}")
 
     # a transaction that stays open, a build cut off, and a partition made in between
-    n.sql('DROP INDEX "Parts_v_proven"')
+    n.sql('DROP INDEX "Parts_v_proven"')  # (its name since finish)
     n.sql('CREATE INDEX parts_hnsw ON "Parts" USING hnsw (v halfvec_cosine_ops)')
     p = lambda step: subprocess.Popen([sys.executable, "-I", "-B", str(tool), "pgvector", "--dsn", dsn(n), "--table", "Parts", "--column", "v", step], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     held = n.connect(autocommit=False)
@@ -14129,16 +14132,16 @@ def t_x88_move_corners():
     held.rollback()
     held.close()
     t0 = time.time()
-    while time.time() - t0 < 30 and not n.one("SELECT to_regclass('\"Parts_v_proven\"') IS NOT NULL"):
+    while time.time() - t0 < 30 and not n.one("SELECT to_regclass('\"Parts_v_proven_new\"') IS NOT NULL"):
         time.sleep(0.02)
     n.sql('CREATE TABLE "Parts_3" PARTITION OF "Parts" FOR VALUES IN (3)')  # (after the partitioned index was made, before its parts are)
-    while time.time() - t0 < 60 and not n.one("SELECT count(*) FROM pg_inherits WHERE inhparent = to_regclass('\"Parts_v_proven\"')"):
+    while time.time() - t0 < 60 and not n.one("SELECT count(*) FROM pg_inherits WHERE inhparent = to_regclass('\"Parts_v_proven_new\"')"):
         time.sleep(0.02)
     one.kill()  # (cut off with some partitions joined: at least one, not all of them if this was quick enough)
     one.wait()
     n.sql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'CREATE INDEX%' AND pid <> pg_backend_pid()")
-    joined = n.one("SELECT count(*) FROM pg_inherits WHERE inhparent = '\"Parts_v_proven\"'::regclass")
-    whole = n.one("SELECT indisvalid FROM pg_index WHERE indexrelid = '\"Parts_v_proven\"'::regclass")
+    joined = n.one("SELECT count(*) FROM pg_inherits WHERE inhparent = '\"Parts_v_proven_new\"'::regclass")
+    whole = n.one("SELECT indisvalid FROM pg_index WHERE indexrelid = '\"Parts_v_proven_new\"'::regclass")
     early = move("switch", table="Parts", column="v", fails=not whole)
     if whole:
         move("back", table="Parts", column="v")
@@ -14148,9 +14151,9 @@ def t_x88_move_corners():
     w.join()
     after = here()
     move("switch", table="Parts", column="v")
-    parts_with = n.one("SELECT count(*) FROM pg_inherits WHERE inhparent = '\"Parts_v_proven\"'::regclass")
+    parts_with = n.one("SELECT count(*) FROM pg_inherits WHERE inhparent = '\"Parts_v_proven_new\"'::regclass")
     check("X88 (c): beside a transaction that stays open the application waits 2 s at most; a build cut off goes on; a partition made meanwhile is covered",
-          waited and waits[0] < 3 and not errors and after == ["hnsw"] and here() == ["proven"] and parts_with == 4 and n.one("SELECT indisvalid FROM pg_index WHERE indexrelid = '\"Parts_v_proven\"'::regclass"),
+          waited and waits[0] < 3 and not errors and after == ["hnsw"] and here() == ["proven"] and parts_with == 4 and n.one("SELECT indisvalid FROM pg_index WHERE indexrelid = '\"Parts_v_proven_new\"'::regclass"),
           f"slowest insert {waits[0]:.1f} s; {joined} joined when it was cut off (whole: {whole}); {parts_with} of 4 partitions at the end; {errors}")
 
     # (d)
@@ -14160,15 +14163,16 @@ def t_x88_move_corners():
     n.sql("ALTER ROLE app SET proven.recall = 0.9")
     a = lambda step, **k: move(step, table="last", column="v", **k)
     said = {"none yet": a("compare", fails=True), "role": a("build"), "again": a("build", fails=True), "early": a("finish", fails=True)}
-    n.sql("UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'last_v_proven'::regclass")
+    n.sql("UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'last_v_proven_new'::regclass")
     said["not ended"] = a("switch", fails=True)
     said["again, whole"] = a("build")
-    n.sql("ALTER ROLE app SET proven.hide_indexes = 'last_v_proven'")
-    said["switch"] = a("switch")
+    n.sql("ALTER ROLE app SET proven.hide_indexes = 'last_v_proven_new'")
+    said["switch"] = a("switch", fails=True)
+    said["partly"] = move("switch", "--partial", table="last", column="v")
     said["role hides"] = a("finish", fails=True)
     n.sql("ALTER ROLE app RESET proven.hide_indexes")
     said["finish"] = a("finish")
-    parts = {"none yet": "run build", "role": "role app has its own proven.recall", "again": "already", "early": "run switch first", "not ended": "did not end", "again, whole": "dropped and made again", "switch": "role app has its own proven.hide_indexes",
+    parts = {"none yet": "run build", "role": "role app has its own proven.recall", "again": "already", "early": "run switch first", "not ended": "did not end", "again, whole": "dropped and made again", "switch": "role app (last_v_proven_new)", "partly": "NOT those of role app",
              "role hides": "still hides", "finish": "dropping last_hnsw"}
     check("X88 (d): what is not ready, and settings of a role's own, are told", all(parts[k] in said[k] for k in parts), f"{ {k: v.strip()[:200] for k, v in said.items() if parts[k] not in v} }")
 
@@ -14202,7 +14206,7 @@ def t_x88_move_corners():
     n.conf("no_such_parameter = 1")
     said["file"] = first("switch", fails=True)
     seen["file"] = used(name="a_b", column="c")
-    text = (n.dir / "postgresql.conf").read_text().replace("no_such_parameter = 1", "proven.hide_indexes = 'postgres.public.a_b_c_proven'")
+    text = (n.dir / "postgresql.conf").read_text().replace("no_such_parameter = 1", "proven.hide_indexes = 'postgres.public.a_b_c_proven_new'")
     (n.dir / "postgresql.conf").write_text(text)
     first("switch")
     first("finish")
@@ -14378,6 +14382,24 @@ def t_x89_search_server():
                     sql = f"SELECT id FROM app.docs {where} ORDER BY embedding <=> %s, id LIMIT 10"
                     plans.add("docs_ix" in str(b.execute("EXPLAIN " + sql, (Vector(q),)).fetchall()))
                     wrong += a.execute(sql, (Vector(q),)).fetchall() != b.execute(sql, (Vector(q),)).fetchall()
+        # a new column (review O3), as docs/switch.md has it: the publication names its columns, so it must name the new one before that is filled
+        s.sql("ALTER TABLE app.docs ADD COLUMN embedding_v2 vector(768)")
+        p.sql("ALTER TABLE app.docs ADD COLUMN embedding_v2 vector(768)", user="app")
+        ids = [r[0] for r in p.sql("SELECT id FROM app.docs ORDER BY id LIMIT 200")]
+        with p.connect(user="app") as c:
+            def fill(some, value="%s"):
+                for j, i in enumerate(some):
+                    c.execute(f"UPDATE app.docs SET embedding_v2 = {value} WHERE id = %s", (*([Vector(base[j])] if value == "%s" else []), i))
+                end = p.one("SELECT pg_current_wal_flush_lsn()")
+                wait("the new column's values", lambda: p.one("SELECT count(*) FROM pg_replication_slots WHERE confirmed_flush_lsn >= %s::pg_lsn", end))
+                return s.one("SELECT count(embedding_v2) FROM app.docs WHERE id = ANY(%s)", list(some))
+
+            column = [fill(ids[:20])]
+            c.execute("ALTER PUBLICATION search SET TABLE app.docs (id, tenant_id, embedding, embedding_v2)")
+            column += [fill(ids[20:]), fill(ids[:20], "embedding_v2"), fill(ids[:20], "(embedding_v2::real[])::vector(768)")]
+        both = [node.one("SELECT sum(hashtextextended(id || ' ' || embedding_v2::text, 0)) FROM app.docs") for node in (p, s)]
+        check("X89: a new column reaches the search server once the publication names it, and a value from before that only when it is written as a new one", column == [0, 180, 0, 20] and both[0] == both[1],
+              f"values there after: 20 written before the publication has it {column[0]}; 180 after it {column[1]}; the 20 set to themselves {column[2]}; cast and set {column[3]}; the same in both: {both[0] == both[1]}")
         lag.sort()
         check("X89: a search server follows a Postgres without pg_proven by logical replication, and answers exactly for it",
               not errors and there == here and wrong == 0 and plans == {True} and min(done) > 100,
@@ -14386,6 +14408,741 @@ def t_x89_search_server():
     finally:
         s.destroy()
         p.destroy()
+
+def t_x90_recall_target_ip():
+    """X90: a recall target under inner product, on rows of uneven length (JOURNAL P154). The build measures its table with rows of
+    the index as queries. Until 0.3.2 such a row kept the last coordinate that lifts inner product to a distance, which a query has
+    as 0: each row then found itself and its like in a few lists, and a target of 0.99 found 0.37. (a) On 100,000 rows with lengths
+    spread by 30% (lognormal), 200 queries that are no rows find at least the target less 0.02 (their own sampling error) at 0.9 and
+    0.99; (b) the same rows at one length, too; (c) a query too long for the index's arithmetic (its squared length past 1e36) gives
+    the rows a sequential scan gives, in order and with no error."""
+    n = Node("ip90", 28989).init().start()
+    extensions(n)
+    n_rows, nq = 100_000, 200
+    base = np.array(cohere(n_rows + nq), dtype=np.float32)
+    base /= np.linalg.norm(base, axis=1, keepdims=True)
+    rows, qs = base[:n_rows], base[n_rows:]
+    uneven = rows * np.random.default_rng(90).lognormal(0.0, 0.3, n_rows).astype(np.float32)[:, None]
+    sql = "SELECT id FROM %s ORDER BY embedding <#> %%s LIMIT 10"
+    for what, vectors, table in (("(a) lengths spread by 30%", uneven, "a90"), ("(b) one length", rows, "b90")):
+        load(n, table=table, n=n_rows, vectors=vectors)
+        n.sql(f"CREATE INDEX {table}_ix ON {table} USING proven (embedding halfvec_ip_ops)")
+        found = {}
+        with n.connect() as c:
+            register_vector(c)
+            c.execute("SET enable_seqscan = off")
+            truth = [{r[0] for r in c.execute(sql % table, (HalfVector(q),)).fetchall()} for q in qs]
+            for target in (0.9, 0.99):
+                c.execute(f"SET proven.recall = {target}")
+                found[target] = sum(len(t & {r[0] for r in c.execute(sql % table, (HalfVector(q),)).fetchall()}) for t, q in zip(truth, qs)) / (10 * nq)
+            c.execute("SET proven.recall = 1; SET enable_seqscan = on; SET enable_indexscan = off")
+            wrong = sum({r[0] for r in c.execute(sql % table, (HalfVector(q),)).fetchall()} != t for q, t in zip(qs[:10], truth))
+        check(f"X90 {what}: under inner product, queries that are no rows find what proven.recall asks",
+              wrong == 0 and all(f >= t - 0.02 for t, f in found.items()),
+              f"asked and found: {found}; the exact answers differ from a sequential scan's on {wrong} of 10 queries")
+    with n.connect() as c:
+        register_vector(c)
+        c.execute("CREATE TABLE l90 AS SELECT id, embedding::vector(768) AS embedding FROM a90 WHERE id < 5000")
+        c.execute("CREATE INDEX l90_ix ON l90 USING proven (embedding vector_l2_ops)")
+        long = Vector(qs[0] * np.float32(2e18))
+        order = "SELECT id, embedding <-> %s AS d FROM l90 ORDER BY embedding <-> %s LIMIT 10"
+        c.execute("SET enable_seqscan = off")
+        plan = str(c.execute("EXPLAIN " + order, (long, long)).fetchall())
+        got = [r[1] for r in c.execute(order, (long, long)).fetchall()]
+        c.execute("SET enable_seqscan = on; SET enable_indexscan = off")
+        want = [r[1] for r in c.execute(order, (long, long)).fetchall()]
+    check("X90 (c): a query whose squared length is past 1e36 gets a sequential scan's distances through the index, with no error",
+          "l90_ix" in plan and got == want and len(got) == 10, f"by the index {'l90_ix' in plan}; {got[:2]} against {want[:2]}")
+    n.destroy()
+
+
+def t_x91_shards():
+    """X91: docs/shards.md, run as written (only hosts, ports and names changed): two shards and a coordinator that holds no rows. 40,000
+    rows, split by id. (a) `nearest` gives the 10 nearest of all the rows, as one table with all of them does; (b) with a shard stopped
+    it gives an error, not a short answer, and answers again once the shard is back; (c) a search canceled while the shards work
+    leaves nothing behind: the next search in the session is right."""
+    text = (Path(__file__).resolve().parent.parent / "docs/shards.md").read_text()
+    blocks = lambda kind: "\n".join(re.findall(rf"^```sql {kind}\n(.*?)^```$", text, re.M | re.S))
+    n_rows, nq = 40_000, 30
+    base, qs = cohere(n_rows + nq)[:n_rows], cohere(n_rows + nq)[n_rows:]
+    shards = [Node(f"shard{i}", 28985 + i).init().start() for i in range(2)]
+    c = Node("coord", 28987).init().start()
+    try:
+        for i, s in enumerate(shards):
+            s.sql(blocks("shard"))
+            with s.connect() as k:
+                register_vector(k)
+                with k.cursor().copy("COPY items (id, embedding) FROM STDIN WITH (FORMAT BINARY)") as cp:
+                    cp.set_types(["int8", "halfvec"])
+                    for r in range(i, n_rows, 2):
+                        cp.write_row((r, HalfVector(np.asarray(base[r], dtype=np.float32))))
+                k.execute("REINDEX TABLE items")
+                k.execute("ANALYZE items")
+        sql = blocks("coordinator").replace("dbname 'app'", "dbname 'postgres'").replace("user 'app'", "user 'bench'").replace("-c proven.recall=0.99", "-c proven.recall=1")
+        for i, s in enumerate(shards):
+            sql = sql.replace(f"host '10.0.0.1{i}', port '5432'", f"host 'localhost', port '{s.port}'")
+        c.sql(sql)
+        load(c, table="whole", n=n_rows, vectors=base)
+        ask = "SELECT id, distance FROM nearest(%s, 10)"
+        want = lambda k, q: [r[0] for r in k.execute("SELECT id FROM whole ORDER BY embedding <=> %s, id LIMIT 10", (q,)).fetchall()]
+        with c.connect() as k:
+            register_vector(k)
+            vs = [HalfVector(np.asarray(q, dtype=np.float32)) for q in qs]
+            wrong = sum([r[0] for r in k.execute(ask, (q,)).fetchall()] != want(k, q) for q in vs)
+            plans = ["items_embedding" in str(k.execute("SELECT * FROM dblink(%s, format('EXPLAIN EXECUTE nearest(%%L, 10)', %s::halfvec)) AS t(line text)", (f"shard{i}", vs[0])).fetchall()) for i in range(2)]
+            check("X91 (a): docs/shards.md: a search of two shards at once gives the 10 nearest of all the rows", wrong == 0 and all(plans),
+                  f"{wrong} of {nq} searches differ from one table's; the shards read their index: {plans}")
+            shards[1].stop()
+            down = ""
+            try:
+                down = f"no error: {len(k.execute(ask, (vs[0],)).fetchall())} rows"
+            except psycopg.Error as e:
+                down = "error: " + str(e).split("\n")[0]
+            shards[1].start()
+            back = [r[0] for r in k.execute(ask, (vs[0],)).fetchall()] == want(k, vs[0])
+            check("X91 (b): with a shard down the search ends with an error, and it answers again once the shard is back", down.startswith("error") and back, f"{down[:120]}; after: {back}")
+            shards[0].sql("ALTER TABLE items RENAME TO items_real")
+            shards[0].sql("CREATE VIEW items AS SELECT id, embedding FROM items_real, pg_sleep(3)")
+            k.execute("SELECT dblink_disconnect(name) FROM shards")
+            k.execute("SET statement_timeout = 700")
+            t0, stopped = time.time(), ""
+            try:
+                k.execute(ask, (vs[1],)).fetchall()
+            except psycopg.errors.QueryCanceled:
+                stopped = f"canceled after {time.time() - t0:.1f} s"
+            k.execute("SET statement_timeout = 0")
+            left = k.execute("SELECT coalesce(array_length(dblink_get_connections(), 1), 0)").fetchone()[0]
+            shards[0].sql("DROP VIEW items")
+            shards[0].sql("ALTER TABLE items_real RENAME TO items")
+            again = sum([r[0] for r in k.execute(ask, (q,)).fetchall()] != want(k, q) for q in vs[:10])
+            check("X91 (c): a canceled search leaves no connection with an answer on its way, and the next ones are right", bool(stopped) and left == 0 and again == 0,
+                  f"{stopped or 'not canceled'}; {left} connections left; {again} of the next 10 searches differ")
+    finally:
+        for s in [c, *shards]:
+            s.destroy()
+
+
+def t_x92_hybrid():
+    """X92: docs/hybrid.md, run as written, with pg_bitbm25 beside pg_proven (ONCE_BOTH names the bin directory of a Postgres that has
+    both; skipped without one). 20,000 rows of Cohere vectors, each with 12 made-up words. (a) The fused search gives what this test
+    fuses itself from a scan of the table and the keyword list, and the search among the rows with a word gives a scan's; (b) while two
+    sessions insert, delete and change both columns, the server is killed; after its recovery no acknowledged row is lost, each index
+    agrees with the table, and (c) so does a standby made after it, which then follows more writes and a REINDEX CONCURRENTLY of both."""
+    both = Path(os.environ.get("ONCE_BOTH", "/root/vecbench/pg-both/bin"))
+    if not (both.parent / "share/postgresql/extension/pg_bitbm25.control").exists():
+        return skip("X92", "no Postgres with pg_bitbm25 (ONCE_BOTH)")
+    text = (Path(__file__).resolve().parent.parent / "docs/hybrid.md").read_text()
+    block = lambda kind: "\n".join(re.findall(rf"^```sql {kind}\n(.*?)^```$", text, re.M | re.S))
+    n_rows, draw = 20_000, np.random.default_rng(92)
+    base = cohere(100_000)
+    words = lambda rng: " ".join(f"w{int(x)}" for x in np.minimum(rng.zipf(1.3, 12), 5000))
+    row = lambda i, rng: (i, i % 50, words(rng), HalfVector(np.asarray(base[i % len(base)], dtype=np.float32)))
+    p = Node("both", 28983, bin=both).init(conf="autovacuum_naptime = 5s\n").start()
+    s = Node("both_standby", 28984, bin=both)
+
+    def agree(node, seed):
+        """Searches of each index against the table itself: how many differ, of 60."""
+        rng, bad = np.random.default_rng(seed), 0
+        with node.connect() as c:
+            register_vector(c)
+            for i in range(20):
+                q, w = HalfVector(np.asarray(base[-1 - i], dtype=np.float32)), f"w{int(rng.integers(1, 200))}"
+                near = "SELECT id FROM docs ORDER BY embedding <=> %s, id LIMIT 10"
+                c.execute("SET enable_seqscan = off")
+                fast = [r[0] for r in c.execute("SELECT id FROM docs ORDER BY embedding <=> %s LIMIT 10", (q,)).fetchall()]
+                found = {r[0] for r in c.execute("SELECT id FROM docs WHERE body ==> %s", (w,)).fetchall()}
+                among = [r[0] for r in c.execute("SELECT id FROM docs WHERE body ==> %s ORDER BY embedding <=> %s LIMIT 10", (w, q)).fetchall()]
+                c.execute("SET enable_seqscan = on; SET enable_indexscan = off; SET enable_bitmapscan = off")
+                dist = lambda ids: sorted(r[0] for r in c.execute("SELECT embedding <=> %s FROM docs WHERE id = ANY(%s)", (q, ids)).fetchall())
+                bad += dist(fast) != dist([r[0] for r in c.execute(near, (q,)).fetchall()])
+                bad += found != {r[0] for r in c.execute(r"SELECT id FROM docs WHERE body ~ %s", (rf"\m{w}\M",)).fetchall()}
+                bad += dist(among) != dist([r[0] for r in c.execute(r"SELECT id FROM docs WHERE body ~ %s ORDER BY embedding <=> %s, id LIMIT 10", (rf"\m{w}\M", q)).fetchall()])
+                c.execute("RESET ALL")
+        return bad
+
+    try:
+        p.sql(block("setup"))
+        with p.connect() as c:
+            register_vector(c)
+            with c.cursor().copy("COPY docs FROM STDIN WITH (FORMAT BINARY)") as cp:
+                cp.set_types(["int8", "int4", "text", "halfvec"])
+                for i in range(n_rows):
+                    cp.write_row(row(i, draw))
+            c.execute("REINDEX TABLE docs")
+            c.execute("VACUUM ANALYZE docs")
+            c.execute(block("search"))
+            c.execute(block("among"))
+            wrong, wrong_among, plans = 0, 0, set()
+            for i in range(20):
+                q, w = HalfVector(np.asarray(base[-1 - i], dtype=np.float32)), f"w{i + 2} OR w{3 * i + 7}"
+                lit = "'" + q.to_text() + "'"
+                got = c.execute(f"EXECUTE hybrid('{w}', {lit})").fetchall()
+                kw = [r[0] for r in c.execute("SELECT id, bitbm25.score(ctid) AS s FROM docs WHERE body ==> %s ORDER BY s DESC, id LIMIT 50", (w,)).fetchall()]
+                c.execute("SET enable_indexscan = off")
+                vec = [r[0] for r in c.execute("SELECT id FROM docs ORDER BY embedding <=> %s, id LIMIT 50", (q,)).fetchall()]
+                c.execute("RESET enable_indexscan")
+                score = {}
+                for l in (kw, vec):
+                    for k, x in enumerate(l):
+                        score[x] = score.get(x, 0) + 1 / (61 + k)
+                want = sorted(score.items(), key=lambda t: (-round(t[1], 12), t[0]))[:10]
+                wrong += [r[0] for r in got] != [x for x, _ in want] or any(abs(float(r[1]) - v) > 1e-9 for r, (_, v) in zip(got, want))
+                plan = str(c.execute(f"EXPLAIN EXECUTE hybrid('{w}', {lit})").fetchall())
+                plans.add(("docs_embedding" in plan, "docs_words" in plan or "bitbm25" in plan.lower()))
+                w = f"w{i + 2}"
+                near = [r[0] for r in c.execute(f"EXECUTE among('{w}', {lit})").fetchall()]
+                plan = str(c.execute(f"EXPLAIN EXECUTE among('{w}', {lit})").fetchall())
+                plans.add(("docs_embedding" in plan and "id = ANY" in plan, "docs_words" in plan or "bitbm25" in plan.lower()))
+                want = [r[0] for r in c.execute("SELECT id FROM docs WHERE body ~ %s ORDER BY embedding <=> %s, id LIMIT 10", (rf"\m{w}\M", q)).fetchall()]
+                far = lambda ids: sorted(r[0] for r in c.execute("SELECT embedding <=> %s FROM docs WHERE id = ANY(%s)", (q, ids)).fetchall())
+                wrong_among += far(near) != far(want) or len(near) != len(want)
+        bad = agree(p, 1)
+        check("X92 (a): docs/hybrid.md: the fused search is the fusion of the two exact lists, the search among a word's rows is a scan's, both by both indexes, and each index agrees with the table",
+              wrong == 0 and wrong_among == 0 and plans == {(True, True)} and bad == 0, f"{wrong} of 20 fused searches differ, {wrong_among} of 20 among a word's rows; plans by (vector, keyword) index: {plans}; {bad} of 60 searches differ from the table")
+        done, stop, errors = [dict(), dict()], threading.Event(), []
+
+        def writer(w):
+            rng, i = np.random.default_rng(w), 1_000_000 * (w + 1)
+            try:
+                with p.connect() as c:
+                    register_vector(c)
+                    while not stop.is_set():
+                        r = row(i, rng)
+                        c.execute("INSERT INTO docs VALUES (%s, %s, %s, %s)", r)
+                        done[w][i] = r[2]
+                        if i % 3 == 0:
+                            new = words(rng)
+                            done[w].pop(i - 1, None)  # (in doubt until the answer comes)
+                            c.execute("UPDATE docs SET body = %s, embedding = %s WHERE id = %s", (new, r[3], i - 1))
+                            done[w][i - 1] = new
+                        if i % 5 == 0:
+                            done[w].pop(i - 2, None)
+                            c.execute("DELETE FROM docs WHERE id = %s", (i - 2,))
+                            done[w][i - 2] = None
+                        i += 1
+            except psycopg.Error as e:
+                errors.append(str(e).split("\n")[0])
+
+        ts = [threading.Thread(target=writer, args=(w,)) for w in (0, 1)]
+        for t in ts:
+            t.start()
+        time.sleep(8)
+        os.kill(int((p.dir / "postmaster.pid").read_text().split()[0]), signal.SIGKILL)
+        for t in ts:  # (each writes on until its connection ends)
+            t.join(20)
+        stop.set()
+        time.sleep(1)
+        # (the killed server's lock files go by hand: where its process entry is not yet reaped, a start takes it for alive)
+        for f in ("postmaster.pid", f".s.PGSQL.{p.port}.lock"):
+            (p.dir / f).unlink(missing_ok=True)
+        p.start()
+        acked = {**done[0], **done[1]}
+        here = dict(p.sql("SELECT id, body FROM docs WHERE id >= 1000000"))
+        lost = sum(here.get(i) != b for i, b in acked.items())
+        bad = agree(p, 2)
+        check("X92 (b): the server killed under writes: no acknowledged row is lost, and both indexes agree with the table",
+              len(acked) > 300 and lost == 0 and bad == 0 and len(errors) == 2 and "was not properly shut down" in p.log(),
+              f"{len(acked)} rows written, {lost} not as acknowledged; {bad} of 60 searches differ; the writers ended with {errors[:1]}")
+        s.standby_of(p).start()
+        with p.connect() as c:
+            register_vector(c)
+            for i in range(5_000_000, 5_000_500):
+                c.execute("INSERT INTO docs VALUES (%s, %s, %s, %s)", row(i, draw))
+            c.execute("DELETE FROM docs WHERE id % 7 = 0")
+            c.execute("REINDEX INDEX CONCURRENTLY docs_words")
+            c.execute("REINDEX INDEX CONCURRENTLY docs_embedding")
+        s.caught_up(p)
+        bad, there = agree(s, 3), agree(p, 3)
+        check("X92 (c): a standby follows writes and a REINDEX CONCURRENTLY of both indexes, and both agree with the table there",
+              bad == 0 and there == 0 and s.one("SELECT count(*) FROM docs") == p.one("SELECT count(*) FROM docs"), f"{bad} of 60 searches differ on the standby, {there} on the primary")
+    finally:
+        s.destroy()
+        p.destroy()
+
+
+# ---------------------------------------------------------------------------------------------
+# tools/proven_migrate.py, pgvector in place: what the outside review of 0.3.1 found (T1 to T8), and with it the installer (T9),
+# a library older than its catalog (T10) and the guide's own commands (T11). ONCE_TOOL names another version of the tool, to see a test fail on it.
+
+TOOL = Path(os.environ.get("ONCE_TOOL", Path(__file__).resolve().parent.parent / "tools" / "proven_migrate.py"))
+
+
+def small(node, name="items", n=3000, d=32, db="postgres", tail="", lengths=(1, 1), seed=1):
+    """A table (id, embedding vector(d), tenant) of random directions, with lengths between two bounds; its vectors."""
+    rng = np.random.default_rng(seed)
+    v = rng.normal(size=(n, d))
+    v = (v / np.linalg.norm(v, axis=1, keepdims=True) * rng.uniform(*lengths, size=(n, 1))).astype(np.float32)
+    with node.connect(db) as c:
+        c.execute(f"CREATE TABLE {name} (id int, embedding vector({d}), tenant int) {tail}")
+        for k in (0, 1, 2) if tail else ():
+            c.execute(f"CREATE TABLE {name}_{k} PARTITION OF {name} FOR VALUES IN ({k})")
+        with c.cursor().copy(f"COPY {name} (id, embedding, tenant) FROM STDIN WITH (FORMAT BINARY)") as cp:
+            cp.set_types(["int4", "vector", "int4"])
+            for i in range(n):
+                cp.write_row((i, Vector(v[i]), i % 3 if tail else i % 20))
+        c.execute(f"ANALYZE {name}")
+    return v
+
+
+def move(node, step, *args, table="items", db="postgres", env=(), before=""):
+    """One step of the tool, as (exit status, what it said). `before`: Python that runs first, with the tool as `m`."""
+    words = ["pgvector", "--dsn", f"host=localhost port={node.port} user=bench dbname={db}", "--table", table, *map(str, args), step]
+    run_ = [str(TOOL)]
+    if before:
+        run_ = ["-c", f"import importlib.util, sys, time\ns = importlib.util.spec_from_file_location('m', {str(TOOL)!r})\nm = importlib.util.module_from_spec(s)\ns.loader.exec_module(m)\n{before}\nsys.argv[0] = 'tool'\nm.main()"]
+    r = subprocess.run([sys.executable, "-I", "-B", *run_, *words], capture_output=True, text=True, timeout=300, env=dict(os.environ) | dict(env))
+    print(f"--- {step} {' '.join(map(str, args))}: {r.returncode}\n{r.stdout}{r.stderr}", flush=True)
+    return r.returncode, r.stdout + r.stderr
+
+
+def methods(node, table="items", db="postgres", conn=None, op="<->", d=32):
+    """The access methods of the indexes that a search of the table takes, in a new session or in `conn`."""
+    c = conn or node.connect(db)
+    c.execute("SET enable_seqscan = off")
+    plan = c.execute(f"EXPLAIN (FORMAT JSON) SELECT id FROM {table} ORDER BY embedding {op} array_fill(1::real, ARRAY[{d}])::vector LIMIT 10", prepare=False).fetchone()[0][0]["Plan"]
+    names = lambda p: ({p["Index Name"]} if "Index Name" in p else set()).union(*(names(x) for x in p.get("Plans", ())))
+    got = sorted({c.execute("SELECT amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE relname = %s", (i,)).fetchone()[0] for i in names(plan)})
+    if conn is None:
+        c.close()
+    return got
+
+
+def proven_of(node, table="items", db="postgres"):
+    return node.one("SELECT i.relname FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_am a ON a.oid = i.relam WHERE x.indrelid = %s::regclass AND a.amname = 'proven'", table, db=db)
+
+
+def set_now(node, name="proven.hide_indexes"):
+    return node.one("SELECT setting FROM pg_file_settings WHERE name = %s ORDER BY seqno DESC LIMIT 1", name)
+
+
+def t_t1_old_is_one_index():
+    """T1 (review P1): --old replaces and drops the index it names. A second HNSW index by the same distance stays, whole, and each step says so.
+    Without --old the tool does not choose between the two."""
+    n = Node("t1", 28974).init().start()
+    extensions(n)
+    small(n)
+    for name, m in (("primary_ann", 16), ("alternate_ann", 8)):
+        n.sql(f"CREATE INDEX {name} ON items USING hnsw (embedding vector_l2_ops) WITH (m = {m})")
+    vague = move(n, "build")
+    said = {}
+    if vague[0]:
+        said = {s: move(n, s, "--old", "primary_ann") for s in ("build", "compare", "switch", "back")} | {"again": move(n, "switch", "--old", "primary_ann"), "finish": move(n, "finish", "--old", "primary_ann")}
+    left = dict(n.sql("SELECT i.relname, x.indisvalid FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid WHERE x.indrelid = 'items'::regclass"))
+    second = [move(n, s, "--old", "alternate_ann")[0] for s in ("switch", "finish")]
+    check("T1: --old replaces and drops the index it names alone; another by the same distance stays, is told of, and goes in its turn",
+          vague[0] and "--old" in vague[1] and not any(c for c, _ in said.values()) and left == {"alternate_ann": True, "items_embedding_proven": True}
+          and all("note: alternate_ann" in said[s][1] for s in ("build", "switch", "finish")) and second == [0, 0] and not set_now(n)
+          and [r[0] for r in n.sql("SELECT indexname FROM pg_indexes WHERE tablename = 'items'")] == ["items_embedding_proven_2"], f"without --old: status {vague[0]}; left after finish {left}; the second move {second}; hidden {set_now(n)!r}")
+    n.destroy()
+
+
+def t_t2_partitions():
+    """T2 (review P2, P7): a build of a partitioned table's index is cut off right after the first partition's index is joined. Run again to its end, no partition's
+    index stays hidden: each partition, asked by itself, uses its proven index after `switch` and after `finish`. The statements that `finish` prints make the
+    old index again whole, with each partition's, and `back` returns to it."""
+    n = Node("t2", 28974).init().start()
+    extensions(n)
+    small(n, "p", tail="PARTITION BY LIST (tenant)")
+    n.sql("CREATE INDEX p_hnsw ON p USING hnsw (embedding vector_l2_ops) WITH (m = 12)")
+    cut = move(n, "build", table="p", before="was = m.InPlace.patient\ndef patient(self, statement):\n    was(self, statement)\n    if 'ATTACH' in statement.as_string(self.conn): sys.exit('cut off')\nm.InPlace.patient = patient")
+    joined = n.one("SELECT count(*) FROM pg_inherits WHERE inhparent = %s::regclass", proven_of(n, "p"))
+    codes = [move(n, s, table="p")[0] for s in ("build", "switch")]
+    each = lambda: [methods(n, t) for t in ("p", "p_0", "p_1", "p_2")]
+    after, listed = each(), set_now(n)
+    code, said = move(n, "finish", table="p")
+    done = each()
+    check("T2: a build of partitions that was cut off and run again leaves no partition's index hidden",
+          "cut off" in cut[1] and joined == 1 and codes == [0, 0] and code == 0 and after == done == [["proven"]] * 4 and listed == '"postgres"."public"."p_hnsw"' and not set_now(n),
+          f"{joined} joined when cut off; each partition after switch {after}, after finish {done}; hidden after switch {listed}, at the end {set_now(n)!r}")
+    names = sorted(r[0] for r in n.sql("SELECT c.relname FROM pg_partition_tree(%s::regclass) t JOIN pg_class c ON c.oid = t.relid", proven_of(n, "p")))
+    for statement in re.findall(r"(?:CREATE INDEX|ALTER INDEX) .*", said):
+        n.sql(statement)
+    whole, parts = n.sql("SELECT indisvalid, (SELECT count(*) FROM pg_inherits WHERE inhparent = 'p_hnsw'::regclass) FROM pg_index WHERE indexrelid = 'p_hnsw'::regclass")[0]
+    returned = move(n, "back", table="p")[0]
+    options = n.one("SELECT count(*) FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE amname = 'hnsw' AND reloptions = '{m=12}'")
+    check("T2: the statements that finish prints make a partitioned index again whole, and back returns to it", whole and parts == 3 and returned == 0 and each() == [["hnsw"]] * 4 and options == 4,
+          f"whole {whole}, {parts} of 3 partitions; back ended with {returned}; now {each()}; the new indexes are {names}")
+    n.destroy()
+
+
+def t_t3_other_settings():
+    """T3 (review P5, 13): settings that come before the server's. `switch` stops, with nothing changed, while a database's or a role's own list keeps the old index, and names
+    it with the statement that takes it back; --partial goes on, and says whose searches do not follow. `back` moves the others and ends with an error that names the role.
+    A session that connected while the database hid the new index, and one that hid it with SET, have it after `finish` all the same."""
+    n = Node("t3", 28974).init().start()
+    extensions(n)
+    small(n)
+    n.sql("CREATE ROLE app LOGIN")
+    n.sql("GRANT SELECT ON items TO app")
+    n.sql("CREATE INDEX items_hnsw ON items USING hnsw (embedding vector_l2_ops)")
+    move(n, "build")
+    new = proven_of(n)
+    as_app = lambda: methods(n, conn=n.connect(user="app"))
+    n.sql(f"ALTER ROLE app SET proven.hide_indexes = '{new}'")
+    before = set_now(n), set_now(n, "proven.recall")
+    refused = move(n, "switch")
+    kept = (set_now(n), set_now(n, "proven.recall")) == before
+    partly = move(n, "switch", "--partial")
+    seen = methods(n), as_app()
+    n.sql("ALTER ROLE app SET proven.hide_indexes = 'items_hnsw'")
+    half = move(n, "back")
+    seen += methods(n), as_app()
+    n.sql("ALTER ROLE app RESET proven.hide_indexes")
+    check("T3: switch stops while a role keeps the old index, and with --partial names it; back moves the others and says who did not come",
+          refused[0] and "ALTER ROLE app RESET proven.hide_indexes" in refused[1] and kept and partly[0] == 0 and "NOT those of role app" in partly[1] and half[0] and "NOT those of role app" in half[1]
+          and seen == (["proven"], ["hnsw"], ["hnsw"], ["proven"]), f"switch: {refused[0]}, settings as before: {kept}; --partial {partly[0]}; back {half[0]}; (others, app) after each {seen}")
+
+    n.sql(f"ALTER DATABASE postgres SET proven.hide_indexes = '{new}'")
+    pooled, own = n.connect(), n.connect()
+    own.execute(f"SET proven.hide_indexes = '{new}'")
+    for c in (pooled, own):
+        c.execute("PREPARE s AS SELECT id FROM items ORDER BY embedding <-> array_fill(1::real, ARRAY[32])::vector LIMIT 10")
+        c.execute("EXECUTE s")
+    first = move(n, "switch", "--partial")[0], move(n, "finish")[0]
+    n.sql("ALTER DATABASE postgres RESET proven.hide_indexes")
+    last = move(n, "finish")
+    held = [c.execute("SHOW proven.hide_indexes").fetchone()[0] for c in (pooled, own)]
+    use = [methods(n, conn=c) for c in (pooled, own)]
+    # (the prepared statements too, by the index's own count)
+    count = lambda: n.sql("SELECT pg_stat_force_next_flush()") and n.one("SELECT idx_scan FROM pg_stat_user_indexes WHERE indexrelname = %s", proven_of(n))
+    a = count()
+    for c in (pooled, own):
+        for _ in range(5):
+            c.execute("EXECUTE s")
+        c.execute("SELECT pg_stat_force_next_flush()")
+        c.close()
+    time.sleep(0.5)
+    ran = count() - a
+    check("T3: a session that still hides the new index by the name it had, from its database's setting or its own SET, uses it after finish",
+          first[0] == 0 and first[1] and last[0] == 0 and held == [new, new] and use == [["proven"]] * 2 and ran >= 10, f"finish while the database hides it: {first[1]}; held {held}, now {proven_of(n)}; the plans use {use}; {ran} of 10 runs of the prepared statements by it")
+    n.destroy()
+
+
+def t_t4_two_databases():
+    """T4 (review P6): two runs in two databases change the one list that the server has. Each is held for a second between its reading and its writing:
+    neither may lose the other's name. (An advisory lock holds in one database only.)"""
+    n = Node("t4", 28974).init().start()
+    for db in ("one", "two"):
+        n.sql(f"CREATE DATABASE {db}")
+        extensions(n, db=db)
+        small(n, db=db)
+        n.sql(f"CREATE INDEX items_{db} ON items USING hnsw (embedding vector_l2_ops)", db=db)
+    slow = "was = m.InPlace.set\ndef put(self, *a):\n    time.sleep(1)\n    was(self, *a)\nm.InPlace.set = put"
+    codes = {}
+
+    def go(step):
+        def one(db):
+            codes[step, db] = move(n, step, db=db, before=slow)[0]
+        ts = [threading.Thread(target=one, args=(db,)) for db in ("one", "two")]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+
+    seen = {}
+    for step in ("build", "switch", "finish"):
+        go(step)
+        seen[step] = (set_now(n) or "", methods(n, db="one"), methods(n, db="two"))
+    has = lambda step, *names: all(x in seen[step][0] for x in names)
+    check("T4: two databases move at one time, and neither run loses the other's names", not any(codes.values()) and has("build", '"one".', '"two".') and has("switch", "items_one", "items_two")
+          and [s[1:] for s in seen.values()] == [(["hnsw"], ["hnsw"]), (["proven"], ["proven"]), (["proven"], ["proven"])] and not seen["finish"][0], f"{codes}; {seen}")
+    n.destroy()
+
+
+def t_t5_inner_product():
+    """T5 (review P3, 12): an index by inner product refuses a vector longer than its limit, hidden or not. `build` tells the limit, with the index's lowest where partitions
+    each have their own; it leaves room for twice the longest vector where lengths differ, and --norm-headroom sets it. `back` says that the limit stays, and with what
+    statement it ends."""
+    n = Node("t5", 28974).init().start()
+    extensions(n)
+    out = {}
+
+    def fits(table, length):
+        try:
+            n.sql(f"INSERT INTO {table} SELECT -1, (array_fill(0::real, ARRAY[31]) || {length}::real)::vector, 0")
+            return True
+        except psycopg.errors.NumericValueOutOfRange:
+            return False
+
+    for table, lengths, args in (("unit", (1, 1), ()), ("free", (0.5, 1), ()), ("wide", (0.5, 1), ("--norm-headroom", "5"))):
+        small(n, table, n=6000, lengths=lengths)
+        n.sql(f"CREATE INDEX {table}_ip ON {table} USING hnsw (embedding vector_ip_ops)")
+        code, said = move(n, "build", *args, table=table)
+        limit = float((re.search(r"longer than a limit: about ([0-9.]+)", said) or [0, 0])[1])
+        out[table] = code, limit, fits(table, limit * 0.98), fits(table, limit * 1.05)
+    ok = {"unit": (0, 1.1, True, False), "free": (0, 2.0, True, False), "wide": (0, 5.0, True, False)}
+    check("T5: build tells the length from which an index by inner product refuses a vector, and that is the length", {k: (v[0], round(v[1], 1), *v[2:]) for k, v in out.items()} == ok, f"(status, limit told, a vector just under fits, one just over) {out}")
+    codes = [move(n, "switch", table="free")[0]]
+    code, said = move(n, "back", table="free")
+    still = fits("free", 3)
+    drop = re.search(r"DROP INDEX .*", said)
+    if drop:
+        n.sql(drop[0])
+    check("T5: back says that the index still refuses longer vectors, and what ends it", codes == [0] and code == 0 and not still and drop and fits("free", 3), f"{drop and drop[0]}")
+    small(n, "parts", n=6000, lengths=(0.5, 1), tail="PARTITION BY LIST (tenant)")
+    n.sql("UPDATE parts SET embedding = (SELECT array_agg(x * 0.25) FROM unnest(embedding::real[]) x)::vector WHERE tenant = 1")
+    n.sql("CREATE INDEX parts_ip ON parts USING hnsw (embedding vector_ip_ops)")
+    code, said = move(n, "build", table="parts")
+    low = float((re.search(r"the lowest is about ([0-9.]+), that of parts_1", said) or [0, 0])[1])
+    n.sql("DELETE FROM parts WHERE id = -1")
+    small_one = lambda x: f"INSERT INTO parts SELECT -1, (array_fill(0::real, ARRAY[31]) || {x}::real)::vector, 1"
+    try:
+        n.sql(small_one(low * 0.98))
+        n.sql(small_one(low * 1.05))
+        refused = False
+    except psycopg.errors.NumericValueOutOfRange:
+        refused = n.one("SELECT count(*) FROM parts WHERE id = -1") == 1
+    check("T5: of a partitioned table, build tells the lowest limit of a partition", code == 0 and 0.4 < low < 0.55 and refused, f"{low}")
+    n.destroy()
+
+
+def t_t6_standby_behind():
+    """T6 (review P4): a standby whose replay is paused has the HNSW index and not the new one. `switch` stops there, with no setting changed on either server; when replay goes on,
+    it waits for the standby. The moment it ends, the standby's searches have the new index."""
+    n = Node("t6", 28974).init().start()
+    extensions(n)
+    small(n)
+    n.sql("CREATE INDEX items_hnsw ON items USING hnsw (embedding vector_l2_ops)")
+    s = Node("t6s", 28975).standby_of(n, conf="session_preload_libraries = 'pg_proven'").start()  # (each session obeys the list from its start, as where the server loads the library)
+    s.caught_up(n)
+    with s.connect() as c:
+        c.execute("SELECT pg_wal_replay_pause()")
+        while c.execute("SELECT pg_get_wal_replay_pause_state()").fetchone()[0] != "paused":
+            time.sleep(0.05)
+    to = ("--standby", f"host=localhost port={s.port} user=bench dbname=postgres")
+    built = move(n, "build", *to)[0]
+    listed = set_now(n), set_now(s)
+    refused = move(n, "switch", *to, "--standby-wait", "2")
+    seen = methods(n), methods(s)
+    kept = listed == (set_now(n), set_now(s)) and not set_now(n, "proven.recall")
+    check("T6: switch stops where a standby does not have the new index yet, says why, and changes no setting", built == 0 and refused[0] and "replay is paused" in refused[1] and kept and seen == (["hnsw"], ["hnsw"]), f"switch: {refused[0]}; settings as before: {kept}; (primary, standby) {seen}")
+    threading.Timer(3, lambda: s.sql("SELECT pg_wal_replay_resume()")).start()
+    t0 = time.time()
+    code = move(n, "switch", *to)[0]
+    took, seen = time.time() - t0, (methods(n), methods(s))
+    check("T6: it waits until the standby has it, and then both use it", code == 0 and took > 2 and seen == (["proven"], ["proven"]), f"{took:.1f} s; (primary, standby) {seen}")
+    codes = [move(n, x, *to)[0] for x in ("back", "switch", "finish")]
+    s.caught_up(n)
+    check("T6: back, switch and finish with the standby given", codes == [0, 0, 0] and (methods(n), methods(s)) == (["proven"], ["proven"]) and not set_now(n) and not set_now(s), f"{codes}")
+    s.destroy()
+    n.destroy()
+
+
+def t_t7_compare():
+    """T7 (review V1, 11): `compare`'s reference is exact and of the same snapshot. proven.probes = 1 in the environment changes no figure, and an answer taken from the table (--scan) gives the same ones.
+    While a writer adds and deletes the nearest rows all the time, an exact search by the proven index still finds everything. Searches with a filter: of a filter column's values, of the
+    namespaces in the query file, and of a condition there; and one with none says so."""
+    n = Node("t7", 28974).init(conf="log_min_duration_statement = 0").start()
+    extensions(n)
+    v = small(n, n=20_000)
+    n.sql("CREATE INDEX items_hnsw ON items USING hnsw (embedding vector_l2_ops) WITH (m = 8, ef_construction = 32)")
+    n.sql("CREATE INDEX items_tenant ON items (tenant)")
+    move(n, "build", "--filter", "tenant")
+    qs = np.random.default_rng(9).normal(size=(60, 32)).astype(np.float32)
+    file = n.dir / "q.jsonl"
+    put = lambda lines: file.write_text("\n".join(map(json.dumps, lines)))
+    put([[float(x) for x in q] for q in qs])
+    figures = lambda said: [float(x) for x in re.findall(r"found ([0-9.]+)", said)]
+    # (what the HNSW index finds, against numpy's own nearest)
+    with n.connect() as c:
+        c.execute("LOAD 'pg_proven'")
+        c.execute("SET enable_seqscan = off")
+        c.execute(f"SET proven.hide_indexes = '{proven_of(n)}'")
+        truth = [np.sort(np.linalg.norm(v - q, axis=1))[9] for q in qs]
+        hnsw = np.mean([sum(r[0] <= t * (1 + 1e-6) for r in c.execute("SELECT embedding <-> %s FROM items ORDER BY 1 LIMIT 10", (Vector(q),)).fetchall()) / 10 for q, t in zip(qs, truth)])
+    ask = lambda *args, **k: move(n, "compare", "--queries", file, *args, **k)
+    probe = {"PGOPTIONS": "-c proven.probes=1"}
+    runs = [ask(), ask(env=probe), ask("--scan"), ask("--scan", env=probe)]
+    got = [figures(said) for _, said in runs]
+    check("T7: compare's figures are those of an exact reference, whatever proven.probes the session began with", not any(c for c, _ in runs) and all(len(g) == 3 and g[0] == 1 and abs(g[1] - hnsw) < 1e-3 and g[2] >= 0.97 for g in got),
+          f"HNSW finds {hnsw:.4f} by numpy; (exact, HNSW, proven at 0.99) {got}")
+    stop, rounds = threading.Event(), [0]
+
+    def churn():
+        with n.connect() as c:
+            while not stop.is_set():
+                c.execute("INSERT INTO items SELECT 1000000 + i, %s, 1 FROM generate_series(1, 10) i", (Vector(qs[0]),))
+                time.sleep(0.02)
+                c.execute("DELETE FROM items WHERE id > 1000000")
+                time.sleep(0.02)
+                rounds[0] += 1
+
+    put([[float(x) for x in qs[0]]] * 100)
+    t = threading.Thread(target=churn)
+    t.start()
+    try:
+        churned = ask("--recall", "1")
+    finally:
+        stop.set()
+        t.join()
+    check("T7: while the nearest rows come and go, an exact search by the new index is told to find them all", churned[0] == 0 and figures(churned[1])[::2] == [1, 1] and rounds[0] > 10, f"{figures(churned[1])}, {rounds[0]} rounds of writes")
+
+    put([[float(x) for x in q] for q in qs[:20]])
+    plain, column = ask("--recall", "1"), ask("--recall", "1", "--filter", "tenant")
+    put([{"namespace": str(i % 20), "vector": [float(x) for x in q]} for i, q in enumerate(qs[:20])])
+    lost, spaces = ask("--recall", "1"), ask("--recall", "1", "--filter", "tenant")
+    put([{"where": f"tenant = {i % 20} AND id < 9000", "vector": [float(x) for x in q]} for i, q in enumerate(qs[:20])])
+    at = len(n.log())
+    where = ask("--recall", "1")
+    ran = len(set(re.findall(r"WHERE \(tenant = (\d+) AND id < 9000\)", n.log()[at:])))
+    all_found = lambda r, k: r[0] == 0 and figures(r[1])[::3] == [1] * k and figures(r[1])[2::3] == [1] * k
+    check("T7: compare says that its searches had no filter, or runs those of a filter column, of the namespaces and of the conditions given",
+          all_found(plain, 1) and "had no filter" in plain[1] and all_found(column, 2) and "WHERE tenant = " in column[1] and lost[0] and "--filter" in lost[1] and all_found(spaces, 1) and "each with its own filter" in spaces[1]
+          and all_found(where, 1) and ran == 20, f"no filter {figures(plain[1])}; a column {figures(column[1])}; namespaces {figures(spaces[1])}; conditions {figures(where[1])}, {ran} of 20 in the server's log")
+    n.destroy()
+
+
+def t_t8_index_names_like():
+    """T8 (review V2): proven_calibrate and proven_measure_recall measure the index they are given. `ann_1` is hidden, so the planner takes the HNSW index `annx1`, whose name an underscore in a LIKE
+    pattern matches: both must refuse, and store nothing. Shown again, names with _, % and a backslash are measured. ALTER EXTENSION UPDATE from 0.3.1 gives an install the same functions as a new one."""
+    n = Node("t8", 28974).init().start()
+    extensions(n)
+    small(n, n=12_000)
+    n.sql("CREATE INDEX ann_1 ON items USING proven (embedding vector_l2_ops)")
+    n.sql("CREATE INDEX annx1 ON items USING hnsw (embedding vector_l2_ops)")
+    ask = ["SELECT recall FROM proven_measure_recall(%s, 0.99, ARRAY(SELECT embedding FROM items LIMIT 20))", "SELECT max(recall) FROM proven_calibrate(%s, ARRAY(SELECT embedding FROM items LIMIT 20))"]
+    with n.connect() as c:
+        c.execute("LOAD 'pg_proven'")
+
+        def told(index):
+            """What each function gives for the index, a share or the start of its refusal, and the rows stored for it then."""
+            said = []
+            for sql in ask:
+                try:
+                    said.append(c.execute(sql, (index,)).fetchone()[0])
+                except psycopg.Error as e:
+                    said.append(str(e).splitlines()[0])
+            return said, c.execute("SELECT count(*) FROM proven_calibration(%s::regclass)", (index,)).fetchone()[0]
+
+        c.execute("SET proven.hide_indexes = 'ann_1'")
+        hidden, shown = told("ann_1"), {}
+        c.execute("SET proven.hide_indexes = 'annx1'")
+        for name in ("ann_1", '"100%_a"', '"back\\slash_"'):
+            if name != "ann_1":
+                c.execute(f"ALTER INDEX ann_1 RENAME TO {name}")
+            shown[name] = told(name)
+            if name != "ann_1":
+                c.execute(f"ALTER INDEX {name} RENAME TO ann_1")
+    check("T8: an index that the plan does not use is not measured, though its name is like the other's; names with _, % and a backslash are measured", hidden[1] == 0 and all("does not choose" in str(h) for h in hidden[0])
+          and all(isinstance(s, float) for said, _ in shown.values() for s in said) and all(rows > 0 for _, rows in shown.values()), f"hidden: {hidden}; shown: {shown}")
+
+    bodies = "SELECT oid::regprocedure::text, prosrc, proconfig, provolatile, proparallel FROM pg_proc WHERE oid IN (SELECT objid FROM pg_depend WHERE refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pg_proven') AND classid = 'pg_proc'::regclass) ORDER BY 1"
+    version = n.one("SELECT extversion FROM pg_extension WHERE extname = 'pg_proven'")
+    fresh, old = n.sql(bodies), "plan LIKE '%Index Scan using ' || name || ' on %'"
+    with n.connect() as c:  # (0.3.1's bodies, put back by hand: the package has no install script of 0.3.1)
+        for f in ("proven_calibrate_text(regclass, text[], int)", "proven_measure_recall(regclass, float8, anyarray, int)"):
+            text = c.execute("SELECT pg_get_functiondef(%s::regprocedure)", (f,)).fetchone()[0]
+            made = re.sub(r"EXIT WHEN .*?;", lambda _: f"EXIT WHEN {old};", text)
+            c.execute(made, prepare=False)
+        c.execute("UPDATE pg_extension SET extversion = '0.3.1' WHERE extname = 'pg_proven'")
+        before = c.execute(bodies).fetchall()
+        c.execute("ALTER EXTENSION pg_proven UPDATE")
+    changed = [a[0] for a, b in zip(before, fresh) if a != b]
+    check("T8: ALTER EXTENSION UPDATE from 0.3.1 gives the functions of a new install, in their bodies and settings too", version == n.one("SELECT extversion FROM pg_extension WHERE extname = 'pg_proven'") != "0.3.1" and n.sql(bodies) == fresh and len(changed) == 2,
+          f"to {version}; {changed} were 0.3.1's before it")
+    n.destroy()
+
+
+def t_t9_installer():
+    """T9 (review O1): packaging/install.sh ends with an error, and changes nothing, where it cannot copy a file: into directories it may not write to, and where one of
+    the two only can be written. Then it installs over an older library."""
+    text = (Path(__file__).resolve().parent.parent / "packaging" / "install.sh").read_text()
+    top = ROOT / "once-t9"
+    shutil.rmtree(top, ignore_errors=True)
+    tree, lib, ext = top / "package", top / "pg" / "lib", top / "pg" / "share" / "extension"
+    for d in (tree / "lib", tree / "share" / "extension", lib, ext):
+        d.mkdir(parents=True)
+    (tree / "lib" / "pg_proven.so").write_text("new library")
+    for f in ("pg_proven.control", "pg_proven--9.sql"):
+        (tree / "share" / "extension" / f).write_text("new")
+        (ext / f).write_text("old")
+    (lib / "pg_proven.so").write_text("old library")
+    (tree / "install.sh").write_text(text.replace("@MAJOR@", "18").replace("@LIBC@", "2.36"))
+    config = top / "pg_config"
+    config.write_text(f'#!/bin/sh\ncase $1 in --version) echo "PostgreSQL 18.7";; --pkglibdir) echo {lib};; --sharedir) echo {ext.parent};; esac\n')
+    for f in (config, tree / "install.sh"):
+        f.chmod(0o755)
+    subprocess.run(["chmod", "-R", "a+rX", str(top)], check=True)
+    now = lambda: sorted((p.relative_to(top / "pg").as_posix(), p.read_text()) for p in (top / "pg").rglob("*") if p.is_file())
+    before, out = now(), {}
+    owner = "vecbench" if AS else None
+    for name, mine in (("neither", ()), ("the library's only", (lib,)), ("the SQL files' only", (ext,))):
+        for d in (lib, ext):
+            if AS:
+                shutil.chown(d, owner if d in mine else "root")
+            d.chmod(0o755 if AS or d in mine else 0o555)
+        r = run([tree / "install.sh", config], check=False)
+        out[name] = r.returncode, "installed in" in r.stdout, now() == before
+    for d in (lib, ext):
+        if AS:
+            shutil.chown(d, owner)
+        d.chmod(0o755)
+    r = run([tree / "install.sh", config], check=False)
+    after = now()
+    check("T9: the installer fails where it cannot write, says nothing else and leaves the files as they were; then it installs", all(v[0] != 0 and not v[1] and v[2] for v in out.values()) and len(out) == 3 and r.returncode == 0 and "installed in" in r.stdout
+          and [t for _, t in after] == ["new library", "new", "new"], f"(status, said installed, files as before) where it may write to {out}; then {r.returncode} {after}")
+    shutil.rmtree(top)
+
+
+def t_t10_library_behind():
+    """T10 (review O2): a server that preloads pg_proven goes on with the library it started with when the file is replaced, in new sessions too, while the catalog may show the new
+    version. The tool tells, and changes nothing. After a restart it goes on."""
+    major = lambda b: run([b / "pg_config", "--version"]).stdout.split()[1].split(".")[0]
+    if major(PREV) != major(BIN):
+        skip("T10", f"the older library at {PREV} is for Postgres {major(PREV)}")
+        return
+    libs = ROOT / "once-t10-lib"
+    shutil.rmtree(libs, ignore_errors=True)
+    libs.mkdir()
+    so = lambda b: Path(run([b / "pg_config", "--pkglibdir"]).stdout.strip()) / "pg_proven.so"
+
+    def put_library(b):
+        shutil.copy(so(b), libs / "new")
+        (libs / "new").chmod(0o755)
+        (libs / "new").rename(libs / "pg_proven.so")
+
+    put_library(BIN)
+    libs.chmod(0o755)
+    n = Node("t10", 28974).init(conf=f"dynamic_library_path = '{libs}:$libdir'").start()
+    extensions(n)
+    small(n)
+    n.sql("CREATE INDEX items_hnsw ON items USING hnsw (embedding vector_l2_ops)")
+    n.stop()
+    put_library(PREV)
+    n.conf("shared_preload_libraries = 'pg_proven'")
+    n.start()
+    put_library(BIN)
+    shown = n.one("SELECT extversion FROM pg_extension WHERE extname = 'pg_proven'")
+    old = move(n, "build")
+    auto = (n.dir / "postgresql.auto.conf").read_text()
+    n.stop()
+    n.start()
+    codes = [move(n, s)[0] for s in ("build", "switch")]
+    check("T10: where the server still runs an older library than its catalog shows, the tool stops and says to restart; then it goes on", old[0] and "Restart the server" in old[1] and "proven" not in auto and codes == [0, 0] and methods(n) == ["proven"],
+          f"the catalog shows {shown}; {old[1].strip()[:200]}; after a restart {codes}")
+    n.destroy()
+    shutil.rmtree(libs)
+
+
+def t_t11_guide_commands():
+    """T11 (review O5): the commands of docs/switch.md for a move in place, in the order in which they stand there, each end with success."""
+    text = (Path(__file__).resolve().parent.parent / "docs" / "switch.md").read_text()
+    block = next(b for b in re.findall(r"```sh\n(.*?)```", text, re.S) if "pgvector --table items" in b)
+    n = Node("t11", 28974).init().start()
+    extensions(n)
+    n.sql("CREATE TABLE items (id int, tenant_id int, embedding vector(32))")
+    n.sql("INSERT INTO items SELECT i, i % 9, (SELECT array_agg(sin(i * j))::real[]::vector FROM generate_series(1, 32) j) FROM generate_series(1, 3000) i")
+    n.sql("CREATE INDEX items_embedding_idx ON items USING hnsw (embedding vector_cosine_ops)")
+    n.sql("ANALYZE items")
+    (n.dir / "queries.jsonl").write_text(json.dumps([0.5] * 32))
+    if AS:
+        n.dir.chmod(0o711)
+    env = dict(os.environ) | {"PGHOST": "localhost", "PGPORT": str(n.port), "PGUSER": "bench", "PGDATABASE": "postgres"}
+    lines = block.replace("tools/proven_migrate.py", str(TOOL)).replace("queries.jsonl", str(n.dir / "queries.jsonl")).replace("python ", f"{sys.executable} -I -B ")
+    r = subprocess.run(["bash", "-e", "-c", lines], capture_output=True, text=True, timeout=300, env=env, cwd=n.dir)
+    print(r.stdout + r.stderr, flush=True)
+    left = [x[0] for x in n.sql("SELECT indexname FROM pg_indexes WHERE tablename = 'items'")]
+    check("T11: the guide's commands, in the guide's order, end with the proven index alone", r.returncode == 0 and left == ["items_embedding_proven"], f"status {r.returncode}, {r.stderr.strip()[:200]}; {left}")
+    n.destroy()
+
 
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 

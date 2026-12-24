@@ -1415,9 +1415,19 @@ unsafe extern "C-unwind" fn build_row(_index: pg_sys::Relation, tid: pg_sys::Ite
 
 /// How much of the true top 10 a search of only the nearest lists finds, for a ladder of list
 /// counts, and how much of the true top 100 (where the index has 1,000 rows or more): measured on
-/// up to 200 of the indexed rows used as queries (each row's own match set
+/// up to `SAMPLE` of the indexed rows used as queries (each row's own match set
 /// aside), against the exact answer, each search of some lists weighing what it has not read by
-/// `tail` (`MEASURED`). The exact answers come from one pass over the rows for all the queries
+/// `tail` (`MEASURED`). What a table holds is not the share found but a bound below it (`at_least`):
+/// the rows are a sample, and queries tend to lie a little farther from their nearest rows than the
+/// rows do from theirs. (With 200 rows and no margin a target of 0.99 found 0.977 at 2M rows; on SIFT
+/// 500k, GloVe 1M and Cohere 1M, 200 rows gave targets from 0.85 to 0.995 lists that missed them on
+/// real queries in up to two draws of three, by up to 0.05, and 500 rows with the margin in at most one
+/// of 50, by less than 0.001: open-search-bench JOURNAL P154.)
+/// Under inner product (`ip`) a row asks as a query does, with 0 in the coordinate the index adds to
+/// each row (`lift`): asked with the row's own, it finds the rows nearest to it, not those of the largest
+/// product, which are other rows once lengths differ, in other lists. (Rows whose lengths spread by
+/// 30%: the table promised 0.99 from 512 lists, and searches of them found 0.37.)
+/// The exact answers come from one pass over the rows for all the queries
 /// (`proven::nearest_rows`), not from a search of every list for each: with the cache not all in
 /// memory, each such search read the whole cache again (Cohere 1M in 512 MiB: about 400 s). A
 /// query whose search of some lists found all of its true 10 counts all 10 for each larger count,
@@ -1431,7 +1441,7 @@ unsafe extern "C-unwind" fn build_row(_index: pg_sys::Relation, tid: pg_sys::Ite
 /// its own; the counts are summed, so the table is what one thread would find), and stop early,
 /// their table then of no use, once `stop` is set. `measuring(true)` is called once the pass over
 /// the rows is done: from then on the rows are read a few at a time, at random.
-fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &(dyn Fn(u64) -> usize + Sync), tail: proven::Tail, stop: &std::sync::atomic::AtomicBool, measuring: &(dyn Fn(bool) + Sync)) -> ([(u32, f32); 16], [f32; 16], [f32; 16], Option<proven::Damage>) {
+fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &(dyn Fn(u64) -> usize + Sync), ip: bool, tail: proven::Tail, stop: &std::sync::atomic::AtomicBool, measuring: &(dyn Fn(bool) + Sync)) -> ([(u32, f32); 16], [f32; 16], [f32; 16], Option<proven::Damage>) {
     use rayon::prelude::*;
     // The squared distance the index ranks by: between the vectors, or between their directions.
     let unit = |v: &[f32]| match seg.metric() {
@@ -1455,6 +1465,9 @@ fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &
     let nearest = |own: &mut Own, q: usize, probes: usize, include: Option<&[u64]>, k: usize| -> Vec<u64> {
         let (scratch, query, other) = own;
         rows.row(q, query);
+        if ip {
+            query[rows.dim() - 1] = 0.0;
+        }
         let found = seg.search_with(query, k + 1, probes, Tolerance::default(), include, if probes == 0 { 1.0.into() } else { tail }, scratch);
         if let Some(what) = scratch.damage() {
             damaged.lock().unwrap().get_or_insert(what);
@@ -1484,7 +1497,7 @@ fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &
     (0..n).filter(|&r| mix(r) % FILTERED_KEEP == 0).for_each(|r| keep[r / 64] |= 1 << (r % 64));
     let filter = (keep.iter().map(|w| w.count_ones() as usize).sum::<usize>() >= 100).then_some(&keep[..]);
     // The exact answers, the filter's as well, by the rows' places in `rows`.
-    let queries: Vec<usize> = (0..ids.len()).step_by((ids.len() / 200).max(1)).take(200).collect();
+    let queries: Vec<usize> = (0..ids.len()).step_by((ids.len() / SAMPLE).max(1)).take(SAMPLE).collect();
     let keep_rows = filter.map(|_| {
         let mut by_row = vec![0u64; rows.len().div_ceil(64)];
         let at = seg.ids();
@@ -1492,7 +1505,30 @@ fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &
         by_row
     });
     // (nearest first: the true 10 are the first 10 of the true 100)
-    let (truths, truths_kept) = match proven::nearest_rows(rows, &queries, if wide { K100 } else { K }, seg.metric(), keep_rows.as_deref(), Some(stop)) {
+    let k = if wide { K100 } else { K };
+    let truths = if ip {
+        // The queries as rows past the last, which no mask keeps; each one's own row, which is then a row
+        // like any other, is taken out of its answer.
+        let asked = Asked { rows, queries: &queries };
+        let (n, places) = (rows.len(), (rows.len()..rows.len() + queries.len()).collect::<Vec<_>>());
+        let pass = |keep: &[u64]| {
+            let mut mask = keep.to_vec();
+            mask.resize((n + queries.len()).div_ceil(64), 0);
+            proven::nearest_rows(&asked, &places, k + 1, seg.metric(), Some(&mask), Some(stop)).map(|(_, mut kept)| {
+                kept.iter_mut().zip(&queries).for_each(|(t, q)| {
+                    t.retain(|r| r != q);
+                    t.truncate(k);
+                });
+                kept
+            })
+        };
+        let mut every = vec![u64::MAX; n / 64];
+        every.extend((n % 64 > 0).then(|| (1u64 << (n % 64)) - 1));
+        pass(&every).and_then(|t| Ok((t, keep_rows.as_deref().map(pass).transpose()?.unwrap_or_default())))
+    } else {
+        proven::nearest_rows(rows, &queries, k, seg.metric(), keep_rows.as_deref(), Some(stop))
+    };
+    let (truths, truths_kept) = match truths {
         Ok(t) => t,
         Err(_) => return ([(0u32, 0f32); 16], [0f32; 16], [0f32; 16], None), // (stopped: the table is not used)
     };
@@ -1512,7 +1548,8 @@ fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &
             };
         }
     };
-    let (asked, found, asked_kept, found_kept, asked_wide, found_wide) = (0..queries.len())
+    // (each query's counts apart, in the queries' order: the bounds are then the same on any threads)
+    let counts: Vec<_> = (0..queries.len())
         .into_par_iter()
         .map_init(
             || (Scratch::default(), vec![0f32; rows.dim()], vec![0f32; rows.dim()]),
@@ -1523,39 +1560,36 @@ fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &
                 }
                 let q = queries[j];
                 let truth: Vec<u64> = truths[j].iter().take(K).map(|&r| ids[r]).collect();
-                c.0 += truth.len();
+                c.0 = truth.len();
                 ladder_found(own, q, &truth, None, &mut c.1, K);
                 if filter.is_some() {
                     let truth: Vec<u64> = truths_kept[j].iter().take(K).map(|&r| ids[r]).collect();
-                    c.2 += truth.len();
+                    c.2 = truth.len();
                     ladder_found(own, q, &truth, filter, &mut c.3, K);
                 }
                 if wide {
                     let truth: Vec<u64> = truths[j].iter().map(|&r| ids[r]).collect();
-                    c.4 += truth.len();
+                    c.4 = truth.len();
                     ladder_found(own, q, &truth, None, &mut c.5, K100);
                 }
                 c
             },
         )
-        .reduce(none, |mut a, b| {
-            a.0 += b.0;
-            a.1.iter_mut().zip(&b.1).for_each(|(x, y)| *x += y);
-            a.2 += b.2;
-            a.3.iter_mut().zip(&b.3).for_each(|(x, y)| *x += y);
-            a.4 += b.4;
-            a.5.iter_mut().zip(&b.5).for_each(|(x, y)| *x += y);
-            a
-        });
+        .collect();
     let (mut out, mut kept, mut out_wide) = ([(0u32, 0f32); 16], [0f32; 16], [0f32; 16]);
+    // (A search of more lists reads those of a smaller one and more: a bound for fewer holds for more.)
+    let mut before = (0f32, 0f32, 0f32);
     for (i, &p) in ladder.iter().enumerate() {
-        out[i] = (p as u32, found[i] as f32 / asked.max(1) as f32);
+        before.0 = at_least(counts.iter().map(|c| (c.1[i], c.0))).max(before.0);
+        out[i] = (p as u32, before.0);
         if filter.is_some() {
             // (never 0 where measured, so that a table of zeros means "not measured")
-            kept[i] = (found_kept[i] as f32 / asked_kept.max(1) as f32).max(f32::MIN_POSITIVE);
+            before.1 = at_least(counts.iter().map(|c| (c.3[i], c.2))).max(before.1);
+            kept[i] = before.1.max(f32::MIN_POSITIVE);
         }
         if wide {
-            out_wide[i] = (found_wide[i] as f32 / asked_wide.max(1) as f32).max(f32::MIN_POSITIVE);
+            before.2 = at_least(counts.iter().map(|c| (c.5[i], c.4))).max(before.2);
+            out_wide[i] = before.2.max(f32::MIN_POSITIVE);
         }
     }
     (out, kept, out_wide, damaged.into_inner().unwrap())
@@ -1563,6 +1597,64 @@ fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &
 
 /// The k of the build's second recall table (`store::Meta::recall100`).
 const K100: usize = 100;
+
+/// The rows a build asks as queries to measure its tables, at most.
+const SAMPLE: usize = 500;
+
+/// A build's rows, and after the last of them the rows `queries` names again, as queries: with 0 in the
+/// coordinate inner product adds to each row (`lift`).
+struct Asked<'a> {
+    rows: &'a dyn proven::Rows,
+    queries: &'a [usize],
+}
+
+impl proven::Rows for Asked<'_> {
+    fn len(&self) -> usize {
+        self.rows.len() + self.queries.len()
+    }
+    fn dim(&self) -> usize {
+        self.rows.dim()
+    }
+    fn row(&self, r: usize, out: &mut [f32]) {
+        match r.checked_sub(self.rows.len()) {
+            None => self.rows.row(r, out),
+            Some(j) => {
+                self.rows.row(self.queries[j], out);
+                out[self.rows.dim() - 1] = 0.0;
+            }
+        }
+    }
+}
+
+/// A bound below the mean share of their true nearest rows that queries find, from a sample's
+/// (found, asked for) counts: the mean of the sample's shares less two standard errors, and more
+/// where the shares are skewed to the low side, and at most the Wilson bound of the share of all
+/// the rows asked for. The margin `proven_calibrate` takes, whose comment says why. It is a margin, not a
+/// guarantee: it cannot know of a kind of query the sample does not hold. 0 of no queries.
+fn at_least(counts: impl Iterator<Item = (usize, usize)>) -> f32 {
+    let counts: Vec<(f64, f64)> = counts.filter(|c| c.1 > 0).map(|(f, a)| (f as f64, a as f64)).collect();
+    if counts.is_empty() {
+        return 0.0;
+    }
+    let n = counts.len() as f64;
+    let mean = counts.iter().map(|(f, a)| f / a).sum::<f64>() / n;
+    let moment = |p: i32| counts.iter().map(|(f, a)| (f / a - mean).powi(p)).sum::<f64>() / n;
+    let v = moment(2);
+    let skew = if v > 1e-12 { moment(3) / v.powf(1.5) } else { 0.0 };
+    let error = if n > 1.0 { (v / (n - 1.0)).sqrt() } else { 0.5 };
+    let (found, asked) = counts.iter().fold((0.0, 0.0), |s, c| (s.0 + c.0, s.1 + c.1));
+    let p = found / asked;
+    let wilson = (p + 2.0 / asked - 2.0 * (p * (1.0 - p) / asked + 1.0 / (asked * asked)).sqrt()) / (1.0 + 4.0 / asked);
+    (mean - (2.0 + 1.5 * (-skew).max(0.0) / n.sqrt()) * error).min(wilson).clamp(0.0, 1.0) as f32
+}
+
+/// The fewest lists that reach `target` in a table of lists and recall (0: none in it does). Not a
+/// count between the last that falls short and the first that does not, which would reach it by the table
+/// too: the rest of that step is room for queries harder than those the table was measured on (without
+/// it a target of 0.95 found 0.911 at 10M rows).
+fn lists_for(table: &[(u32, f32); 16], target: f32) -> usize {
+    table.iter().find(|&&(p, r)| p > 0 && r >= target).map_or(0, |&(p, _)| p as usize)
+}
 
 /// The build's table of lists and recall for a search under a LIMIT of `limit` rows (0: not
 /// known): the share of the true 10 nearest found where the LIMIT is 10 or less or not known (or
@@ -2033,7 +2125,9 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
         ([(0u32, 0f32); 16], [0f32; 16], [0f32; 16])
     } else {
         store::read_at_random(&seg);
-        let (recall, filtered, recall100, damaged) = wait_for(&stop, || pool.install(|| measure_recall(&seg, rows, ids, &row_of, crate::measured(seg.dims()), &stop, measuring)));
+        // SAFETY: the build's open index.
+        let ip = unsafe { order_of(index) } == Order::Ip;
+        let (recall, filtered, recall100, damaged) = wait_for(&stop, || pool.install(|| measure_recall(&seg, rows, ids, &row_of, ip, crate::measured(seg.dims()), &stop, measuring)));
         measuring(false);
         store::advise_all(seg_part, libc::MADV_NORMAL);
         if let Some(what) = damaged {
@@ -6760,16 +6854,15 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             error!("proven: the query has {} dimensions, the index {dim}", st.query.len());
         }
         (st.metric, st.order, st.filter_columns, st.levels) = (meta.metric(), order_of(index), meta.filter_columns(), meta.levels as usize);
-        // proven.probes if set; else the fewest lists that reached proven.recall on the queries
+        // proven.probes if set; else the fewest lists that reach proven.recall (`lists_for`) by the queries
         // proven_calibrate was given, if it was run since the build, or else when the index was
         // built, for the LIMIT the plan has above this scan (`for_limit`; searched as they were
         // measured: see `search`); else (the default, and whenever no measured count reached the
         // target) every list.
         let target = crate::RECALL.get() as f32;
-        let reached = |table: &[(u32, f32); 16]| table.iter().find(|&&(p, r)| p > 0 && r >= target).map_or(0, |&(p, _)| p as usize);
         let table = if meta.calibrated[0].0 > 0 { meta.calibrated } else { for_limit(&meta.recall, &meta.recall100_now(), st.limit) };
         (st.probes, st.measured) = match crate::PROBES.get() {
-            0 if target < 1.0 => (reached(&table), true),
+            0 if target < 1.0 => (lists_for(&table, target), true),
             p => (p.max(0) as usize, false),
         };
         // (over sets, a search of some lists measures each row it hands out (`measure_sets`): where it
@@ -6872,6 +6965,14 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             };
             st.quals.push(qual);
         }
+        // A query so long that its squared length nears the largest float4 (its values around 1e17 and up):
+        // sums in the search's arithmetic, or in pgvector's, can pass it, and then neither the bounds nor
+        // the distances order the rows. The scan reads the table, as one without the index would. (Under
+        // <#>, values near 1e38 overflow pgvector's own sum too, and the statement fails with an error.)
+        if ordered && meta.metric() != Metric::Cosine && st.query.iter().map(|&x| x as f64 * x as f64).sum::<f64>() > 1e36 {
+            st.from_the_table(ordered, dim);
+            return;
+        }
         let mut mapped = crate::rebuild::mapped_for_scan(index, &mut meta);
         if mapped.is_none() && meta.v5() && meta.bytes > 0 {
             // No cache on this node, nor one to fold forward from: a worker makes it from the
@@ -6954,7 +7055,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         if let Some(mapped) = mapped.as_deref() {
             let (rows, lists) = (mapped.seg.rows(), mapped.seg.lists());
             let target = crate::RECALL.get() as f32;
-            let built = meta.recall.iter().find(|&&(p, r)| p > 0 && r >= target).map_or(0, |&(p, _)| p as usize);
+            let built = lists_for(&meta.recall, target);
             let mut widening = Widening { probes: st.probes, built, kept: None, rows, alive: mapped.rows(), lists, target, recall: meta.recall, filtered: meta.filtered, measured: st.measured };
             if !st.quals.is_empty() {
                 let (bits, share, count) = match kept(&st.quals, mapped) {
@@ -8014,9 +8115,10 @@ extension_sql!(
 -- where the shares are skewed to the low side (a Cornish-Fisher correction: shares of at most 1
 -- with a tail of low ones give a sample mean that falls above the true mean more often than a
 -- normal one would, and a sample with few low shares also measures a small spread). So a target
--- it reaches holds, at about 97.5% confidence, for the mean over other queries like the sample's,
--- and a small sample asks for more lists; with fewer than 100 queries the margin can fall short of
--- that, and a NOTICE says so. The share stored is at most the Wilson lower bound of the share of all the true nearest found, so that a
+-- it reaches holds, most of the time, for the mean over other queries like the sample's, and a small
+-- sample asks for more lists. It is a margin, not a guarantee: a kind of query rarer than one in the
+-- sample's size can be missing from the sample. With fewer than 100 queries the margin falls short more
+-- often, and a NOTICE says so. The share stored is at most the Wilson lower bound of the share of all the true nearest found, so that a
 -- sample in which every query found the same share still keeps a margin. An empty array clears
 -- the table. Returns the table stored (recall) beside the mean (mean). Only the table's owner may
 -- calibrate: the table changes what every role's searches at proven.recall find. It takes no lock
@@ -8124,7 +8226,8 @@ BEGIN
     -- (another index could be planned for the same ORDER BY: then this would measure that one. ONLY
     -- above: an index covers its own table's rows, not those of tables that inherit from it)
     FOR plan IN EXECUTE 'EXPLAIN ' || query USING (SELECT u.v FROM unnest(queries) AS u(v) WHERE u.v IS NOT NULL LIMIT 1) LOOP
-        EXIT WHEN plan LIKE '%Index Scan using ' || name || ' on %';
+        -- (strpos, not LIKE: an underscore in a name would stand for any letter, and pass another index's plan)
+        EXIT WHEN strpos(plan, 'Index Scan using ' || name || ' on ') > 0;
         plan := NULL;
     END LOOP;
     IF plan IS NULL THEN
@@ -8157,7 +8260,7 @@ BEGIN
         RAISE EXCEPTION 'proven_calibrate: no query found a row' USING ERRCODE = 'invalid_parameter_value';
     END IF;
     IF n < 100 THEN
-        RAISE NOTICE 'proven_calibrate: % queries measured; with fewer than 100 the margin stored can fall short of 97.5%% confidence', n;
+        RAISE NOTICE 'proven_calibrate: % queries measured; use 100 or more: with fewer, the margin stored is often too small', n;
     END IF;
     -- (one query has no spread to measure: its standard error is taken as 0.5, the most a share
     -- has. g is the shares' skewness, from their first three moments; 1.5 = (2 z^2 + 1) / 6 at
@@ -8225,7 +8328,7 @@ extension_sql!(
 -- counts as one of the true k nearest if it is one of them, or if it is as near as the k-th of
 -- them (a tie, or a row written between the two searches). Run it in a REPEATABLE READ
 -- transaction so that both searches of a query see the same rows. Returns the queries that found
--- a row (measured), the mean share (recall), a lower bound for it at about 97.5% confidence
+-- a row (measured), the mean share (recall), that mean less a margin
 -- (recall_low: proven_calibrate's margin, from the shares' spread and skew, and at most the Wilson
 -- bound of all the true nearest found), the least share of one query (worst), the queries whose
 -- share was below the target (below: a target holds for the mean, not for each query), and the
@@ -8329,7 +8432,8 @@ BEGIN
                     col, op, typ, tbl, CASE WHEN pred IS NULL THEN '' ELSE ' WHERE ' || pred END, col, op, typ, k);
     -- (another index could be planned for the same ORDER BY: then this would measure that one)
     FOR plan IN EXECUTE 'EXPLAIN ' || query USING (SELECT u.v FROM unnest(queries) AS u(v) WHERE u.v IS NOT NULL LIMIT 1) LOOP
-        EXIT WHEN plan LIKE '%Index Scan using ' || name || ' on %';
+        -- (strpos, not LIKE: an underscore in a name would stand for any letter, and pass another index's plan)
+        EXIT WHEN strpos(plan, 'Index Scan using ' || name || ' on ') > 0;
         plan := NULL;
     END LOOP;
     IF plan IS NULL THEN
@@ -8367,7 +8471,7 @@ BEGIN
         RAISE EXCEPTION 'proven_measure_recall: no query found a row' USING ERRCODE = 'invalid_parameter_value';
     END IF;
     IF n < 100 THEN
-        RAISE NOTICE 'proven_measure_recall: % queries measured; with fewer than 100 the bound can fall short of 97.5%% confidence', n;
+        RAISE NOTICE 'proven_measure_recall: % queries measured; use 100 or more: with fewer, recall_low is often too high', n;
     END IF;
     -- (as proven_calibrate's margin: g is the shares' skewness, and 1.5 = (2 z^2 + 1) / 6 at z = 2)
     mean := least(1, s1 / n);

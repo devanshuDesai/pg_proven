@@ -11,14 +11,14 @@ Move if these are true:
 - You run Postgres 17 or 18 yourself, or can add an extension to it. Most managed services do not let you: there, keep
   your database and [add a search server](#from-a-managed-postgres-keep-it-and-add-a-search-server).
 - One index holds up to about 10 million vectors, the largest index we measured. For more, partition the table or
-  use several servers. Postgres does not split a table over servers for you.
+  use several servers. Postgres does not split a table over servers for you: [`shards.md`](shards.md) has the SQL to do it.
 - You can write SQL. There is no REST or gRPC API.
 
 Do not move for these. Postgres with this extension does not have them:
 
-- automatic sharding over machines, or an index on object storage;
+- automatic sharding over machines ([`shards.md`](shards.md) is the way by hand), or an index on object storage;
 - a server that makes the embeddings or reranks the results (call a model from the application);
-- BM25 ranking. Postgres's own `ts_rank_cd` ranks keyword matches in another way. BM25 needs another extension;
+- BM25 ranking. Postgres's own `ts_rank_cd` ranks keyword matches in another way. BM25 needs another extension: [`hybrid.md`](hybrid.md) puts pg_bitbm25 beside this one;
 - a build of the index on a GPU.
 
 ## What to expect
@@ -30,12 +30,15 @@ Your data will differ: run `compare` or `check` on it. The runs, their settings 
 
 | From | No filter | A filter that keeps 1 row in 100 or 1,000 |
 |---|---|---|
-| pgvector HNSW | At its default (`ef_search` 40): 0.976 of the true nearest in 0.76 ms, against 0.950 in 1.46. At `ef_search` 200: 0.995 in 1.0 ms, against 0.990 in 4.9. With 8 clients near 0.99, 3.4 to 3.9 times the queries a second. | A tenant of 1,000 rows: exact in 0.7 ms, against 4.4 ms for a B-tree on the tenant and a sort, and 227 ms for 0.98 with HNSW's iterative scan. |
-| Qdrant 1.20.3 | On its server: 18% to 27% less CPU near 0.98, 1.6 to 1.7 times less near 0.99, 2.7 to 3.1 times less near 0.995. The same near 0.85. | **Not less CPU.** Qdrant set up for tenants uses 27% less at 1 in 1,000 and 13% less at 1 in 100 near 0.98. The two are even near 0.99. One client waits less with proven at 1 in 100 (0.6 ms against 1.0). |
+| pgvector HNSW | At its default (`ef_search` 40): 0.976 of the true nearest in 0.76 ms, against 0.950 in 1.46. At `ef_search` 200: 0.995 in 1.0 ms, against 0.990 in 4.9. With 8 clients near 0.99, 3.4 to 3.9 times the queries a second, and 5.8 to 6.5 times on a later machine. | A tenant of 1,000 rows: exact in 0.7 ms, against 4.4 ms for a B-tree on the tenant and a sort, and 227 ms for 0.98 with HNSW's iterative scan. |
+| Qdrant 1.20.3 | On its server: the same CPU near 0.98, 26% less near 0.99, 2.4 times less at 0.995 against its 0.993. One client waits 30% to 62% less. On an earlier machine the lead was larger. | **proven uses more CPU and answers fewer queries a second.** Qdrant set up for tenants uses 40% less CPU at 1 in 10,000, 53% less at 1 in 1,000, and 30% to 60% less at 1 in 100. It gives 1.2 to 2.3 times the queries a second. One client waits about as long with either, and less with proven at 1 in 10,000 (0.41 ms against 0.73). |
 | Weaviate 1.41.3 | 1.9 to 4.3 times faster for one client, 1.4 to 4.4 times the queries a second with 8. | Exact in 1.8 ms at 1 in 100, against 10.5 ms. |
 | OpenSearch 3.10.1, 250,000 vectors | At its default: 0.993 in 0.6 to 0.7 ms, against 0.969 in 1.2 to 1.4. At like recall (0.993), 6.1 to 7.9 times the queries a second with 8 clients. | Both exact at 1 in 100: about 0.5 ms against 1.0, and 1.9 to 2.4 times the queries a second. |
 | Milvus 3.0.8, 250,000 vectors | At like recall (0.993): 0.6 to 0.7 ms against 4.9 to 5.4, and 6.9 to 9.7 times the queries a second with 8 clients. | Both exact at 1 in 100: about 0.5 ms against 2.4 to 2.9, and 5.7 to 6.6 times the queries a second. |
 | Chroma, Pinecone, Elasticsearch, others | Not measured. | Not measured. |
+
+The clients for Weaviate and Milvus are their Python clients, on the server's own cores. They cost more CPU than Postgres's client, so those two rows favor proven somewhat.
+If most of your searches have a narrow filter and CPU is your limit, Qdrant costs less than proven.
 
 A search that reads the index from disk is slower, and at 10 million vectors the slowest searches in 20 take longer than
 with some other indexes. The report has both.
@@ -47,9 +50,10 @@ Your table, types and queries do not change. pgvector stays installed.
 ```sh
 export M="tools/proven_migrate.py pgvector --table items --column embedding"
 python $M --filter tenant_id build     # makes the new index beside the old one; no query uses it yet
-python $M --queries queries.jsonl compare   # your queries: recall and time of both indexes
-python $M switch                       # every session uses the new index
-python $M back                         # every session uses the old index again
+python $M --filter tenant_id --queries queries.jsonl compare   # your queries: recall and time of both indexes
+python $M switch                       # the searches use the new index
+python $M back                         # if you want to return: the searches use the old index again
+python $M switch                       # (after a return, switch again before finish)
 python $M finish                       # drops the old index
 ```
 
@@ -57,13 +61,36 @@ python $M finish                       # drops the old index
    meanwhile. Give each column that you filter by as `--filter`. On a partitioned table it builds each partition's
    index so, and joins it to the table's. For the join it needs a lock, and waits for it 2 seconds at a time, so
    the application waits no longer than that beside a transaction that stays open. If `build` stops, run it again: it goes on.
-2. `compare` asks each index your queries and the exact answer, in its own session only.
+2. `compare` asks each index your queries and the exact answer, in its own session only. Each query's three answers come from
+   one snapshot, so writes meanwhile change nothing. The exact answer is the new index's with every setting at its
+   default, or with `--scan` that of a scan of the table.
 3. `switch` sets `proven.recall` (0.99 unless you give `--recall`), then hides the old index. It needs no restart, and
    prepared statements follow. Both indexes stay up to date, so `back` works at any time until `finish`.
-4. `finish` drops the old index, and prints the command that makes it again.
+4. `finish` renames the new index (`items_embedding_proven_new` becomes `items_embedding_proven`), drops the old one, and
+   prints the statements that make it again: for a partitioned table, also each partition's index and what joins it. Keep
+   that output. After you run the statements, `back` returns to the old index.
 
-An index on the same column for another distance (L1, for example) stays, in use. If the column has indexes for several
-distances, name the one to replace with `--old`.
+**Which index.** If the column has more than one index, name the one to replace with `--old`, at each step. `finish` drops that
+index alone. Every other index stays, in use, and each step names it. One that serves the same distance can still be the one that
+Postgres takes for a search: replace it in its turn, or drop it yourself.
+
+**Compare the searches that you run.** With no more than vectors, `compare` measures searches with no filter, and says so. With
+`--filter COLUMN` it also measures searches for the values of that column. A line of the query file can have its own filter:
+
+```json
+{"vector": [0.1, 0.2], "namespace": "7"}
+{"vector": [0.1, 0.2], "where": "tenant_id = 7 AND price < 20"}
+```
+
+`namespace` is a value of the column that `--filter` names first. `where` is any condition in SQL, and runs as you write it. A search with a
+filter takes the plan that Postgres chooses, and `compare` prints which index that was. The search returns distances only,
+with its values in the statement: a query of yours that reads more columns, or has parameters, can take longer.
+
+**An index by inner product refuses long vectors.** `build` prints the limit. An `INSERT` or `UPDATE` with a longer vector then
+fails. This starts when the index is built, also while it is hidden, and `back` does not end it: only `DROP INDEX` does.
+The limit is 1.1 times the longest vector in the table if all have one length, and otherwise 2 times. On a partitioned table
+each partition has its own. Set it with `--norm-headroom TIMES`; more room makes searches slower. If you cannot say how
+long your vectors can get, keep the HNSW index. `copy` from another store does the same for a collection by inner product.
 
 The setting behind this is `proven.hide_indexes`: a list of index names that the planner does not see. You can use it
 yourself. To try the new index in one session:
@@ -88,11 +115,24 @@ things follow from that:
   `database.schema.index`. Do the same in a setting that holds for the whole server.
 - **A standby has its own `postgresql.auto.conf`.** The index reaches it by replication, and the setting does not. Give
   each standby as `--standby DSN` at each step, also one that follows another standby. The tool stops if more
-  standbys are connected than you gave, or if a replication slot waits for one that is down.
+  standbys are connected than you gave, or if a replication slot waits for one that is down. `switch` and `finish` wait
+  until each standby has the new index and its cache (`--standby-wait`, 60 seconds for the replay), and change no setting before that.
 
-A role or a database can have its own value of these settings, which comes first. The tool tells you, and does not change
-it. It stops where that value would leave searches with the wrong index. After each change it waits until the server
-has the new value, and stops if a configuration file has an error, since Postgres then applies nothing.
+Two runs in two databases of one server take turns: they share that file.
+
+**A role or a database can have its own value of these settings, which comes first.** The tool does not change it. `switch` stops,
+names the role or database, and prints the statement that takes the value back. With `--partial` it moves the others. `back` moves
+the others at once, names those that did not come, and ends with an error.
+
+**A session can have its own value too, and no other session can read it.** It is one that ran `SET proven.hide_indexes`, or that
+connected while its role or database had a value: a connection in a pool can be both. It keeps the old index after `switch`. See
+whether one does: `last_idx_scan` of the old index in `pg_stat_user_indexes` goes on. `finish` gives the new index a new name for this
+reason. A list with the old name then hides nothing, so such a session uses the new index too. If a script of yours names the index, change
+the name there.
+
+After each change the tool waits until the server has the new value. It stops if a configuration file has an error, since Postgres
+then applies nothing. It also stops if the server still runs an older library than its catalog shows. That happens after
+an upgrade with no restart, if `shared_preload_libraries` has `pg_proven`.
 
 Keep the HNSW index for L1 distance, for Jaccard distance, and for `sparsevec` of more than 16,000 dimensions. A
 proven index does not serve those.
@@ -127,11 +167,27 @@ Know this before you start:
   commit (median of 60; at most 16 ms), with two sessions writing. Both servers were on one machine: add your network's delay.
 - **A subscription that stops makes the database keep its WAL**, until its disk is full. Set `max_slot_wal_keep_size` there,
   and an alarm on `pg_replication_slots`. If you give up the server, run `DROP SUBSCRIPTION`.
-- **Changes of the schema are not sent.** Add a column to both, on the search server first.
+- **Changes of the schema are not sent**, and the publication names its columns. [A new column](#a-new-column-on-the-search-server) takes four steps.
 - For a failover of the search server, run two of them, each with its own subscription.
 
+### A new column on the search server
+
+In this order, since each step needs the one before:
+
+```sql
+ALTER TABLE docs ADD COLUMN embedding_v2 vector(1024);                                    -- 1. on the search server
+ALTER TABLE docs ADD COLUMN embedding_v2 vector(1024);                                    -- 2. on the database
+ALTER PUBLICATION search SET TABLE docs (id, tenant_id, embedding, embedding_v2);         -- 3. on the database: every column, not only the new one
+UPDATE docs SET embedding_v2 = $2 WHERE id = $1;                                          -- 4. on the database: fill it
+```
+
+Fill the column after step 3. A value that was there before is not sent, and `SET embedding_v2 = embedding_v2` does not send it either: Postgres
+leaves an unchanged value of more than about 2 kB out of what it sends. To send such values, write them as new ones:
+`SET embedding_v2 = (embedding_v2::real[])::vector(1024)`. Then compare the two servers:
+`SELECT count(*), count(embedding_v2) FROM docs`.
+
 In `tests/once.py`, X89 does this from a Postgres 17 that never had pg_proven to a Postgres 18, with a role that only has `LOGIN` and
-`REPLICATION`. It restarts each server under writes. Then both held the same rows, and 0 of 40 searches differed from a sequential
+`REPLICATION`. It restarts each server under writes, and adds a column as above. Then both held the same rows, and 0 of 40 searches differed from a sequential
 scan of the source. We did not run it against a managed service.
 
 ## From another store
@@ -152,39 +208,60 @@ python $M --queries queries.jsonl check               # counts, records one by o
 | `chroma` | `--url`, collection, `--tenant`, `--database` | vectors, metadata, documents |
 | `milvus` | `--url`, collection (needs `pymilvus`) | vector fields of 4 or 2 bytes a dimension, scalar and dynamic fields |
 | `pinecone` | `--name` index | vectors, metadata, each namespace as `namespace` |
-| `opensearch`, `elasticsearch` | `--url`, index or alias | `knn_vector` and `dense_vector` fields, the rest of the document as metadata |
+| `opensearch`, `elasticsearch` | `--url`, index, or an alias of one index | `knn_vector` and `dense_vector` fields, the rest of the document as metadata |
 
 Put the source's API key in `SOURCE_API_KEY` (for OpenSearch and Elasticsearch, `user:password` also works). Sparse vectors are not copied: search the text for keywords (below).
 Postgres does not keep a zero byte in a text: the tool takes it out, and tells how many values it changed.
 
+The tool refuses these, since a copy would lose something and look whole:
+
+- **An OpenSearch or Elasticsearch index that leaves its vectors out of `_source`.** It searches by them and does not give them back. Fill the table
+  from where the application makes the vectors.
+- **An alias of several indexes, or an index with two documents of one `_id`** (stored with different routings). A row has the `_id` as its key.
+  Copy each index to a table of its own.
+- **A table that this tool did not fill.** It records which table it filled, not only the name. If another table has the name now, or the
+  database came from a dump, each step stops. So it does for a table that a version before 0.3.2 filled. Look at the rows. If they are the
+  source's, run the step once with `--adopt`.
+
 **With no pause.** Keep this order:
 
 1. Run `create`. It makes the table and prints the statements that the application needs.
-2. Make the application write each change to both stores, the source first. Wait until every instance of it does.
-   Use each id as the source gives it back (a UUID in small letters with hyphens).
+2. Make the application write each change to both stores as printed: take the record's lock in Postgres, write to the source, write to
+   Postgres, commit. Wait until every instance of it does. Use each id as the source gives it back (a UUID in small letters with hyphens).
 3. Run `copy`, `prune` and `check`. `copy` never replaces a row that is there, so it cannot undo the application's newer one.
 4. Move the reads when `check` passes. Go on writing to both until you are sure, so that you can move the reads back.
+5. Before you give up the source, reconcile once: stop the writes and wait until those under way have ended. Then run
+   `copy --overwrite`, `prune --wait 0` and `check`, with `--sample` at the size of the table.
 
-If records changed in the source alone after `copy` started, run `copy --overwrite`: it reads the whole source again.
+**What this does not give.** The two stores have no common transaction, and the rows carry no version.
+
+- Without the lock, two writers of one record can reach the two stores in different orders. Then the stores differ for that record, though
+  each writer did both its writes. One example: A deletes a record in the source, B writes it again to both, and then A deletes B's new row.
+- With the lock, a write that fails or a process that ends between the two stores leaves them different until that record is written again.
+- `check` compares what is there when it runs. It does not see a write that is under way. A `check` that passed says nothing about later writes.
+- `copy --overwrite` can put an older value over a newer one while the application writes. Run it with the writes stopped.
+
+So the last word is step 5, or a time without writes. If records changed in the source alone after `copy` started, that step puts them right too.
 
 **Run `prune` only while the source gets every write.** It deletes each row whose record is not in the source. After the
 application writes to Postgres alone, that is each new row. `prune` stops if it would delete every row, or more than
 20 rows and a tenth of the table.
 
 **With a short pause.** Run `copy` while the application runs. Then stop the writes, run `copy --overwrite`, `prune`
-and `check`, and start the application on Postgres.
+and `check`, and start the application on Postgres. This way needs no lock and no second write, and leaves nothing of the above open.
 
 If `copy` stops, run it again. It goes on from the last batch it committed (OpenSearch and Elasticsearch: from the last
 50,000 records or so). It makes the indexes at the end with `CREATE INDEX CONCURRENTLY`, so the application can write to
 the table all the time.
 
 `check` compares the counts, 1,000 records one by one (`--sample`), and the searches. A record outside the sample can
-still differ, so set `--sample` to the size of the table once, if you can wait for it.
+still differ, so set `--sample` to the size of the table once, if you can wait for it. Its searches have no filter, except the namespace.
+It fails if no row has a vector, and tells how many of the records it compared have none.
 
 `tests/migrate.py` runs all of this against a real Qdrant 1.20.3, Weaviate 1.41.3, Chroma 1.5.9, Milvus 3.0.8 and Milvus Lite
 3.2.2, OpenSearch 3.10.1 and Elasticsearch 9.6.0, with an application that writes to both stores during the copy, and then
 compares every record. Pinecone did not run: a stand-in answered as Pinecone's Python client expects. So for Pinecone, first
-try `look`, a copy with `--stop-after 1000`, and `check`.
+try `look`, a copy with `--stop-after 1000`, and `check`. The refusals for OpenSearch and Elasticsearch above ran against a stand-in too.
 
 ## Your features in SQL
 
@@ -260,6 +337,18 @@ SELECT id FROM docs WHERE lang <> ALL ('{en,de}') ORDER BY embedding <=> $1 LIMI
 SELECT id FROM docs
 WHERE (lang = 'fr' OR price < 20) AND NOT metadata @> '{"draft": true}' AND metadata ? 'source'
 ORDER BY embedding <=> $1 LIMIT 10;
+```
+
+The index does not answer an `OR` of two columns: Postgres checks it on each row that the search returns. If few rows pass and that is slow, search
+once for each side, and join the answers with `UNION`. It takes a row that both sides find only once, because the key is in the list.
+(`UNION ALL` would keep it twice, and push another row out of the 10.) Each side needs the whole `LIMIT`:
+
+```sql
+-- filter by either of two columns
+(SELECT id, embedding <=> $1 AS distance FROM docs WHERE lang = 'fr' ORDER BY embedding <=> $1 LIMIT 10)
+UNION
+(SELECT id, embedding <=> $1 AS distance FROM docs WHERE tags @> '{red}' ORDER BY embedding <=> $1 LIMIT 10)
+ORDER BY distance LIMIT 10;
 ```
 
 ```sql
@@ -495,14 +584,45 @@ SELECT id, tenant_id FROM docs ORDER BY embedding <=> $1 LIMIT 10;
 
 ### A new embedding model
 
-Add a column, fill it, index it hidden, and move the queries. Both models serve meanwhile:
+Add a column for the new model's vectors. Both models serve until the last step:
 
 ```sql
 -- new model
 ALTER TABLE docs ADD COLUMN embedding_v2 halfvec(1024);
 ```
 
-Then fill it in batches, run `CREATE INDEX CONCURRENTLY`, change the application's query, and drop the old column.
+1. Make the application write both columns, for each new row and each time a row's text changes. Wait until every instance of it does. A row
+   that an older instance writes later has no new vector, or that of its old text.
+2. Fill the rows from before, in batches. The condition leaves a vector that the application wrote meanwhile as it is:
+
+   ```sql
+   -- fill the new model
+   UPDATE docs SET embedding_v2 = $2 WHERE id = $1 AND embedding_v2 IS NULL;
+   ```
+
+3. Have Postgres refuse a row without the new vector, and check the rows that are there. The second statement fails if one has none: fill it, and run
+   the statement again.
+
+   ```sql
+   -- every row has the new model
+   ALTER TABLE docs ADD CONSTRAINT has_embedding_v2 CHECK (embedding_v2 IS NOT NULL) NOT VALID;
+   ```
+
+   ```sql
+   -- every row has the new model, checked
+   ALTER TABLE docs VALIDATE CONSTRAINT has_embedding_v2;
+   ```
+
+4. Make the index with `CREATE INDEX CONCURRENTLY`, and move the application's queries to the new column.
+5. When nothing reads the old column, make the application stop writing it. An old column that is `NOT NULL` must allow that first
+   (`ALTER COLUMN embedding DROP NOT NULL`). Then drop it. In one statement, Postgres drops it only if every row has the new vector:
+
+   ```sql
+   -- drop the old model
+   ALTER TABLE docs ALTER COLUMN embedding_v2 SET NOT NULL, DROP COLUMN embedding;
+   ```
+
+`DROP COLUMN` also drops the old vectors' index, and nothing brings the vectors back except a backup or the old model.
 
 ### Sets of vectors, and the rest
 
