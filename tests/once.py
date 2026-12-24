@@ -14380,6 +14380,24 @@ def t_x89_search_server():
                     sql = f"SELECT id FROM app.docs {where} ORDER BY embedding <=> %s, id LIMIT 10"
                     plans.add("docs_ix" in str(b.execute("EXPLAIN " + sql, (Vector(q),)).fetchall()))
                     wrong += a.execute(sql, (Vector(q),)).fetchall() != b.execute(sql, (Vector(q),)).fetchall()
+        # a new column (review O3), as docs/switch.md has it: the publication names its columns, so it must name the new one before that is filled
+        s.sql("ALTER TABLE app.docs ADD COLUMN embedding_v2 vector(768)")
+        p.sql("ALTER TABLE app.docs ADD COLUMN embedding_v2 vector(768)", user="app")
+        ids = [r[0] for r in p.sql("SELECT id FROM app.docs ORDER BY id LIMIT 200")]
+        with p.connect(user="app") as c:
+            def fill(some, value="%s"):
+                for j, i in enumerate(some):
+                    c.execute(f"UPDATE app.docs SET embedding_v2 = {value} WHERE id = %s", (*([Vector(base[j])] if value == "%s" else []), i))
+                end = p.one("SELECT pg_current_wal_flush_lsn()")
+                wait("the new column's values", lambda: p.one("SELECT count(*) FROM pg_replication_slots WHERE confirmed_flush_lsn >= %s::pg_lsn", end))
+                return s.one("SELECT count(embedding_v2) FROM app.docs WHERE id = ANY(%s)", list(some))
+
+            column = [fill(ids[:20])]
+            c.execute("ALTER PUBLICATION search SET TABLE app.docs (id, tenant_id, embedding, embedding_v2)")
+            column += [fill(ids[20:]), fill(ids[:20], "embedding_v2"), fill(ids[:20], "(embedding_v2::real[])::vector(768)")]
+        both = [node.one("SELECT sum(hashtextextended(id || ' ' || embedding_v2::text, 0)) FROM app.docs") for node in (p, s)]
+        check("X89: a new column reaches the search server once the publication names it, and a value from before that only when it is written as a new one", column == [0, 180, 0, 20] and both[0] == both[1],
+              f"values there after: 20 written before the publication has it {column[0]}; 180 after it {column[1]}; the 20 set to themselves {column[2]}; cast and set {column[3]}; the same in both: {both[0] == both[1]}")
         lag.sort()
         check("X89: a search server follows a Postgres without pg_proven by logical replication, and answers exactly for it",
               not errors and there == here and wrong == 0 and plans == {True} and min(done) > 100,
@@ -14799,6 +14817,28 @@ def t_t10_library_behind():
           f"the catalog shows {shown}; {old[1].strip()[:200]}; after a restart {codes}")
     n.destroy()
     shutil.rmtree(libs)
+
+
+def t_t11_guide_commands():
+    """T11 (review O5): the commands of docs/switch.md for a move in place, in the order in which they stand there, each end with success."""
+    text = (Path(__file__).resolve().parent.parent / "docs" / "switch.md").read_text()
+    block = next(b for b in re.findall(r"```sh\n(.*?)```", text, re.S) if "pgvector --table items" in b)
+    n = Node("t11", 28974).init().start()
+    extensions(n)
+    n.sql("CREATE TABLE items (id int, tenant_id int, embedding vector(32))")
+    n.sql("INSERT INTO items SELECT i, i % 9, (SELECT array_agg(sin(i * j))::real[]::vector FROM generate_series(1, 32) j) FROM generate_series(1, 3000) i")
+    n.sql("CREATE INDEX items_embedding_idx ON items USING hnsw (embedding vector_cosine_ops)")
+    n.sql("ANALYZE items")
+    (n.dir / "queries.jsonl").write_text(json.dumps([0.5] * 32))
+    if AS:
+        n.dir.chmod(0o711)
+    env = dict(os.environ) | {"PGHOST": "localhost", "PGPORT": str(n.port), "PGUSER": "bench", "PGDATABASE": "postgres"}
+    lines = block.replace("tools/proven_migrate.py", str(TOOL)).replace("queries.jsonl", str(n.dir / "queries.jsonl")).replace("python ", f"{sys.executable} -I -B ")
+    r = subprocess.run(["bash", "-e", "-c", lines], capture_output=True, text=True, timeout=300, env=env, cwd=n.dir)
+    print(r.stdout + r.stderr, flush=True)
+    left = [x[0] for x in n.sql("SELECT indexname FROM pg_indexes WHERE tablename = 'items'")]
+    check("T11: the guide's commands, in the guide's order, end with the proven index alone", r.returncode == 0 and left == ["items_embedding_proven"], f"status {r.returncode}, {r.stderr.strip()[:200]}; {left}")
+    n.destroy()
 
 
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}

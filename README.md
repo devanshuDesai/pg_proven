@@ -1012,9 +1012,23 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   OR that 1,283 rows pass (`tenant = 1500 OR tags @> '{450}'`) read on through about 6,000 rows
   and took 120 to 133 ms. The planner prices those fetches (the table pages the LIMIT's rows are
   on) and that pass, so where B-trees or GIN indexes serve the terms it takes their BitmapOr and a
-  sort (1.6 ms there; `tests/once.py` X59). Or write such a query as a `UNION ALL` of one `ORDER
-  BY ... LIMIT k` search a branch, with an outer `ORDER BY ... LIMIT k`: each branch searches the
-  index (1.7 to 2.0 ms there; red team round 25, A3 and B3).
+  sort (1.6 ms there; `tests/once.py` X59). Or write such a query as a `UNION` of one search a
+  branch, each with the whole `LIMIT`, and the table's key among the columns, so that each branch
+  searches the index:
+
+  ```sql
+  (SELECT id, embedding <=> $1 AS distance FROM docs WHERE tenant = 1500 ORDER BY embedding <=> $1 LIMIT 10)
+  UNION
+  (SELECT id, embedding <=> $1 AS distance FROM docs WHERE tags @> '{450}' ORDER BY embedding <=> $1 LIMIT 10)
+  ORDER BY distance LIMIT 10;
+  ```
+
+  `UNION` takes a row that passes both branches once. `UNION ALL`, which this file gave until
+  0.3.2, keeps it twice, and it then takes the place of a row that belongs in the answer. Where
+  the select list has no key, make the branches share no row instead: `AND (tenant = 1500) IS NOT
+  TRUE` in the second one, which also keeps the rows whose tenant is NULL, as `AND tenant <> 1500`
+  does not. (With `UNION ALL` the query took 1.7 to 2.0 ms there: red team round 25, A3 and B3;
+  the form above was not timed. `tests/switch.py` compares it with one scan of the table, where rows pass both branches.)
   (A backend keeps the bitmaps of its last eight sets of filter values, so a filter it has seen
   does not read the columns, 8 bytes a row each, again. A value it has not seen costs that pass:
   0.59 ms at Cohere 1M, where the same tenant on every query took 0.34 ms and a new one on each
@@ -2095,7 +2109,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   index, its first such query included. In `tests/once.py` X85, an index built hidden changed no session's
   plan, and one written to while hidden answered exactly when shown; in X86, `tools/proven_migrate.py` moved an
   application of two readers and a writer from HNSW to proven, back, and over again, with no failed call; in X88 it
-  moved a primary with its standby, and a partitioned table under writes.
+  moved a primary with its standby, and a partitioned table under writes. Every write still goes to a hidden index, so one by
+  inner product refuses a vector longer than its limit (see Inner product), hidden or not.
 - **A bound on the distance.** Supabase's `match_documents` keeps the rows within a threshold:
   `WHERE embedding <=> q < 1 - match_threshold ORDER BY embedding <=> q LIMIT n`. When fewer than
   n rows pass, a scan that knows only the LIMIT goes on to the end of the table. When the scan
