@@ -6,7 +6,7 @@
 Each ```sql block whose first line is a `-- name` runs on 20,000 rows. A search must use a proven index, and must give the
 rows that Postgres gives with every proven index hidden (proven.hide_indexes), so from a scan of the table. Searches run at
 proven.recall = 1, where the two must be equal, and again at 0.95, where the share of rows in common is told."""
-import json, random, re, sys
+import json, random, re, sys, textwrap
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -19,7 +19,7 @@ N = 20_000
 
 def blocks():
     out = {}
-    for b in re.findall(r"```sql\n(.*?)```", DOC.read_text(), re.S):
+    for b in map(textwrap.dedent, re.findall(r"^ *```sql\n(.*?)^ *```", DOC.read_text(), re.S | re.M)):  # (a block in a numbered step stands in from the margin)
         if b.startswith("-- ") and not b.startswith("-- the"):
             name, _, sql = b.partition("\n")
             assert name[3:] not in out, name
@@ -115,6 +115,23 @@ def main():
               f"{len(wrong)} of {len(qs)} differ, {empty} empty, {no_index if plans else 'not known how many'} by another plan; at proven.recall 0.95, {sum(share) / len(share):.3f} of the rows")
 
     c.execute("SET proven.recall = 1")
+    # (two sides that share rows, and rows where a side is NULL: the answer is that of the plain OR, and what the guide warns of is so)
+    form, plain = text("filter by either of two columns"), "SELECT id FROM docs WHERE lang = 'fr' OR tags @> '{red}' ORDER BY embedding <=> $1, id LIMIT 10"
+    apart = form.replace("UNION", "UNION ALL").replace("tags @> '{red}'", "tags @> '{red}' AND (lang = 'fr') IS NOT TRUE")  # (README.md: two sides that share no row need no key)
+    wrong, wrong2, lost, shared, doubled = 0, 0, 0, 0, 0
+    for q in qs:
+        c.execute("SET proven.hide_indexes = 'docs_embedding, docs_title'")
+        want = [r[0] for r in raw.execute(plain, (q,)).fetchall()]
+        c.execute("SET proven.hide_indexes = ''")
+        wrong += [r[0] for r in raw.execute(form, (q,)).fetchall()] != want
+        wrong2 += [r[0] for r in raw.execute(apart, (q,)).fetchall()] != want
+        lost += [r[0] for r in raw.execute(apart.replace("(lang = 'fr') IS NOT TRUE", "lang <> 'fr'"), (q,)).fetchall()] != want
+        shared += c.execute("SELECT count(*) FROM docs WHERE id = ANY(%s) AND lang = 'fr' AND tags @> '{red}'", (want,)).fetchone()[0]
+        twice = [r[0] for r in raw.execute(form.replace("UNION", "UNION ALL"), (q,)).fetchall()]
+        doubled += len(set(twice)) < len(twice)
+    empty = c.execute("SELECT count(*) FROM docs WHERE lang IS NULL AND tags @> '{red}'").fetchone()[0]
+    check("filter by either of two columns: the rows of the OR in one scan of the table, each once, where the two sides share rows", wrong == wrong2 == 0 and shared > 0 and doubled > 0 and lost > 0 and empty > 0,
+          f"{wrong} of {len(qs)} differ, and {wrong2} with UNION ALL of sides made to share no row by IS NOT TRUE ({lost} by <>); {shared} of the rows found are on both sides; UNION ALL gives a row twice for {doubled} queries; {empty} rows pass one side and are NULL on the other")
     # records
     seen, last = [], ""
     while rows := raw.execute(text("scroll"), (last,)).fetchall():
@@ -148,7 +165,39 @@ def main():
         plan = "\n".join(r[0] for r in t.execute("EXPLAIN SELECT id FROM docs ORDER BY embedding <=> %s LIMIT 10", (qs[1],)).fetchall())
     want = c.execute("SELECT id FROM docs WHERE tenant_id = 7 ORDER BY embedding <=> %s LIMIT 10", (qs[1],)).fetchall()
     check("search as a tenant: its own nearest rows, with the filter in the index", [r[0] for r in rows] == [r[0] for r in want] and {r[1] for r in rows} == {7} and own == [(7,)] and "using docs_embedding" in plan and "Index Cond" in plan, "")
+    # a new model (O4 of the review of 0.3.1): an instance of the application that knows only the old column writes a row after the rest was filled
+    c.execute("DELETE FROM docs WHERE id >= 'd002000'")
     c.execute(text("new model"))
+    new = lambda: HalfVector(once.np.random.default_rng(rng.randrange(10**6)).normal(size=1024).astype("float32"))
+    late = lambda i: c.execute("INSERT INTO docs (id, tenant_id, parent_id, title, body, embedding, title_embedding) VALUES (%s, 1, 1, 't', 'b', %s, %s)", (i, qs[0], qs[0]))
+
+    def refused(sql):
+        try:
+            c.execute(sql)
+            return False
+        except (once.psycopg.errors.CheckViolation, once.psycopg.errors.NotNullViolation):
+            return True
+
+    both = new()  # (a row that the application, knowing both, wrote before the filling came to it)
+    c.execute("UPDATE docs SET embedding_v2 = %s WHERE id = 'd000002'", (both,))
+    for (i,) in c.execute("SELECT id FROM docs").fetchall():
+        raw.execute(text("fill the new model"), (i, new()))
+    late("late")
+    c.execute(text("every row has the new model"))
+    stops = [refused(text("every row has the new model, checked")), refused(text("drop the old model"))]
+    there = c.execute("SELECT count(*), count(embedding), count(embedding_v2) FROM docs").fetchone()
+    try:
+        late("later")
+        stops.append(False)
+    except once.psycopg.errors.CheckViolation:
+        stops.append(True)
+    raw.execute(text("fill the new model"), ("late", new()))
+    c.execute(text("every row has the new model, checked"))
+    c.execute(text("drop the old model"))
+    left = c.execute("SELECT count(*), count(embedding_v2), (SELECT count(*) FROM pg_attribute WHERE attrelid = 'docs'::regclass AND attname = 'embedding') FROM docs").fetchone()
+    mine = c.execute("SELECT embedding_v2 = %s FROM docs WHERE id = 'd000002'", (both,)).fetchone()[0]
+    check("a new model: a row written late with the old vector alone stops the last steps, and the old column stays until every row has the new vector", stops == [True] * 3 and there[0] == there[1] == there[2] + 1 and left == (there[0], there[0], 0) and mine,
+          f"refused: {stops}; (rows, old vectors, new) then {there}; at the end (rows, new vectors, old column) {left}; a vector that the application wrote stays: {mine}")
     check("every named block of docs/switch.md ran", used == set(b), f"{len(used)} blocks; not run: {set(b) - used}")
     c.close()
     n.destroy()

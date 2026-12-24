@@ -271,7 +271,7 @@ Not changed:
   (round 35, U7 and U9).
 - An overload with an extra argument that has a default, put in pg_proven's schema, makes pg_proven's
   calls ambiguous: they fail, and run nothing of the role's (U11). Keep the schema to trusted roles.
-- Updating an install of 0.1.0 to 0.3.0 or 0.3.1 fails (`proven_pin_bench` does not exist): drop it and create
+- Updating an install of 0.1.0 to any 0.3 version fails (`proven_pin_bench` does not exist): drop it and create
   the new one (U12).
 - A fold worker waits for its index's lock with no time limit, so that a table, its index and a load
   made in one transaction are folded as that transaction commits. A table owner that holds two of its
@@ -1015,9 +1015,23 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   OR that 1,283 rows pass (`tenant = 1500 OR tags @> '{450}'`) read on through about 6,000 rows
   and took 120 to 133 ms. The planner prices those fetches (the table pages the LIMIT's rows are
   on) and that pass, so where B-trees or GIN indexes serve the terms it takes their BitmapOr and a
-  sort (1.6 ms there; `tests/once.py` X59). Or write such a query as a `UNION ALL` of one `ORDER
-  BY ... LIMIT k` search a branch, with an outer `ORDER BY ... LIMIT k`: each branch searches the
-  index (1.7 to 2.0 ms there; red team round 25, A3 and B3).
+  sort (1.6 ms there; `tests/once.py` X59). Or write such a query as a `UNION` of one search a
+  branch, each with the whole `LIMIT`, and the table's key among the columns, so that each branch
+  searches the index:
+
+  ```sql
+  (SELECT id, embedding <=> $1 AS distance FROM docs WHERE tenant = 1500 ORDER BY embedding <=> $1 LIMIT 10)
+  UNION
+  (SELECT id, embedding <=> $1 AS distance FROM docs WHERE tags @> '{450}' ORDER BY embedding <=> $1 LIMIT 10)
+  ORDER BY distance LIMIT 10;
+  ```
+
+  `UNION` takes a row that passes both branches once. `UNION ALL`, which this file gave until
+  0.3.2, keeps it twice, and it then takes the place of a row that belongs in the answer. Where
+  the select list has no key, make the branches share no row instead: `AND (tenant = 1500) IS NOT
+  TRUE` in the second one, which also keeps the rows whose tenant is NULL, as `AND tenant <> 1500`
+  does not. (With `UNION ALL` the query took 1.7 to 2.0 ms there: red team round 25, A3 and B3;
+  the form above was not timed. `tests/switch.py` compares it with one scan of the table, where rows pass both branches.)
   A large tenant can also have an index of its own (`CREATE INDEX ON items USING proven (embedding
   vector_cosine_ops) WHERE tenant_id = 7`) or a partition. On Cohere 1M this took about 27% less server
   CPU a query than the filter for a tenant of 1,000 rows, and about 40% less for one of 100, for the same
@@ -2104,7 +2118,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   index, its first such query included. In `tests/once.py` X85, an index built hidden changed no session's
   plan, and one written to while hidden answered exactly when shown; in X86, `tools/proven_migrate.py` moved an
   application of two readers and a writer from HNSW to proven, back, and over again, with no failed call; in X88 it
-  moved a primary with its standby, and a partitioned table under writes.
+  moved a primary with its standby, and a partitioned table under writes. Every write still goes to a hidden index, so one by
+  inner product refuses a vector longer than its limit (see Inner product), hidden or not.
 - **A bound on the distance.** Supabase's `match_documents` keeps the rows within a threshold:
   `WHERE embedding <=> q < 1 - match_threshold ORDER BY embedding <=> q LIMIT n`. When fewer than
   n rows pass, a scan that knows only the LIMIT goes on to the end of the table. When the scan
@@ -2505,12 +2520,28 @@ output folder).
 
 ## Upgrading
 
-**From 0.3.0 to 0.3.1**, replace the library and restart, or let sessions reconnect. The SQL objects, the index and the
+Replace the library first. Then have the server run it, and then update the catalog in each database:
+
+1. **If `shared_preload_libraries` has `pg_proven`, restart the server.** It loaded the library when it started, and every session, a new one too, goes on
+   with that one until the restart. `ALTER EXTENSION` does not change this: the catalog can show the new version while the old code runs.
+   If it is not there, sessions take the new library when they connect again.
+2. Run `ALTER EXTENSION pg_proven UPDATE`.
+
+On Postgres 18, `SELECT version FROM pg_get_loaded_modules() WHERE module_name = 'pg_proven'` tells which library a session runs, once it has loaded
+it (`LOAD 'pg_proven'`). `tools/proven_migrate.py` compares it with the catalog's and stops if the library is the older one. Postgres 17 tells no version: there the
+tool stops at a library from before 0.3.1, and warns if the server preloads a library whose file was replaced after the server started.
+
+**From 0.3.1 to 0.3.2**, `proven_calibrate` and `proven_measure_recall` change: they could measure another index on the same column, if its name differs from the one
+asked for only where that has an underscore (`annx1` for `ann_1`). `proven_calibrate` stored what it measured. If you have two such indexes, run it again.
+An index keeps the recall table that its build measured, so the repairs of that table (see Recall) come with the next build: `REINDEX` an index by
+inner product, and one of more than a million rows, or run `proven_calibrate` on it. Do this only where `proven.recall` is below 1. Exact searches do not use the table.
+
+**From 0.3.0 to 0.3.1**, the SQL objects, the index and the
 cache formats are the same, so you can go back the same way. `ALTER EXTENSION pg_proven UPDATE` changes only the version
 that the catalog shows.
 
-`ALTER EXTENSION pg_proven UPDATE` takes an install of 0.2.0 to 0.3.1 (`sql/pg_proven--*--*.sql`,
-installed by `cargo pgrx install` beside the generated `pg_proven--0.3.1.sql`). An install of 0.1.0
+`ALTER EXTENSION pg_proven UPDATE` takes an install of 0.2.0 or later to 0.3.2 (`sql/pg_proven--*--*.sql`,
+installed by `cargo pgrx install` beside the generated `pg_proven--0.3.2.sql`). An install of 0.1.0
 cannot be updated under a 0.3 library: drop the extension, which drops its indexes, and create
 both again. `tests/once.py` P3 checks that each operator class's operators and the
 names of the extension's functions and views then match a fresh `CREATE EXTENSION` (not their
