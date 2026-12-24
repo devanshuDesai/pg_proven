@@ -14387,6 +14387,119 @@ def t_x89_search_server():
         s.destroy()
         p.destroy()
 
+def t_x90_recall_target_ip():
+    """X90: a recall target under inner product, on rows of uneven length (JOURNAL P154). The build measures its table with rows of
+    the index as queries. Until 0.3.2 such a row kept the last coordinate that lifts inner product to a distance, which a query has
+    as 0: each row then found itself and its like in a few lists, and a target of 0.99 found 0.37. (a) On 100,000 rows with lengths
+    spread by 30% (lognormal), 200 queries that are no rows find at least the target less 0.02 (their own sampling error) at 0.9 and
+    0.99; (b) the same rows at one length, too; (c) a query too long for the index's arithmetic (its squared length past 1e36) gives
+    the rows a sequential scan gives, in order and with no error."""
+    n = Node("ip90", 28989).init().start()
+    extensions(n)
+    n_rows, nq = 100_000, 200
+    base = np.array(cohere(n_rows + nq), dtype=np.float32)
+    base /= np.linalg.norm(base, axis=1, keepdims=True)
+    rows, qs = base[:n_rows], base[n_rows:]
+    uneven = rows * np.random.default_rng(90).lognormal(0.0, 0.3, n_rows).astype(np.float32)[:, None]
+    sql = "SELECT id FROM %s ORDER BY embedding <#> %%s LIMIT 10"
+    for what, vectors, table in (("(a) lengths spread by 30%", uneven, "a90"), ("(b) one length", rows, "b90")):
+        load(n, table=table, n=n_rows, vectors=vectors)
+        n.sql(f"CREATE INDEX {table}_ix ON {table} USING proven (embedding halfvec_ip_ops)")
+        found = {}
+        with n.connect() as c:
+            register_vector(c)
+            c.execute("SET enable_seqscan = off")
+            truth = [{r[0] for r in c.execute(sql % table, (HalfVector(q),)).fetchall()} for q in qs]
+            for target in (0.9, 0.99):
+                c.execute(f"SET proven.recall = {target}")
+                found[target] = sum(len(t & {r[0] for r in c.execute(sql % table, (HalfVector(q),)).fetchall()}) for t, q in zip(truth, qs)) / (10 * nq)
+            c.execute("SET proven.recall = 1; SET enable_seqscan = on; SET enable_indexscan = off")
+            wrong = sum({r[0] for r in c.execute(sql % table, (HalfVector(q),)).fetchall()} != t for q, t in zip(qs[:10], truth))
+        check(f"X90 {what}: under inner product, queries that are no rows find what proven.recall asks",
+              wrong == 0 and all(f >= t - 0.02 for t, f in found.items()),
+              f"asked and found: {found}; the exact answers differ from a sequential scan's on {wrong} of 10 queries")
+    with n.connect() as c:
+        register_vector(c)
+        c.execute("CREATE TABLE l90 AS SELECT id, embedding::vector(768) AS embedding FROM a90 WHERE id < 5000")
+        c.execute("CREATE INDEX l90_ix ON l90 USING proven (embedding vector_l2_ops)")
+        long = Vector(qs[0] * np.float32(2e18))
+        order = "SELECT id, embedding <-> %s AS d FROM l90 ORDER BY embedding <-> %s LIMIT 10"
+        c.execute("SET enable_seqscan = off")
+        plan = str(c.execute("EXPLAIN " + order, (long, long)).fetchall())
+        got = [r[1] for r in c.execute(order, (long, long)).fetchall()]
+        c.execute("SET enable_seqscan = on; SET enable_indexscan = off")
+        want = [r[1] for r in c.execute(order, (long, long)).fetchall()]
+    check("X90 (c): a query whose squared length is past 1e36 gets a sequential scan's distances through the index, with no error",
+          "l90_ix" in plan and got == want and len(got) == 10, f"by the index {'l90_ix' in plan}; {got[:2]} against {want[:2]}")
+    n.destroy()
+
+
+def t_x91_shards():
+    """X91: docs/shards.md, run as written (only hosts, ports and names changed): two shards and a coordinator that holds no rows. 40,000
+    rows, split by id. (a) `nearest` gives the 10 nearest of all the rows, as one table with all of them does; (b) with a shard stopped
+    it gives an error, not a short answer, and answers again once the shard is back; (c) a search canceled while the shards work
+    leaves nothing behind: the next search in the session is right."""
+    text = (Path(__file__).resolve().parent.parent / "docs/shards.md").read_text()
+    blocks = lambda kind: "\n".join(re.findall(rf"^```sql {kind}\n(.*?)^```$", text, re.M | re.S))
+    n_rows, nq = 40_000, 30
+    base, qs = cohere(n_rows + nq)[:n_rows], cohere(n_rows + nq)[n_rows:]
+    shards = [Node(f"shard{i}", 28985 + i).init().start() for i in range(2)]
+    c = Node("coord", 28987).init().start()
+    try:
+        for i, s in enumerate(shards):
+            s.sql(blocks("shard"))
+            with s.connect() as k:
+                register_vector(k)
+                with k.cursor().copy("COPY items (id, embedding) FROM STDIN WITH (FORMAT BINARY)") as cp:
+                    cp.set_types(["int8", "halfvec"])
+                    for r in range(i, n_rows, 2):
+                        cp.write_row((r, HalfVector(np.asarray(base[r], dtype=np.float32))))
+                k.execute("REINDEX TABLE items")
+                k.execute("ANALYZE items")
+        sql = blocks("coordinator").replace("dbname 'app'", "dbname 'postgres'").replace("user 'app'", "user 'bench'").replace("-c proven.recall=0.99", "-c proven.recall=1")
+        for i, s in enumerate(shards):
+            sql = sql.replace(f"host '10.0.0.1{i}', port '5432'", f"host 'localhost', port '{s.port}'")
+        c.sql(sql)
+        load(c, table="whole", n=n_rows, vectors=base)
+        ask = "SELECT id, distance FROM nearest(%s, 10)"
+        want = lambda k, q: [r[0] for r in k.execute("SELECT id FROM whole ORDER BY embedding <=> %s, id LIMIT 10", (q,)).fetchall()]
+        with c.connect() as k:
+            register_vector(k)
+            vs = [HalfVector(np.asarray(q, dtype=np.float32)) for q in qs]
+            wrong = sum([r[0] for r in k.execute(ask, (q,)).fetchall()] != want(k, q) for q in vs)
+            plans = ["items_embedding" in str(k.execute("SELECT * FROM dblink(%s, format('EXPLAIN EXECUTE nearest(%%L, 10)', %s::halfvec)) AS t(line text)", (f"shard{i}", vs[0])).fetchall()) for i in range(2)]
+            check("X91 (a): docs/shards.md: a search of two shards at once gives the 10 nearest of all the rows", wrong == 0 and all(plans),
+                  f"{wrong} of {nq} searches differ from one table's; the shards read their index: {plans}")
+            shards[1].stop()
+            down = ""
+            try:
+                down = f"no error: {len(k.execute(ask, (vs[0],)).fetchall())} rows"
+            except psycopg.Error as e:
+                down = "error: " + str(e).split("\n")[0]
+            shards[1].start()
+            back = [r[0] for r in k.execute(ask, (vs[0],)).fetchall()] == want(k, vs[0])
+            check("X91 (b): with a shard down the search ends with an error, and it answers again once the shard is back", down.startswith("error") and back, f"{down[:120]}; after: {back}")
+            shards[0].sql("ALTER TABLE items RENAME TO items_real")
+            shards[0].sql("CREATE VIEW items AS SELECT id, embedding FROM items_real, pg_sleep(3)")
+            k.execute("SELECT dblink_disconnect(name) FROM shards")
+            k.execute("SET statement_timeout = 700")
+            t0, stopped = time.time(), ""
+            try:
+                k.execute(ask, (vs[1],)).fetchall()
+            except psycopg.errors.QueryCanceled:
+                stopped = f"canceled after {time.time() - t0:.1f} s"
+            k.execute("SET statement_timeout = 0")
+            left = k.execute("SELECT coalesce(array_length(dblink_get_connections(), 1), 0)").fetchone()[0]
+            shards[0].sql("DROP VIEW items")
+            shards[0].sql("ALTER TABLE items_real RENAME TO items")
+            again = sum([r[0] for r in k.execute(ask, (q,)).fetchall()] != want(k, q) for q in vs[:10])
+            check("X91 (c): a canceled search leaves no connection with an answer on its way, and the next ones are right", bool(stopped) and left == 0 and again == 0,
+                  f"{stopped or 'not canceled'}; {left} connections left; {again} of the next 10 searches differ")
+    finally:
+        for s in [c, *shards]:
+            s.destroy()
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":

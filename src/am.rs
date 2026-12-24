@@ -8115,9 +8115,10 @@ extension_sql!(
 -- where the shares are skewed to the low side (a Cornish-Fisher correction: shares of at most 1
 -- with a tail of low ones give a sample mean that falls above the true mean more often than a
 -- normal one would, and a sample with few low shares also measures a small spread). So a target
--- it reaches holds, at about 97.5% confidence, for the mean over other queries like the sample's,
--- and a small sample asks for more lists; with fewer than 100 queries the margin can fall short of
--- that, and a NOTICE says so. The share stored is at most the Wilson lower bound of the share of all the true nearest found, so that a
+-- it reaches holds, most of the time, for the mean over other queries like the sample's, and a small
+-- sample asks for more lists. It is a margin, not a guarantee: a kind of query rarer than one in the
+-- sample's size can be missing from the sample. With fewer than 100 queries the margin falls short more
+-- often, and a NOTICE says so. The share stored is at most the Wilson lower bound of the share of all the true nearest found, so that a
 -- sample in which every query found the same share still keeps a margin. An empty array clears
 -- the table. Returns the table stored (recall) beside the mean (mean). Only the table's owner may
 -- calibrate: the table changes what every role's searches at proven.recall find. It takes no lock
@@ -8258,7 +8259,7 @@ BEGIN
         RAISE EXCEPTION 'proven_calibrate: no query found a row' USING ERRCODE = 'invalid_parameter_value';
     END IF;
     IF n < 100 THEN
-        RAISE NOTICE 'proven_calibrate: % queries measured; with fewer than 100 the margin stored can fall short of 97.5%% confidence', n;
+        RAISE NOTICE 'proven_calibrate: % queries measured; use 100 or more: with fewer, the margin stored is often too small', n;
     END IF;
     -- (one query has no spread to measure: its standard error is taken as 0.5, the most a share
     -- has. g is the shares' skewness, from their first three moments; 1.5 = (2 z^2 + 1) / 6 at
@@ -8326,7 +8327,7 @@ extension_sql!(
 -- counts as one of the true k nearest if it is one of them, or if it is as near as the k-th of
 -- them (a tie, or a row written between the two searches). Run it in a REPEATABLE READ
 -- transaction so that both searches of a query see the same rows. Returns the queries that found
--- a row (measured), the mean share (recall), a lower bound for it at about 97.5% confidence
+-- a row (measured), the mean share (recall), that mean less a margin
 -- (recall_low: proven_calibrate's margin, from the shares' spread and skew, and at most the Wilson
 -- bound of all the true nearest found), the least share of one query (worst), the queries whose
 -- share was below the target (below: a target holds for the mean, not for each query), and the
@@ -8468,7 +8469,7 @@ BEGIN
         RAISE EXCEPTION 'proven_measure_recall: no query found a row' USING ERRCODE = 'invalid_parameter_value';
     END IF;
     IF n < 100 THEN
-        RAISE NOTICE 'proven_measure_recall: % queries measured; with fewer than 100 the bound can fall short of 97.5%% confidence', n;
+        RAISE NOTICE 'proven_measure_recall: % queries measured; use 100 or more: with fewer, recall_low is often too high', n;
     END IF;
     -- (as proven_calibrate's margin: g is the shares' skewness, and 1.5 = (2 z^2 + 1) / 6 at z = 2)
     mean := least(1, s1 / n);

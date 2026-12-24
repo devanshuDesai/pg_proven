@@ -1540,8 +1540,10 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   (`tests/once.py` X63, under a fault that holds a build 20 s in such a step: gone in 6.0 s; before
   this, the backend waited for the step). Any role that can create a temporary table can start such
   a build (red team round 26, A8).
-- **Recall.** At build, up to 200 indexed rows are used as queries to measure what share of the
-  true 10 nearest (and of the true 100: see below) 1, 2, 4, ... lists find; `proven.recall` searches the first count that reached
+- **Recall.** At build, up to 500 indexed rows are used as queries to measure what share of the
+  true 10 nearest (and of the true 100: see below) 1, 2, 4, ... lists find. The table keeps that share
+  less a margin (two standard errors, more where the shares are skewed to the low side, and never
+  more than Wilson's bound), so that a lucky sample does not pass a target the index misses; `proven.recall` searches the first count that reached
   the target (`SELECT * FROM proven_recall('idx'::regclass)` shows the table). `proven.recall` is a
   setting like any other: for a statement or a transaction (`SET LOCAL`), a role or a database
   (`ALTER ROLE app SET proven.recall = 0.95`, `ALTER DATABASE app SET proven.recall = 0.95`), or
@@ -1549,26 +1551,22 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   pgvector, whose HNSW and IVFFlat indexes search approximately by default, gets exact answers and
   their cost (on Cohere 1M 15 to 45 ms a query, at 10M 175 to 241 ms) until it sets it. It is a
   measurement on the index's own rows, not a guarantee: queries unlike the rows, and rows added
-  later, can do worse. Cohere's queries are such: at 10M rows (12,649 lists), 128 lists found
-  0.900 of their true 10 where the table says 0.9405, and 256 found 0.955 where it says 0.969; at
-  800k, 0.773 at 16 lists where it says 0.814, and within 0.004 of it from 128 lists. The count
-  that first reached the target is up to twice the one that reaches it in the table, and that
-  margin kept Cohere's queries at or above targets from 0.95 (0.95, 0.97 and 0.99 found 0.955,
-  0.982 and 0.997 at 10M), but not below (0.93 found 0.900). Those 10M figures are from an older
-  build. On partial indexes of Cohere 10M (library 8e9affdf, JOURNAL P104) the margin did not hold
-  as the rows grew: 0.99 found 0.987 at 1M, 0.977 at 2M and 0.9885 at 4M, and 0.85 found 0.844,
-  0.802 and 0.793. The table measures with the index's own rows, which past 1M rows are easier to
-  search than Cohere's queries. `proven_calibrate` on 500 real queries held every target at 4M and
-  all but 0.9 and 0.95 at 2M (P110), which found 0.884 and 0.9405. The timed queries were harder
-  than the calibration sample (P112): 2.3 to 2.7 standard errors of the difference harder than
-  queries 200 to 699, but only 0.6 to 1.5 harder than queries 700 to 999. The stored bound is a
-  lower bound for the mean over queries like the sample, not for any given set of queries: 200
-  other queries from the same source can fall 0.01 to 0.02 below a calibrated target. A count read between the two, which
+  later, can do worse. Through 0.3.1 the table held the plain mean over 200 rows, and
+  targets missed as the rows grew: on the first 2M rows of Cohere 10M, 0.85, 0.9, 0.95 and 0.99 found 0.802, 0.884, 0.9405 and 0.977 on 200
+  of its own queries. With 500 rows and the margin (0.3.2, open-search-bench JOURNAL P154), on the same 2M rows and all 1,000 queries, targets
+  0.8, 0.85, 0.9, 0.95, 0.97, 0.98, 0.99 and 0.995 found 0.839, 0.908, 0.908, 0.981, 0.981, 0.994, 0.994 and 0.999. The 200 hardest
+  of them found 0.884 at 0.9, and at least the target at every other one: a target is for the mean, not for each set of queries.
+  `proven_calibrate` on your own queries is still the better table. A count read between the two, which
   reaches the target in the table, missed it on every target at 10M (0.95 found 0.911), so
-  `proven.recall` does not do that. On two older sets the margin missed by a little near the
-  top: GloVe 1M (200 dimensions, cosine) 0.99 found 0.9886 (0.9 and 0.95 found 0.914 and 0.955),
-  and SIFT 500k (128 dimensions, L2) 0.995 found 0.9930 (0.9, 0.95 and 0.99 found 0.930, 0.974
-  and 0.992). On SIFT the default `proven.tail` (0.5) stops near 0.994 at any list count, where
+  `proven.recall` does not do that. In a simulation of many draws of the sample
+  (P154), on SIFT 500k, GloVe 1M and Cohere 1M with each set's own queries, every target from 0.85 to 0.995
+  held in at least 98% of the draws, and the misses were at most 0.003. The margin costs lists: 1.0 to 1.6 times
+  as many as before, and 3.7 times for 0.995 on SIFT.
+  Under inner product, 0.3.0 and 0.3.1 measured this table wrongly where the rows' lengths differ: with
+  lengths spread by 30%, 0.99 found 0.37 to 0.68 of the true 10. Exact searches, cosine, L2 and rows of
+  one length were right. After the update to 0.3.2, `REINDEX` such an index, or run `proven_calibrate` on it
+  with real queries. A target there now holds, but it reads most of the lists: an inner product
+  over rows of very uneven length is close to an exact search in cost. On SIFT the default `proven.tail` (0.5) stops near 0.994 at any list count, where
   the table, on the index's own rows, goes on to 0.9985; `proven.probes = 1024` with
   `proven.tail = 1` found 0.9986, the exact search's own share there (SIFT has tied distances),
   in 2.9 ms against 8.9 for the exact search. A target that no measured count reached searches
@@ -1587,8 +1585,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   they are when most queries find all their nearest and a few find far fewer (a Cornish-Fisher
   correction: there a sample that drew few of the low shares measures both a high mean and a
   small spread, so two standard errors alone are too few). The mean over all queries like the
-  sample's then reaches a target the stored share reaches, at about 97.5% confidence; one other
-  set of 500 such queries, with its own sampling error, finds less than the target about 8% of
+  sample's then reaches a target the stored share reaches, most of the time: it is a margin, not a
+  guarantee. A sample cannot show a kind of query it does not hold: if one query in 100 finds
+  nothing and the rest find everything, a sample of 100 misses that kind about once in three
+  (0.99^100 = 0.366), and then stores 0.996 where the mean is 0.99. One other
+  set of 500 queries like the sample's, with its own sampling error, finds less than the target about 8% of
   the time. On Cohere 800k (`lab/vec/calsplits.py` in open-search-bench: 1,000 random splits of
   1,000 queries into a sample and the rest), with two standard errors alone a sample of 100
   queries missed a target of 0.9 on the other 900 in 4.3% of splits after a load and 3.2% after
@@ -1642,8 +1643,7 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   To watch what a target finds as rows are added and queries drift,
   `SELECT * FROM proven_measure_recall('idx', 0.95, (SELECT array_agg(q) FROM public.samples))`
   searches each query at the target and exactly, and returns the mean share of the true 10 found
-  (`recall`), a lower bound for it at about 97.5% confidence (`recall_low`, as proven_calibrate's
-  margin), the worst query's share, how many queries fell below the target, and the mean time of
+  (`recall`), that mean less the margin proven_calibrate takes (`recall_low`), the worst query's share, how many queries fell below the target, and the mean time of
   each search. It stores nothing, so any role that may read the table may call it; but only the
   table's owner where the index's first key is an expression, the index has a predicate, or the
   table's row security applies to the caller, since those can call the owner's functions, which
@@ -2038,7 +2038,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   | | HNSW | 0.935 | 7 | 94.7% | | 264 | 118 |
 
   (a): tenant t has weight 1 / (t + 1), for its rows and its transactions alike: the largest
-  tenant holds about 19% of the rows and gets 19% of the transactions, the smallest 0.2%. More
+  tenant holds about 19% of the rows and gets 19% of the transactions, the smallest 0.2%. The recall
+  was measured after the run with the same share of queries for each tenant, not with these weights. More
   transactions then meet in one tenant, and more must fail, whatever the index. With retries,
   commits/s counts transactions finished, and the p99 runs from a transaction's first attempt to
   its COMMIT. That p99 leaves out the transactions still retrying when the run stopped, and a
