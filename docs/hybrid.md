@@ -41,8 +41,8 @@ To search one tenant, add `AND tenant = $3` to the first inner query and `WHERE 
 
 `proven.recall` sets the vector half as usual: 1, the default, is exact. The keyword half is always exact.
 
-On 200,000 rows (768 dimensions, made-up text, one client, lists of 20), the keyword half took 0.44 ms, the vector half 1.71 ms at `proven.recall` 0.99, and
-the fused query 2.49 ms (medians; other jobs shared the machine).
+On 200,000 rows (768 dimensions, made-up text, one client, lists of 20), the keyword half took 0.26 ms, the vector half 1.07 ms at `proven.recall` 0.99, and
+the fused query 1.54 ms (medians; other jobs shared the machine; `lab/vec/both.py` in [open-search-bench](https://github.com/devanshuDesai/open-search-bench)).
 
 ## The nearest rows among those with a word
 
@@ -58,10 +58,10 @@ The shorter `WHERE body ==> $1 ORDER BY embedding <=> $2` gives the same rows, b
 
 | matching rows | `body ==> $1`, sorted | `id = ANY (...)` | of that, the keyword search |
 |---:|---:|---:|---:|
-| 20 | 0.28 | 0.63 | 0.28 |
-| 200 | 0.61 | 0.64 | 0.28 |
-| 2,000 | 6.6 | 3.0 | 1.2 |
-| 19,809 | 48 | 17 | 13 |
+| 20 | 0.24 | 0.45 | 0.16 |
+| 200 | 0.58 | 0.63 | 0.27 |
+| 2,000 | 6.1 | 2.5 | 1.0 |
+| 19,809 (two runs) | 48, 49 | 17, 20 | 13, 22 |
 
 So use the shorter form only where a few hundred rows match at most. The same `id = ANY (...)` form takes the rows of any other index as the filter, such as one of PostGIS.
 
