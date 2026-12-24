@@ -80,9 +80,9 @@ pgvector's distance functions; a library upgraded without `ALTER EXTENSION vecto
 indexes built before an upgrade, are not checked, so run `proven_verify` on each index after
 upgrading pgvector), and
 cargo-pgrx 0.20.1. It builds and runs
-on Postgres 17 too (`--features pg17`). The code of 0.3.1 passed the whole `tests/once.py`: 325 checks
-on 18.7 with pgvector 1.0.0, 323 on 18.7 with 0.8.7, and 317 on 17.12 with 0.8.7, where P3/P4 and X68 are skipped (P3/P4's 0.2.0 library is built for
-Postgres 18 only, and X68 tests a hook that only 18 has). X89 is newer than those runs, and passed by itself on all three.
+on Postgres 17 too (`--features pg17`). The code of 0.3.2 passed the whole `tests/once.py` with
+pgvector 0.8.7: 356 checks on 18.7, and 350 on 17.12, where P3/P4 and X68 are skipped (P3/P4's 0.2.0 library is built for
+Postgres 18 only, and X68 tests a hook that only 18 has). The last whole run with pgvector 1.0.0 was 0.3.1's, on 18.7.
 On 17 the planner never takes a scan with only filter-column quals (Postgres 18 counts disabled
 plan nodes before cost; 17 does not), so the tests that read the cache through one check only the
 answers there:

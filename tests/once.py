@@ -4456,6 +4456,7 @@ def t_v1_verify_finds_damage():
         log0 = len(p.log())
         bad1, plans1 = exact(p, plan="index", nq=40)
         remade = "fails its checksum" in p.log()[log0:]
+        p.wait_log("made the cache of index", after=log0)  # (the planner reads the table until then)
         old_map = c.execute(q).fetchall()
         # Round 2: the file the first round made, damaged too; a new backend's search finds it, then the first
         # backend, which has that file mapped, checks its answers.
@@ -4464,6 +4465,7 @@ def t_v1_verify_finds_damage():
         log1 = len(p.log())
         bad2, plans2 = exact(p, plan="index", nq=40)
         remade2 = "fails its checksum" in p.log()[log1:]
+        p.wait_log("made the cache of index", after=log1)
         old_map2 = c.execute(q).fetchall()
         dropped = p.log()[log0:].count("this backend drops its")
         c.close()
