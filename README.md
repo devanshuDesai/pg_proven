@@ -56,6 +56,9 @@ SELECT id FROM docs ORDER BY tokens <<=>> $1 LIMIT 10;                         -
 stores as SQL. If your Postgres is a managed one that cannot have this extension, keep it, and add a
 [search server](docs/switch.md#from-a-managed-postgres-keep-it-and-add-a-search-server) that follows it.
 
+**With keyword ranking:** [`docs/hybrid.md`](docs/hybrid.md) puts a pg_bitbm25 index (exact BM25) beside a proven index on one
+table, and fuses the two. **Past one machine:** [`docs/shards.md`](docs/shards.md) splits a table over several.
+
 ## Install
 
 **From a package.** Each release after 0.3.0 has packages for Postgres 17 and 18, on x86-64 and ARM: a Debian

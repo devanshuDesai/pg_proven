@@ -14500,6 +14500,137 @@ def t_x91_shards():
             s.destroy()
 
 
+def t_x92_hybrid():
+    """X92: docs/hybrid.md, run as written, with pg_bitbm25 beside pg_proven (ONCE_BOTH names the bin directory of a Postgres that has
+    both; skipped without one). 20,000 rows of Cohere vectors, each with 12 made-up words. (a) The fused search gives what this test
+    fuses itself from a scan of the table and the keyword list, and the search among the rows with a word gives a scan's; (b) while two
+    sessions insert, delete and change both columns, the server is killed; after its recovery no acknowledged row is lost, each index
+    agrees with the table, and (c) so does a standby made after it, which then follows more writes and a REINDEX CONCURRENTLY of both."""
+    both = Path(os.environ.get("ONCE_BOTH", "/root/vecbench/pg-both/bin"))
+    if not (both.parent / "share/postgresql/extension/pg_bitbm25.control").exists():
+        return skip("X92", "no Postgres with pg_bitbm25 (ONCE_BOTH)")
+    text = (Path(__file__).resolve().parent.parent / "docs/hybrid.md").read_text()
+    block = lambda kind: "\n".join(re.findall(rf"^```sql {kind}\n(.*?)^```$", text, re.M | re.S))
+    n_rows, draw = 20_000, np.random.default_rng(92)
+    base = cohere(100_000)
+    words = lambda rng: " ".join(f"w{int(x)}" for x in np.minimum(rng.zipf(1.3, 12), 5000))
+    row = lambda i, rng: (i, i % 50, words(rng), HalfVector(np.asarray(base[i % len(base)], dtype=np.float32)))
+    p = Node("both", 28983, bin=both).init(conf="autovacuum_naptime = 5s\n").start()
+    s = Node("both_standby", 28984, bin=both)
+
+    def agree(node, seed):
+        """Searches of each index against the table itself: how many differ, of 60."""
+        rng, bad = np.random.default_rng(seed), 0
+        with node.connect() as c:
+            register_vector(c)
+            for i in range(20):
+                q, w = HalfVector(np.asarray(base[-1 - i], dtype=np.float32)), f"w{int(rng.integers(1, 200))}"
+                near = "SELECT id FROM docs ORDER BY embedding <=> %s, id LIMIT 10"
+                c.execute("SET enable_seqscan = off")
+                fast = [r[0] for r in c.execute("SELECT id FROM docs ORDER BY embedding <=> %s LIMIT 10", (q,)).fetchall()]
+                found = {r[0] for r in c.execute("SELECT id FROM docs WHERE body ==> %s", (w,)).fetchall()}
+                among = [r[0] for r in c.execute("SELECT id FROM docs WHERE body ==> %s ORDER BY embedding <=> %s LIMIT 10", (w, q)).fetchall()]
+                c.execute("SET enable_seqscan = on; SET enable_indexscan = off; SET enable_bitmapscan = off")
+                dist = lambda ids: sorted(r[0] for r in c.execute("SELECT embedding <=> %s FROM docs WHERE id = ANY(%s)", (q, ids)).fetchall())
+                bad += dist(fast) != dist([r[0] for r in c.execute(near, (q,)).fetchall()])
+                bad += found != {r[0] for r in c.execute(r"SELECT id FROM docs WHERE body ~ %s", (rf"\m{w}\M",)).fetchall()}
+                bad += dist(among) != dist([r[0] for r in c.execute(r"SELECT id FROM docs WHERE body ~ %s ORDER BY embedding <=> %s, id LIMIT 10", (rf"\m{w}\M", q)).fetchall()])
+                c.execute("RESET ALL")
+        return bad
+
+    try:
+        p.sql(block("setup"))
+        with p.connect() as c:
+            register_vector(c)
+            with c.cursor().copy("COPY docs FROM STDIN WITH (FORMAT BINARY)") as cp:
+                cp.set_types(["int8", "int4", "text", "halfvec"])
+                for i in range(n_rows):
+                    cp.write_row(row(i, draw))
+            c.execute("REINDEX TABLE docs")
+            c.execute("VACUUM ANALYZE docs")
+            c.execute(block("search"))
+            c.execute(block("among"))
+            wrong, plans = 0, set()
+            for i in range(20):
+                q, w = HalfVector(np.asarray(base[-1 - i], dtype=np.float32)), f"w{i + 2} OR w{3 * i + 7}"
+                lit = "'" + q.to_text() + "'"
+                got = c.execute(f"EXECUTE hybrid('{w}', {lit})").fetchall()
+                kw = [r[0] for r in c.execute("SELECT id, bitbm25.score(ctid) AS s FROM docs WHERE body ==> %s ORDER BY s DESC, id LIMIT 50", (w,)).fetchall()]
+                c.execute("SET enable_indexscan = off")
+                vec = [r[0] for r in c.execute("SELECT id FROM docs ORDER BY embedding <=> %s, id LIMIT 50", (q,)).fetchall()]
+                c.execute("RESET enable_indexscan")
+                score = {}
+                for l in (kw, vec):
+                    for k, x in enumerate(l):
+                        score[x] = score.get(x, 0) + 1 / (61 + k)
+                want = sorted(score.items(), key=lambda t: (-round(t[1], 12), t[0]))[:10]
+                wrong += [r[0] for r in got] != [x for x, _ in want] or any(abs(float(r[1]) - v) > 1e-9 for r, (_, v) in zip(got, want))
+                plan = str(c.execute(f"EXPLAIN EXECUTE hybrid('{w}', {lit})").fetchall())
+                plans.add(("docs_embedding" in plan, "docs_words" in plan or "bitbm25" in plan.lower()))
+        bad = agree(p, 1)
+        check("X92 (a): docs/hybrid.md: the fused search is the fusion of the two exact lists, by both indexes, and each index agrees with the table",
+              wrong == 0 and plans == {(True, True)} and bad == 0, f"{wrong} of 20 fused searches differ; plans by (vector, keyword) index: {plans}; {bad} of 60 searches differ from the table")
+        done, stop, errors = [dict(), dict()], threading.Event(), []
+
+        def writer(w):
+            rng, i = np.random.default_rng(w), 1_000_000 * (w + 1)
+            try:
+                with p.connect() as c:
+                    register_vector(c)
+                    while not stop.is_set():
+                        r = row(i, rng)
+                        c.execute("INSERT INTO docs VALUES (%s, %s, %s, %s)", r)
+                        done[w][i] = r[2]
+                        if i % 3 == 0:
+                            new = words(rng)
+                            done[w].pop(i - 1, None)  # (in doubt until the answer comes)
+                            c.execute("UPDATE docs SET body = %s, embedding = %s WHERE id = %s", (new, r[3], i - 1))
+                            done[w][i - 1] = new
+                        if i % 5 == 0:
+                            done[w].pop(i - 2, None)
+                            c.execute("DELETE FROM docs WHERE id = %s", (i - 2,))
+                            done[w][i - 2] = None
+                        i += 1
+            except psycopg.Error as e:
+                errors.append(str(e).split("\n")[0])
+
+        ts = [threading.Thread(target=writer, args=(w,)) for w in (0, 1)]
+        for t in ts:
+            t.start()
+        time.sleep(8)
+        os.kill(int((p.dir / "postmaster.pid").read_text().split()[0]), signal.SIGKILL)
+        for t in ts:  # (each writes on until its connection ends)
+            t.join(20)
+        stop.set()
+        time.sleep(1)
+        # (the killed server's lock files go by hand: where its process entry is not yet reaped, a start takes it for alive)
+        for f in ("postmaster.pid", f".s.PGSQL.{p.port}.lock"):
+            (p.dir / f).unlink(missing_ok=True)
+        p.start()
+        acked = {**done[0], **done[1]}
+        here = dict(p.sql("SELECT id, body FROM docs WHERE id >= 1000000"))
+        lost = sum(here.get(i) != b for i, b in acked.items())
+        bad = agree(p, 2)
+        check("X92 (b): the server killed under writes: no acknowledged row is lost, and both indexes agree with the table",
+              len(acked) > 300 and lost == 0 and bad == 0 and len(errors) == 2 and "was not properly shut down" in p.log(),
+              f"{len(acked)} rows written, {lost} not as acknowledged; {bad} of 60 searches differ; the writers ended with {errors[:1]}")
+        s.standby_of(p).start()
+        with p.connect() as c:
+            register_vector(c)
+            for i in range(5_000_000, 5_000_500):
+                c.execute("INSERT INTO docs VALUES (%s, %s, %s, %s)", row(i, draw))
+            c.execute("DELETE FROM docs WHERE id % 7 = 0")
+            c.execute("REINDEX INDEX CONCURRENTLY docs_words")
+            c.execute("REINDEX INDEX CONCURRENTLY docs_embedding")
+        s.caught_up(p)
+        bad, there = agree(s, 3), agree(p, 3)
+        check("X92 (c): a standby follows writes and a REINDEX CONCURRENTLY of both indexes, and both agree with the table there",
+              bad == 0 and there == 0 and s.one("SELECT count(*) FROM docs") == p.one("SELECT count(*) FROM docs"), f"{bad} of 60 searches differ on the standby, {there} on the primary")
+    finally:
+        s.destroy()
+        p.destroy()
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":
