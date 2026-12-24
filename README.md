@@ -1015,6 +1015,11 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   sort (1.6 ms there; `tests/once.py` X59). Or write such a query as a `UNION ALL` of one `ORDER
   BY ... LIMIT k` search a branch, with an outer `ORDER BY ... LIMIT k`: each branch searches the
   index (1.7 to 2.0 ms there; red team round 25, A3 and B3).
+  A large tenant can also have an index of its own (`CREATE INDEX ON items USING proven (embedding
+  vector_cosine_ops) WHERE tenant_id = 7`) or a partition. On Cohere 1M this took about 27% less server
+  CPU a query than the filter for a tenant of 1,000 rows, and about 40% less for one of 100, for the same
+  rows (open-search-bench JOURNAL P156). The planner looks at each index for each query, so this fits
+  tens or hundreds of tenants, not thousands.
   (A backend keeps the bitmaps of its last eight sets of filter values, so a filter it has seen
   does not read the columns, 8 bytes a row each, again. A value it has not seen costs that pass:
   0.59 ms at Cohere 1M, where the same tenant on every query took 0.34 ms and a new one on each
