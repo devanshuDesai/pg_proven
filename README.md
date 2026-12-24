@@ -63,7 +63,7 @@ table, and fuses the two. **Past one machine:** [`docs/shards.md`](docs/shards.m
 
 **From a package.** Each release after 0.3.0 has packages for Postgres 17 and 18, on x86-64 and ARM: a Debian
 package for the Postgres of apt.postgresql.org, Debian, Ubuntu and the official Docker images, and a tar file with an
-`install.sh` for other Linux systems (glibc 2.36 or newer). In a Dockerfile, with VERSION as the release's:
+`install.sh` for other Linux systems (glibc 2.34 or newer). In a Dockerfile, with VERSION as the release's:
 
 ```dockerfile
 FROM pgvector/pgvector:pg18-trixie

@@ -11,14 +11,14 @@ Move if these are true:
 - You run Postgres 17 or 18 yourself, or can add an extension to it. Most managed services do not let you: there, keep
   your database and [add a search server](#from-a-managed-postgres-keep-it-and-add-a-search-server).
 - One index holds up to about 10 million vectors, the largest index we measured. For more, partition the table or
-  use several servers. Postgres does not split a table over servers for you.
+  use several servers. Postgres does not split a table over servers for you: [`shards.md`](shards.md) has the SQL to do it.
 - You can write SQL. There is no REST or gRPC API.
 
 Do not move for these. Postgres with this extension does not have them:
 
-- automatic sharding over machines, or an index on object storage;
+- automatic sharding over machines ([`shards.md`](shards.md) is the way by hand), or an index on object storage;
 - a server that makes the embeddings or reranks the results (call a model from the application);
-- BM25 ranking. Postgres's own `ts_rank_cd` ranks keyword matches in another way. BM25 needs another extension;
+- BM25 ranking. Postgres's own `ts_rank_cd` ranks keyword matches in another way. BM25 needs another extension: [`hybrid.md`](hybrid.md) puts pg_bitbm25 beside this one;
 - a build of the index on a GPU.
 
 ## What to expect

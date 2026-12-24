@@ -21,7 +21,7 @@ jobs:
         pg: [17, 18]
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    container: debian:bookworm  # (the oldest C library served: 2.36)
+    container: debian:bookworm  # (C library 2.36; the packages need 2.34 or newer)
     env:
       DEBIAN_FRONTEND: noninteractive
     steps:
