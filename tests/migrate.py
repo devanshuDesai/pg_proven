@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """tools/proven_migrate.py against a real server of each store it reads.
 
-    ONCE_ROOT=DIR ONCE_BIN=PG/bin python tests/migrate.py qdrant|weaviate|chroma|milvus|pinecone|opensearch|elasticsearch SERVER_BINARY
+    ONCE_ROOT=DIR ONCE_BIN=PG/bin python tests/migrate.py qdrant|weaviate|chroma|milvus|pinecone|opensearch|elasticsearch|standin SERVER_BINARY
 
 It starts the store and a Postgres, puts records in the store (Cohere vectors, with metadata of each JSON kind, texts in
 several scripts, quotes and control characters), and runs the tool as a user does: look; create; from then on an
@@ -11,16 +11,18 @@ did not write to both (copy --overwrite, prune). Run it where only loopback is u
 listen on every interface. `pinecone` takes no server: Pinecone's emulator is not used, but a stand-in in this file that
 answers the calls in the form Pinecone's own Python client (11.1) reads. That shows the tool's part, not Pinecone's.
 `opensearch` and `elasticsearch` take no server either: the test uses the one at ELASTIC_URL, and replaces its index `docs`.
+`standin` is a small server in this file that answers as OpenSearch does to the calls the tool makes, with documents in shards by their routing. It shows the
+tool's part, and what the tool must refuse: an index that leaves its vectors out of _source, an alias of two indexes, one _id in two shards.
 `milvus` with no binary uses the server at port 19530 (a full one: a binary is Milvus Lite's), and tests 2-byte vectors too.
-MIGRATE_N sets the records (20,000)."""
-import http.server, json, os, random, re, shutil, struct, subprocess, sys, threading, time, urllib.parse, urllib.request, uuid
+MIGRATE_N sets the records (20,000). ONCE_TOOL names another version of the tool, to see a test fail on it."""
+import hashlib, http.server, json, os, random, re, shutil, struct, subprocess, sys, threading, time, urllib.parse, urllib.request, uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import once
 
 N, D = int(os.environ.get("MIGRATE_N", "20000")), 768
-TOOL = Path(__file__).resolve().parent.parent / "tools" / "proven_migrate.py"
+TOOL = once.TOOL
 TEXTS = ["plain", "it's \"quoted\" \\ back\\slash", "日本語のテキスト", "tab\tline\nend", "emoji 🎯 and \u200b", "{json: [like]}", "", "a\u0007b", "Ünïcödé", "back\\u0000slash", "zero\0byte"]
 
 
@@ -367,6 +369,172 @@ class Elastic(Store):
         return out
 
 
+class StandIn(Elastic):
+    """OpenSearch's answers (3.x's form) to the calls that the tool and `Elastic` above make, from memory. A document is kept by its shard and _id, as a
+    Lucene shard keeps it; what the mapping's _source leaves out is not in the documents given back, though a search by it works."""
+
+    url = "http://127.0.0.1:9201"
+
+    def __init__(self, binary, root):
+        self.indexes, self.aliases, self.scrolls, store = {}, {}, {}, self
+        crc = lambda x: int.from_bytes(hashlib.md5(x.encode()).digest()[:4])
+
+        def leave_out(source, conf):
+            def walk(x, path):
+                return {k: walk(v, f"{path}{k}.") if isinstance(v, dict) else v for k, v in x.items()
+                        if not any(re.fullmatch(re.escape(p).replace(r"\*", ".*"), path + k) for p in conf.get("excludes", []))}
+            return walk(source, "")
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def say(self, body, code=200):
+                b = json.dumps(body).encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def named(self, name):
+                return store.aliases.get(name) or [n for n in store.indexes if n == name]
+
+            def hits(self, names, found):
+                return [{"_index": n, "_id": i, "_score": 1.0, **({"_routing": r} if r else {}), "_source": leave_out(s, store.indexes[n]["mappings"].get("_source") or {})} for n, i, r, s in found]
+
+            def answer(self):
+                u = urllib.parse.urlparse(self.path)
+                asked, at = urllib.parse.parse_qs(u.query), [urllib.parse.unquote(x) for x in u.path.strip("/").split("/")]
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if at == [""]:
+                    return self.say({"version": {"distribution": "opensearch", "number": "3.10.1"}})
+                if at == ["_bulk"]:
+                    lines, items = [json.loads(x) for x in raw.decode().splitlines()], []
+                    while lines:
+                        (what, d), = lines.pop(0).items()
+                        docs, key = store.indexes[d["_index"]]["docs"], (crc(d.get("routing") or d["_id"]) % 3, d["_id"])
+                        if what == "index":
+                            docs[key] = (d.get("routing"), lines.pop(0))
+                        else:
+                            docs.pop(key, None)
+                        items.append({what: {"status": 200}})
+                    return self.say({"items": items})
+                body = json.loads(raw) if raw else {}
+                if at == ["_search", "scroll"]:
+                    if self.command == "DELETE":
+                        store.scrolls.pop(body["scroll_id"], None)
+                        return self.say({"succeeded": True})
+                    size, left = store.scrolls[body["scroll_id"]]
+                    page, store.scrolls[body["scroll_id"]] = left[:size], (size, left[size:])
+                    return self.say({"_scroll_id": body["scroll_id"], "_shards": {"failed": 0}, "hits": {"hits": self.hits([], page)}})
+                names = self.named(at[0])
+                if len(at) == 1 and self.command == "PUT":
+                    store.indexes[at[0]] = {"settings": {"index": {"number_of_shards": "3", "knn": "true"}}, "mappings": body["mappings"], "docs": {}}
+                    return self.say({"acknowledged": True})
+                if not names:
+                    return self.say({"error": "no such index"}, 404)
+                if len(at) == 1 and self.command == "DELETE":
+                    del store.indexes[at[0]]
+                    return self.say({"acknowledged": True})
+                if len(at) == 1:
+                    return self.say({n: {k: store.indexes[n][k] for k in ("settings", "mappings")} for n in names})
+                docs = [(n, i, r, s) for n in names for (_, i), (r, s) in list(store.indexes[n]["docs"].items())]
+                if at[1] == "_refresh":
+                    return self.say({"_shards": {"failed": 0}})
+                if at[1] == "_settings":
+                    return self.say({n: {} for n in names})
+                if at[1] == "_count":
+                    return self.say({"count": len(docs)})
+                if at[1] == "_mget":  # (by the shard that the _id alone gives)
+                    d = store.indexes[names[0]]["docs"]
+                    got = [(names[0], i, *d[crc(i) % 3, i]) if (crc(i) % 3, i) in d else i for i in body["ids"]]
+                    return self.say({"docs": [{"_id": g, "found": False} if isinstance(g, str) else {**self.hits([], [g])[0], "found": True} for g in got]})
+                q = body.get("query") or {}
+                if "ids" in q:
+                    docs = [d for d in docs if d[1] in set(q["ids"]["values"])]
+                if "knn" in q:
+                    (field, k), = q["knn"].items()
+                    deep = lambda x, keys: deep((x or {}).get(keys[0]), keys[1:]) if keys else x  # (the field can be in an object)
+                    docs = [d for d in docs if deep(d[3], field.split("."))]
+                    x, v = once.np.array([deep(d[3], field.split(".")) for d in docs]).reshape(len(docs), -1), once.np.array(k["vector"])
+                    far = -(x @ v) / once.np.linalg.norm(x, axis=1) if "cosinesimil" in json.dumps(store.indexes[names[0]]["mappings"]["properties"].get(field)) else once.np.linalg.norm(x - v, axis=1) if docs else x[:, 0]
+                    docs = [docs[j] for j in once.np.argsort(far)[: k["k"]]]
+                if s := body.get("slice"):
+                    docs = [d for d in docs if crc("slice" + d[1]) % s["max"] == s["id"]]
+                size, more = body.get("size", 10), {}
+                if "scroll" in asked:
+                    more["_scroll_id"] = f"s{len(store.scrolls)}-{time.time()}"
+                    store.scrolls[more["_scroll_id"]] = (size, docs[size:])
+                self.say({**more, "timed_out": False, "_shards": {"failed": 0}, "hits": {"total": {"value": len(docs)}, "hits": self.hits([], docs[:size])}})
+
+            do_GET = do_POST = do_PUT = do_DELETE = answer
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 9201), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.ready()
+        self.make()
+
+    def stop(self):
+        self.server.shutdown()
+
+
+def refuses_elastic(store, node, dsn):
+    """M3 and M4 of the review of 0.3.1: what the tool must not copy from OpenSearch or Elasticsearch, since the copy would lose something and look whole."""
+    def tool(step, name, *args):
+        r = subprocess.run([sys.executable, "-I", "-B", str(TOOL), "opensearch", "--url", store.url, "--name", name, "--dsn", dsn, "--table", name.replace("-", "_"), *args, step], capture_output=True, text=True, timeout=300)
+        print(f"--- {name}: {step} ({r.returncode})\n{r.stdout}{r.stderr}", flush=True)
+        return r.returncode, r.stdout + r.stderr
+
+    vector = {"type": "knn_vector", "dimension": 3, "method": {"name": "hnsw", "space_type": "l2", "engine": "faiss"}}
+
+    def index(name, source, n=40, field="embedding", more=()):
+        call("PUT", f"{store.url}/{name}", {"mappings": {"properties": {**({"inner": {"properties": {"v": vector}}} if field == "inner.v" else {field: vector}), "title": {"type": "text"}}, **({"_source": source} if source else {})}})
+        put = lambda i: {"title": f"{name} {i}", **({"inner": {"v": [i, 1, 2]}} if field == "inner.v" else {field: [i, 1, 2]})}
+        store.bulk([x for i in range(n) for x in ({"index": {"_index": name, "_id": str(i)}}, put(i))])
+        if more:
+            store.bulk([x for i, r in more for x in ({"index": {"_index": name, "_id": i, "routing": r}}, put(int(i)))])
+
+    here = lambda name: node.one("SELECT to_regclass(%s) IS NOT NULL", name) and node.one(f"SELECT count(*) FROM {name}")
+    cases = {"excluded": ({"excludes": ["embedding"]}, "embedding"), "wild": ({"excludes": ["emb*"]}, "embedding"), "above": ({"excludes": ["inner"]}, "inner.v"), "notin": ({"includes": ["title"]}, "embedding"),
+             "disabled": ({"mode": "disabled"}, "embedding"), "off": ({"enabled": False}, "embedding")}
+    got = {}
+    for name, (source, field) in cases.items():
+        index(name, source, field=field)
+        code, said = tool("copy", name)
+        got[name] = code != 0 and "_source" in said and not here(name)
+    index("partly", {"excludes": ["title"]})
+    code, said = tool("copy", "partly")
+    got["the vector stays"] = code == 0 and here("partly") == 40 and "a part of each document" in said and node.one("SELECT count(embedding) FROM partly") == 40
+    once.check("standin: an index that leaves the vectors out of the documents it gives back is refused before the table is made, whatever its mapping says it with", all(got.values()), f"{got}")
+
+    index("january", None)
+    index("february", None)
+    store.aliases["history"], store.aliases["one-name"] = ["january", "february"], ["january"]
+    code, said = tool("copy", "history")
+    single = tool("copy", "one-name")
+    once.check("standin: an alias of two indexes is refused, as both can have a document of one _id; an alias of one is copied", code and "_id" in said and "january" in said and not here("history") and single[0] == 0 and here("one_name") == 40, "")
+    twice = [(str(7), r) for r in ("a", "b", "c", "d", "e", "f")]
+    index("routed", None, more=twice)
+    code, said = tool("copy", "routed")
+    call("POST", f"{store.url}/routed/_refresh")
+    held = call("GET", f"{store.url}/routed/_count")["count"]
+    once.check("standin: two documents of one _id, in two shards by their routings, are refused", held > 40 and code and "different routings" in said and not here("routed"), f"{held} documents of 40 _ids; {here('routed')} rows")
+
+    # a source that gives its vectors when it is copied, and not when it is checked; and rows with no vector that both have
+    index("later", None)
+    first = tool("copy", "later")[0], tool("check", "later", "--queries-from-rows", "5")[0]
+    node.sql("UPDATE later SET embedding = NULL")
+    for (_, d) in store.indexes["later"]["docs"].values():
+        d.pop("embedding")
+    code, said = tool("check", "later")
+    store.bulk([{"index": {"_index": "later", "_id": "x"}}, {"title": "has one", "embedding": [1, 1, 1]}])
+    again = tool("copy", "later")
+    code2, said2 = tool("check", "later")
+    once.check("standin: check does not pass a copy with no vector at all, and tells of the rows that have none", first == (0, 0) and code and "no row of later has a vector" in said and "40 of 41 rows have no vector" in again[1] and code2 == 0 and "have no vector in embedding" in said2 and "1 searches" in said2, "")
+
+
 def record(store, i, version=0):
     m = meta(i, store.flat)
     if version:
@@ -461,7 +629,7 @@ def two_byte_vectors(store, node, dsn):
 
 def main():
     name, binary = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else None)
-    kinds = {"qdrant": Qdrant, "weaviate": Weaviate, "chroma": Chroma, "milvus": Milvus, "pinecone": Pinecone, "opensearch": Elastic, "elasticsearch": Elastic}
+    kinds = {"qdrant": Qdrant, "weaviate": Weaviate, "chroma": Chroma, "milvus": Milvus, "pinecone": Pinecone, "opensearch": Elastic, "elasticsearch": Elastic, "standin": StandIn}
     node = once.Node("migrate", 28980).init().start()
     once.extensions(node)
     root = node.dir.parent / f"migrate-{name}"
@@ -476,7 +644,7 @@ def main():
         # (only a copy that makes the table needs --type: the later steps read it from the table)
         typed = store.args if step in ("look", "create", "copy") else [x for x in store.args if x not in ("--type", "vector", "halfvec")]
         t0 = time.time()
-        r = subprocess.run([sys.executable, "-I", "-B", str(TOOL), name, "--url", store.url, "--name", collection, "--dsn", dsn, "--table", "docs", *typed,
+        r = subprocess.run([sys.executable, "-I", "-B", str(TOOL), "opensearch" if name == "standin" else name, "--url", store.url, "--name", collection, "--dsn", dsn, "--table", "docs", *typed,
                             "--filter", "tenant_id:bigint", "--filter", "price:float8", *args, step], capture_output=True, text=True, timeout=900, env=dict(os.environ) | {"SOURCE_API_KEY": "" if name != "pinecone" else "k"})
         print(f"--- {step} {' '.join(args)} ({time.time() - t0:.1f} s)\n{r.stdout}{r.stderr}", flush=True)
         if (r.returncode != 0) != fails:
@@ -490,7 +658,7 @@ def main():
         looked = tool("look")
         once.check(f"{name}: look tells the records, the vectors and the metadata keys", f"{N + (name == 'weaviate'):,} records" in looked and f"({D})" in looked and re.search(r"tenant_id: in 100%, \d+ values, bigint", looked), "")
         made = tool("create")
-        once.check(f"{name}: create makes the table and tells how to write to it", node.one("SELECT count(*) FROM docs") == 0 and f"ON CONFLICT ({'\"namespace\", ' if ns else ''}\"id\")" in made, "")
+        once.check(f"{name}: create makes the table and tells how to write to it", node.one("SELECT count(*) FROM docs") == 0 and 'ON CONFLICT (' + ('"namespace", ' if ns else '') + '"id")' in made, "")
 
         # the application, writing to both stores while the copy goes on
         stop, errors, n_app = threading.Event(), [], [0]
@@ -505,6 +673,16 @@ def main():
         def where(k, m):
             return ({"weaviate": lambda: f"team{m['tenant_id'] % 5}", "pinecone": lambda: store.space(k)}[name](),) if ns else ()
 
+        def upsert(c, k, r):
+            """The application's write of a record to Postgres."""
+            v = {"embedding": r[0], "small": r[0][:32], "inner_small": r[0][:32], "tokens": [r[0][a : a + 16] for a in range(0, 16 * (1 + len(r[1]["title"]) % 3), 16)]}
+            m = kept({p: x for p, x in r[1].items() if name != "weaviate" or p != "nested"} | ({"inner": {"note": "kept"}} if elastic else {}))
+            sets = [[json.dumps(x) for x in v[e]] if e == "tokens" else json.dumps(v[e]) for e in extra]
+            args = (*where(k, m), k, *([kept(r[2])] if said else []), json.dumps(m), json.dumps(v["embedding"]), *sets)
+            types = ["text"] * (1 + ns + len(said)) + ["jsonb", typ, *extra.values()]
+            c.execute(f"INSERT INTO docs ({cols}) VALUES ({', '.join('%s::' + x for x in types)}) ON CONFLICT ({'namespace, id' if ns else 'id'}) DO UPDATE SET "
+                      + ", ".join(f"{x} = excluded.{x}" for x in [*said, "metadata", "embedding", *extra]), args)
+
         def app():
             try:
                 with node.connect() as c:
@@ -517,13 +695,7 @@ def main():
                             c.execute("DELETE FROM docs WHERE id = %s", (k,))
                         else:
                             store.put({k: r})
-                            v = {"embedding": r[0], "small": r[0][:32], "inner_small": r[0][:32], "tokens": [r[0][a : a + 16] for a in range(0, 16 * (1 + len(r[1]["title"]) % 3), 16)]}
-                            m = kept({p: x for p, x in r[1].items() if name != "weaviate" or p != "nested"} | ({"inner": {"note": "kept"}} if elastic else {}))
-                            sets = [[json.dumps(x) for x in v[e]] if e == "tokens" else json.dumps(v[e]) for e in extra]
-                            args = (*where(k, m), k, *([kept(r[2])] if said else []), json.dumps(m), json.dumps(v["embedding"]), *sets)
-                            types = ["text"] * (1 + ns + len(said)) + ["jsonb", typ, *extra.values()]
-                            c.execute(f"INSERT INTO docs ({cols}) VALUES ({', '.join('%s::' + x for x in types)}) ON CONFLICT ({'namespace, id' if ns else 'id'}) DO UPDATE SET "
-                                      + ", ".join(f"{x} = excluded.{x}" for x in [*said, "metadata", "embedding", *extra]), args)
+                            upsert(c, k, r)
                         n_app[0] += 1
                         time.sleep(0.004)
             except Exception as e:
@@ -549,7 +721,48 @@ def main():
         found = [float(x) for x in re.findall(r"proven at 0.99, over the connection: found ([0-9.]+)", checked)]
         once.check(f"{name}: check finds the same, and proven's recall on it at least 0.97", "the same in both" in checked and "DIFFERENT" not in checked and found and min(found) >= 0.97, f"{found}")
         used = [r[0] for r in node.sql("SELECT indexname FROM pg_indexes WHERE tablename = 'docs' AND indexdef LIKE '%USING proven%' ORDER BY 1")]
-        once.check(f"{name}: each vector has its proven index, which holds the filters", len(used) == {"qdrant": 3, "opensearch": 2, "elasticsearch": 2}.get(name, 1), f"{used}")
+        once.check(f"{name}: each vector has its proven index, which holds the filters", len(used) == {"qdrant": 3, "opensearch": 2, "elasticsearch": 2, "standin": 2}.get(name, 1), f"{used}")
+
+        # two writers of one record (M2 of the review of 0.3.1): A deletes it in the store and is held up; B writes it again to both; then A deletes the row
+        lock = re.search(r"SELECT (pg_advisory_xact_lock\(.*\));", made)
+        text_said, said = said, ["document"] if name == "chroma" else []
+        one, two_ = store.key(5), store.key(6)
+        outcome = {}
+        for k, i, locked in ((one, 5, True), (two_, 6, False)):
+            store.put({k: record(store, i, 21)[1]})
+            with node.connect() as c:
+                upsert(c, k, record(store, i, 21)[1])
+            space = where(k, record(store, i)[1][1])
+            waits = f"SELECT {lock[1].replace('<namespace>', '%s').replace('<id>', '%s')}" if lock else "SELECT 1"
+            a, b = node.connect(autocommit=False), node.connect(autocommit=False)
+            if locked:
+                a.execute(waits, (*space, k) if lock else None)
+            store.drop([k])
+
+            def writer_b():
+                if locked:
+                    b.execute(waits, (*space, k) if lock else None)
+                store.put({k: record(store, i, 22)[1]})
+                upsert(b, k, record(store, i, 22)[1])
+                b.commit()
+
+            w = threading.Thread(target=writer_b)
+            w.start()
+            w.join(1.5)
+            held = w.is_alive()
+            a.execute("DELETE FROM docs WHERE id = %s", (k,))
+            a.commit()
+            w.join()
+            a.close()
+            b.close()
+            outcome["with the lock" if locked else "without"] = held, len(differ(store, node, halfvec, ns)[0])
+        missed = tool("check", "--queries-from-rows", "5", fails=True) if outcome["without"][1] else ""
+        tool("copy", "--overwrite")
+        tool("prune", "--wait", "0")
+        tool("check", "--queries-from-rows", "5")
+        once.check(f"{name}: two writers of one record, with the lock that create prints, leave the two stores the same; without it they do not, check says so when they have ended, and copy --overwrite and prune put it right",
+                   lock and outcome == {"with the lock": (True, 0), "without": (False, 1)} and "DIFFERENT" in missed and not differ(store, node, halfvec, ns)[0], f"(the second waited, records that differ) {outcome}")
+        said = text_said
 
         # an application that writes to the store alone: check says so, a second pass and prune put it right
         store.put(dict(record(store, i, 7) for i in range(0, 600)))
@@ -560,6 +773,14 @@ def main():
         tool("prune", "--wait", "0")
         bad, there, here, scaled = differ(store, node, halfvec, ns)
         once.check(f"{name}: writes that went to the store alone: check fails, copy --overwrite and prune give every record", "is not the same as the source" in said and not bad and there == here, f"{len(bad)} of {there:,} differ {bad[:3]}")
+
+        # with a sample as large as the table, check reads every row: it finds the one that differs, wherever it is
+        whole = tool("check", "--sample", str(2 * N), "--batch", "300", "--queries-from-rows", "5")
+        odd = node.sql("SELECT id FROM docs ORDER BY id OFFSET 2345 LIMIT 1")[0][0]
+        node.sql("UPDATE docs SET metadata = metadata || '{\"odd\": 1}' WHERE id = %s", odd)
+        one = tool("check", "--sample", str(2 * N), "--batch", "300", "--queries-from-rows", "5", fails=True)
+        tool("copy", "--overwrite")
+        once.check(f"{name}: check with a sample of the table's size reads every record, and finds the only one that differs", f"{here:,} records: {here:,} the same" in whole and f"{here:,} records: {here - 1:,} the same" in one and repr(odd) in one and not differ(store, node, halfvec, ns)[0], f"{here:,} rows, {odd}")
 
         # a copy that stopped, then --overwrite: the rows from before the stop must be looked at too
         two = ("--table", "docs2")
@@ -621,6 +842,57 @@ def main():
         tool("copy", *two)
         tool("check", "--queries-from-rows", "10", *two)
         once.check(f"{name}: check does not pass a table with no index; copy makes it", "no whole proven index on embedding" in bare, "")
+        # the table's name on another table (M1 of the review of 0.3.1)
+        old_rows = node.one("SELECT count(*) FROM docs2")
+        node.sql("ALTER TABLE docs2 RENAME TO docs2_kept")
+        key_cols, one_key = ("namespace text, id text", (*where(store.key(3), record(store, 3)[1][1]), store.key(3))) if ns else ("id text", (store.key(3),))
+        gone_key = (*one_key[:-1], store.key(30 * N))
+        marks = ", ".join(["%s"] * len(one_key))
+        got = {}
+        node.sql(f"CREATE TABLE docs2 ({key_cols}, important text, PRIMARY KEY ({'namespace, id' if ns else 'id'}))")
+        for k in (one_key, gone_key):
+            node.sql(f"INSERT INTO docs2 VALUES ({marks}, 'keep')", *k)
+        said = tool("prune", "--wait", "0", *two, fails=True)
+        got["a table with no vectors"] = "is not the table that this tool filled" in said and node.one("SELECT count(*) FROM docs2") == 2
+        node.sql("DROP TABLE docs2")
+        node.sql("CREATE TABLE docs2 (LIKE docs2_kept INCLUDING DEFAULTS INCLUDING GENERATED INCLUDING CONSTRAINTS INCLUDING INDEXES)")
+        add_two = lambda: [node.sql(f"INSERT INTO docs2 ({'namespace, ' if ns else ''}id) VALUES ({marks})", *k) for k in (one_key, gone_key)]
+        add_two()
+        for step in (("prune", "--wait", "0"), ("copy",), ("copy", "--overwrite"), ("check",)):
+            said = tool(*step, *two, fails=True)
+            got[f"one like it: {' '.join(step[:2])}"] = "is not the table that this tool filled" in said and "--adopt" in said and node.one("SELECT count(*) FROM docs2") == 2
+        # a dump of that table and of the tool's own, restored in another database: the same names there, and other tables
+        dump = root / "dump.sql"
+        dump.write_text(node.pg("pg_dump", "-h", "localhost", "-p", node.port, "-U", "bench", "-t", "docs2", "-t", "proven_migrate_progress", "postgres").stdout)
+        node.sql("CREATE DATABASE restored")
+        once.extensions(node, db="restored")
+        r = subprocess.run([str(node.bin / "psql"), "-h", "localhost", "-p", str(node.port), "-U", "bench", "-q", "-v", "ON_ERROR_STOP=1", "-d", "restored", "-f", str(dump)], capture_output=True, text=True)
+        said = tool("prune", "--wait", "0", *two, "--dsn", dsn.replace("dbname=postgres", "dbname=restored"), fails=True)
+        got["a dump restored"] = r.returncode == 0 and "is not the table that this tool filled" in said and node.one("SELECT count(*) FROM docs2", db="restored") == 2
+        # the user says that it is the one: once, and then prune does its work
+        tool("prune", "--wait", "0", "--adopt", *two)
+        got["--adopt"] = [r[0] for r in node.sql("SELECT id FROM docs2")] == [one_key[-1]]
+        node.sql(f"INSERT INTO docs2 ({'namespace, ' if ns else ''}id) VALUES ({marks})", *gone_key)
+        tool("prune", "--wait", "0", *two)
+        got["after it, without"] = node.one("SELECT count(*) FROM docs2") == 1
+        # a table that someone else filled, of which the tool has no record
+        node.sql("DELETE FROM proven_migrate_progress WHERE target = 'public.docs2'")
+        said = tool("copy", *two, fails=True)
+        got["no record"] = "this tool did not make it" in said and node.one("SELECT count(*) FROM docs2") == 1
+        node.sql("DROP TABLE docs2")
+        node.sql("ALTER TABLE docs2_kept RENAME TO docs2")
+        # what 0.3.1 left has no identity: the first step asks, once
+        tool("copy", "--adopt", *two)
+        node.sql("ALTER TABLE proven_migrate_progress DROP COLUMN IF EXISTS identity")
+        said = tool("prune", "--wait", "0", *two, fails=True)
+        got["a version before"] = "before 0.3.2" in said and "--adopt" in said and node.one("SELECT count(*) FROM docs2") == old_rows
+        tool("prune", "--wait", "0", "--adopt", *two)
+        tool("copy", *two)
+        got["a version before, adopted"] = node.one("SELECT count(*) FROM docs2") == old_rows
+        once.check(f"{name}: a table that has the name of the one that was filled is not touched, also one restored from a dump, one of which there is no record and one from a version that kept no identity; --adopt says once that it is the right one",
+                   all(got.values()), f"{got}")
+        if name == "standin":
+            refuses_elastic(store, node, dsn)
         if name == "qdrant":  # (ids over 2^63, as a hash of a text gives)
             big = [str(2**64 - 1 - i) for i in range(30)] + [str(10**19 + i) for i in range(30)]
             store.put({k: record(store, i)[1] for i, k in enumerate(big)})
