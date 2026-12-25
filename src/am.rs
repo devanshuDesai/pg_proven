@@ -1285,6 +1285,17 @@ pub(crate) fn set_room<T: std::hash::Hash + Eq>(s: &mut HashSet<T>, what: &str) 
     }
 }
 
+/// Adds `x` to `heap`, or an ERROR "out of memory" in this session only (`room_for`).
+fn heap_push<T: Ord>(heap: &mut std::collections::BinaryHeap<T>, x: T) {
+    if heap.len() == heap.capacity() {
+        let more = heap.len().max(16);
+        if heap.try_reserve(more).is_err() {
+            out_of_memory("a search's rows", more * std::mem::size_of::<T>());
+        }
+    }
+    heap.push(x);
+}
+
 thread_local! {
     /// The rows the lists of this backend's ==> scans hold now (`HeldRows`). Each ==> query's budget
     /// counts them: a scan keeps its list until it ends, and one statement can hold many such scans
@@ -1976,10 +1987,10 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
     // before 762872f wrote PROVEN06, which this build still reads). Folds, and a cache made again
     // from the table, keep the build's kind.
     o.checks = opts.read_checks;
-    // WITH (int16_basis = true): the basis's int16 copy too, with its proved bound (PROVEN10; only
-    // with read checks, which cover it), in format 5; format 4 keeps its layout. Off by default:
-    // builds before the option cannot read such an index (each search there gives an ERROR while the
-    // cache file is there: README, Upgrading). Not where this machine has no kernel that reads the copy.
+    // The basis's int16 copy too, with its proved bound, but WITH (int16_basis = false) (PROVEN10; only
+    // with read checks, which cover it), in format 5; format 4 keeps its layout. Every release since
+    // 0.3.0 reads it; builds before that cannot (README, Upgrading). Not where this machine has no
+    // kernel that reads the copy.
     // Folds, and a cache made again from the table, keep the build's choice.
     o.short_basis = opts.int16_basis && !opts.codes_in_pages && proven::rotates_short();
     // The encoding writes the cache file a window of rows at a time, each about
@@ -2341,7 +2352,8 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
             generation = m.generation;
             let cache_bytes = m.map.len() as u64;
             let opts = options(index);
-            if opts.int16_basis && &m.map[..8] != b"PROVEN10" {
+            // (said to who asked for the copy, not where it is only the default)
+            if opts.int16_basis && &m.map[..8] != b"PROVEN10" && option_given(index, c"int16_basis") {
                 let why = if opts.codes_in_pages {
                     "codes_in_pages is on"
                 } else if !opts.read_checks {
@@ -3012,7 +3024,10 @@ unsafe extern "C-unwind" fn plan_child(child: *mut pg_sys::PlanState, walk: *mut
             // ranked lists): directly above the scan, with no sort between, its rows come out in the
             // scan's order. One that must read its whole partition first (`count(*) OVER ()`) asks
             // for more rows, as a plan with no LIMIT does.
-            | pg_sys::NodeTag::T_WindowAggState => above.map(|a| Above { reach: a.reach * if (*(*node).plan).qual.is_null() { 1.0 } else { share(rows(node), rows(child)) }, ..a }),
+            | pg_sys::NodeTag::T_WindowAggState => above.map(|a| Above {
+                reach: a.reach * if (*(*node).plan).qual.is_null() { 1.0 } else { share(rows(node), rows(child)) },
+                ..a
+            }),
             // A join's outer side comes out in order, as many rows as the join keeps of it.
             pg_sys::NodeTag::T_NestLoopState | pg_sys::NodeTag::T_HashJoinState | pg_sys::NodeTag::T_MergeJoinState if child == (*node).lefttree => {
                 above.map(|a| Above { reach: a.reach * share(rows(node), rows(child)), ..a })
@@ -4137,7 +4152,7 @@ struct Options {
     /// `BuildOptions::checks`, PROVEN09); off for a segment without them (PROVEN08).
     read_checks: bool,
     /// Keep an int16 copy of the basis in the cache, with a proved bound on its error (the kernel's
-    /// `BuildOptions::short_basis`, PROVEN10; format 5 with read checks only; off by default).
+    /// `BuildOptions::short_basis`, PROVEN10; format 5 with read checks only).
     int16_basis: bool,
 }
 
@@ -4146,7 +4161,25 @@ unsafe fn options(index: pg_sys::Relation) -> Options {
     // SAFETY: an open index; rd_options is NULL or what amoptions made.
     unsafe {
         let o = (*index).rd_options.cast::<Options>();
-        if o.is_null() { Options { vl_len_: 0, build_threads: 0, norm_headroom: NORM_HEADROOM, lists: 0, coded_dims: 0, codes_in_pages: false, four_bit_levels: false, sketch_dims: 0, calibrate_with: 0, calibrate_k: 10, read_checks: true, int16_basis: false } } else { o.read() }
+        if o.is_null() { Options { vl_len_: 0, build_threads: 0, norm_headroom: NORM_HEADROOM, lists: 0, coded_dims: 0, codes_in_pages: false, four_bit_levels: false, sketch_dims: 0, calibrate_with: 0, calibrate_k: 10, read_checks: true, int16_basis: true } } else { o.read() }
+    }
+}
+
+/// Is the option `name` set on the index itself (`WITH`, `ALTER INDEX SET`), whatever its value?
+unsafe fn option_given(index: pg_sys::Relation, name: &std::ffi::CStr) -> bool {
+    // SAFETY: an open index, whose row of pg_class is in the catalog cache or read into it; the list
+    // made from its options lies in the caller's memory context.
+    unsafe {
+        let row = pg_sys::SearchSysCache1(pg_sys::SysCacheIdentifier::RELOID as i32, pg_sys::Datum::from((*index).rd_id));
+        if row.is_null() {
+            return false;
+        }
+        let mut null = false;
+        let options = pg_sys::SysCacheGetAttr(pg_sys::SysCacheIdentifier::RELOID as i32, row, pg_sys::Anum_pg_class_reloptions as pg_sys::AttrNumber, &mut null);
+        let given = !null
+            && pgrx::PgList::<pg_sys::DefElem>::from_pg(pg_sys::untransformRelOptions(options)).iter_ptr().any(|o| std::ffi::CStr::from_ptr((*o).defname) == name);
+        pg_sys::ReleaseSysCache(row);
+        given
     }
 }
 
@@ -4629,10 +4662,10 @@ impl Widening {
 /// kept: bytes that changed under the map (damage on the device, in memory, a stray write) would
 /// drop rows that match from an exact search, or keep rows that do not. The damage, if they differ:
 /// the scan then reads the table (`ScanState::from_the_table`).
-fn kept(quals: &[Qual], mapped: &store::Mapped) -> Result<(std::rc::Rc<[u64]>, f64, usize), store::ColumnDamage> {
-    /// Sets of quals kept a map, and bytes of bits (the newest is kept whatever its size).
-    const SETS: usize = 8;
-    const BYTES: usize = 64 << 20;
+///
+/// As the list of the rows where a column's order gives it and it is short (`most` rows at most:
+/// `kept_list`), else as bits.
+fn kept(quals: &[Qual], mapped: &store::Mapped, most: usize) -> Result<(store::KeptRows, f64, usize), store::ColumnDamage> {
     let key: store::QualsKey = quals.iter().map(|q| (q.column, q.strategy, q.values.clone())).collect();
     let mut cache = mapped.kept.borrow_mut();
     if let Some(at) = cache.iter().position(|(k, _, _, _)| *k == key) {
@@ -4643,8 +4676,19 @@ fn kept(quals: &[Qual], mapped: &store::Mapped) -> Result<(std::rc::Rc<[u64]>, f
     }
     let words = mapped.seg.rows().div_ceil(64);
     let sums = mapped.columns.iter().any(|c| c.sums.is_some());
-    let bits = match kept_by_order(quals, mapped, words)? {
-        Some(bits) => bits,
+    let bits = match kept_by_order(quals, mapped, words, most)? {
+        Some(Ordered::Rows(rows)) => {
+            // (nor any row vacuum removed: as below)
+            let rows: std::rc::Rc<[u32]> = match mapped.alive() {
+                Some(alive) => rows.iter().copied().filter(|&r| alive[r as usize / 64] >> (r % 64) & 1 == 1).collect(),
+                None => rows.into(),
+            };
+            let count = rows.len();
+            let share = true_share(quals, mapped, count)?;
+            keep_kept(&mut cache, (key, store::KeptRows::Rows(rows.clone()), share, count));
+            return Ok((store::KeptRows::Rows(rows), share, count));
+        }
+        Some(Ordered::Bits(bits)) => bits,
         None => {
             #[cfg(target_arch = "x86_64")]
             // SAFETY: the machine has AVX2 (checked).
@@ -4666,24 +4710,51 @@ fn kept(quals: &[Qual], mapped: &store::Mapped) -> Result<(std::rc::Rc<[u64]>, f
     };
     let count = bits.iter().map(|w| w.count_ones() as usize).sum();
     let share = true_share(quals, mapped, count)?;
-    cache.insert(0, (key, bits.clone(), share, count));
+    // (few rows: their list, made here once, spares each search under these quals two passes over
+    // every row's bits)
+    let kept = if count <= most { store::KeptRows::Rows(places_of(&bits, count)) } else { store::KeptRows::Bits(bits) };
+    keep_kept(&mut cache, (key, kept.clone(), share, count));
+    Ok((kept, share, count))
+}
+
+/// The places of the `count` bits set in `bits`, ascending.
+fn places_of(bits: &[u64], count: usize) -> std::rc::Rc<[u32]> {
+    let mut rows = with_room(count, "the rows a filter keeps");
+    for (at, &word) in bits.iter().enumerate().filter(|(_, &w)| w != 0) {
+        let mut left = word;
+        while left != 0 {
+            rows.push((at * 64) as u32 + left.trailing_zeros());
+            left &= left - 1;
+        }
+    }
+    rows.into()
+}
+
+/// Puts a set of quals and the rows it keeps first in `kept`'s cache, and lets go of the oldest past
+/// its bounds.
+fn keep_kept(cache: &mut Vec<store::KeptSet>, set: store::KeptSet) {
+    /// Sets of quals kept a map, and bytes of bits (the newest is kept whatever its size).
+    const SETS: usize = 8;
+    const BYTES: usize = 64 << 20;
+    cache.insert(0, set);
     let mut total = 0;
     let keep = cache.iter().take(SETS).take_while(|(_, b, _, _)| {
-        total += 8 * b.len();
+        total += b.bytes();
         total <= BYTES
     });
     let keep = keep.count().max(1);
     cache.truncate(keep);
-    Ok((bits, share, count))
 }
 
 /// The rows `quals` keep, a bit a row, from the columns' orders (`store::ColumnOrder`): where each
 /// qual is a comparison other than `<>` on a column that has its order, and keeps at most one row
 /// in 8; else `None` (and `kept` makes a pass over the columns). Each call counts a miss for the
 /// quals' columns (`store::Mapped::order`), so the backend makes their orders at the
-/// `store::ORDER_AFTER`th set of values not in `kept`'s cache. The same bits as `kept_bits`: the
-/// non-NULL rows whose value passes each qual.
-fn kept_by_order(quals: &[Qual], mapped: &store::Mapped, words: usize) -> Result<Option<Vec<u64>>, store::ColumnDamage> {
+/// `store::ORDER_AFTER`th set of values not in `kept`'s cache. The same rows as `kept_bits`: the
+/// non-NULL rows whose value passes each qual; for one `=` that keeps `most` rows or fewer, their
+/// list (the order holds a value's rows ascending). A tenant of 1,000 rows among 1M is then a copy
+/// of 4 KB, not 125 KB of bits made, counted here, counted in the kernel and gone through there.
+fn kept_by_order(quals: &[Qual], mapped: &store::Mapped, words: usize, most: usize) -> Result<Option<Ordered>, store::ColumnDamage> {
     if quals.is_empty() || quals.iter().any(|q| !(1..=5).contains(&q.strategy)) {
         return Ok(None);
     }
@@ -4692,6 +4763,19 @@ fn kept_by_order(quals: &[Qual], mapped: &store::Mapped, words: usize) -> Result
         orders.push(mapped.order(q.column)?);
     }
     let rows = mapped.seg.rows();
+    if let ([q], [Some(o)]) = (quals, &orders[..]) {
+        if let (3, [x]) = (q.strategy, &q.values[..]) {
+            let run = o.keys.binary_search(x).map_or(0..0, |i| o.starts[i] as usize..o.starts[i + 1] as usize);
+            if run.len() <= most {
+                let mut list = Vec::new();
+                if list.try_reserve_exact(run.len()).is_err() {
+                    return Ok(None);
+                }
+                list.extend_from_slice(&o.rows[run]);
+                return Ok(Some(Ordered::Rows(list)));
+            }
+        }
+    }
     let mut bits: Option<Vec<u64>> = None;
     for (q, o) in quals.iter().zip(orders) {
         let Some(o) = o else { return Ok(None) };
@@ -4726,7 +4810,22 @@ fn kept_by_order(quals: &[Qual], mapped: &store::Mapped, words: usize) -> Result
             }
         });
     }
-    Ok(bits)
+    Ok(bits.map(Ordered::Bits))
+}
+
+/// What `kept_by_order` finds: the rows, or a bit a row.
+enum Ordered {
+    Rows(Vec<u32>),
+    Bits(Vec<u64>),
+}
+
+/// The most rows a filter's list may hold in a segment of `rows` (`kept`): those of a search that
+/// reads every kept row. A search of every list does so under any filter that keeps fewer than one
+/// row in 8; one of some lists, where the filter keeps fewer than about one row in 120 to 210 (the
+/// kernel's `reads_every_kept`). Else the search asks bits which of a list's rows are kept, and
+/// `kept`'s cache spares the next search of the same tenant from making them.
+fn kept_list(rows: usize, every: bool) -> usize {
+    if every { rows / 16 } else { rows / 256 }
 }
 
 /// Of the segment rows `quals` keep (`kept` of them), the share that truly pass them, as
@@ -5475,6 +5574,239 @@ struct Shown {
     drains: u64,
 }
 
+/// A row and its own distance; the nearest is the greatest (a heap's top), and of rows as near the
+/// one with the least id.
+#[derive(Clone, Copy)]
+struct Near {
+    distance: f64,
+    id: u64,
+}
+
+impl Ord for Near {
+    fn cmp(&self, other: &Near) -> std::cmp::Ordering {
+        other.distance.total_cmp(&self.distance).then(other.id.cmp(&self.id))
+    }
+}
+
+impl PartialOrd for Near {
+    fn partial_cmp(&self, other: &Near) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Near {
+    fn eq(&self, other: &Near) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Near {}
+
+/// Measures rows of a scan's table for it (`ScanState::exact_distance`): set up once a scan, and
+/// given back at its end (`done`). An error leaves what it holds to the transaction's end, as with
+/// the executor's own pins and slots: so it holds Postgres's things by plain pointers, and dropping
+/// it, with the scan's memory after an error, touches none of them.
+struct Ruler {
+    scan: pg_sys::IndexScanDesc,
+    /// The plan's ORDER BY expression, or null: then the operator, on the indexed column.
+    expr: *mut pg_sys::ExprState,
+    econtext: *mut pg_sys::ExprContext,
+    set: Option<Metric>, // (an index of sets)
+    columns: Vec<std::ffi::c_int>, // the table's columns the distance is computed from, ascending
+    fetched: *mut pg_sys::IndexFetchTableData,
+    slot: *mut pg_sys::TupleTableSlot,
+    memory: pg_sys::MemoryContext, // reset for each row
+    toast: Option<crate::toast::Reader>,
+    toast_tried: bool,
+}
+
+/// Gives an expression context back what it held, on an error too.
+struct Restore(*mut pg_sys::ExprContext, *mut pg_sys::TupleTableSlot, pg_sys::MemoryContext);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        // SAFETY: the expression context borrowed in `Ruler::measure`, still the plan's.
+        unsafe { ((*self.0).ecxt_scantuple, (*self.0).ecxt_per_tuple_memory) = (self.1, self.2) }
+    }
+}
+
+impl Ruler {
+    unsafe fn new(scan: pg_sys::IndexScanDesc, st: &ScanState) -> Option<Ruler> {
+        // SAFETY: the scan's open table, index and snapshot, and its plan state node; the table AM's
+        // functions are called through pointers, under pgrx's guard.
+        unsafe {
+            let (heap, snapshot, key) = ((*scan).heapRelation, (*scan).xs_snapshot, (*scan).orderByData);
+            if heap.is_null() || snapshot.is_null() || (*snapshot).snapshot_type != pg_sys::SnapshotType::SNAPSHOT_MVCC {
+                return None;
+            }
+            let node = st.node;
+            let expr = if node.is_null() || (*node).ss.ps.ps_ExprContext.is_null() {
+                std::ptr::null_mut()
+            } else {
+                pgrx::PgList::<pg_sys::ExprState>::from_pg((*node).indexorderbyorig).get_ptr(0).unwrap_or(std::ptr::null_mut())
+            };
+            let column = (*(*(*scan).indexRelation).rd_index).indkey.values.as_slice(1)[0] as std::ffi::c_int;
+            if expr.is_null() && (key.is_null() || (*scan).numberOfOrderBys < 1 || column <= 0) {
+                return None;
+            }
+            let am = (*heap).rd_tableam;
+            let (Some(begin), Some(_), Some(_)) = ((*am).index_fetch_begin, (*am).index_fetch_tuple, (*am).index_fetch_end) else {
+                return None;
+            };
+            // (an index on an expression: the columns the ORDER BY expression reads)
+            let columns = if expr.is_null() || column > 0 {
+                vec![column]
+            } else {
+                let plan = (*node).ss.ps.plan.cast::<pg_sys::IndexScan>();
+                let (mut set, mut columns, mut at) = (std::ptr::null_mut(), Vec::new(), -1);
+                pg_sys::pull_varattnos((*plan).indexorderbyorig.cast(), (*plan).scan.scanrelid, &mut set);
+                loop {
+                    at = pg_sys::bms_next_member(set, at);
+                    if at < 0 {
+                        break;
+                    }
+                    columns.push(at + pg_sys::FirstLowInvalidHeapAttributeNumber);
+                }
+                pg_sys::bms_free(set);
+                columns
+            };
+            // (what it makes lives as long as the scan's descriptor)
+            let old = pg_sys::MemoryContextSwitchTo(pg_sys::GetMemoryChunkContext(scan.cast()));
+            let memory = pg_sys::AllocSetContextCreateInternal(pg_sys::CurrentMemoryContext, c"proven exact distance of a row".as_ptr(), 0, 8 << 10, 8 << 20);
+            let ruler = Ruler {
+                scan,
+                expr,
+                econtext: if node.is_null() { std::ptr::null_mut() } else { (*node).ss.ps.ps_ExprContext },
+                set: st.is_set.then(|| st.order.metric()),
+                columns,
+                fetched: pg_sys::ffi::pg_guard_ffi_boundary(|| begin(heap)),
+                slot: pg_sys::table_slot_create(heap, std::ptr::null_mut()),
+                memory,
+                toast: None,
+                toast_tried: false,
+            };
+            pg_sys::MemoryContextSwitchTo(old);
+            Some(ruler)
+        }
+    }
+
+    /// The row's distance, or None where no version of it is visible to the snapshot or the distance
+    /// is NULL; and whether the row is dead to every transaction.
+    unsafe fn measure(&mut self, id: u64) -> (Option<f64>, bool) {
+        // SAFETY: as in `new`; the row fetched stays pinned by the slot while its values are read, and
+        // the expression context gets back what it held.
+        unsafe {
+            let (heap, snapshot, key) = ((*self.scan).heapRelation, (*self.scan).xs_snapshot, (*self.scan).orderByData);
+            let fetch = (*(*heap).rd_tableam).index_fetch_tuple.expect("checked in `new`");
+            pg_sys::MemoryContextReset(self.memory);
+            let old = pg_sys::MemoryContextSwitchTo(self.memory);
+            let mut tid = unpack(id);
+            let (mut again, mut dead) = (false, false);
+            let (state, slot) = (self.fetched, self.slot);
+            let found = pg_sys::ffi::pg_guard_ffi_boundary(|| fetch(state, &mut tid, snapshot, slot, &mut again, &mut dead));
+            let mut distance = None;
+            if found {
+                self.from_toast();
+            }
+            if found && !self.expr.is_null() {
+                let (econtext, expr) = (self.econtext, self.expr);
+                let _restore = Restore(econtext, (*econtext).ecxt_scantuple, (*econtext).ecxt_per_tuple_memory);
+                ((*econtext).ecxt_scantuple, (*econtext).ecxt_per_tuple_memory) = (slot, self.memory);
+                let mut isnull = false;
+                let value = pg_sys::ffi::pg_guard_ffi_boundary(|| (*expr).evalfunc.expect("an expression has its function")(expr, econtext, &mut isnull));
+                if !isnull {
+                    distance = Some(f64::from_bits(value.value() as u64));
+                }
+            } else if found {
+                let column = self.columns[0];
+                read_to(slot, column);
+                let at = column as usize - 1;
+                if !*(*slot).tts_isnull.add(at) {
+                    let row = *(*slot).tts_values.add(at);
+                    distance = if let Some(metric) = self.set {
+                        crate::vquery::set_distance(row, (*key).sk_argument, kind((*self.scan).indexRelation), metric)
+                    } else {
+                        let value = pg_sys::FunctionCall2Coll(&raw mut (*key).sk_func, (*key).sk_collation, row, (*key).sk_argument);
+                        Some(f64::from_bits(value.value() as u64))
+                    };
+                }
+            }
+            pg_sys::ExecClearTuple(slot);
+            pg_sys::MemoryContextSwitchTo(old);
+            (distance, !found && dead)
+        }
+    }
+
+    /// Puts a vector that lies in the table's TOAST relation in the row's slot in place of its
+    /// pointer, where its page can be guessed (`toast`): the distance is then computed from it, as
+    /// from the value that Postgres would read. (One column only: a distance reads one vector of its
+    /// row as a rule, and Postgres reads the others.)
+    unsafe fn from_toast(&mut self) {
+        let [column] = self.columns[..] else { return };
+        if column <= 0 || self.set.is_some() {
+            return;
+        }
+        // SAFETY: the row in the slot, pinned; the value put there lives in the reader until the next
+        // row, and the slot is cleared of it by the next fetch.
+        unsafe {
+            let slot = self.slot;
+            read_to(slot, column);
+            let at = column as usize - 1;
+            #[cfg(feature = "pg17")]
+            let length = (*(*(*slot).tts_tupleDescriptor).attrs.as_ptr().add(at)).attlen;
+            #[cfg(feature = "pg18")]
+            let length = (*pg_sys::TupleDescAttr((*slot).tts_tupleDescriptor, at as i32)).attlen;
+            if *(*slot).tts_isnull.add(at) || length != -1 {
+                return;
+            }
+            let datum = *(*slot).tts_values.add(at);
+            let Some(relation) = crate::toast::relation_of(datum) else { return };
+            if !self.toast_tried {
+                (self.toast_tried, self.toast) = (true, crate::toast::Reader::open(relation));
+            }
+            if let Some(value) = self.toast.as_mut().and_then(|t| t.fetch(datum)) {
+                *(*slot).tts_values.add(at) = value;
+            }
+        }
+    }
+
+    /// Lets go of the table's page it read last, as the executor's fetch does when a scan has no
+    /// more rows or begins again (`table_index_fetch_reset`).
+    unsafe fn rest(&mut self) {
+        // SAFETY: the open table's own function, on the fetch state made in `new`.
+        unsafe {
+            if let Some(reset) = (*(*(*self.scan).heapRelation).rd_tableam).index_fetch_reset {
+                let fetched = self.fetched;
+                pg_sys::ffi::pg_guard_ffi_boundary(|| reset(fetched));
+            }
+        }
+    }
+
+    unsafe fn done(self) {
+        // SAFETY: made in `new` and `from_toast`, and given back once.
+        unsafe {
+            let end = (*(*(*self.scan).heapRelation).rd_tableam).index_fetch_end.expect("checked in `new`");
+            let fetched = self.fetched;
+            pg_sys::ExecDropSingleTupleTableSlot(self.slot);
+            pg_sys::ffi::pg_guard_ffi_boundary(|| end(fetched));
+            if let Some(toast) = self.toast {
+                toast.close();
+            }
+            pg_sys::MemoryContextDelete(self.memory);
+        }
+    }
+}
+
+/// Takes the columns of the slot's row out of it up to `column`, where they are not yet.
+unsafe fn read_to(slot: *mut pg_sys::TupleTableSlot, column: std::ffi::c_int) {
+    // SAFETY: the caller's slot, with a row in it that has this column.
+    unsafe {
+        if ((*slot).tts_nvalid as std::ffi::c_int) < column {
+            pg_sys::slot_getsomeattrs_int(slot, column);
+        }
+    }
+}
+
 struct ScanState {
     shown: Shown,
     active: bool,
@@ -5494,7 +5826,7 @@ struct ScanState {
     filter_columns: usize,
     filters: Filters, // how the index keeps the filter columns' values, as the quals' are read
     quals: Vec<Qual>,
-    include: Option<std::rc::Rc<[u64]>>, // the segment rows a search may return: those the quals keep
+    include: Option<store::KeptRows>, // the segment rows a search may return: those the quals keep
     share: f64, // of those, the share estimated to truly pass the quals (`true_share`)
     passes: f64, // the share of the rows handed out that the plan above keeps: as planned, or lower as the rows handed out show
     planned: f64, // that share as planned (`plan_scans`), which each rescan starts from
@@ -5560,6 +5892,14 @@ struct ScanState {
     /// After this many rows handed out with the plan still wanting more, the scan may read the rest
     /// of its rows from one pass over the table (`drain`); 0: it may not.
     drain_at: usize,
+    /// Does this scan put its rows in order itself, by their own distances (`measures_ahead`)? None:
+    /// not yet known.
+    ahead: Option<bool>,
+    /// Then, the rows it has measured and not handed out, nearest first.
+    ready: std::collections::BinaryHeap<Near>,
+    /// What measures a row by the table (`exact_distance`), from the first row measured to the
+    /// scan's end.
+    ruler: Option<Ruler>,
     /// The rows that pass, from that pass: exact distance and row, nearest first; and the next.
     drained: Option<Vec<(f64, u64)>>,
     drain_pos: usize,
@@ -5601,7 +5941,7 @@ pub(crate) unsafe fn mark_inner(desc: pg_sys::IndexScanDesc) {
 pub(crate) unsafe fn stream_bytes(desc: pg_sys::IndexScanDesc) -> usize {
     // SAFETY: an open scan of a proven index begun by a MaxSim scan: its state is ours.
     let st = unsafe { &*(*desc).opaque.cast::<ScanState>() };
-    let mask = st.include.as_ref().filter(|m| std::rc::Rc::strong_count(m) == 1).map_or(0, |m| m.len() * 8);
+    let mask = st.include.as_ref().map_or(0, store::KeptRows::own_bytes);
     let added: usize = st.added.iter().flatten().map(|a| a.capacity() * 8).sum();
     std::mem::size_of::<ScanState>()
         + st.hits.capacity() * std::mem::size_of::<Hit>()
@@ -5755,7 +6095,8 @@ impl ScanState {
             }
             return true;
         }
-        self.check_at = self.given + (self.covers / 16).max(self.given / 16).max(1);
+        let out = self.given + self.ready.len();
+        self.check_at = out + (self.covers / 16).max(out / 16).max(1);
         false
     }
 
@@ -5900,6 +6241,78 @@ impl ScanState {
         false
     }
 
+    /// Whether this scan measures its rows itself and hands them out in their exact order, with
+    /// their distances, instead of under their bounds for the executor to measure and order
+    /// (`IndexNextWithReorder`): where the vectors lie in the table's TOAST relation, which it can read
+    /// for less (`toast`), and the plan is the plain one: a LIMIT over this scan, with nothing between
+    /// that drops rows and no bound on the distance. (Elsewhere the scan learns from the rows the
+    /// executor drops.) The rows are the same, in the same order, and the executor then reads only
+    /// those it returns.
+    fn measures_ahead(&self) -> bool {
+        if self.node.is_null() || self.snapshot.is_null() || self.heap.is_null() || self.table.is_some() || self.is_set || self.inner || self.flat {
+            return false;
+        }
+        // (a join that is expected to keep every row can show a share just below 1: `with_passes`)
+        if !(self.limit >= 1.0) || self.passes < 0.999 || self.unknown || self.bound.is_some() || !self.asked.is_empty() || self.quals.iter().any(|q| q.strategy >= 7) {
+            return false;
+        }
+        // SAFETY: the scan's plan state node, its open table and its snapshot, while the scan is open.
+        unsafe {
+            (*self.node).ss.ps.qual.is_null()
+                && (*self.snapshot).snapshot_type == pg_sys::SnapshotType::SNAPSHOT_MVCC
+                && (*(*self.heap).rd_rel).reltoastrelid != pg_sys::InvalidOid
+        }
+    }
+
+    /// Measures a row of the last search for `ready`, unless an earlier, smaller search had it. A row
+    /// the snapshot does not see is dropped, as the executor would drop it.
+    unsafe fn measure_ahead(&mut self, h: Hit) {
+        if !self.returned.insert(h.id) {
+            return;
+        }
+        self.handed += 1;
+        // SAFETY: a row of the index; the caller made the ruler.
+        let Some((distance, dead)) = self.ruler.as_mut().map(|r| unsafe { r.measure(h.id) }) else { return };
+        let Some(distance) = distance else {
+            // (dead to every transaction: such rows widen the search, `amgettuple`)
+            if dead && h.lower.to_bits() != self.dead_at.to_bits() {
+                self.dead += 1;
+                self.dead_at = h.lower;
+            }
+            return;
+        };
+        // (a later search found a row nearer than one handed out: as in `amgettuple`)
+        if self.guessed && self.searches > 1 && distance < self.last {
+            return;
+        }
+        heap_push(&mut self.ready, Near { distance, id: h.id });
+    }
+
+    /// The least ORDER BY value, in the operator's units, of a row whose lower bound is `lower`.
+    fn value_least(&self, lower: f64) -> f64 {
+        match self.order {
+            _ if self.flat => crate::maxsim::ZERO_TERM,
+            _ if self.measured_sets => lower, // (in the operator's units already)
+            Order::L2 => lower.sqrt().next_down().max(0.0),
+            Order::Hamming => lower.max(0.0),
+            Order::Cosine => lower / 2.0,
+            Order::Ip if self.mapped.is_some() => ((lower - self.ip_c) / 2.0 - self.ip_err).next_down(),
+            Order::Ip => lower,
+        }
+    }
+
+    /// The most, of a row whose upper bound is `upper`.
+    fn value_most(&self, upper: f64) -> f64 {
+        match self.order {
+            _ if self.measured_sets => upper,
+            Order::L2 => upper.sqrt().next_up(),
+            Order::Hamming => upper,
+            Order::Cosine => (upper / 2.0).next_up(),
+            Order::Ip if self.mapped.is_some() => ((upper - self.ip_c) / 2.0 + self.ip_err).next_up(),
+            Order::Ip => upper,
+        }
+    }
+
     /// The distance the executor will compute for the row at `id`, read from the table under the
     /// scan's snapshot as the executor reads it: the plan's own ORDER BY expression, evaluated as
     /// the executor's recheck evaluates it (`EvalOrderByExpressions`), where the scan has its plan
@@ -5910,71 +6323,17 @@ impl ScanState {
     /// visible to the snapshot (the executor drops it too), the distance is NULL, or the snapshot is
     /// not MVCC.
     unsafe fn exact_distance(&mut self, scan: pg_sys::IndexScanDesc, id: u64) -> Option<f64> {
-        // SAFETY: the scan's open table, index and snapshot, and its plan state node; the table
-        // AM's functions, the expression's and the operator's are called through pointers, under
-        // pgrx's guard; the fetch, the slot, the memory and the expression context's fields are
-        // given back before the return (or, on an error, with the transaction and by `Restore`).
-        unsafe {
-            let (heap, snapshot, key) = ((*scan).heapRelation, (*scan).xs_snapshot, (*scan).orderByData);
-            if heap.is_null() || snapshot.is_null() || (*snapshot).snapshot_type != pg_sys::SnapshotType::SNAPSHOT_MVCC {
-                return None;
-            }
-            let node = self.node;
-            let expr = if node.is_null() || (*node).ss.ps.ps_ExprContext.is_null() {
-                std::ptr::null_mut()
-            } else {
-                pgrx::PgList::<pg_sys::ExprState>::from_pg((*node).indexorderbyorig).get_ptr(0).unwrap_or(std::ptr::null_mut())
-            };
-            let column = (*(*(*scan).indexRelation).rd_index).indkey.values.as_slice(1)[0] as std::ffi::c_int;
-            if expr.is_null() && (key.is_null() || (*scan).numberOfOrderBys < 1 || column <= 0) {
-                return None;
-            }
-            let am = (*heap).rd_tableam;
-            let (Some(begin), Some(fetch), Some(end)) = ((*am).index_fetch_begin, (*am).index_fetch_tuple, (*am).index_fetch_end) else {
-                return None;
-            };
-            let memory = PgMemoryContexts::new("proven exact distance of a row");
-            let old = pg_sys::MemoryContextSwitchTo(memory.value());
-            let slot = pg_sys::table_slot_create(heap, std::ptr::null_mut());
-            let state = pg_sys::ffi::pg_guard_ffi_boundary(|| begin(heap));
-            let mut tid = unpack(id);
-            let (mut again, mut all_dead) = (false, false);
-            let found = pg_sys::ffi::pg_guard_ffi_boundary(|| fetch(state, &mut tid, snapshot, slot, &mut again, &mut all_dead));
-            let mut distance = None;
-            if found && !expr.is_null() {
-                struct Restore(*mut pg_sys::ExprContext, *mut pg_sys::TupleTableSlot, pg_sys::MemoryContext);
-                impl Drop for Restore {
-                    fn drop(&mut self) {
-                        // SAFETY: the expression context borrowed below, still the plan's.
-                        unsafe { ((*self.0).ecxt_scantuple, (*self.0).ecxt_per_tuple_memory) = (self.1, self.2) }
-                    }
-                }
-                let econtext = (*node).ss.ps.ps_ExprContext;
-                let _restore = Restore(econtext, (*econtext).ecxt_scantuple, (*econtext).ecxt_per_tuple_memory);
-                ((*econtext).ecxt_scantuple, (*econtext).ecxt_per_tuple_memory) = (slot, memory.value());
-                let mut isnull = false;
-                let value = pg_sys::ffi::pg_guard_ffi_boundary(|| (*expr).evalfunc.expect("an expression has its function")(expr, econtext, &mut isnull));
-                if !isnull {
-                    distance = Some(f64::from_bits(value.value() as u64));
-                }
-            } else if found {
-                pg_sys::slot_getsomeattrs_int(slot, column);
-                let at = column as usize - 1;
-                if !*(*slot).tts_isnull.add(at) {
-                    let row = *(*slot).tts_values.add(at);
-                    distance = if self.is_set {
-                        crate::vquery::set_distance(row, (*key).sk_argument, kind((*scan).indexRelation), self.order.metric())
-                    } else {
-                        let value = pg_sys::FunctionCall2Coll(&raw mut (*key).sk_func, (*key).sk_collation, row, (*key).sk_argument);
-                        Some(f64::from_bits(value.value() as u64))
-                    };
-                }
-            }
-            pg_sys::ExecDropSingleTupleTableSlot(slot);
-            pg_sys::ffi::pg_guard_ffi_boundary(|| end(state));
-            pg_sys::MemoryContextSwitchTo(old);
-            distance
+        // SAFETY: the caller's scan, whose state this is, and a row of its index.
+        unsafe { self.has_ruler(scan).then(|| self.ruler.as_mut().and_then(|r| r.measure(id).0)).flatten() }
+    }
+
+    /// Makes `ruler` if there is none yet: is there one?
+    unsafe fn has_ruler(&mut self, scan: pg_sys::IndexScanDesc) -> bool {
+        if self.ruler.is_none() {
+            // SAFETY: the caller's scan, whose state this is.
+            self.ruler = unsafe { Ruler::new(scan, self) };
         }
+        self.ruler.is_some()
     }
 
     /// `drain`'s pass, in its subtransaction: the rows that pass, nearest first, or None if one had
@@ -6191,7 +6550,8 @@ impl ScanState {
             if damage.is_some() {
                 return self.rows_from_the_table(d);
             }
-            let kept = |r: usize| self.include.as_ref().is_none_or(|b| b[r / 64] >> (r % 64) & 1 == 1);
+            let include = self.include.as_ref().map(|k| k.bits(self.mapped.as_ref().map_or(0, |m| m.seg.rows())));
+            let kept = |r: usize| include.as_ref().is_none_or(|b| b[r / 64] >> (r % 64) & 1 == 1);
             // (every row's id, read through: `read_through`)
             let mut rows: Vec<u64> = self.mapped.as_ref().map_or(Vec::new(), |m| {
                 let _through = m.read_through();
@@ -6324,11 +6684,12 @@ impl ScanState {
             }
         };
         let mut held = 0usize;
+        let include = self.include.as_ref().map(|k| k.bits(self.mapped.as_ref().map_or(0, |m| m.seg.rows())));
         for term in &asked.vectors {
             let (mut rows, mut inside): (HashSet<u64>, HashSet<u64>) = (HashSet::new(), HashSet::new());
             if let Some(m) = &self.mapped {
                 let also = also(&self.live, &self.added);
-                let hits = m.seg.within_also(term, asked.r2, tol, self.include.as_deref(), &also, &mut self.scratch);
+                let hits = m.seg.within_also(term, asked.r2, tol, include.as_deref(), &also, &mut self.scratch);
                 let added = added_damage(&self.scratch);
                 if let Some(what) = self.scratch.damage().filter(|_| added.is_none()).map(|w| w.to_string()).or_else(|| m.read_failed()) {
                     m.found_damaged(&what);
@@ -6469,7 +6830,11 @@ impl ScanState {
                 let faults = if some { major_faults() } else { 0 }; // (`waited`: a search of some lists)
                 // (a filter that keeps more than one row in eight is read list by list, not row by row)
                 room_to_search(need.min(rows), if self.include.is_some() && self.kept_rows <= rows / 8 { self.kept_rows } else { 0 }, self.inner);
-                let hits = m.seg.search_also(&self.query, need, probes, self.tol, self.include.as_deref(), tail, &also, &mut self.scratch);
+                let hits = match &self.include {
+                    Some(store::KeptRows::Rows(kept)) => m.seg.search_rows(&self.query, need, probes, self.tol, kept, tail, &also, &mut self.scratch),
+                    Some(store::KeptRows::Bits(kept)) => m.seg.search_also(&self.query, need, probes, self.tol, Some(kept), tail, &also, &mut self.scratch),
+                    None => m.seg.search_also(&self.query, need, probes, self.tol, None, tail, &also, &mut self.scratch),
+                };
                 self.shown.searches += 1;
                 self.shown.lists = m.seg.lists() as u64;
                 self.shown.lists_read += if some { probes } else { m.seg.lists() } as u64;
@@ -6678,6 +7043,9 @@ unsafe extern "C-unwind" fn ambeginscan(index: pg_sys::Relation, nkeys: std::ffi
             limit_state: std::ptr::null_mut(),
             drain_at: 0,
             drained: None,
+            ahead: None,
+            ready: Default::default(),
+            ruler: None,
             drain_pos: 0,
             drain_every: None,
             measured_delta: None,
@@ -6769,6 +7137,9 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             let keys = orderbys as usize;
             if let Some((_, limit, passes, unknown, bound, node, limit_state, _)) = PLANNED.with_borrow_mut(|planned| planned.iter().position(|p| p.0 == keys).map(|at| planned.swap_remove(at))) {
                 (st.limit, st.planned, st.unknown, st.bound) = (limit, passes, unknown, bound);
+                if let Some(ruler) = st.ruler.take() {
+                    ruler.done(); // (it holds the plan's expression)
+                }
                 (st.node, st.limit_state) = (node as *mut pg_sys::IndexScanState, limit_state as *mut pg_sys::LimitState);
             }
         }
@@ -6810,7 +7181,11 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         st.returned.clear();
         st.given = 0;
         st.given_ids.clear();
-        (st.past, st.flat) = (false, false);
+        (st.past, st.flat, st.ahead) = (false, false, None);
+        st.ready.clear();
+        if let Some(ruler) = st.ruler.as_mut() {
+            ruler.rest();
+        }
         (st.drain_at, st.drained, st.drain_pos) = (0, None, 0);
         st.query.clear();
         st.quals.clear();
@@ -7058,7 +7433,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             let built = lists_for(&meta.recall, target);
             let mut widening = Widening { probes: st.probes, built, kept: None, rows, alive: mapped.rows(), lists, target, recall: meta.recall, filtered: meta.filtered, measured: st.measured };
             if !st.quals.is_empty() {
-                let (bits, share, count) = match kept(&st.quals, mapped) {
+                let (bits, share, count) = match kept(&st.quals, mapped, if ordered { kept_list(rows, st.probes == 0 || st.probes >= lists) } else { 0 }) {
                     Ok(k) => k,
                     Err(what) => {
                         // A filter column's bytes changed under the map: the rows its quals keep
@@ -7078,7 +7453,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
                 // A cache whose fold wrote a mask (`store::Mask`): a search returns none of the rows
                 // vacuum removed. (Searches size themselves as they would on a cache written
                 // without those rows, which holds the same rows in the same lists.)
-                st.include = Some(alive.clone());
+                st.include = Some(store::KeptRows::Bits(alive.clone()));
             }
             // The share of the rows handed out that the plan above keeps is set when the executor
             // starts (`plan_scans`), which may follow this first rescan: the first search applies
@@ -7444,7 +7819,47 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 st.measure_sets(scan); // (a stream of a MaxSim scan hands out bounds: that scan measures its rows)
                 continue;
             }
-            if let Some(&h) = st.hits.get(st.at) {
+            let ahead = match st.ahead {
+                Some(ahead) => ahead,
+                None => st.measures_ahead(),
+            };
+            st.ahead = Some(ahead);
+            if ahead {
+                // (a row goes out once no row not measured can be nearer: those left are at least as
+                // far as the next one's bound, and all but proven so after the last search)
+                let least = match st.hits.get(st.at) {
+                    Some(h) => st.value_least(h.lower),
+                    None if st.done => f64::INFINITY,
+                    None => st.last,
+                };
+                if let Some(near) = st.ready.peek().filter(|n| n.distance <= least || least == f64::INFINITY) {
+                    let Near { distance, id } = *near;
+                    st.ready.pop();
+                    (st.before, st.last, st.handed_at) = (st.last, st.last.max(distance), distance);
+                    st.given += 1;
+                    st.given_ids.push(id);
+                    (*scan).xs_heaptid = unpack(id);
+                    *(*scan).xs_orderbyvals = st.last.into_datum().unwrap();
+                    *(*scan).xs_orderbynulls = false;
+                    ((*scan).xs_recheck, (*scan).xs_recheckorderby) = (!st.quals.is_empty(), false);
+                    return true;
+                }
+                if let Some(&h) = st.hits.get(st.at) {
+                    if !st.has_ruler(scan) {
+                        st.ahead = Some(false); // (not to be measured here: the executor does)
+                        continue;
+                    }
+                    // (as below: the rows it measured are those it would have handed out)
+                    if st.given + st.ready.len() >= st.check_at && st.short_of_share() {
+                        st.at = st.hits.len();
+                        continue;
+                    }
+                    st.at += 1;
+                    st.measure_ahead(h);
+                    pgrx::check_for_interrupts();
+                    continue;
+                }
+            } else if let Some(&h) = st.hits.get(st.at) {
                 // Past the rows this search's lists find at the target, while the plan keeps far
                 // fewer of them than it expected: the rest come from a wider search (`short_of_share`).
                 if st.given >= st.check_at && st.short_of_share() {
@@ -7457,15 +7872,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 }
                 // In the operator's units, and never below a value already handed out (rows new to
                 // a larger search are all farther than the ones the smaller search returned).
-                let mut lower = match st.order {
-                    _ if st.flat => crate::maxsim::ZERO_TERM,
-                    _ if st.measured_sets => h.lower, // (in the operator's units already)
-                    Order::L2 => h.lower.sqrt().next_down().max(0.0),
-                    Order::Hamming => h.lower.max(0.0),
-                    Order::Cosine => h.lower / 2.0,
-                    Order::Ip if st.mapped.is_some() => ((h.lower - st.ip_c) / 2.0 - st.ip_err).next_down(),
-                    Order::Ip => h.lower,
-                };
+                let mut lower = st.value_least(h.lower);
                 // A row new to a later search whose bound is below a value already handed out was
                 // either proven farther than that value (then raising its bound to it is right), or,
                 // if rows were dropped without proof, may be nearer. If its upper bound is below the
@@ -7487,15 +7894,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                     return true;
                 }
                 if st.guessed && st.searches > 1 && lower < st.last {
-                    let upper = match st.order {
-                        _ if st.measured_sets => h.upper,
-                        Order::L2 => h.upper.sqrt().next_up(),
-                        Order::Hamming => h.upper,
-                        Order::Cosine => (h.upper / 2.0).next_up(),
-                        Order::Ip if st.mapped.is_some() => ((h.upper - st.ip_c) / 2.0 + st.ip_err).next_up(),
-                        Order::Ip => h.upper,
-                    };
-                    if upper < st.last {
+                    if st.value_most(h.upper) < st.last {
                         continue;
                     }
                     match st.exact_distance(scan, h.id) {
@@ -7541,6 +7940,9 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 return true;
             }
             if st.done {
+                if let Some(ruler) = st.ruler.as_mut() {
+                    ruler.rest();
+                }
                 return false;
             }
             // The first search prepares for proven.k rows, or for the LIMIT the plan has above this
@@ -7931,6 +8333,9 @@ unsafe extern "C-unwind" fn amendscan(scan: pg_sys::IndexScanDesc) {
         }
         // (the list of rows too, now rather than with the scan's memory at the query's end: red team round 37, W1)
         (st.matching, st.held_rows, st.held_keys, st.due) = (None, None, None, None);
+        if let Some(ruler) = st.ruler.take() {
+            ruler.done();
+        }
         // (a MaxSim scan's stream has none between its searches: `mark_inner`)
         if !st.inner {
             keep_scratch(std::mem::take(&mut st.scratch));
