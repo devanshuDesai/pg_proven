@@ -1,8 +1,8 @@
-//! Indexes the planner does not see: `proven.hide_indexes`.
+//! Indexes the planner does not see: `calipers.hide_indexes`.
 //!
 //! An application that moves from another index on a vector column (pgvector's HNSW, say) to a
-//! proven one has both for a while, and Postgres takes whichever it prices lower. On 1 million rows
-//! that is the proven one from the moment `CREATE INDEX` commits, for every query of every session:
+//! calipers one has both for a while, and Postgres takes whichever it prices lower. On 1 million rows
+//! that is the calipers one from the moment `CREATE INDEX` commits, for every query of every session:
 //! the application goes from the old index's approximate answers to exact ones, which take longer,
 //! before anyone tried them. Postgres has no way to keep a valid index from the planner. This
 //! setting names indexes, of any access method, that the planner leaves out. The new index can be
@@ -122,7 +122,7 @@ fn hidden(names: &[Name], index: pg_sys::Oid) -> bool {
 
 /// Takes the named indexes out of what the planner knows of a table.
 ///
-/// The library is loaded when Postgres opens a proven index, most often here, while the planner
+/// The library is loaded when Postgres opens a calipers index, most often here, while the planner
 /// reads a table's indexes; it calls the hook after that, so the first plan of a session obeys the
 /// setting too.
 #[pg_guard]
@@ -181,7 +181,7 @@ unsafe extern "C-unwind" fn check(newval: *mut *mut c_char, _extra: *mut *mut c_
                 let kind = if oid == pg_sys::InvalidOid { 0 } else { pg_sys::get_rel_relkind(oid) as u8 };
                 if !matches!(kind, b'i' | b'I') {
                     let shown = name.schema.iter().chain([&name.index]).cloned().collect::<Vec<_>>().join(".");
-                    notice!("proven.hide_indexes: no index \"{shown}\" is on this session's search_path or in the schema named; the name hides nothing until there is one");
+                    notice!("calipers.hide_indexes: no index \"{shown}\" is on this session's search_path or in the schema named; the name hides nothing until there is one");
                 }
             }
         }
@@ -210,9 +210,9 @@ pub(crate) fn install() {
         PREV = pg_sys::get_relation_info_hook;
         pg_sys::get_relation_info_hook = Some(relation_info);
         pgrx::guc::GucRegistry::define_string_guc_with_hooks(
-            c"proven.hide_indexes",
+            c"calipers.hide_indexes",
             c"Names of indexes, of any kind, that the planner leaves out: to try a new index beside an old one, change over, and go back, without dropping either.",
-            c"A list separated by commas; each name as in SQL: index, schema.index or database.schema.index (without a schema, an index of that name in any schema; without a database, in every database that the setting holds for). A partitioned index's name covers its partitions' indexes. Hidden indexes are still written to, so both stay up to date. It acts in sessions that have loaded pg_proven, as every session has once it plans a query on a table with a proven index. Changing the setting makes the backend's saved plans again, as DISCARD PLANS does.",
+            c"A list separated by commas; each name as in SQL: index, schema.index or database.schema.index (without a schema, an index of that name in any schema; without a database, in every database that the setting holds for). A partitioned index's name covers its partitions' indexes. Hidden indexes are still written to, so both stay up to date. It acts in sessions that have loaded pg_calipers, as every session has once it plans a query on a table with a calipers index. Changing the setting makes the backend's saved plans again, as DISCARD PLANS does.",
             &HIDE_INDEXES,
             pgrx::guc::GucContext::Userset,
             pgrx::guc::GucFlags::EXPLAIN,

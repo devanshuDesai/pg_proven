@@ -12,7 +12,7 @@
 //! proof), so a query means the same thing with the index as without it.
 
 use pgrx::prelude::*;
-use proven::Metric;
+use calipers::Metric;
 use std::borrow::Cow;
 use std::collections::HashSet;
 
@@ -372,7 +372,7 @@ unsafe fn elements(datum: pg_sys::Datum, no_nulls: Option<&str>) -> Vec<pg_sys::
         for i in 0..n as usize {
             if *nulls.add(i) {
                 if let Some(what) = no_nulls {
-                    error!("proven: {what} cannot be NULL");
+                    error!("calipers: {what} cannot be NULL");
                 }
                 continue;
             }
@@ -416,7 +416,7 @@ pub(crate) unsafe fn read(datum: pg_sys::Datum, metric: Metric) -> Query {
             let mut null = false;
             let d = pg_sys::GetAttributeByNum(tuple, n, &mut null);
             if null {
-                error!("proven: a vquery's fields cannot be NULL");
+                error!("calipers: a vquery's fields cannot be NULL");
             }
             d
         };
@@ -425,14 +425,14 @@ pub(crate) unsafe fn read(datum: pg_sys::Datum, metric: Metric) -> Query {
         let (names, vectors) = (elements(field(2), Some("a vquery's names")), elements(field(3), Some("a vquery's vectors")));
         let radius = f64::from_datum(field(4), false).unwrap();
         if names.len() != vectors.len() || !(radius >= 0.0) {
-            error!("proven: a vquery needs one vector for each name and a radius of 0 or more");
+            error!("calipers: a vquery needs one vector for each name and a radius of 0 or more");
         }
         let query = field(1);
         if pg_sys::toast_raw_datum_size(query) > MAX_QUERY_BYTES + 4 {
-            error!("proven: vquery: the query is longer than {MAX_QUERY_BYTES} bytes");
+            error!("calipers: vquery: the query is longer than {MAX_QUERY_BYTES} bytes");
         }
         let text = std::ffi::CStr::from_ptr(pg_sys::text_to_cstring(query.cast_mut_ptr())).to_string_lossy().into_owned();
-        let (root, used) = parse(&text).unwrap_or_else(|e| error!("proven: vquery: {e}"));
+        let (root, used) = parse(&text).unwrap_or_else(|e| error!("calipers: vquery: {e}"));
         let wanted: std::collections::HashMap<&str, usize> = used.iter().enumerate().map(|(t, n)| (n.as_str(), t)).collect();
         let (mut at, mut found) = (vec![usize::MAX; used.len()], 0);
         for (i, &d) in names.iter().enumerate() {
@@ -452,7 +452,7 @@ pub(crate) unsafe fn read(datum: pg_sys::Datum, metric: Metric) -> Query {
             }
         }
         if let Some(t) = at.iter().position(|&i| i == usize::MAX) {
-            error!("proven: vquery: no vector was given for {}", used[t]);
+            error!("calipers: vquery: no vector was given for {}", used[t]);
         }
         let mut out = crate::am::with_room(used.len(), "a vquery's vectors");
         for &i in &at {
@@ -461,7 +461,7 @@ pub(crate) unsafe fn read(datum: pg_sys::Datum, metric: Metric) -> Query {
             out.push(v);
         }
         if metric == Metric::Cosine && out.iter().any(|v: &Vec<f32>| v.iter().all(|&x| x == 0.0)) {
-            error!("proven: cosine distance to a zero vector is undefined");
+            error!("calipers: cosine distance to a zero vector is undefined");
         }
         Query { root, vectors: out, metric, r2: r2(metric, radius) }
     }
@@ -489,7 +489,7 @@ impl Query {
     /// Whether a row holding `vectors` (`dim` floats each) matches.
     pub fn matches(&self, vectors: &[f32], dim: usize) -> bool {
         if dim != 0 && self.vectors.iter().any(|v| v.len() != dim) {
-            error!("proven: the query's vectors and the row's differ in dimensions");
+            error!("calipers: the query's vectors and the row's differ in dimensions");
         }
         self.root.matches(&|t| vectors.chunks_exact(dim.max(1)).any(|v| distance(self.metric, v, &self.vectors[t]) <= self.r2))
     }
@@ -512,13 +512,13 @@ unsafe fn matches(fcinfo: pg_sys::FunctionCallInfo, metric: Metric) -> bool {
 }
 
 #[pg_extern(sql = false)]
-fn proven_vquery_matches(fcinfo: pg_sys::FunctionCallInfo) -> bool {
+fn calipers_vquery_matches(fcinfo: pg_sys::FunctionCallInfo) -> bool {
     // SAFETY: the function manager's call (STRICT).
     unsafe { matches(fcinfo, Metric::Cosine) }
 }
 
 #[pg_extern(sql = false)]
-fn proven_vquery_l2_matches(fcinfo: pg_sys::FunctionCallInfo) -> bool {
+fn calipers_vquery_l2_matches(fcinfo: pg_sys::FunctionCallInfo) -> bool {
     // SAFETY: the function manager's call (STRICT).
     unsafe { matches(fcinfo, Metric::L2) }
 }
@@ -550,13 +550,13 @@ pub(crate) unsafe fn set_distance(set: pg_sys::Datum, query: pg_sys::Datum, kind
 }
 
 #[pg_extern(sql = false)]
-fn proven_set_l2_distance(fcinfo: pg_sys::FunctionCallInfo) -> Option<f64> {
+fn calipers_set_l2_distance(fcinfo: pg_sys::FunctionCallInfo) -> Option<f64> {
     // SAFETY: the function manager's call (STRICT).
     unsafe { nearest(fcinfo, Metric::L2) }
 }
 
 #[pg_extern(sql = false)]
-fn proven_set_cosine_distance(fcinfo: pg_sys::FunctionCallInfo) -> Option<f64> {
+fn calipers_set_cosine_distance(fcinfo: pg_sys::FunctionCallInfo) -> Option<f64> {
     // SAFETY: the function manager's call (STRICT).
     unsafe { nearest(fcinfo, Metric::Cosine) }
 }
@@ -567,9 +567,9 @@ fn vquery_terms(query: &str) -> Vec<String> {
     const WORDS: [&str; 13] = ["AND", "OR", "NOT", "ALL", "OF", "AT", "LEAST", "CONTAINS", "(", ")", "[", "]", ","];
     let mut names: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let all = tokens(query).unwrap_or_else(|e| error!("proven: vquery: {e}"));
+    let all = tokens(query).unwrap_or_else(|e| error!("calipers: vquery: {e}"));
     if all.len() > MAX_TOKENS {
-        error!("proven: vquery: the query has more than {MAX_TOKENS} words and signs");
+        error!("calipers: vquery: the query has more than {MAX_TOKENS} words and signs");
     }
     for (i, t) in all.iter().enumerate() {
         let after_least = i > 0 && all[i - 1] == "LEAST" && t.parse::<usize>().is_ok();

@@ -1,4 +1,4 @@
-//! The `proven` index access method for pgvector's `vector` type.
+//! The `calipers` index access method for pgvector's `vector` type.
 //!
 //! A scan is an ordered scan only (`ORDER BY column <-> $1` or `<=>`). The engine returns the rows
 //! it could not rule out, each with a lower bound on its distance, nearest bound first; the scan
@@ -10,16 +10,16 @@
 use crate::store;
 use pgrx::prelude::*;
 use pgrx::{PgBox, PgMemoryContexts, PgTupleDesc};
-use proven::{BuildOptions, Hit, Metric, Scratch, Segment, Tolerance};
+use calipers::{BuildOptions, Hit, Metric, Scratch, Segment, Tolerance};
 use std::collections::HashSet;
 
 #[pg_extern(sql = "
-CREATE FUNCTION proven_handler(internal) RETURNS index_am_handler
+CREATE FUNCTION calipers_handler(internal) RETURNS index_am_handler
     PARALLEL SAFE IMMUTABLE STRICT LANGUAGE c AS 'MODULE_PATHNAME', '@FUNCTION_NAME@';
-CREATE ACCESS METHOD proven TYPE INDEX HANDLER proven_handler;
-COMMENT ON ACCESS METHOD proven IS 'nearest-neighbour search with exact results';
+CREATE ACCESS METHOD calipers TYPE INDEX HANDLER calipers_handler;
+COMMENT ON ACCESS METHOD calipers IS 'nearest-neighbour search with exact results';
 ")]
-pub(crate) fn proven_handler(_fcinfo: pg_sys::FunctionCallInfo) -> PgBox<pg_sys::IndexAmRoutine> {
+pub(crate) fn calipers_handler(_fcinfo: pg_sys::FunctionCallInfo) -> PgBox<pg_sys::IndexAmRoutine> {
     // SAFETY: a zeroed node of the right tag, as makeNode makes it.
     let mut am = unsafe { PgBox::<pg_sys::IndexAmRoutine>::alloc_node(pg_sys::NodeTag::T_IndexAmRoutine) };
     am.amstrategies = 0;
@@ -58,12 +58,12 @@ extension_sql!(
 -- distance (as <=> gives) for vquery, a Euclidean one (as <-> gives) for vquery_l2. The measure
 -- is in the type, so the planner can only pair a query with an index that measures the same way.
 CREATE TYPE vquery AS (query text, names text[], vectors @extschema:vector@.vector[], radius float8);
-CREATE FUNCTION proven_vquery_matches(@extschema:vector@.vector, @extschema@.vquery) RETURNS bool
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_vquery_matches_wrapper';
-CREATE FUNCTION proven_vquery_matches(@extschema:vector@.vector[], @extschema@.vquery) RETURNS bool
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_vquery_matches_wrapper';
-CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector, RIGHTARG = @extschema@.vquery, FUNCTION = @extschema@.proven_vquery_matches, RESTRICT = contsel, JOIN = contjoinsel);
-CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema@.vquery, FUNCTION = @extschema@.proven_vquery_matches, RESTRICT = contsel, JOIN = contjoinsel);
+CREATE FUNCTION calipers_vquery_matches(@extschema:vector@.vector, @extschema@.vquery) RETURNS bool
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_matches_wrapper';
+CREATE FUNCTION calipers_vquery_matches(@extschema:vector@.vector[], @extschema@.vquery) RETURNS bool
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_matches_wrapper';
+CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector, RIGHTARG = @extschema@.vquery, FUNCTION = @extschema@.calipers_vquery_matches, RESTRICT = contsel, JOIN = contjoinsel);
+CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema@.vquery, FUNCTION = @extschema@.calipers_vquery_matches, RESTRICT = contsel, JOIN = contjoinsel);
 CREATE FUNCTION vquery(query text, names text[], vectors @extschema:vector@.vector[], radius float8) RETURNS @extschema@.vquery
     IMMUTABLE PARALLEL SAFE LANGUAGE sql RETURN ROW(query, names, vectors, radius)::@extschema@.vquery;
 CREATE FUNCTION vquery(query text, dictionary regclass, radius float8) RETURNS @extschema@.vquery
@@ -72,9 +72,9 @@ CREATE FUNCTION vquery(query text, dictionary regclass, radius float8) RETURNS @
 -- compiled, before the schema's check below: red team round 36, V1)
 DECLARE q record; wanted text[];
 BEGIN
-    -- (the schema this function names, by name, must still be pg_proven's: red team round 35, U5)
-    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_proven') THEN
-        RAISE EXCEPTION 'pg_proven: the schema pg_proven was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
+    -- (the schema this function names, by name, must still be pg_calipers's: red team round 35, U5)
+    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_calipers') THEN
+        RAISE EXCEPTION 'pg_calipers: the schema pg_calipers was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
             USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
     -- (a table, not a view, whose code would run as you (red team round 36, V5); and with no row security
@@ -105,12 +105,12 @@ BEGIN
     RETURN q;
 END $$;
 CREATE TYPE vquery_l2 AS (query text, names text[], vectors @extschema:vector@.vector[], radius float8);
-CREATE FUNCTION proven_vquery_l2_matches(@extschema:vector@.vector, @extschema@.vquery_l2) RETURNS bool
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_vquery_l2_matches_wrapper';
-CREATE FUNCTION proven_vquery_l2_matches(@extschema:vector@.vector[], @extschema@.vquery_l2) RETURNS bool
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_vquery_l2_matches_wrapper';
-CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector, RIGHTARG = @extschema@.vquery_l2, FUNCTION = @extschema@.proven_vquery_l2_matches, RESTRICT = contsel, JOIN = contjoinsel);
-CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema@.vquery_l2, FUNCTION = @extschema@.proven_vquery_l2_matches, RESTRICT = contsel, JOIN = contjoinsel);
+CREATE FUNCTION calipers_vquery_l2_matches(@extschema:vector@.vector, @extschema@.vquery_l2) RETURNS bool
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_l2_matches_wrapper';
+CREATE FUNCTION calipers_vquery_l2_matches(@extschema:vector@.vector[], @extschema@.vquery_l2) RETURNS bool
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_l2_matches_wrapper';
+CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector, RIGHTARG = @extschema@.vquery_l2, FUNCTION = @extschema@.calipers_vquery_l2_matches, RESTRICT = contsel, JOIN = contjoinsel);
+CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema@.vquery_l2, FUNCTION = @extschema@.calipers_vquery_l2_matches, RESTRICT = contsel, JOIN = contjoinsel);
 CREATE FUNCTION vquery_l2(query text, names text[], vectors @extschema:vector@.vector[], radius float8) RETURNS @extschema@.vquery_l2
     IMMUTABLE PARALLEL SAFE LANGUAGE sql RETURN ROW(query, names, vectors, radius)::@extschema@.vquery_l2;
 CREATE FUNCTION vquery_l2(query text, dictionary regclass, radius float8) RETURNS @extschema@.vquery_l2
@@ -119,9 +119,9 @@ CREATE FUNCTION vquery_l2(query text, dictionary regclass, radius float8) RETURN
 -- compiled, before the schema's check below: red team round 36, V1)
 DECLARE q record; wanted text[];
 BEGIN
-    -- (the schema this function names, by name, must still be pg_proven's: red team round 35, U5)
-    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_proven') THEN
-        RAISE EXCEPTION 'pg_proven: the schema pg_proven was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
+    -- (the schema this function names, by name, must still be pg_calipers's: red team round 35, U5)
+    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_calipers') THEN
+        RAISE EXCEPTION 'pg_calipers: the schema pg_calipers was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
             USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
     -- (a table, not a view, whose code would run as you (red team round 36, V5); and with no row security
@@ -151,102 +151,102 @@ BEGIN
     END IF;
     RETURN q;
 END $$;
-CREATE FUNCTION proven_set_l2_distance(@extschema:vector@.vector[], @extschema:vector@.vector) RETURNS float8
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_set_l2_distance_wrapper';
-CREATE FUNCTION proven_set_cosine_distance(@extschema:vector@.vector[], @extschema:vector@.vector) RETURNS float8
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_set_cosine_distance_wrapper';
+CREATE FUNCTION calipers_set_l2_distance(@extschema:vector@.vector[], @extschema:vector@.vector) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_set_l2_distance_wrapper';
+CREATE FUNCTION calipers_set_cosine_distance(@extschema:vector@.vector[], @extschema:vector@.vector) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_set_cosine_distance_wrapper';
 -- A set of vectors is as far from a vector as its nearest member is.
-CREATE OPERATOR <-> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema:vector@.vector, FUNCTION = @extschema@.proven_set_l2_distance);
-CREATE OPERATOR <=> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema:vector@.vector, FUNCTION = @extschema@.proven_set_cosine_distance);
+CREATE OPERATOR <-> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema:vector@.vector, FUNCTION = @extschema@.calipers_set_l2_distance);
+CREATE OPERATOR <=> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema:vector@.vector, FUNCTION = @extschema@.calipers_set_cosine_distance);
 
-CREATE OPERATOR CLASS vector_l2_ops DEFAULT FOR TYPE @extschema:vector@.vector USING proven AS
+CREATE OPERATOR CLASS vector_l2_ops DEFAULT FOR TYPE @extschema:vector@.vector USING calipers AS
     OPERATOR 1 @extschema:vector@.<-> (@extschema:vector@.vector, @extschema:vector@.vector) FOR ORDER BY float_ops,
     OPERATOR 10 @extschema@.==> (@extschema:vector@.vector, @extschema@.vquery_l2);
-CREATE OPERATOR CLASS vector_cosine_ops FOR TYPE @extschema:vector@.vector USING proven AS
+CREATE OPERATOR CLASS vector_cosine_ops FOR TYPE @extschema:vector@.vector USING calipers AS
     OPERATOR 1 @extschema:vector@.<=> (@extschema:vector@.vector, @extschema:vector@.vector) FOR ORDER BY float_ops,
     OPERATOR 10 @extschema@.==> (@extschema:vector@.vector, @extschema@.vquery);
 -- A column of sets of vectors: every member is indexed, under its row.
-CREATE OPERATOR CLASS vector_set_l2_ops DEFAULT FOR TYPE @extschema:vector@.vector[] USING proven AS
+CREATE OPERATOR CLASS vector_set_l2_ops DEFAULT FOR TYPE @extschema:vector@.vector[] USING calipers AS
     OPERATOR 1 @extschema@.<-> (@extschema:vector@.vector[], @extschema:vector@.vector) FOR ORDER BY float_ops,
     OPERATOR 10 @extschema@.==> (@extschema:vector@.vector[], @extschema@.vquery_l2);
-CREATE OPERATOR CLASS vector_set_cosine_ops FOR TYPE @extschema:vector@.vector[] USING proven AS
+CREATE OPERATOR CLASS vector_set_cosine_ops FOR TYPE @extschema:vector@.vector[] USING calipers AS
     OPERATOR 1 @extschema@.<=> (@extschema:vector@.vector[], @extschema:vector@.vector) FOR ORDER BY float_ops,
     OPERATOR 10 @extschema@.==> (@extschema:vector@.vector[], @extschema@.vquery);
 -- Inner product: pgvector's <#> is -(q . x); the index orders by it exactly (see Order::Ip).
-CREATE OPERATOR CLASS vector_ip_ops FOR TYPE @extschema:vector@.vector USING proven AS
+CREATE OPERATOR CLASS vector_ip_ops FOR TYPE @extschema:vector@.vector USING calipers AS
     OPERATOR 1 @extschema:vector@.<#> (@extschema:vector@.vector, @extschema:vector@.vector) FOR ORDER BY float_ops;
 -- halfvec: indexed as the floats its halves stand for, rechecked with halfvec's own operators.
-CREATE OPERATOR CLASS halfvec_l2_ops DEFAULT FOR TYPE @extschema:vector@.halfvec USING proven AS
+CREATE OPERATOR CLASS halfvec_l2_ops DEFAULT FOR TYPE @extschema:vector@.halfvec USING calipers AS
     OPERATOR 1 @extschema:vector@.<-> (@extschema:vector@.halfvec, @extschema:vector@.halfvec) FOR ORDER BY float_ops;
-CREATE OPERATOR CLASS halfvec_cosine_ops FOR TYPE @extschema:vector@.halfvec USING proven AS
+CREATE OPERATOR CLASS halfvec_cosine_ops FOR TYPE @extschema:vector@.halfvec USING calipers AS
     OPERATOR 1 @extschema:vector@.<=> (@extschema:vector@.halfvec, @extschema:vector@.halfvec) FOR ORDER BY float_ops;
-CREATE OPERATOR CLASS halfvec_ip_ops FOR TYPE @extschema:vector@.halfvec USING proven AS
+CREATE OPERATOR CLASS halfvec_ip_ops FOR TYPE @extschema:vector@.halfvec USING calipers AS
     OPERATOR 1 @extschema:vector@.<#> (@extschema:vector@.halfvec, @extschema:vector@.halfvec) FOR ORDER BY float_ops;
-CREATE FUNCTION proven_set_l2_distance(@extschema:vector@.halfvec[], @extschema:vector@.halfvec) RETURNS float8
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_set_l2_distance_wrapper';
-CREATE FUNCTION proven_set_cosine_distance(@extschema:vector@.halfvec[], @extschema:vector@.halfvec) RETURNS float8
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_set_cosine_distance_wrapper';
-CREATE OPERATOR <-> (LEFTARG = @extschema:vector@.halfvec[], RIGHTARG = @extschema:vector@.halfvec, FUNCTION = @extschema@.proven_set_l2_distance);
-CREATE OPERATOR <=> (LEFTARG = @extschema:vector@.halfvec[], RIGHTARG = @extschema:vector@.halfvec, FUNCTION = @extschema@.proven_set_cosine_distance);
-CREATE OPERATOR CLASS halfvec_set_l2_ops DEFAULT FOR TYPE @extschema:vector@.halfvec[] USING proven AS
+CREATE FUNCTION calipers_set_l2_distance(@extschema:vector@.halfvec[], @extschema:vector@.halfvec) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_set_l2_distance_wrapper';
+CREATE FUNCTION calipers_set_cosine_distance(@extschema:vector@.halfvec[], @extschema:vector@.halfvec) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_set_cosine_distance_wrapper';
+CREATE OPERATOR <-> (LEFTARG = @extschema:vector@.halfvec[], RIGHTARG = @extschema:vector@.halfvec, FUNCTION = @extschema@.calipers_set_l2_distance);
+CREATE OPERATOR <=> (LEFTARG = @extschema:vector@.halfvec[], RIGHTARG = @extschema:vector@.halfvec, FUNCTION = @extschema@.calipers_set_cosine_distance);
+CREATE OPERATOR CLASS halfvec_set_l2_ops DEFAULT FOR TYPE @extschema:vector@.halfvec[] USING calipers AS
     OPERATOR 1 @extschema@.<-> (@extschema:vector@.halfvec[], @extschema:vector@.halfvec) FOR ORDER BY float_ops;
-CREATE OPERATOR CLASS halfvec_set_cosine_ops FOR TYPE @extschema:vector@.halfvec[] USING proven AS
+CREATE OPERATOR CLASS halfvec_set_cosine_ops FOR TYPE @extschema:vector@.halfvec[] USING calipers AS
     OPERATOR 1 @extschema@.<=> (@extschema:vector@.halfvec[], @extschema:vector@.halfvec) FOR ORDER BY float_ops;
 -- A set of vectors against a set of query vectors (late interaction, as ColBERT scores a document):
 -- the sum, over the query's vectors, of each one's distance to the set (to its nearest member). Under
 -- cosine, for vectors of unit length, that is the number of query vectors less the MaxSim score, which
--- proven_maxsim gives. An index of sets orders by it (`ORDER BY doc <<=>> $1 LIMIT 10`). The planner
--- takes a call's cost from proven_sets_support: it reads a whole set and measures each member against
+-- calipers_maxsim gives. An index of sets orders by it (`ORDER BY doc <<=>> $1 LIMIT 10`). The planner
+-- takes a call's cost from calipers_sets_support: it reads a whole set and measures each member against
 -- each query vector.
-CREATE FUNCTION proven_sets_support(internal) RETURNS internal
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_support_wrapper';
-CREATE FUNCTION proven_sets_l2_distance(@extschema:vector@.vector[], @extschema:vector@.vector[]) RETURNS float8
-    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.proven_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_l2_distance_wrapper';
-CREATE FUNCTION proven_sets_cosine_distance(@extschema:vector@.vector[], @extschema:vector@.vector[]) RETURNS float8
-    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.proven_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_cosine_distance_wrapper';
-CREATE FUNCTION proven_sets_l2_distance(@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) RETURNS float8
-    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.proven_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_l2_distance_wrapper';
-CREATE FUNCTION proven_sets_cosine_distance(@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) RETURNS float8
-    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.proven_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'proven_sets_cosine_distance_wrapper';
-CREATE FUNCTION proven_maxsim(@extschema:vector@.vector[], @extschema:vector@.vector[]) RETURNS float8
-    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.proven_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'proven_maxsim_wrapper';
-CREATE FUNCTION proven_maxsim(@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) RETURNS float8
-    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.proven_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'proven_maxsim_wrapper';
-CREATE OPERATOR <<->> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema:vector@.vector[], FUNCTION = @extschema@.proven_sets_l2_distance);
-CREATE OPERATOR <<=>> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema:vector@.vector[], FUNCTION = @extschema@.proven_sets_cosine_distance);
-CREATE OPERATOR <<->> (LEFTARG = @extschema:vector@.halfvec[], RIGHTARG = @extschema:vector@.halfvec[], FUNCTION = @extschema@.proven_sets_l2_distance);
-CREATE OPERATOR <<=>> (LEFTARG = @extschema:vector@.halfvec[], RIGHTARG = @extschema:vector@.halfvec[], FUNCTION = @extschema@.proven_sets_cosine_distance);
-ALTER OPERATOR FAMILY @extschema@.vector_set_l2_ops USING proven ADD
+CREATE FUNCTION calipers_sets_support(internal) RETURNS internal
+    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_sets_support_wrapper';
+CREATE FUNCTION calipers_sets_l2_distance(@extschema:vector@.vector[], @extschema:vector@.vector[]) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.calipers_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_sets_l2_distance_wrapper';
+CREATE FUNCTION calipers_sets_cosine_distance(@extschema:vector@.vector[], @extschema:vector@.vector[]) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.calipers_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_sets_cosine_distance_wrapper';
+CREATE FUNCTION calipers_sets_l2_distance(@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.calipers_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_sets_l2_distance_wrapper';
+CREATE FUNCTION calipers_sets_cosine_distance(@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.calipers_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_sets_cosine_distance_wrapper';
+CREATE FUNCTION calipers_maxsim(@extschema:vector@.vector[], @extschema:vector@.vector[]) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.calipers_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_maxsim_wrapper';
+CREATE FUNCTION calipers_maxsim(@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) RETURNS float8
+    IMMUTABLE STRICT PARALLEL SAFE SUPPORT @extschema@.calipers_sets_support LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_maxsim_wrapper';
+CREATE OPERATOR <<->> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema:vector@.vector[], FUNCTION = @extschema@.calipers_sets_l2_distance);
+CREATE OPERATOR <<=>> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema:vector@.vector[], FUNCTION = @extschema@.calipers_sets_cosine_distance);
+CREATE OPERATOR <<->> (LEFTARG = @extschema:vector@.halfvec[], RIGHTARG = @extschema:vector@.halfvec[], FUNCTION = @extschema@.calipers_sets_l2_distance);
+CREATE OPERATOR <<=>> (LEFTARG = @extschema:vector@.halfvec[], RIGHTARG = @extschema:vector@.halfvec[], FUNCTION = @extschema@.calipers_sets_cosine_distance);
+ALTER OPERATOR FAMILY @extschema@.vector_set_l2_ops USING calipers ADD
     OPERATOR 3 @extschema@.<<->> (@extschema:vector@.vector[], @extschema:vector@.vector[]) FOR ORDER BY float_ops;
-ALTER OPERATOR FAMILY @extschema@.vector_set_cosine_ops USING proven ADD
+ALTER OPERATOR FAMILY @extschema@.vector_set_cosine_ops USING calipers ADD
     OPERATOR 3 @extschema@.<<=>> (@extschema:vector@.vector[], @extschema:vector@.vector[]) FOR ORDER BY float_ops;
-ALTER OPERATOR FAMILY @extschema@.halfvec_set_l2_ops USING proven ADD
+ALTER OPERATOR FAMILY @extschema@.halfvec_set_l2_ops USING calipers ADD
     OPERATOR 3 @extschema@.<<->> (@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) FOR ORDER BY float_ops;
-ALTER OPERATOR FAMILY @extschema@.halfvec_set_cosine_ops USING proven ADD
+ALTER OPERATOR FAMILY @extschema@.halfvec_set_cosine_ops USING calipers ADD
     OPERATOR 3 @extschema@.<<=>> (@extschema:vector@.halfvec[], @extschema:vector@.halfvec[]) FOR ORDER BY float_ops;
 -- sparsevec: indexed as the dense vector of its declared dimension (at most 16,000), rechecked
 -- with sparsevec's own operators; inner product as for vector (see Order::Ip).
-CREATE OPERATOR CLASS sparsevec_l2_ops DEFAULT FOR TYPE @extschema:vector@.sparsevec USING proven AS
+CREATE OPERATOR CLASS sparsevec_l2_ops DEFAULT FOR TYPE @extschema:vector@.sparsevec USING calipers AS
     OPERATOR 1 @extschema:vector@.<-> (@extschema:vector@.sparsevec, @extschema:vector@.sparsevec) FOR ORDER BY float_ops;
-CREATE OPERATOR CLASS sparsevec_cosine_ops FOR TYPE @extschema:vector@.sparsevec USING proven AS
+CREATE OPERATOR CLASS sparsevec_cosine_ops FOR TYPE @extschema:vector@.sparsevec USING calipers AS
     OPERATOR 1 @extschema:vector@.<=> (@extschema:vector@.sparsevec, @extschema:vector@.sparsevec) FOR ORDER BY float_ops;
-CREATE OPERATOR CLASS sparsevec_ip_ops FOR TYPE @extschema:vector@.sparsevec USING proven AS
+CREATE OPERATOR CLASS sparsevec_ip_ops FOR TYPE @extschema:vector@.sparsevec USING calipers AS
     OPERATOR 1 @extschema:vector@.<#> (@extschema:vector@.sparsevec, @extschema:vector@.sparsevec) FOR ORDER BY float_ops;
 -- bit, by Hamming distance (<~>): indexed as a vector of 0s and 1s, whose squared Euclidean
 -- distance is the Hamming distance; rechecked with <~>. (Not the default for bit, so that a bit
 -- column is never taken for a filter column. Jaccard distance, <%>, is no Euclidean one.)
-CREATE OPERATOR CLASS bit_hamming_ops FOR TYPE bit USING proven AS
+CREATE OPERATOR CLASS bit_hamming_ops FOR TYPE bit USING calipers AS
     OPERATOR 1 @extschema:vector@.<~> (bit, bit) FOR ORDER BY float_ops;
 -- Columns after the vector are filter columns: their comparisons (and IN lists, = ANY(array) and
 -- <>) are answered inside the index. Each type's values are kept as int8, in the same order (but
 -- uuid's and text's: see below).
 -- int2, int4 and int8 are one family, so a comparison across them (smallint_col = 3) is answered too.
-CREATE OPERATOR FAMILY integer_ops USING proven;
-CREATE OPERATOR CLASS int2_ops DEFAULT FOR TYPE int2 USING proven FAMILY integer_ops AS
+CREATE OPERATOR FAMILY integer_ops USING calipers;
+CREATE OPERATOR CLASS int2_ops DEFAULT FOR TYPE int2 USING calipers FAMILY integer_ops AS
     OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
-CREATE OPERATOR CLASS int4_ops DEFAULT FOR TYPE int4 USING proven FAMILY integer_ops AS
+CREATE OPERATOR CLASS int4_ops DEFAULT FOR TYPE int4 USING calipers FAMILY integer_ops AS
     OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
-CREATE OPERATOR CLASS int8_ops DEFAULT FOR TYPE int8 USING proven FAMILY integer_ops AS
+CREATE OPERATOR CLASS int8_ops DEFAULT FOR TYPE int8 USING calipers FAMILY integer_ops AS
     OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
 DO $$
 DECLARE a text; b text; ops text[] := ARRAY['<', '<=', '=', '>=', '>', '<>'];
@@ -255,27 +255,27 @@ BEGIN
         FOREACH b IN ARRAY ARRAY['int2', 'int4', 'int8'] LOOP
             CONTINUE WHEN a = b;
             FOR s IN 1..6 LOOP
-                EXECUTE pg_catalog.format('ALTER OPERATOR FAMILY @extschema@.integer_ops USING proven ADD OPERATOR %s pg_catalog.%s (pg_catalog.%s, pg_catalog.%s)', s, ops[s], a, b);
+                EXECUTE pg_catalog.format('ALTER OPERATOR FAMILY @extschema@.integer_ops USING calipers ADD OPERATOR %s pg_catalog.%s (pg_catalog.%s, pg_catalog.%s)', s, ops[s], a, b);
             END LOOP;
         END LOOP;
     END LOOP;
 END $$;
-CREATE OPERATOR CLASS bool_ops DEFAULT FOR TYPE bool USING proven AS
+CREATE OPERATOR CLASS bool_ops DEFAULT FOR TYPE bool USING calipers AS
     OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
-CREATE OPERATOR CLASS date_ops DEFAULT FOR TYPE date USING proven AS
+CREATE OPERATOR CLASS date_ops DEFAULT FOR TYPE date USING calipers AS
     OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
-CREATE OPERATOR CLASS timestamp_ops DEFAULT FOR TYPE timestamp USING proven AS
+CREATE OPERATOR CLASS timestamp_ops DEFAULT FOR TYPE timestamp USING calipers AS
     OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
-CREATE OPERATOR CLASS timestamptz_ops DEFAULT FOR TYPE timestamptz USING proven AS
+CREATE OPERATOR CLASS timestamptz_ops DEFAULT FOR TYPE timestamptz USING calipers AS
     OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
 -- float4 and float8 are kept as int8 too, in the order Postgres compares them (-0 as 0; NaN, equal
 -- to itself, above Infinity): one family, so a comparison across them is answered too.
-CREATE OPERATOR FAMILY float_ops USING proven;
-CREATE OPERATOR CLASS float4_ops DEFAULT FOR TYPE float4 USING proven FAMILY float_ops AS
+CREATE OPERATOR FAMILY float_ops USING calipers;
+CREATE OPERATOR CLASS float4_ops DEFAULT FOR TYPE float4 USING calipers FAMILY float_ops AS
     OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
-CREATE OPERATOR CLASS float8_ops DEFAULT FOR TYPE float8 USING proven FAMILY float_ops AS
+CREATE OPERATOR CLASS float8_ops DEFAULT FOR TYPE float8 USING calipers FAMILY float_ops AS
     OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, OPERATOR 6 <>;
-ALTER OPERATOR FAMILY float_ops USING proven ADD
+ALTER OPERATOR FAMILY float_ops USING calipers ADD
     OPERATOR 1 < (float4, float8), OPERATOR 2 <= (float4, float8), OPERATOR 3 = (float4, float8),
     OPERATOR 4 >= (float4, float8), OPERATOR 5 > (float4, float8), OPERATOR 6 <> (float4, float8),
     OPERATOR 1 < (float8, float4), OPERATOR 2 <= (float8, float4), OPERATOR 3 = (float8, float4),
@@ -283,21 +283,21 @@ ALTER OPERATOR FAMILY float_ops USING proven ADD
 -- numeric is kept as the int8 of its nearest float8, so values that differ past about 15
 -- significant digits may be kept alike: the executor checks every row the index returns and drops
 -- those. <> is left to the executor.
-CREATE OPERATOR CLASS numeric_ops DEFAULT FOR TYPE numeric USING proven AS
+CREATE OPERATOR CLASS numeric_ops DEFAULT FOR TYPE numeric USING calipers AS
     OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >;
 -- uuid and text (and varchar, which takes text's class) are kept as a 64-bit hash of each value,
 -- by the type's own hash function under the column's collation: = only (with IN lists and
 -- = ANY(array)). Values that differ can hash alike; the executor checks every row the index returns
 -- and drops those. A hash does not order, and under <> a row that only collided would be dropped
 -- unseen, so the executor answers <> and ranges on these columns.
-CREATE OPERATOR CLASS uuid_ops DEFAULT FOR TYPE uuid USING proven AS
+CREATE OPERATOR CLASS uuid_ops DEFAULT FOR TYPE uuid USING calipers AS
     OPERATOR 3 =;
-CREATE OPERATOR CLASS text_ops DEFAULT FOR TYPE text USING proven AS
+CREATE OPERATOR CLASS text_ops DEFAULT FOR TYPE text USING calipers AS
     OPERATOR 3 =;
 -- Enums (status, type, region columns): kept as a 64-bit hash of each value, by the enum's own hash
 -- function (hashenumextended): = only, with IN lists and = ANY(array), as for uuid and text. An enum
 -- orders by its labels' sort order, which a hash does not keep, so ranges and <> stay with the executor.
-CREATE OPERATOR CLASS enum_ops DEFAULT FOR TYPE anyenum USING proven AS
+CREATE OPERATOR CLASS enum_ops DEFAULT FOR TYPE anyenum USING calipers AS
     OPERATOR 3 = (anyenum, anyenum);
 -- Arrays, of any element type with an extended hash function (integers, text, uuid, ...), are
 -- kept as a 64-bit signature: each non-NULL element sets two of its bits, chosen by the element
@@ -305,7 +305,7 @@ CREATE OPERATOR CLASS enum_ops DEFAULT FOR TYPE anyenum USING proven AS
 -- passes @> when its signature has every bit the query's elements set, and && when it has both
 -- bits of one of them. A row whose signature only collided passes too; the executor checks every
 -- row the index returns and drops it. (Write x = ANY(tags) as tags @> ARRAY[x].)
-CREATE OPERATOR CLASS array_ops DEFAULT FOR TYPE anyarray USING proven AS
+CREATE OPERATOR CLASS array_ops DEFAULT FOR TYPE anyarray USING calipers AS
     OPERATOR 7 @> (anyarray, anyarray),
     OPERATOR 8 && (anyarray, anyarray);
 -- jsonb, as applications keep metadata (vecs, and the match_documents function of Supabase's guides,
@@ -315,11 +315,11 @@ CREATE OPERATOR CLASS array_ops DEFAULT FOR TYPE anyarray USING proven AS
 -- contains the query has every path and scalar of the query's, so its signature has every bit they
 -- set. A row whose signature only collided passes too; the executor checks every row the index
 -- returns and drops it.
-CREATE OPERATOR CLASS jsonb_ops DEFAULT FOR TYPE jsonb USING proven AS
+CREATE OPERATOR CLASS jsonb_ops DEFAULT FOR TYPE jsonb USING calipers AS
     OPERATOR 7 @> (jsonb, jsonb);
 ",
-    name = "proven_opclasses",
-    requires = [proven_handler]
+    name = "calipers_opclasses",
+    requires = [calipers_handler]
 );
 
 /// A heap tuple's ctid as the engine's row id.
@@ -412,7 +412,7 @@ fn f32_to_half(x: f32) -> u16 {
         _ => sign | (x.abs() * (1u32 << 24) as f32).min(u16::MAX as f32) as u16,
     };
     if half_to_f32(h).to_bits() != bits {
-        error!("proven: {x:e} is not a half-precision float, as a halfvec's elements are");
+        error!("calipers: {x:e} is not a half-precision float, as a halfvec's elements are");
     }
     h
 }
@@ -454,7 +454,7 @@ fn check_dense_dim(dim: usize, kind: Kind) {
             Kind::Bit => (format!("a bit string of {dim} bits"), format!("Index bit strings of at most {DENSE_MAX_DIM} bits, as in bit({DENSE_MAX_DIM}).")),
             _ => (format!("a sparsevec of {dim} dimensions"), format!("Index a sparsevec of at most {DENSE_MAX_DIM} dimensions, as in sparsevec({DENSE_MAX_DIM}), or a projection of these to fewer.")),
         };
-        pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("proven: {what} is too long to index: each row is indexed as the dense vector it stands for, of at most {DENSE_MAX_DIM} dimensions"), pgrx::function_name!())
+        pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("calipers: {what} is too long to index: each row is indexed as the dense vector it stands for, of at most {DENSE_MAX_DIM} dimensions"), pgrx::function_name!())
             .set_detail("A segment is built from dense vectors, at a cost that grows with the square of their dimension in memory and its cube in time; pgvector's vector and halfvec stop at the same number.")
             .set_hint(hint)
             .report(PgLogLevel::ERROR);
@@ -472,7 +472,7 @@ pub(crate) unsafe fn floats(datum: pg_sys::Datum, kind: Kind, out: &mut Vec<f32>
         let data = pg_sys::VARDATA_ANY!(v).get().cast::<u8>();
         let len = pg_sys::varsize_any(v.cast()) - data.offset_from(v.cast::<u8>()) as usize;
         let int = |at: usize| data.add(at).cast::<i32>().read_unaligned();
-        let damaged = |dim: i64| -> ! { error!("proven: expected a {} datum of {dim} dimensions", kind.name()) };
+        let damaged = |dim: i64| -> ! { error!("calipers: expected a {} datum of {dim} dimensions", kind.name()) };
         // (the header's own bytes first: a datum shorter than its header is damaged, not read past)
         let header = if kind == Kind::Sparse { 12 } else { 4 };
         if len < header {
@@ -523,7 +523,7 @@ pub(crate) unsafe fn floats(datum: pg_sys::Datum, kind: Kind, out: &mut Vec<f32>
                 let bits = bits as usize;
                 if bits == 0 {
                     // (the index's dimension, 0, would say it has no rows: refused, not left out)
-                    error!("proven: cannot index an empty bit string, nor search with one");
+                    error!("calipers: cannot index an empty bit string, nor search with one");
                 }
                 check_dense_dim(bits, kind);
                 out.extend((0..bits).map(|i| (*data.add(4 + i / 8) >> (7 - i % 8) & 1) as f32));
@@ -549,7 +549,7 @@ fn int_of(ty: pg_sys::Oid, datum: pg_sys::Datum) -> i64 {
         pg_sys::BOOLOID => (datum.value() as u8 != 0) as i64,
         pg_sys::FLOAT4OID => float_key(f64::from(f32::from_bits(datum.value() as u32))),
         pg_sys::FLOAT8OID => float_key(f64::from_bits(datum.value() as u64)),
-        other => error!("proven: no support for filtering on a value of type {}", other.to_u32()),
+        other => error!("calipers: no support for filtering on a value of type {}", other.to_u32()),
     }
 }
 
@@ -586,7 +586,7 @@ unsafe fn numeric_key(datum: pg_sys::Datum) -> i64 {
 /// DirectFunctionCall does; the numeric functions called here never return NULL for them.
 unsafe fn call(f: unsafe fn(pg_sys::FunctionCallInfo) -> pg_sys::Datum, args: &[Option<pg_sys::Datum>]) -> pg_sys::Datum {
     // SAFETY: a built-in that takes these arguments; the call info is allocated and freed for it.
-    unsafe { pgrx::fcinfo::direct_function_call_as_datum(f, args) }.unwrap_or_else(|| error!("proven: a numeric conversion returned NULL"))
+    unsafe { pgrx::fcinfo::direct_function_call_as_datum(f, args) }.unwrap_or_else(|| error!("calipers: a numeric conversion returned NULL"))
 }
 
 /// Whether numeric `datum` is the value its nearest float8 prints as with 15 significant digits
@@ -606,7 +606,7 @@ unsafe fn numeric_round_trips(datum: pg_sys::Datum) -> bool {
 
 /// The seed of the hash a uuid or text filter column's values are kept as (`Filter::Hashed`). It
 /// is part of the index's format: a value hashed with another seed is not found, so it never changes.
-const FILTER_HASH_SEED: i64 = 0x7072_6f76_656e; // "proven" in ASCII
+const FILTER_HASH_SEED: i64 = 0x7072_6f76_656e; // "calipers" in ASCII
 
 /// How the index keeps a filter column's values, as i64s.
 enum Filter {
@@ -734,7 +734,7 @@ unsafe fn jsonb_signature(datum: pg_sys::Datum) -> i64 {
                         stack[0] = 0;
                     }
                 }
-                r => error!("proven: unexpected jsonb iterator token {r}"),
+                r => error!("calipers: unexpected jsonb iterator token {r}"),
             }
         }
         if jb.cast() != datum.cast_mut_ptr::<std::ffi::c_void>() {
@@ -758,7 +758,7 @@ impl Filters {
                 ty @ (pg_sys::UUIDOID | pg_sys::TEXTOID) => {
                     let entry = pg_sys::lookup_type_cache(ty, pg_sys::TYPECACHE_HASH_EXTENDED_PROC as i32);
                     if (*entry).hash_extended_proc == pg_sys::InvalidOid {
-                        error!("proven: type {} has no extended hash function", ty.to_u32());
+                        error!("calipers: type {} has no extended hash function", ty.to_u32());
                     }
                     let mut function = std::mem::zeroed::<pg_sys::FmgrInfo>();
                     pg_sys::fmgr_info((*entry).hash_extended_proc, &mut function);
@@ -770,7 +770,7 @@ impl Filters {
                     let column = PgTupleDesc::from_pg_unchecked((*index).rd_att).get(c).map_or(pg_sys::InvalidOid, |a| a.atttypid);
                     let entry = pg_sys::lookup_type_cache(column, pg_sys::TYPECACHE_HASH_EXTENDED_PROC as i32);
                     if (*entry).hash_extended_proc == pg_sys::InvalidOid {
-                        error!("proven: type {} has no extended hash function", column.to_u32());
+                        error!("calipers: type {} has no extended hash function", column.to_u32());
                     }
                     let mut function = std::mem::zeroed::<pg_sys::FmgrInfo>();
                     pg_sys::fmgr_info((*entry).hash_extended_proc, &mut function);
@@ -781,7 +781,7 @@ impl Filters {
                     let column = PgTupleDesc::from_pg_unchecked((*index).rd_att).get(c).map_or(pg_sys::InvalidOid, |a| a.atttypid);
                     let element = pg_sys::get_base_element_type(column); // (a domain over an array too)
                     if element == pg_sys::InvalidOid || (*pg_sys::lookup_type_cache(element, pg_sys::TYPECACHE_HASH_EXTENDED_PROC as i32)).hash_extended_proc == pg_sys::InvalidOid {
-                        error!("proven: a filter column of type {} needs an element type with an extended hash function", column.to_u32());
+                        error!("calipers: a filter column of type {} needs an element type with an extended hash function", column.to_u32());
                     }
                     let mut function = std::mem::zeroed::<pg_sys::FmgrInfo>();
                     pg_sys::fmgr_info((*pg_sys::lookup_type_cache(element, pg_sys::TYPECACHE_HASH_EXTENDED_PROC as i32)).hash_extended_proc, &mut function);
@@ -846,13 +846,13 @@ impl Filters {
                 Filter::Hashed(..) => {
                     // (the operator classes give these columns no other comparison)
                     if key.sk_strategy != 3 {
-                        error!("proven: a uuid, text or enum filter column answers only =, not comparison {}", key.sk_strategy);
+                        error!("calipers: a uuid, text or enum filter column answers only =, not comparison {}", key.sk_strategy);
                     }
                     listed(datums.into_iter().map(|d| self.value(c, d)))
                 }
                 Filter::Signature(ref mut function, collation) => {
                     if array {
-                        error!("proven: an array filter column answers @> and && with one array, not = ANY");
+                        error!("calipers: an array filter column answers @> and && with one array, not = ANY");
                     }
                     let masks = element_masks(function, collation, key.sk_argument).into_iter();
                     match key.sk_strategy {
@@ -861,13 +861,13 @@ impl Filters {
                         7 => vec![masks.fold(0, |all, m| all | m)],
                         // &&: each element's bits, of which a row must have one element's (none: no row)
                         8 => masks.collect(),
-                        s => error!("proven: an array filter column answers only @> and &&, not comparison {s}"),
+                        s => error!("calipers: an array filter column answers only @> and &&, not comparison {s}"),
                     }
                 }
                 Filter::Paths => {
                     // (the operator class gives the column no other comparison)
                     if key.sk_strategy != 7 {
-                        error!("proven: a jsonb filter column answers only @>, not comparison {}", key.sk_strategy);
+                        error!("calipers: a jsonb filter column answers only @>, not comparison {}", key.sk_strategy);
                     }
                     // the bits of all the query's paths, which a row must all have; under
                     // `@> ANY(array)`, one such signature for each element, of which a row must
@@ -878,7 +878,7 @@ impl Filters {
                 Filter::Rounded(_) => {
                     // (the operator class gives the column no other comparison)
                     if key.sk_strategy == 6 {
-                        error!("proven: a numeric filter column does not answer <>");
+                        error!("calipers: a numeric filter column does not answer <>");
                     }
                     listed(datums.into_iter().map(|d| numeric_key(d)))
                 }
@@ -902,7 +902,7 @@ impl Filters {
 fn check_norm(v: &[f32]) {
     let norm = v.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt();
     if !(1e-15..=1e15).contains(&norm) {
-        ereport!(ERROR, PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, format!("proven: cosine distance needs vectors of length between 1e-15 and 1e15, not {norm:e}"));
+        ereport!(ERROR, PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, format!("calipers: cosine distance needs vectors of length between 1e-15 and 1e15, not {norm:e}"));
     }
 }
 
@@ -974,7 +974,7 @@ pub(crate) unsafe fn kind_of(ty: pg_sys::Oid) -> Kind {
             return kind_of(base);
         }
         if len != -1 {
-            error!("proven: type {} is not one of pgvector's vector types", u32::from(ty));
+            error!("calipers: type {} is not one of pgvector's vector types", u32::from(ty));
         }
         kind
     }
@@ -1033,7 +1033,7 @@ pub(crate) unsafe fn order_of(index: pg_sys::Relation) -> Order {
         let op = pg_sys::get_opfamily_member(family, ty, if is_set(index) { pg_sys::get_element_type(ty) } else { ty }, 1);
         if op == pg_sys::InvalidOid {
             // (a filter column's class, as array_ops, has no distance to order by)
-            error!("proven: the first column must be a vector (vector, halfvec, sparsevec, bit, or an array of vector or halfvec), ordered by a distance");
+            error!("calipers: the first column must be a vector (vector, halfvec, sparsevec, bit, or an array of vector or halfvec), ordered by a distance");
         }
         let name = std::ffi::CStr::from_ptr(pg_sys::get_opname(op)).to_string_lossy().into_owned();
         match name.as_str() {
@@ -1041,7 +1041,7 @@ pub(crate) unsafe fn order_of(index: pg_sys::Relation) -> Order {
             "<=>" => Order::Cosine,
             "<#>" => Order::Ip,
             "<~>" => Order::Hamming,
-            other => error!("proven: no support for ordering by {other}"),
+            other => error!("calipers: no support for ordering by {other}"),
         }
     }
 }
@@ -1118,7 +1118,7 @@ impl Spool {
         // SAFETY: our own open temporary file and a buffer of `bytes` bytes.
         let wrote = unsafe { pg_sys::FileWriteV(self.file, &iov, 1, self.written as _, pg_sys::WaitEventIO::WAIT_EVENT_BUFFILE_WRITE) };
         if wrote != bytes as isize {
-            error!("proven: could not write the build's temporary file: {}", std::io::Error::last_os_error());
+            error!("calipers: could not write the build's temporary file: {}", std::io::Error::last_os_error());
         }
         self.written += bytes;
         self.pending.clear();
@@ -1132,7 +1132,7 @@ impl Spool {
         // SAFETY: our own file, flushed; mapped read-only.
         unsafe {
             self.flush();
-            (self.written > 0).then(|| crate::sigbus::Guarded::new(memmap2::MmapOptions::new().len(self.written).map(pg_sys::FileGetRawDesc(self.file)).unwrap_or_else(|e| error!("proven: could not map the build's temporary file: {e}"))))
+            (self.written > 0).then(|| crate::sigbus::Guarded::new(memmap2::MmapOptions::new().len(self.written).map(pg_sys::FileGetRawDesc(self.file)).unwrap_or_else(|e| error!("calipers: could not map the build's temporary file: {e}"))))
         }
     }
 
@@ -1154,7 +1154,7 @@ enum Source<'a> {
     Records(&'a [&'a [u8]], usize),
 }
 
-/// A build's rows as the kernel reads them (`proven::Rows`), each as the floats the index sees
+/// A build's rows as the kernel reads them (`calipers::Rows`), each as the floats the index sees
 /// (`floats`), read where they are kept, and under inner product lifted as it is read (`lift`,
 /// with `m2` = M^2), not kept again lifted.
 struct Kept<'a> {
@@ -1163,7 +1163,7 @@ struct Kept<'a> {
     m2: Option<f64>,
 }
 
-impl proven::Rows for Kept<'_> {
+impl calipers::Rows for Kept<'_> {
     fn len(&self) -> usize {
         match self.from {
             _ if self.d == 0 => 0,
@@ -1259,7 +1259,7 @@ pub(crate) fn filled<T: Clone>(n: usize, x: T, what: &str) -> Vec<T> {
 /// (`room_for`).
 pub(crate) fn with_room<T>(n: usize, what: &str) -> Vec<T> {
     let mut v = Vec::new();
-    // (proven.inject_fault = 'row_arrays_fail': as where memory has run out)
+    // (calipers.inject_fault = 'row_arrays_fail': as where memory has run out)
     if crate::fault("row_arrays_fail") || v.try_reserve_exact(n).is_err() {
         out_of_memory(what, n.saturating_mul(std::mem::size_of::<T>()));
     }
@@ -1363,7 +1363,7 @@ fn meet(a: &HashSet<u64>, b: &HashSet<u64>) -> HashSet<u64> {
 #[cold]
 pub(crate) fn out_of_memory(what: &str, bytes: usize) -> ! {
     pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_OUT_OF_MEMORY, "out of memory", pgrx::function_name!())
-        .set_detail(format!("proven: failed on request of size {bytes} for {what}."))
+        .set_detail(format!("calipers: failed on request of size {bytes} for {what}."))
         .report(PgLogLevel::ERROR);
     unreachable!("an ERROR does not return")
 }
@@ -1398,7 +1398,7 @@ unsafe extern "C-unwind" fn build_row(_index: pg_sys::Relation, tid: pg_sys::Ite
                 s.d = v.len();
             }
             if v.len() != s.d {
-                error!("proven: the column holds vectors of {} and of {} dimensions; give it one, as in {}({})", s.d, v.len(), s.kind.name(), s.d);
+                error!("calipers: the column holds vectors of {} and of {} dimensions; give it one, as in {}({})", s.d, v.len(), s.kind.name(), s.d);
             }
             // Cosine distance is undefined for a zero vector: such vectors are not indexed.
             if s.order == Order::Cosine {
@@ -1439,20 +1439,20 @@ unsafe extern "C-unwind" fn build_row(_index: pg_sys::Relation, tid: pg_sys::Ite
 /// product, which are other rows once lengths differ, in other lists. (Rows whose lengths spread by
 /// 30%: the table promised 0.99 from 512 lists, and searches of them found 0.37.)
 /// The exact answers come from one pass over the rows for all the queries
-/// (`proven::nearest_rows`), not from a search of every list for each: with the cache not all in
+/// (`calipers::nearest_rows`), not from a search of every list for each: with the cache not all in
 /// memory, each such search read the whole cache again (Cohere 1M in 512 MiB: about 400 s). A
 /// query whose search of some lists found all of its true 10 counts all 10 for each larger count,
-/// unsearched: a search of more lists reads the same lists and more. This is what `proven.recall` consults: the top 10's
+/// unsearched: a search of more lists reads the same lists and more. This is what `calipers.recall` consults: the top 10's
 /// table, or for a LIMIT past 10, a table between the two (`for_limit`). Then the same
 /// under a filter that keeps one row in `FILTERED_KEEP`, picked at random, where that keeps 100 rows
 /// or more: the true 10 nearest kept rows are farther out, among more lists, and how many more
-/// lists reach a recall under it is how `proven.recall` widens its count under quals (`widened`).
+/// lists reach a recall under it is how `calipers.recall` widens its count under quals (`widened`).
 ///
 /// The queries are measured in parallel on the calling thread's rayon pool (each with a scratch of
 /// its own; the counts are summed, so the table is what one thread would find), and stop early,
 /// their table then of no use, once `stop` is set. `measuring(true)` is called once the pass over
 /// the rows is done: from then on the rows are read a few at a time, at random.
-fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &(dyn Fn(u64) -> usize + Sync), ip: bool, tail: proven::Tail, stop: &std::sync::atomic::AtomicBool, measuring: &(dyn Fn(bool) + Sync)) -> ([(u32, f32); 16], [f32; 16], [f32; 16], Option<proven::Damage>) {
+fn measure_recall(seg: &Segment, rows: &dyn calipers::Rows, ids: &[u64], row_of: &(dyn Fn(u64) -> usize + Sync), ip: bool, tail: calipers::Tail, stop: &std::sync::atomic::AtomicBool, measuring: &(dyn Fn(bool) + Sync)) -> ([(u32, f32); 16], [f32; 16], [f32; 16], Option<calipers::Damage>) {
     use rayon::prelude::*;
     // The squared distance the index ranks by: between the vectors, or between their directions.
     let unit = |v: &[f32]| match seg.metric() {
@@ -1525,7 +1525,7 @@ fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &
         let pass = |keep: &[u64]| {
             let mut mask = keep.to_vec();
             mask.resize((n + queries.len()).div_ceil(64), 0);
-            proven::nearest_rows(&asked, &places, k + 1, seg.metric(), Some(&mask), Some(stop)).map(|(_, mut kept)| {
+            calipers::nearest_rows(&asked, &places, k + 1, seg.metric(), Some(&mask), Some(stop)).map(|(_, mut kept)| {
                 kept.iter_mut().zip(&queries).for_each(|(t, q)| {
                     t.retain(|r| r != q);
                     t.truncate(k);
@@ -1537,7 +1537,7 @@ fn measure_recall(seg: &Segment, rows: &dyn proven::Rows, ids: &[u64], row_of: &
         every.extend((n % 64 > 0).then(|| (1u64 << (n % 64)) - 1));
         pass(&every).and_then(|t| Ok((t, keep_rows.as_deref().map(pass).transpose()?.unwrap_or_default())))
     } else {
-        proven::nearest_rows(rows, &queries, k, seg.metric(), keep_rows.as_deref(), Some(stop))
+        calipers::nearest_rows(rows, &queries, k, seg.metric(), keep_rows.as_deref(), Some(stop))
     };
     let (truths, truths_kept) = match truths {
         Ok(t) => t,
@@ -1615,11 +1615,11 @@ const SAMPLE: usize = 500;
 /// A build's rows, and after the last of them the rows `queries` names again, as queries: with 0 in the
 /// coordinate inner product adds to each row (`lift`).
 struct Asked<'a> {
-    rows: &'a dyn proven::Rows,
+    rows: &'a dyn calipers::Rows,
     queries: &'a [usize],
 }
 
-impl proven::Rows for Asked<'_> {
+impl calipers::Rows for Asked<'_> {
     fn len(&self) -> usize {
         self.rows.len() + self.queries.len()
     }
@@ -1640,7 +1640,7 @@ impl proven::Rows for Asked<'_> {
 /// A bound below the mean share of their true nearest rows that queries find, from a sample's
 /// (found, asked for) counts: the mean of the sample's shares less two standard errors, and more
 /// where the shares are skewed to the low side, and at most the Wilson bound of the share of all
-/// the rows asked for. The margin `proven_calibrate` takes, whose comment says why. It is a margin, not a
+/// the rows asked for. The margin `calipers_calibrate` takes, whose comment says why. It is a margin, not a
 /// guarantee: it cannot know of a kind of query the sample does not hold. 0 of no queries.
 fn at_least(counts: impl Iterator<Item = (usize, usize)>) -> f32 {
     let counts: Vec<(f64, f64)> = counts.filter(|c| c.1 > 0).map(|(f, a)| (f as f64, a as f64)).collect();
@@ -1673,7 +1673,7 @@ fn lists_for(table: &[(u32, f32); 16], target: f32) -> usize {
 /// true 100 at a LIMIT of 100; between them, and past 100, linear in the logarithm of the LIMIT,
 /// clamped to 0..=1 and to 1,000 rows' worth past 100. A search's recall falls as its LIMIT grows: on Cohere 1M the
 /// lists that found 0.945 of the true 10 found 0.926 of the true 20, 0.898 of 50 and 0.867 of 100,
-/// and proven.recall 0.9, 0.95 and 0.99 found 0.867, 0.924 and 0.985 at LIMIT 100 from the top 10's
+/// and calipers.recall 0.9, 0.95 and 0.99 found 0.867, 0.924 and 0.985 at LIMIT 100 from the top 10's
 /// table (open-search-bench JOURNAL P102). The logarithm puts 20 and 50 at 0.922 and 0.891 there, a
 /// little below what was found.
 fn for_limit(recall: &[(u32, f32); 16], recall100: &[f32; 16], limit: f64) -> [(u32, f32); 16] {
@@ -1699,7 +1699,7 @@ fn for_limit(recall: &[(u32, f32); 16], recall100: &[f32; 16], limit: f64) -> [(
 /// needs finite values, and the rows' largest distance from their mean (between their directions,
 /// under cosine) within 1e-12..1e12: rows that are all alike (or a single row) are not. Measured
 /// here in f64 as the kernel measures it, with a margin of a factor of 2 either way.
-fn kernel_refuses(rows: &dyn proven::Rows, metric: Metric) -> Option<String> {
+fn kernel_refuses(rows: &dyn calipers::Rows, metric: Metric) -> Option<String> {
     use rayon::prelude::*;
     let (n, d) = (rows.len(), rows.dim());
     if n == 0 {
@@ -1910,7 +1910,7 @@ pub(crate) fn memory_room() -> Room {
         .then(|| std::fs::read_to_string("/proc/meminfo").ok())
         .flatten()
         .and_then(|m| Some(kb(&m, "CommitLimit:")?.saturating_sub(kb(&m, "Committed_AS:")?)))
-        // (proven.inject_fault = 'commit_room_small': as under strict overcommit with 450 MB left, for
+        // (calipers.inject_fault = 'commit_room_small': as under strict overcommit with 450 MB left, for
         // the test of the commit limit, which a test cannot set: it is the whole system's)
         .or_else(|| crate::fault("commit_room_small").then_some(450 << 20));
     let mut r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
@@ -1945,22 +1945,22 @@ pub(crate) fn fit_threads(wanted: usize, need: impl Fn(usize) -> (usize, usize),
     if let Some(t) = (1..=wanted.max(1)).rev().find(|&t| fits(t)) {
         if t < wanted {
             let (c, s) = need(wanted);
-            notice!("proven: {what} uses {t} of {wanted} threads: {limits}, and {wanted} would need about {} MB", mb(if room.space.is_some() { c.max(s) } else { c }));
+            notice!("calipers: {what} uses {t} of {wanted} threads: {limits}, and {wanted} would need about {} MB", mb(if room.space.is_some() { c.max(s) } else { c }));
         }
         return t;
     }
     let (c, s) = need(1);
-    pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_OUT_OF_MEMORY, format!("proven: {what} needs about {} MB of memory, and {limits}", mb(if room.space.is_some() { c.max(s) } else { c })), pgrx::function_name!())
+    pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_OUT_OF_MEMORY, format!("calipers: {what} needs about {} MB of memory, and {limits}", mb(if room.space.is_some() { c.max(s) } else { c })), pgrx::function_name!())
         .set_hint("Run it when more memory is free, or raise the limit. A failed allocation in its threads would end the server's every session, so it does not start.")
         .report(PgLogLevel::ERROR);
     unreachable!("an ERROR does not return")
 }
 
-fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize, ids: &[u64], metric: Metric, filter_columns: usize, filter: &dyn Fn(usize, usize) -> Option<i64>, is_set: bool, progress: bool, measuring: &(dyn Fn(bool) + Sync)) -> Result<Made, NotMade> {
+fn make_segment(index: pg_sys::Relation, rows: &dyn calipers::Rows, mapped: usize, ids: &[u64], metric: Metric, filter_columns: usize, filter: &dyn Fn(usize, usize) -> Option<i64>, is_set: bool, progress: bool, measuring: &(dyn Fn(bool) + Sync)) -> Result<Made, NotMade> {
     let n = ids.len();
     // (the metapage counts a segment's rows in 32 bits, and the build numbers them so)
     if n > u32::MAX as usize {
-        pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("proven: an index of {n} rows is too large: a segment holds at most {} rows", u32::MAX), pgrx::function_name!())
+        pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("calipers: an index of {n} rows is too large: a segment holds at most {} rows", u32::MAX), pgrx::function_name!())
             .set_hint("Partition the table, and index each partition.")
             .report(PgLogLevel::ERROR);
     }
@@ -1992,7 +1992,7 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
     // 0.3.0 reads it; builds before that cannot (README, Upgrading). Not where this machine has no
     // kernel that reads the copy.
     // Folds, and a cache made again from the table, keep the build's choice.
-    o.short_basis = opts.int16_basis && !opts.codes_in_pages && proven::rotates_short();
+    o.short_basis = opts.int16_basis && !opts.codes_in_pages && calipers::rotates_short();
     // The encoding writes the cache file a window of rows at a time, each about
     // maintenance_work_mem of it (but in at most 8 windows, by an estimate of its size that is
     // high), so that where the file does not fit in the memory the system can give it, fewer of
@@ -2017,7 +2017,7 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
     // every build here asks, but not in a segment without sketches (WITH (sketch_dims) under 16):
     // room for them is made where the build asks for checks, and given back once the segment's
     // magic says it has none.
-    // (proven.inject_fault = 'build_without_column_sums': none, as the builds before them wrote, for
+    // (calipers.inject_fault = 'build_without_column_sums': none, as the builds before them wrote, for
     // the test of their refusal)
     let old_layout = crate::fault("build_without_column_sums");
     let mut sums_len = if old_layout { 0 } else { store::column_sums_len(o.checks, filter_columns) };
@@ -2032,8 +2032,8 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
     // SAFETY: an open index. (Fewer threads where the memory the system lets this backend allocate
     // holds the build with fewer, and an ERROR where it does not hold it with one: round 26, A1.)
     let threads = fit_threads(unsafe { build_threads(index) }, |t| build_need(n, rows.dim(), filter_columns, mapped, t), "the build");
-    let pool = store::quiet(|| rayon::ThreadPoolBuilder::new().num_threads(threads).build()).unwrap_or_else(|e| error!("proven: could not start the build's threads: {e}"));
-    // (proven.inject_fault = 'build_step_slow': the build's thread first spends 20 s in a step that
+    let pool = store::quiet(|| rayon::ThreadPoolBuilder::new().num_threads(threads).build()).unwrap_or_else(|e| error!("calipers: could not start the build's threads: {e}"));
+    // (calipers.inject_fault = 'build_step_slow': the build's thread first spends 20 s in a step that
     // reads no stop flag, as the kernel's eigendecomposition does at many dimensions)
     let slow = crate::fault("build_step_slow");
     let cut = store::cut_for_tests(); // (read here: the build's threads may not read a setting)
@@ -2047,7 +2047,7 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
             }
             // (built with each row named by its index, so that the build's order of the rows is
             // known whatever their ids: the ids are written in after)
-            proven::build_rows(rows, &places_ids, &o, |len| {
+            calipers::build_rows(rows, &places_ids, &o, |len| {
                 // (not once the backend is stopping the build: it may be exiting, its temporary
                 // files removed or about to be)
                 if stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -2078,7 +2078,7 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
         drop(built);
         drop(places);
         pgrx::check_for_interrupts();
-        ereport!(ERROR, PgSqlErrorCode::ERRCODE_QUERY_CANCELED, "proven: the build of the index's segment was cancelled");
+        ereport!(ERROR, PgSqlErrorCode::ERRCODE_QUERY_CANCELED, "calipers: the build of the index's segment was cancelled");
     }
     let mut map = built?;
     let (path, tmp) = places.into_iter().nth(chosen).expect("the place the build took");
@@ -2089,17 +2089,17 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
     }
     if sums_len > 0 && !store::sums_columns(&map[..]) {
         sums_len = 0;
-        map = store::shorten_mapped(map, &tmp, segment_bytes + filter_columns * 8 * (n + words)).unwrap_or_else(|e| error!("proven: could not write cache file {}: {e}", tmp.display()));
+        map = store::shorten_mapped(map, &tmp, segment_bytes + filter_columns * 8 * (n + words)).unwrap_or_else(|e| error!("calipers: could not write cache file {}: {e}", tmp.display()));
     }
     if chosen > 0 {
-        warning!("proven: the index's cache went to {} (could not write {})", path.display(), passed_on.unwrap_or_default());
+        warning!("calipers: the index's cache went to {} (could not write {})", path.display(), passed_on.unwrap_or_default());
     }
     if progress {
         report_phase(4);
     }
     // (a map is page-aligned, as reading the segment back needs)
     let (seg_part, columns) = map.split_at_mut(segment_bytes);
-    let (at, rows_in) = proven::ids_at(&seg_part[..proven::HEAD_BYTES]).unwrap_or_else(|e| error!("proven: {e}"));
+    let (at, rows_in) = calipers::ids_at(&seg_part[..calipers::HEAD_BYTES]).unwrap_or_else(|e| error!("calipers: {e}"));
     // (for tests: a write that faults after the check above, on the page of the middle row's id
     // slot, as a rewrite of a page written back can on a full copy-on-write file system; round 30,
     // A1. The check at the end of this function finds it.)
@@ -2117,8 +2117,8 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
         order.push(i as u32);
     }
     // (a row's read check covers its id: made again over the ids written in, on the build's threads)
-    pool.install(|| proven::reseal(seg_part)).unwrap_or_else(|e| error!("proven: {e}"));
-    let seg = Segment::from_bytes(seg_part).unwrap_or_else(|e| error!("proven: {e}"));
+    pool.install(|| calipers::reseal(seg_part)).unwrap_or_else(|e| error!("calipers: {e}"));
+    let seg = Segment::from_bytes(seg_part).unwrap_or_else(|e| error!("calipers: {e}"));
     let shape = (seg.shape().0, seg.shape().1, seg.sketch_bytes());
     let crowd = store::crowd(seg.off());
     // Rows by id, for the build's own lookups (a sort, not a map: 4 bytes a row).
@@ -2126,7 +2126,7 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
     by_id.sort_unstable_by_key(|&i| ids[i as usize]);
     let row_of = |id: u64| by_id[by_id.partition_point(|&i| ids[i as usize] < id)] as usize;
     // (Not for sets: several indexed rows share a ctid, and the measurement names rows by it.)
-    // (With the fixed tail and hedge a search whose lists proven.recall chose uses, whatever the
+    // (With the fixed tail and hedge a search whose lists calipers.recall chose uses, whatever the
     // session building or growing the index has set: the table and the searches it picks for agree.)
     // Measured on the build's threads, while this one services interrupts. Meanwhile the sections a
     // search reads a row at a time are read at random, as a search's are: with the file not all in
@@ -2142,7 +2142,7 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
         measuring(false);
         store::advise_all(seg_part, libc::MADV_NORMAL);
         if let Some(what) = damaged {
-            error!("proven: the cache file being built does not match its checksums ({what}): build the index again");
+            error!("calipers: the cache file being built does not match its checksums ({what}): build the index again");
         }
         (recall, filtered, recall100)
     };
@@ -2153,7 +2153,7 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
         drop(map);
         drop(tmp);
         pgrx::check_for_interrupts();
-        ereport!(ERROR, PgSqlErrorCode::ERRCODE_QUERY_CANCELED, "proven: the build of the index's segment was cancelled");
+        ereport!(ERROR, PgSqlErrorCode::ERRCODE_QUERY_CANCELED, "calipers: the build of the index's segment was cancelled");
     }
     if progress {
         report_phase(5);
@@ -2170,11 +2170,11 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
     }
     // (a reader finds the columns from the end by the segment's magic: it must agree with the room made)
     if filter_columns > 0 && store::sums_columns(seg_part) != (sums_len > 0) && !old_layout {
-        error!("proven: the segment's read checks are not those the build asked for");
+        error!("calipers: the segment's read checks are not those the build asked for");
     }
     if sums_len > 0 {
         store::write_column_sums(values, nulls, sums, filter_columns, n);
-        // (proven.inject_fault = 'build_damaged_column_sums': a sum that does not match its column,
+        // (calipers.inject_fault = 'build_damaged_column_sums': a sum that does not match its column,
         // in the cache and in the pages, as damaged pages would give, for the test of that)
         if crate::fault("build_damaged_column_sums") {
             sums[0] ^= 1;
@@ -2197,14 +2197,14 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn proven::Rows, mapped: usize,
     Ok(Made { map, tmp, path, generation, segment_bytes, shape, recall, filtered, recall100, order, crowd })
 }
 
-/// The pgvector series pg_proven's tests ran (0.8.7 since round 3, 1.0.0 since 0.3.1).
+/// The pgvector series pg_calipers's tests ran (0.8.7 since round 3, 1.0.0 since 0.3.1).
 const PGVECTOR_TESTED: &[&str] = &["0.8.", "1.0."];
 
 /// Warns, once a backend, when the database's pgvector is of a series the tests never ran (red team
 /// round 22, C2). An exact search is exact because its bounds hold the distance pgvector's own
 /// functions compute, in float, from the vectors as stored (halfvec widened to float): a release that
 /// computed otherwise (another order of sums, double accumulation, another layout) would need the
-/// tests again. Not refused, so that pgvector can be upgraded on its own; `proven_verify` compares an
+/// tests again. Not refused, so that pgvector can be upgraded on its own; `calipers_verify` compares an
 /// index's exact answers with a sequential scan's under the installed pgvector.
 fn check_pgvector_version(index: pg_sys::Relation) {
     thread_local! {
@@ -2218,7 +2218,7 @@ fn check_pgvector_version(index: pg_sys::Relation) {
             // SAFETY: the index being built, open for us.
             let name = unsafe { std::ffi::CStr::from_ptr(pg_sys::get_rel_name((*index).rd_id)) }.to_string_lossy().into_owned();
             warning!(
-                "pg_proven: pgvector {version} is installed, and pg_proven's tests ran pgvector {} only: exact answers rest on pgvector's distance functions computing as those releases do; check this index with SELECT * FROM proven_verify('{name}')",
+                "pg_calipers: pgvector {version} is installed, and pg_calipers's tests ran pgvector {} only: exact answers rest on pgvector's distance functions computing as those releases do; check this index with SELECT * FROM calipers_verify('{name}')",
                 PGVECTOR_TESTED.iter().map(|p| format!("{p}x")).collect::<Vec<_>>().join(", ")
             );
         }
@@ -2285,16 +2285,16 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
         let made = match (n > 0).then(|| make_segment(index, &rows, state.vectors.written, &state.ids, order.metric(), filter_columns, &|c, r| state.filters[c][r], state.is_set, true, &measuring)) {
             None => None,
             Some(Ok(made)) => Some(made),
-            Some(Err(NotMade::Failed(e))) => error!("proven: {e}"),
+            Some(Err(NotMade::Failed(e))) => error!("calipers: {e}"),
             Some(Err(NotMade::TooFew)) => unreachable!("only grow counts rows"),
             Some(Err(NotMade::Refused(why))) => {
                 // The rows are kept as vectors, as in an index built empty, until they allow a segment.
-                notice!("proven: the index keeps its rows as vectors, each measured exactly by a search, since {why}; an insert or VACUUM gives it a segment once its rows allow one");
+                notice!("calipers: the index keeps its rows as vectors, each measured exactly by a search, since {why}; an insert or VACUUM gives it a segment once its rows allow one");
                 None
             }
         };
         if map.as_ref().is_some_and(|m| m.failed().is_some()) {
-            error!("proven: a read of the build's temporary file failed (SIGBUS): the build stops, and keeps nothing it made from it");
+            error!("calipers: a read of the build's temporary file failed (SIGBUS): the build stops, and keeps nothing it made from it");
         }
         let mut generation = 0;
         let empty_v5 = hash_key.map(|k| (0, k));
@@ -2304,7 +2304,7 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
             let (mut record, mut v) = (Vec::with_capacity(meta.record_len()), vec![0f32; state.d]);
             let plain = Kept { m2: None, ..rows };
             for i in 0..n {
-                proven::Rows::row(&plain, i, &mut v);
+                calipers::Rows::row(&plain, i, &mut v);
                 record.clear();
                 record.extend_from_slice(&state.ids[i].to_le_bytes());
                 let nulls = (0..filter_columns).fold(0u64, |m, c| m | (state.filters[c][i].is_none() as u64) << c);
@@ -2324,7 +2324,7 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
             // (the rows just appended were read from the temporary file's map: a read of it that
             // faulted gave zeros; round 31's notes)
             if map.as_ref().is_some_and(|m| m.failed().is_some()) {
-                error!("proven: a read of the build's temporary file failed (SIGBUS): the build stops, and keeps nothing it made from it");
+                error!("calipers: a read of the build's temporary file failed (SIGBUS): the build stops, and keeps nothing it made from it");
             }
         }
         // The spool was written with write() and read back through its map; it is never synced. A
@@ -2342,7 +2342,7 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
             let rc = if crate::fault("spool_eio") { -1 } else { libc::sync_file_range(fd, 0, 0, libc::SYNC_FILE_RANGE_WAIT_BEFORE) };
             if rc != 0 {
                 let e = if crate::fault("spool_eio") { std::io::Error::from_raw_os_error(libc::EIO) } else { std::io::Error::last_os_error() };
-                error!("proven: a write of the build's temporary file failed ({e}): the build stops, and keeps nothing it made from it");
+                error!("calipers: a write of the build's temporary file failed ({e}): the build stops, and keeps nothing it made from it");
             }
         }
         drop(map);
@@ -2358,12 +2358,12 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
                     "codes_in_pages is on"
                 } else if !opts.read_checks {
                     "read_checks is off"
-                } else if !proven::rotates_short() {
+                } else if !calipers::rotates_short() {
                     "this machine has no AVX2 instructions to read it"
                 } else {
                     "its basis is too large for the bound on the copy's error to be proved at a build (at 3,072 dimensions, for example)"
                 };
-                notice!("proven: the index keeps no int16 copy of its basis, as {why}; searches use the stored basis");
+                notice!("calipers: the index keeps no int16 copy of its basis, as {why}; searches use the stored basis");
             }
             // (for tests: a read of the map that faults while its bytes go to the pages, as a page
             // written back and read again from a bad sector does; round 30, A1)
@@ -2374,7 +2374,7 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
                 // Format 5: the model, the ctids and hashes, and the filter columns go to the pages;
                 // the segment's codes only to the cache file.
                 Some(key) => {
-                    let seg = Segment::from_bytes(&m.map[..m.segment_bytes]).unwrap_or_else(|e| error!("proven: {e}"));
+                    let seg = Segment::from_bytes(&m.map[..m.segment_bytes]).unwrap_or_else(|e| error!("calipers: {e}"));
                     let hashes: Vec<u64> = m.order.iter().map(|&i| state.hashes[i as usize]).collect();
                     let (bytes, model_bytes) = store::once::v5_bytes(&seg, &hashes, &m.map[m.segment_bytes..]);
                     let meta = store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &bytes, m.segment_bytes as u64, cache_bytes, filter_columns, n, state.d, m.shape, order.metric(), m.recall, m.filtered, m.recall100, m.generation, norm, Some((model_bytes, key)), m.crowd);
@@ -2388,9 +2388,9 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
             // A read or write through the map that faulted since `make_segment` asked: the pages just
             // written may hold its zeros. The ERROR rolls the build back, pages and all (round 30, A1).
             if let Some(why) = m.map.failed() {
-                error!("proven: could not write cache file {}: {why}", m.path.display());
+                error!("calipers: could not write cache file {}: {why}", m.path.display());
             }
-            store::finish_cache(m.map, &m.tmp, &m.path, id).unwrap_or_else(|e| warning!("proven: could not write cache file {}: {e}", m.path.display()));
+            store::finish_cache(m.map, &m.tmp, &m.path, id).unwrap_or_else(|e| warning!("calipers: could not write cache file {}: {e}", m.path.display()));
         } else if n == 0 {
             generation = store::write_new(index, pg_sys::ForkNumber::MAIN_FORKNUM, &[], 0, 0, filter_columns, 0, state.d, (0, 0, 0), order.metric(), [(0, 0.0); 16], [0.0; 16], [0.0; 16], store::new_generation(), 0.0, empty_v5, 0.0).generation;
         }
@@ -2651,14 +2651,14 @@ unsafe fn may_read_waiting(query: *mut pg_sys::QueryDesc) -> bool {
 /// An error if a row of `dim` dimensions cannot be encoded by an index of `index_dim`.
 fn check_encoded_dims(dim: usize, index_dim: usize) {
     if dim != index_dim {
-        error!("proven: the row has {dim} dimensions, the index {index_dim}");
+        error!("calipers: the row has {dim} dimensions, the index {index_dim}");
     }
 }
 
 /// The error for a row longer than an inner-product index admits.
 fn too_long(vector: &[f32], bound: f64) -> ! {
     let length = vector.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt();
-    pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, format!("proven: an inner-product index admits rows up to {bound} long, and this one is {length}"), pgrx::function_name!())
+    pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, format!("calipers: an inner-product index admits rows up to {bound} long, and this one is {length}"), pgrx::function_name!())
         .set_detail("The length an inner-product index admits is set when it is given its segment: the longest row it then holds, times its norm_headroom (at least 2 for an index given its segment by an insert or VACUUM).")
         .set_hint("REINDEX it, which admits the rows it then holds; or create it WITH (norm_headroom = ...) for more room above them.")
         .report(PgLogLevel::ERROR);
@@ -2698,7 +2698,7 @@ unsafe fn file(index: pg_sys::Relation, mut taken: Filing) {
                         None => return (None, None),
                     }
                 }
-                error!("proven: the index's cache was damaged again as it was made from the index's pages: run the statement again")
+                error!("calipers: the index's cache was damaged again as it was made from the index's pages: run the statement again")
             }
         };
         let mut meta = store::read_meta(index);
@@ -2729,7 +2729,7 @@ unsafe fn file(index: pg_sys::Relation, mut taken: Filing) {
                     };
                     let vectors: Vec<&[f32]> = if order == Order::Ip { lifted.iter().map(|v| &v[..]).collect() } else { rest.iter().map(|r| &r.vector[..]).collect() };
                     if let Some(v) = rest.iter().find(|r| r.vector.len() + (order == Order::Ip) as usize != dims) {
-                        error!("proven: the row has {} dimensions, the index {}", v.vector.len(), meta.dim);
+                        error!("calipers: the row has {} dimensions, the index {}", v.vector.len(), meta.dim);
                     }
                     // (a mapped cache comes with its model: `encoders`)
                     let encoded = match &model {
@@ -2738,7 +2738,7 @@ unsafe fn file(index: pg_sys::Relation, mut taken: Filing) {
                     };
                     for (record, row) in records.iter_mut().zip(&encoded) {
                         let Some(row) = row else {
-                            ereport!(ERROR, PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "proven: cannot index a vector that is not finite or lies more than 1e12 from the others");
+                            ereport!(ERROR, PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "calipers: cannot index a vector that is not finite or lies more than 1e12 from the others");
                         };
                         store::encoded_record(record, row);
                         placed.push((row.list, row.norm));
@@ -2957,9 +2957,9 @@ unsafe fn plan_scans(node: *mut pg_sys::PlanState, above: Option<Above>) {
                 };
                 // A generic plan's quals on columns the index does not hold have parameters where
                 // the values would be: the share they keep is the planner's guess. Sized by that
-                // guess, a search of the lists proven.recall chose once lost rows no later search
+                // guess, a search of the lists calipers.recall chose once lost rows no later search
                 // could hand out in order (on Cohere 1M, `price < $1` keeping 1%: 0.62 of the true
-                // 10 at proven.recall 0.95), and each search of such a scan read every list. The
+                // 10 at calipers.recall 0.95), and each search of such a scan read every list. The
                 // share test (`short_of_share`) now finds a search whose rows pass less often than
                 // its share says, by the rows that come through, and the next search reads more
                 // lists: the guess only sizes the first search, where the test can run (see the
@@ -3154,7 +3154,7 @@ unsafe extern "C-unwind" fn waiting_xact(event: pg_sys::XactEvent::Type, _arg: *
                     ERROR,
                     PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
                     "could not serialize access due to read/write dependencies among transactions",
-                    "proven: an error interrupted the check of rows this transaction filed. The transaction might succeed if retried."
+                    "calipers: an error interrupted the check of rows this transaction filed. The transaction might succeed if retried."
                 );
             }
         }
@@ -3284,13 +3284,13 @@ unsafe extern "C-unwind" fn amvacuumcleanup(info: *mut pg_sys::IndexVacuumInfo, 
 }
 
 thread_local! {
-    /// The dead line pointers last read, for the table's other proven indexes in the same vacuum:
+    /// The dead line pointers last read, for the table's other calipers indexes in the same vacuum:
     /// (table, its vacuum's transaction start, ctids). Vacuum runs each table in a transaction of its
     /// own, and frees no dead line pointer after its index vacuuming, so the list holds for them all.
     static DEAD_READ: std::cell::RefCell<Option<(pg_sys::Oid, pg_sys::TimestampTz, std::rc::Rc<Vec<u64>>)>> = const { std::cell::RefCell::new(None) };
 }
 
-/// `dead_line_pointers`, read once a vacuum for all the table's proven indexes.
+/// `dead_line_pointers`, read once a vacuum for all the table's calipers indexes.
 unsafe fn dead_rows(heap: pg_sys::Relation, strategy: pg_sys::BufferAccessStrategy) -> std::rc::Rc<Vec<u64>> {
     // SAFETY: vacuum's open table, in vacuum's transaction.
     unsafe {
@@ -3343,7 +3343,7 @@ unsafe fn dead_line_pointers(heap: pg_sys::Relation, strategy: pg_sys::BufferAcc
             pg_sys::ReleaseBuffer(vm);
         }
         if short {
-            pgrx::warning!("proven: no memory for the {} dead line pointers of \"{}\" read so far: its proven indexes keep those rows until a vacuum of the indexes",
+            pgrx::warning!("calipers: no memory for the {} dead line pointers of \"{}\" read so far: its calipers indexes keep those rows until a vacuum of the indexes",
                 dead.len(), std::ffi::CStr::from_ptr((*(*heap).rd_rel).relname.data.as_ptr()).to_string_lossy());
             return Vec::new();
         }
@@ -3368,8 +3368,8 @@ unsafe extern "C-unwind" fn amcostestimate(
         let rows = (*info).tuples.max(1.0);
         // A format 5 index on a node with no cache of its build (and none to fold forward from)
         // is priced out while a worker makes it from the table: the planner takes the exact
-        // sequential scan meanwhile. With proven.rebuild_wait not 0 and the rebuild under way, it
-        // is not: the scan waits for the cache (at -1, only while proven.rebuild_passes other scans
+        // sequential scan meanwhile. With calipers.rebuild_wait not 0 and the rebuild under way, it
+        // is not: the scan waits for the cache (at -1, only while calipers.rebuild_passes other scans
         // read the table), and leaves the CPU to the rebuild.
         let rel = pg_sys::index_open((*info).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
         let ready = crate::rebuild::cache_ready(rel) || crate::rebuild::scan_waits(rel);
@@ -3382,7 +3382,7 @@ unsafe extern "C-unwind" fn amcostestimate(
         let price_out = move |startup: *mut pg_sys::Cost, total: *mut pg_sys::Cost| {
             if !ready {
                 // (round 25, A8: the queries of a node with no cache take other plans;
-                // `proven_table_reads` says so; not for paths priced out anyway)
+                // `calipers_table_reads` says so; not for paths priced out anyway)
                 crate::tableread::note((*info).indexoid, crate::tableread::NO_CACHE);
                 *startup += 1.0e10;
                 *total += 1.0e10;
@@ -3433,7 +3433,7 @@ unsafe extern "C-unwind" fn amcostestimate(
         // A generic plan (a prepared statement's, once Postgres's plan cache makes one after five
         // runs; a PL/pgSQL function's) has parameters where such a qual has values. The planner then
         // guesses the share it keeps (a third, for `price < $1`), and a scan sized by that guess
-        // finds too few rows where the qual keeps far fewer: on Cohere 1M at proven.recall 0.95,
+        // finds too few rows where the qual keeps far fewer: on Cohere 1M at calipers.recall 0.95,
         // `price < $1` keeping 1% of the rows found 0.62 of the true 10, against 0.98 with the
         // value in the plan. So such a plan is priced as if the quals kept one row: its LIMIT then
         // reads all the rows the scan can hand out, the plan costs more than the plans made for the
@@ -3444,12 +3444,12 @@ unsafe extern "C-unwind" fn amcostestimate(
         // 440 ms against 39 to 73 ms). So it is priced from the planner's guess, at a tenth of the
         // share guessed: a value can keep far fewer rows than the guess, and the scan then reads
         // more rows than its price says, where a plan through another index that serves the qual
-        // (a B-tree on the column) reads few: a value that 10 rows of 20,000 hold took the proven
+        // (a B-tree on the column) reads few: a value that 10 rows of 20,000 hold took the calipers
         // scan and its wider searches. So where a B-tree or hash index serves such a qual as an
         // equality and the column's statistics hold values far rarer than the guess
         // (`served_elsewhere`), the plan keeps the price of one row, and that index's plan wins, as
         // it did before. Where the values are about even, a value keeps about the share guessed,
-        // and the proven scan keeps its price. Its scan sizes its first search by the guess itself,
+        // and the calipers scan keeps its price. Its scan sizes its first search by the guess itself,
         // and the share test (`short_of_share`) searches wider when the rows pass less often. A
         // generic plan the caller asks for (`EXPLAIN (GENERIC_PLAN)`, SPI's
         // CURSOR_OPT_GENERIC_PLAN) has no plans for values either (`policy::planning_generic`).
@@ -3519,7 +3519,7 @@ unsafe extern "C-unwind" fn amcostestimate(
                 // (1,283 did) took the LIMIT 10 as 1,311 pages, where the 6,500 rows it takes are on
                 // about 6,450. So the pages short of that are added before the first row, at
                 // Postgres's price of a page read at random. (Round 25, A3: the OR across two
-                // filter columns, priced so, still took the proven scan, 133 ms, against 1.6 ms for
+                // filter columns, priced so, still took the calipers scan, 133 ms, against 1.6 ms for
                 // the BitmapOr and a sort; once.py X59 (d).)
                 let mut random = 4.0;
                 pg_sys::get_tablespace_page_costs((*rel).reltablespace, &mut random, std::ptr::null_mut());
@@ -3539,7 +3539,7 @@ unsafe extern "C-unwind" fn amcostestimate(
                 // after about 6.5 us, and a search of every list of 62,500 rows about 1 ms before its
                 // first row (0.016 us a row). The unit is a sequential page read from the OS cache,
                 // about 1.3 us on that machine. Priced as a page a row and no more, a filter that keeps
-                // 0.1% of the rows under LIMIT 100 at random_page_cost 1.1 took the proven scan, 667 to
+                // 0.1% of the rows under LIMIT 100 at random_page_cost 1.1 took the calipers scan, 667 to
                 // 756 ms, against 149 ms for a sequential scan.
                 let mut seq_page = 1.0;
                 pg_sys::get_tablespace_page_costs((*rel).reltablespace, std::ptr::null_mut(), &mut seq_page);
@@ -3552,7 +3552,7 @@ unsafe extern "C-unwind" fn amcostestimate(
         // executor reads from the table (pages as an index scan reads them), checks and drops. The
         // LIMIT takes the share of them that its share of the matching rows needs: where few rows
         // match (10 of Cohere 1M's under vecs's `meta @> '{"rare": 1}'`), all of them, and a GIN
-        // index's bitmap scan and a sort wins (0.4 ms, against 125 ms for the proven scan, which
+        // index's bitmap scan and a sort wins (0.4 ms, against 125 ms for the calipers scan, which
         // was priced as reading 10 rows).
         let chanced = chance_priced(root, info, (*path).indexclauses);
         if chanced >= 1.0 {
@@ -3722,11 +3722,11 @@ unsafe fn same_when_run(a: *mut pg_sys::Node, b: *mut pg_sys::Node) -> bool {
 /// does not have, is an equality another index serves for the values a forced generic plan would
 /// price badly. That is: `col = $1` (or `$1 = col`, through the operator's commutator) or
 /// `col = ANY($1)`, with no column of this table on the parameter's side; a B-tree or hash index
-/// (not partial, or with its predicate proven) whose first column is `col` (a column, or the same
+/// (not partial, or with its predicate calipers) whose first column is `col` (a column, or the same
 /// expression) holds the operator as its equality, with the qual's collation; and the column's
 /// statistics hold values far rarer than the planner's guess for an unknown value
 /// (`rare_values`). Range quals (`col < $1`), BRIN, bloom, GIN and the other kinds are left out:
-/// a plan through them can cost more than the proven scan for any value. So are columns whose
+/// a plan through them can cost more than the calipers scan for any value. So are columns whose
 /// values are about even (a few tenants of a quarter of the rows each): a B-tree plan there reads
 /// and sorts a whole tenant's rows, and the guess is near every value's share.
 unsafe fn served_elsewhere(root: *mut pg_sys::PlannerInfo, info: *mut pg_sys::IndexOptInfo, indexclauses: *mut pg_sys::List) -> bool {
@@ -3819,7 +3819,7 @@ unsafe fn served_elsewhere(root: *mut pg_sys::PlannerInfo, info: *mut pg_sys::In
 /// (as `var_eq_non_const` takes it). With no statistics, or a default count of distinct values, no.
 /// Nor where a value holds more than a tenth of the rows: the plan through the other index reads
 /// and sorts all of that value's rows (four tenants of a quarter of the table each, beside forty
-/// small ones, would each read a quarter of the table), where the proven scan's cost for a rare
+/// small ones, would each read a quarter of the table), where the calipers scan's cost for a rare
 /// value is time spent searching wider.
 unsafe fn rare_values(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, column: *mut pg_sys::Node) -> bool {
     // SAFETY: the planner's own statistics lookup; the tuple is released below as
@@ -4144,9 +4144,9 @@ struct Options {
     /// Leading rotated coordinates a row's sketch keeps a sign bit for; 0 for the kernel's choice.
     sketch_dims: i32,
     /// Where in these options the `calibrate_with` query is (0: not set). Read through
-    /// `pg_class.reloptions` by `proven_recalibrate`, not here.
+    /// `pg_class.reloptions` by `calipers_recalibrate`, not here.
     calibrate_with: i32,
-    /// The k `proven_recalibrate` measures for.
+    /// The k `calipers_recalibrate` measures for.
     calibrate_k: i32,
     /// Checksums of each unit of the cache a search reads, checked at each read (the kernel's
     /// `BuildOptions::checks`, PROVEN09); off for a segment without them (PROVEN08).
@@ -4289,7 +4289,7 @@ fn room_to_fold(index: pg_sys::Relation, meta: &store::Meta) -> bool {
     if !room && NO_ROOM_NOTED.with(|t| t.get().map_or(true, |t| t.elapsed().as_secs() >= 60)) {
         NO_ROOM_NOTED.with(|t| t.set(Some(std::time::Instant::now())));
         log!(
-            "proven: no room for a new cache of index \"{}\" (about {} MB needed, {} MB free): its {} unfolded rows stay unfolded",
+            "calipers: no room for a new cache of index \"{}\" (about {} MB needed, {} MB free): its {} unfolded rows stay unfolded",
             store::name_of(index),
             need >> 20,
             free >> 20,
@@ -4319,7 +4319,7 @@ pub(crate) fn too_big_to_grow(meta: &store::Meta) -> bool {
 
 /// The widest rows whose segment an insert makes itself (`grow`) when no background worker can:
 /// the build's time grows faster than the width (20 s for 10,000 rows of 4,096 dimensions), so a
-/// wider index waits for vacuum's cleanup, `proven_fold` or REINDEX instead.
+/// wider index waits for vacuum's cleanup, `calipers_fold` or REINDEX instead.
 const INSERT_GROW_DIM: usize = 2048;
 
 /// The least norm_headroom of an inner-product index given its segment by `grow`: M is set from its
@@ -4352,7 +4352,7 @@ thread_local! {
 /// few rows), else whether it made one. The caller holds the fold lock.
 ///
 /// The insert that brings the index to GROW_ROWS rows hands this to the fold worker
-/// (`fold::request`), as it hands folds; vacuum's cleanup and `proven_fold` call it themselves.
+/// (`fold::request`), as it hands folds; vacuum's cleanup and `calipers_fold` call it themselves.
 /// It never fails its caller of its own accord: if the kernel refuses the rows (all alike, say) or
 /// the build fails, the index goes on as it was, and this backend tries again once the index has
 /// twice the rows. So does a build cancelled by an ERROR (statement_timeout, a cancel), since the
@@ -4375,7 +4375,7 @@ pub(crate) unsafe fn grow(index: pg_sys::Relation) -> Option<bool> {
                 // (rebuilt instead, as its transaction commits, by the rebuild worker)
                 crate::reindex::after_fold(index);
                 if !crate::reindex::automatic() && GROW_FAILED.with(|f| f.borrow().get(&number).is_none_or(|&r| 2 * r <= meta.unfolded())) {
-                    log!("proven: index \"{}\" keeps its {} rows as vectors, too many to make its segment from them in memory, and proven.reindex_growth = 0: REINDEX it",
+                    log!("calipers: index \"{}\" keeps its {} rows as vectors, too many to make its segment from them in memory, and calipers.reindex_growth = 0: REINDEX it",
                          std::ffi::CStr::from_ptr(pg_sys::get_rel_name((*index).rd_id)).to_string_lossy(), meta.unfolded());
                     GROW_FAILED.with(|f| f.borrow_mut().insert(number, meta.unfolded()));
                 }
@@ -4401,7 +4401,7 @@ pub(crate) unsafe fn grow(index: pg_sys::Relation) -> Option<bool> {
             }
         }
         let rows = store::read_meta(index).unfolded();
-        log!("proven: index \"{}\" keeps its {rows} rows as vectors, since {why}; this backend tries again at {} rows", std::ffi::CStr::from_ptr(pg_sys::get_rel_name((*index).rd_id)).to_string_lossy(), 2 * rows);
+        log!("calipers: index \"{}\" keeps its {rows} rows as vectors, since {why}; this backend tries again at {} rows", std::ffi::CStr::from_ptr(pg_sys::get_rel_name((*index).rd_id)).to_string_lossy(), 2 * rows);
         GROW_FAILED.with(|f| f.borrow_mut().insert(number, rows));
         Some(false)
     }
@@ -4429,7 +4429,7 @@ unsafe fn grow_once(index: pg_sys::Relation, meta: &store::Meta) -> Result<bool,
         let ids: Vec<u64> = live.iter().map(|r| store::word(r, 0)).collect();
         let filter = |c: usize, i: usize| (store::word(live[i], 1) >> c & 1 == 0).then(|| store::word(live[i], 2 + c) as i64);
         let made = make_segment(index, &rows, 0, &ids, order.metric(), f, &filter, set, false, &|_| ())?;
-        let seg = Segment::from_bytes(&made.map[..made.segment_bytes]).unwrap_or_else(|e| error!("proven: {e}"));
+        let seg = Segment::from_bytes(&made.map[..made.segment_bytes]).unwrap_or_else(|e| error!("calipers: {e}"));
         // A row appended after the rows were read, encoded by the new segment as an insert would.
         let mut lifted = Vec::new();
         let encode = |raw: &[u8]| -> Option<Vec<u8>> {
@@ -4474,7 +4474,7 @@ unsafe fn grow_once(index: pg_sys::Relation, meta: &store::Meta) -> Result<bool,
         if let Some(e) = failed(&made) {
             return Err(e);
         }
-        let named = store::name_cache_kept(&made.map, &made.tmp, &made.path, id).map_err(|e| warning!("proven: could not write cache file {}: {e}", made.path.display())).is_ok();
+        let named = store::name_cache_kept(&made.map, &made.tmp, &made.path, id).map_err(|e| warning!("calipers: could not write cache file {}: {e}", made.path.display())).is_ok();
         let adopted = store::adopt(index, meta, &what, encode, || {
             if late_copy {
                 crate::sigbus::fault_for_tests(made.map[made.map.len() / 2..].as_ptr() as usize);
@@ -4494,7 +4494,7 @@ unsafe fn grow_once(index: pg_sys::Relation, meta: &store::Meta) -> Result<bool,
             let _ = std::fs::remove_file(&made.path);
         }
         if adopted {
-            debug1!("proven: made a segment of {n} rows for an index built empty ({} rows added meanwhile)", store::read_meta(index).unfolded());
+            debug1!("calipers: made a segment of {n} rows for an index built empty ({} rows added meanwhile)", store::read_meta(index).unfolded());
         }
         Ok(adopted)
     }
@@ -4528,7 +4528,7 @@ impl Qual {
     /// (an array with no non-NULL element).
     fn new(column: usize, strategy: u16, mut values: Vec<i64>) -> Option<Qual> {
         if !(1..=8).contains(&strategy) {
-            error!("proven: unknown comparison {strategy}");
+            error!("calipers: unknown comparison {strategy}");
         }
         // Against any of several values, an order comparison is one against the loosest of them.
         let loosest = match strategy {
@@ -4571,7 +4571,7 @@ fn every_list_if_cheaper(probes: usize, kept: usize, rows: usize, lists: usize) 
 /// The build's filtered measurement keeps one row in this many (`measure_recall`).
 pub(crate) const FILTERED_KEEP: u64 = 100;
 
-/// The lists a search whose count `proven.recall` chose (`probes`, from the index's table for
+/// The lists a search whose count `calipers.recall` chose (`probes`, from the index's table for
 /// searches of every row) reads under quals that keep `kept` of the segment's `rows`: more, as many
 /// more as the build measured were needed. The true 10 nearest kept rows are farther out than the
 /// true 10 nearest rows, in lists a search of that count never reads (Cohere 1M, 256 of 15,625
@@ -4586,7 +4586,7 @@ pub(crate) const FILTERED_KEEP: u64 = 100;
 /// Every list (0, so a proof) once that is all of them. Where few rows are kept the kernel scores
 /// them one at a time, so the lists added cost little. `built` is the count the build's own table
 /// gives the target (0: none reached it), from which a is measured; `probes` may be more, from a
-/// table `proven_calibrate` measured, and is widened by the same factor.
+/// table `calipers_calibrate` measured, and is widened by the same factor.
 #[allow(clippy::too_many_arguments)]
 fn widened(probes: usize, built: usize, kept: usize, rows: usize, lists: usize, target: f32, recall: &[(u32, f32); 16], filtered: &[f32; 16]) -> usize {
     if probes == 0 || kept >= rows {
@@ -4608,7 +4608,7 @@ fn widened(probes: usize, built: usize, kept: usize, rows: usize, lists: usize, 
 /// may follow the first rescan (a scan with no keys to compute is rescanned as it starts).
 #[derive(Clone, Copy)]
 struct Widening {
-    probes: usize, // the lists proven.probes or proven.recall chose
+    probes: usize, // the lists calipers.probes or calipers.recall chose
     built: usize,  // the count the build's own table gives the target (see `widened`)
     kept: Option<(usize, f64)>, // under the index's own quals: the rows they keep, and the share of those estimated to truly pass
     rows: usize,  // the segment's (`Mapped::seg`), those its mask hides among them
@@ -4617,7 +4617,7 @@ struct Widening {
     target: f32,
     recall: [(u32, f32); 16],
     filtered: [f32; 16],
-    measured: bool, // chosen by proven.recall
+    measured: bool, // chosen by calipers.recall
 }
 
 impl Widening {
@@ -4928,7 +4928,7 @@ fn chance_prior(q: &Qual, rows: f64) -> f64 {
 /// qual compares the column with a constant (a generic plan's parameter). Where this backend has
 /// not mapped the index's cache (the planner maps no file: `store::mapped_lately`), the rows are
 /// `chance_prior`'s: without it, a new backend's first plan for a filter 10 of Cohere 1M's rows
-/// match took the proven scan, 218 ms, where GIN and a sort took 0.6 ms.
+/// match took the calipers scan, 218 ms, where GIN and a sort took 0.6 ms.
 unsafe fn chance_priced(root: *mut pg_sys::PlannerInfo, info: *mut pg_sys::IndexOptInfo, indexclauses: *mut pg_sys::List) -> f64 {
     // SAFETY: the planner's path and index; the index is opened under the planner's lock.
     unsafe {
@@ -5115,15 +5115,15 @@ fn record_kept(quals: &[Qual], record: &[u8]) -> bool {
 /// The batch of unfolded rows (its place in `also`'s list, which is its place in
 /// `store::Live::batches`) in which the last search with `scratch` read bytes that do not match
 /// their checksum, if that is what it found: those rows' file goes, not the cache.
-fn added_damage(scratch: &proven::Scratch) -> Option<usize> {
+fn added_damage(scratch: &calipers::Scratch) -> Option<usize> {
     match scratch.damage() {
-        Some(proven::Damage::Added { also, .. } | proven::Damage::AddedSection { also, .. }) => Some(also),
+        Some(calipers::Damage::Added { also, .. } | calipers::Damage::AddedSection { also, .. }) => Some(also),
         _ => None,
     }
 }
 
 /// The batches of encoded delta rows, with the bits of those a search may return.
-fn also<'a>(live: &'a Option<std::rc::Rc<store::Live>>, added: &'a [Option<Vec<u64>>]) -> Vec<(&'a proven::Extra, Option<&'a [u64]>)> {
+fn also<'a>(live: &'a Option<std::rc::Rc<store::Live>>, added: &'a [Option<Vec<u64>>]) -> Vec<(&'a calipers::Extra, Option<&'a [u64]>)> {
     live.as_ref().map_or(Vec::new(), |l| l.batches.iter().zip(added).map(|((_, b), bits)| (&b.extra, bits.as_deref())).collect())
 }
 
@@ -5385,9 +5385,9 @@ unsafe fn each_table_row(index: pg_sys::Relation, snapshot: pg_sys::Snapshot, qu
         let trusted = trusted_code(index);
         if !trusted && pg_sys::GetUserId() != (*(*heap).rd_rel).relowner {
             error!(
-                "proven: index \"{}\" has no cache on this node, and its expressions or predicate call code of the owner of its table, \
+                "calipers: index \"{}\" has no cache on this node, and its expressions or predicate call code of the owner of its table, \
                  which a pass over the table would run in your session; the cache is being made in a background worker, \
-                 so try again when proven_table_reads no longer lists the index",
+                 so try again when calipers_table_reads no longer lists the index",
                 std::ffi::CStr::from_ptr(pg_sys::get_rel_name((*index).rd_id)).to_string_lossy()
             );
         }
@@ -5399,7 +5399,7 @@ unsafe fn each_table_row(index: pg_sys::Relation, snapshot: pg_sys::Snapshot, qu
         // (the rows the snapshot sees, as a concurrent build reads them: no time checks of its own)
         (*info).ii_Concurrent = true;
         // (a child of the query's context, so an ERROR frees it with the query's)
-        let memory = PgMemoryContexts::new("proven table pass");
+        let memory = PgMemoryContexts::new("calipers table pass");
         let mut state = TableRows { memory: memory.value(), filters: Filters::of(index), reader: RowReader::of(index, 0.0), quals, dim, cosine, f };
         let am = (*heap).rd_tableam;
         let flags = pg_sys::ScanOptions::SO_TYPE_SEQSCAN | pg_sys::ScanOptions::SO_ALLOW_STRAT | pg_sys::ScanOptions::SO_ALLOW_SYNC | pg_sys::ScanOptions::SO_ALLOW_PAGEMODE;
@@ -5492,7 +5492,7 @@ fn major_faults() -> i64 {
     }
 }
 
-/// Does this search of `m` ask for its rows ahead (`proven.prefetch`)?
+/// Does this search of `m` ask for its rows ahead (`calipers.prefetch`)?
 fn advising(m: &store::Mapped) -> bool {
     match crate::PREFETCH.get() {
         crate::Prefetch::On => true,
@@ -5672,7 +5672,7 @@ impl Ruler {
             };
             // (what it makes lives as long as the scan's descriptor)
             let old = pg_sys::MemoryContextSwitchTo(pg_sys::GetMemoryChunkContext(scan.cast()));
-            let memory = pg_sys::AllocSetContextCreateInternal(pg_sys::CurrentMemoryContext, c"proven exact distance of a row".as_ptr(), 0, 8 << 10, 8 << 20);
+            let memory = pg_sys::AllocSetContextCreateInternal(pg_sys::CurrentMemoryContext, c"calipers exact distance of a row".as_ptr(), 0, 8 << 10, 8 << 20);
             let ruler = Ruler {
                 scan,
                 expr,
@@ -5811,7 +5811,7 @@ struct ScanState {
     shown: Shown,
     active: bool,
     probes: usize, // lists to search; 0 for all
-    measured: bool, // were they chosen by proven.recall (so searched with the tail they were measured at)?
+    measured: bool, // were they chosen by calipers.recall (so searched with the tail they were measured at)?
     mapped: Option<std::rc::Rc<store::Mapped>>,
     live: Option<std::rc::Rc<store::Live>>,
     size: usize, // bytes of a delta record
@@ -5836,7 +5836,7 @@ struct ScanState {
     every_page: bool, // a scan with no ORDER BY and no ==> query: its bitmap is every page of the table (`amgetbitmap`)
     limit: f64,  // the rows the plan's nearest LIMIT above takes (0: none known), as planned
     kept_rows: usize, // the segment rows the index's own quals keep (all of them without quals)
-    widening: Option<Widening>, // the lists proven.recall chose, before `passes` is applied (at the first search, and again when it proves too high)
+    widening: Option<Widening>, // the lists calipers.recall chose, before `passes` is applied (at the first search, and again when it proves too high)
     alive: f64, // the share of the table's rows that are live (`live_share`)
     query: Vec<f32>,
     tol: Tolerance,
@@ -5876,7 +5876,7 @@ struct ScanState {
     /// Did a rescan of this scan wait for the cache in vain? Later ones then only look.
     waited: bool,
     /// The table pass this scan holds while the node makes the index's cache (`rebuild::TablePass`,
-    /// at `proven.rebuild_wait` -1): taken at the scan's start or before a later pass over the table
+    /// at `calipers.rebuild_wait` -1): taken at the scan's start or before a later pass over the table
     /// (`table_pass`), given back after each.
     pass: Option<crate::rebuild::TablePass>,
     /// In a serializable transaction, what the scan has read and locked (`serial`).
@@ -5912,8 +5912,8 @@ struct ScanState {
     /// Rows through the scan's LIMIT when this scan (or rescan) began.
     through_before: f64,
     /// The rows handed out (`given`) that the last search's lists find at the target, as
-    /// proven.recall sized them for the share `passes` (usize::MAX: every row, all lists read, or
-    /// lists not sized by proven.recall); and when to look next whether the plan keeps that share
+    /// calipers.recall sized them for the share `passes` (usize::MAX: every row, all lists read, or
+    /// lists not sized by calipers.recall); and when to look next whether the plan keeps that share
     /// (`short_of_share`).
     covers: usize,
     check_at: usize,
@@ -5928,7 +5928,7 @@ struct ScanState {
 /// (some bytes a row of the index) of a stream each took 6 MB a stream on an index of 800,000 vectors (red
 /// team round 39, A3).
 pub(crate) unsafe fn mark_inner(desc: pg_sys::IndexScanDesc) {
-    // SAFETY: a scan of a proven index, just begun: its state is ours.
+    // SAFETY: a scan of a calipers index, just begun: its state is ours.
     unsafe {
         let st = &mut *(*desc).opaque.cast::<ScanState>();
         st.inner = true;
@@ -5939,7 +5939,7 @@ pub(crate) unsafe fn mark_inner(desc: pg_sys::IndexScanDesc) {
 /// About how many bytes a stream of a MaxSim scan holds: its rows found and handed out, its query and its
 /// mask of the rows its quals keep.
 pub(crate) unsafe fn stream_bytes(desc: pg_sys::IndexScanDesc) -> usize {
-    // SAFETY: an open scan of a proven index begun by a MaxSim scan: its state is ours.
+    // SAFETY: an open scan of a calipers index begun by a MaxSim scan: its state is ours.
     let st = unsafe { &*(*desc).opaque.cast::<ScanState>() };
     let mask = st.include.as_ref().map_or(0, store::KeptRows::own_bytes);
     let added: usize = st.added.iter().flatten().map(|a| a.capacity() * 8).sum();
@@ -5984,7 +5984,7 @@ pub(crate) unsafe fn each_set_member(desc: pg_sys::IndexScanDesc, f: &mut dyn Fn
 /// The rows a stream of a MaxSim scan prepares for at first, as a LIMIT above it would set them
 /// (`maxsim::rescan`, after each rescan of the stream).
 pub(crate) unsafe fn stream_limit(desc: pg_sys::IndexScanDesc, rows: f64) {
-    // SAFETY: a scan of a proven index begun by a MaxSim scan: its state is ours.
+    // SAFETY: a scan of a calipers index begun by a MaxSim scan: its state is ours.
     unsafe { (*(*desc).opaque.cast::<ScanState>()).limit = rows }
 }
 
@@ -6041,7 +6041,7 @@ impl ScanState {
     /// out, are lost for good. On Cohere 1M, a JSONB filter keeping 0.2% that the planner takes to
     /// keep 1% (`meta->>'tenant' IN ('1', '2')`, LIMIT 10) had the first search hand out 3,250 rows
     /// from 2,044 of 15,622 lists, sized for 1,000; the last of them lay near rank 4,900, and the
-    /// queries lost 3 or 4 of their 10 rows at ranks 3,300 to 4,900 (proven.recall 0.95: 0.77); a
+    /// queries lost 3 or 4 of their 10 rows at ranks 3,300 to 4,900 (calipers.recall 0.95: 0.77); a
     /// filter keeping 75% that the planner takes to keep all lost the 11th to 13th nearest rows to
     /// the rows a search of 10 hands out past its 10 (0.99: 0.94). Then the scan searches again,
     /// wider (`amgettuple`), before handing out another row.
@@ -6091,7 +6091,7 @@ impl ScanState {
         if chance < 1e-3 {
             // SAFETY: only reads the server's message settings.
             if unsafe { pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) } {
-                debug1!("proven: {through} of {seen} rows seen came through the LIMIT, where a share {:.4} would bring {:.1} (chance {chance:.1e}): {} rows handed out passed the {} its lists find; the scan searches again, wider", self.passes, seen as f64 * self.passes, self.given, self.covers);
+                debug1!("calipers: {through} of {seen} rows seen came through the LIMIT, where a share {:.4} would bring {:.1} (chance {chance:.1e}): {} rows handed out passed the {} its lists find; the scan searches again, wider", self.passes, seen as f64 * self.passes, self.given, self.covers);
             }
             return true;
         }
@@ -6232,7 +6232,7 @@ impl ScanState {
                 Ok(Pass::Interrupted) => pgrx::check_for_interrupts(),
                 Err(message) => {
                     if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) {
-                        debug1!("proven: the pass over the table met an error ({message}): the scan reads on through the index");
+                        debug1!("calipers: the pass over the table met an error ({message}): the scan reads on through the index");
                     }
                     return false;
                 }
@@ -6364,7 +6364,7 @@ impl ScanState {
             };
             let predicate = pg_sys::RelationGetIndexPredicate(self.index);
             let predicate = if predicate.is_null() { std::ptr::null_mut() } else { pg_sys::ExecPrepareQual(predicate, estate) };
-            let memory = PgMemoryContexts::new("proven pass for a scan's quals");
+            let memory = PgMemoryContexts::new("calipers pass for a scan's quals");
             let slot = pg_sys::table_slot_create(heap, std::ptr::null_mut());
             // (restored however the pass ends: its rows are checked in the node's own context)
             struct Restore(*mut pg_sys::ExprContext, *mut pg_sys::TupleTableSlot, pg_sys::MemoryContext);
@@ -6461,7 +6461,7 @@ impl ScanState {
             }
             rows.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
             if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) {
-                debug1!("proven: {} rows handed out left the plan short: the rest come from a pass over the table, {} of its {read} rows kept", self.given, rows.len());
+                debug1!("calipers: {} rows handed out left the plan short: the rest come from a pass over the table, {} of its {read} rows kept", self.given, rows.len());
             }
             Pass::Rows(rows)
         }
@@ -6471,7 +6471,7 @@ impl ScanState {
     /// snapshot (`each_table_row`) that measures each row the quals keep exactly, as `delta_hits`
     /// measures the delta's, and keeps what `search` keeps (`Nearest`). Returns those and how many
     /// rows the quals kept.
-    /// Before a pass over the table: at `proven.rebuild_wait` -1, a table pass, waited for while the
+    /// Before a pass over the table: at `calipers.rebuild_wait` -1, a table pass, waited for while the
     /// index's rebuild runs and the passes are taken (`rebuild::wait_pass`); held until the pass
     /// ends, so that a cursor left open, or a query that goes on after its index scan, holds none.
     fn table_pass(&mut self, index: pg_sys::Relation) {
@@ -6481,7 +6481,7 @@ impl ScanState {
         }
         if self.pass.is_some() {
             // SAFETY: a backend's latch and data directory. (For tests: holds the pass while the file
-            // `proven_pause_table_pass` is in the data directory.)
+            // `calipers_pause_table_pass` is in the data directory.)
             unsafe { crate::rebuild::pause("table_pass") };
         }
     }
@@ -6569,7 +6569,7 @@ impl ScanState {
                 live.read_failed(self.index, None)
             });
             if let Some(what) = failed {
-                warning!("proven: {what}: this scan reads the table instead");
+                warning!("calipers: {what}: this scan reads the table instead");
                 return self.rows_from_the_table(d);
             }
             rows.sort_unstable();
@@ -6629,7 +6629,7 @@ impl ScanState {
     fn from_the_table(&mut self, ordered: bool, d: usize) {
         let mvcc = !self.snapshot.is_null() && unsafe { (*self.snapshot).snapshot_type } == pg_sys::SnapshotType::SNAPSHOT_MVCC;
         if !mvcc || self.index.is_null() {
-            error!("proven: the index's cache is damaged and is being made again: run the statement again");
+            error!("calipers: the index's cache is damaged and is being made again: run the statement again");
         }
         if let Some(reads) = self.reads.as_mut() {
             // SAFETY: the scan's open index and snapshot.
@@ -6647,7 +6647,7 @@ impl ScanState {
     fn rows_from_the_table(&mut self, d: usize) -> Vec<(u64, bool)> {
         let mvcc = !self.snapshot.is_null() && unsafe { (*self.snapshot).snapshot_type } == pg_sys::SnapshotType::SNAPSHOT_MVCC;
         if !mvcc || self.index.is_null() {
-            error!("proven: the index's cache is damaged and is being made again: run the statement again");
+            error!("calipers: the index's cache is damaged and is being made again: run the statement again");
         }
         if let Some(reads) = self.reads.as_mut() {
             // SAFETY: the scan's open index and snapshot.
@@ -6678,7 +6678,7 @@ impl ScanState {
         let over = |n: usize| {
             if n.saturating_add(others) > budget {
                 error!(
-                    "proven: the names of this ==> query match more rows than work_mem allows ({n} kept, {others} held by \
+                    "calipers: the names of this ==> query match more rows than work_mem allows ({n} kept, {others} held by \
                      other ==> scans and keys of this session, {budget} at most); narrow the radius, use fewer names, or raise work_mem"
                 );
             }
@@ -6696,7 +6696,7 @@ impl ScanState {
                     return None;
                 }
                 if let Some(what) = self.live.as_ref().and_then(|l| l.read_failed(self.index, added)) {
-                    warning!("proven: a search read damaged bytes of the index's unfolded rows ({what}): the query reads the table instead");
+                    warning!("calipers: a search read damaged bytes of the index's unfolded rows ({what}): the query reads the table instead");
                     return None;
                 }
                 for h in hits {
@@ -6739,7 +6739,7 @@ impl ScanState {
         match asked.root.rows(&mut may, &mut sure, budget.saturating_sub(held.saturating_add(others))) {
             Ok(r) => Some(r),
             Err(e) => error!(
-                "proven: {e} ({budget} rows at most, {held} held by the names, {others} by other ==> scans and keys of this session); \
+                "calipers: {e} ({budget} rows at most, {held} held by the names, {others} by other ==> scans and keys of this session); \
                  narrow the radius, use fewer names, or raise work_mem"
             ),
         }
@@ -6749,7 +6749,7 @@ impl ScanState {
     /// search measures a set by the members it read, and the set's nearest member can lie in a list it
     /// did not read (or be one it dropped without proof): the set is then nearer than the bound it would
     /// go out under, and the executor raised "index returned tuples in wrong order" (red team round 39,
-    /// E1: at proven.probes 1, 21 of 100 queries at LIMIT 10 on 25,000 sets of 12 to 52 vectors, and 83 of
+    /// E1: at calipers.probes 1, 21 of 100 queries at LIMIT 10 on 25,000 sets of 12 to 52 vectors, and 83 of
     /// 100 at LIMIT 100). So each row's distance is computed here, from the table, once: the executor takes
     /// it as it is. A row the snapshot does not see is left out.
     unsafe fn measure_sets(&mut self, scan: pg_sys::IndexScanDesc) {
@@ -6804,23 +6804,23 @@ impl ScanState {
         }
         let mut hits = match &self.mapped {
             Some(m) => loop {
-                // Every list: each row dropped is dropped with proof. Some lists: by proven.tail and
-                // proven.hedge, or, when proven.recall chose how many, by the tail and hedge its table
+                // Every list: each row dropped is dropped with proof. Some lists: by calipers.tail and
+                // calipers.hedge, or, when calipers.recall chose how many, by the tail and hedge its table
                 // was measured with (`MEASURED`), so that the search finds what the table promised.
                 let short_basis = crate::short_basis();
                 m.lock_for(short_basis);
                 let tail = if probes == 0 || probes >= m.seg.lists() {
-                    proven::Tail { short_basis, ..proven::Tail::from(1.0) }
+                    calipers::Tail { short_basis, ..calipers::Tail::from(1.0) }
                 } else if self.measured {
-                    proven::Tail { half_basis: crate::half_basis(m.seg.dims()), short_basis, ..crate::MEASURED }
+                    calipers::Tail { half_basis: crate::half_basis(m.seg.dims()), short_basis, ..crate::MEASURED }
                 } else {
-                    proven::Tail { share: crate::TAIL.get(), hedge: crate::HEDGE.get(), half_basis: crate::half_basis(m.seg.dims()), short_basis }
+                    calipers::Tail { share: crate::TAIL.get(), hedge: crate::HEDGE.get(), half_basis: crate::half_basis(m.seg.dims()), short_basis }
                 };
                 // (rows added since the last fold, encoded: read beside the segment's own, list by list)
                 let also = also(&self.live, &self.added);
                 let some = probes > 0 && probes < m.seg.lists();
                 // A search of some lists drops the rows of the others without proof, whatever the
-                // tail: at proven.tail 1, a later, wider search found rows nearer than the last row
+                // tail: at calipers.tail 1, a later, wider search found rows nearer than the last row
                 // handed out, which went out under its value, and the executor raised "index
                 // returned tuples in wrong order" (a fuzzer's find).
                 self.guessed |= tail.share < 1.0 || some;
@@ -6852,7 +6852,7 @@ impl ScanState {
                 }
                 // (the same of a file of unfolded rows: it goes, and is made again from the pages)
                 if let Some(what) = self.live.as_ref().and_then(|l| l.read_failed(self.index, added)) {
-                    warning!("proven: a search read damaged bytes of the index's unfolded rows ({what}): the query reads the table instead");
+                    warning!("calipers: a search read damaged bytes of the index's unfolded rows ({what}): the query reads the table instead");
                     damaged = true;
                     break Vec::new();
                 }
@@ -6911,7 +6911,7 @@ impl ScanState {
             // which locks the whole index under SERIALIZABLE; rows already handed out are not again)
             let mvcc = !self.snapshot.is_null() && unsafe { (*self.snapshot).snapshot_type } == pg_sys::SnapshotType::SNAPSHOT_MVCC;
             if !mvcc || self.index.is_null() {
-                error!("proven: the index's cache is damaged and is being made again: run the statement again");
+                error!("calipers: the index's cache is damaged and is being made again: run the statement again");
             }
             if let Some(reads) = self.reads.as_mut() {
                 // SAFETY: the scan's open index and snapshot.
@@ -6924,7 +6924,7 @@ impl ScanState {
         // (`store::Live::delta`: about 3 KB a row at 768 dimensions, up to GROW_ROWS rows). A scan
         // measures them exactly as it is rescanned (`amrescan`; here if it was not) and keeps their
         // bounds (24 bytes a row) for its searches; then it lets go of the vectors, which `store::keep_within_budget` frees
-        // when the backend holds more than `proven.delta_memory`, and a rescan reads them again
+        // when the backend holds more than `calipers.delta_memory`, and a rescan reads them again
         // from the index's pages. A scan that held them until it ended let a query over many such
         // partitions (a MergeAppend opens a scan of each at once) hold every partition's vectors:
         // 200 partitions of 5,000 rows, about 3 GB in one backend (round 21, C3).
@@ -7193,7 +7193,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         let keys: &[pg_sys::ScanKeyData] = if (*scan).numberOfKeys > 0 { std::slice::from_raw_parts((*scan).keyData, (*scan).numberOfKeys as usize) } else { &[] };
         let ordered = (*scan).numberOfOrderBys == 1;
         if (*scan).numberOfOrderBys > 1 {
-            error!("proven: a scan orders by one distance at most");
+            error!("calipers: a scan orders by one distance at most");
         }
         // No ORDER BY and no ==> query on the first column: only quals on filter columns. The index
         // does not hold rows whose vector is NULL (or, under cosine, zero), so it cannot say which of
@@ -7226,11 +7226,11 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         let dim = meta.dim as usize;
         st.dim = dim;
         if ordered && floats((*(*scan).orderByData).sk_argument, kind(index), &mut st.query) != dim {
-            error!("proven: the query has {} dimensions, the index {dim}", st.query.len());
+            error!("calipers: the query has {} dimensions, the index {dim}", st.query.len());
         }
         (st.metric, st.order, st.filter_columns, st.levels) = (meta.metric(), order_of(index), meta.filter_columns(), meta.levels as usize);
-        // proven.probes if set; else the fewest lists that reach proven.recall (`lists_for`) by the queries
-        // proven_calibrate was given, if it was run since the build, or else when the index was
+        // calipers.probes if set; else the fewest lists that reach calipers.recall (`lists_for`) by the queries
+        // calipers_calibrate was given, if it was run since the build, or else when the index was
         // built, for the LIMIT the plan has above this scan (`for_limit`; searched as they were
         // measured: see `search`); else (the default, and whenever no measured count reached the
         // target) every list.
@@ -7310,19 +7310,19 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
                 // in Postgres's memory (a value with a short header, copied whole; the query's text) stayed
                 // until the statement ended, some 7 times what the budget counts. The query read is the
                 // backend's own memory, which the budget counts)
-                let memory = PgMemoryContexts::new("proven: a ==> key's queries");
+                let memory = PgMemoryContexts::new("calipers: a ==> key's queries");
                 for datum in datums {
                     let old = pg_sys::MemoryContextSwitchTo(memory.value());
                     let asked = crate::vquery::read(datum, st.metric);
                     pg_sys::MemoryContextSwitchTo(old);
                     pg_sys::MemoryContextReset(memory.value());
                     if asked.vectors.iter().any(|v| v.len() != dim) {
-                        error!("proven: the query's vectors have {} dimensions, the index {dim}", asked.vectors.first().map_or(0, Vec::len));
+                        error!("calipers: the query's vectors have {} dimensions, the index {dim}", asked.vectors.first().map_or(0, Vec::len));
                     }
                     bytes = bytes.saturating_add(asked.bytes());
                     if (bytes / 16).saturating_add(others) > budget {
                         error!(
-                            "proven: the queries of this ==> key take more memory than work_mem allows ({} entries of 16 bytes, {others} \
+                            "calipers: the queries of this ==> key take more memory than work_mem allows ({} entries of 16 bytes, {others} \
                              held by other ==> scans and keys of this session, {budget} at most); use fewer queries, or raise work_mem",
                             bytes / 16
                         );
@@ -7351,10 +7351,10 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         let mut mapped = crate::rebuild::mapped_for_scan(index, &mut meta);
         if mapped.is_none() && meta.v5() && meta.bytes > 0 {
             // No cache on this node, nor one to fold forward from: a worker makes it from the
-            // table. A scan planned before that was known waits for it up to proven.rebuild_wait,
+            // table. A scan planned before that was known waits for it up to calipers.rebuild_wait,
             // then reads the table itself: a pass under the scan's snapshot answers as the index
             // would, at the cost of a sequential scan. At the default (-1) it waits only while
-            // proven.rebuild_passes other scans of the index read the table, and holds a pass while
+            // calipers.rebuild_passes other scans of the index read the table, and holds a pass while
             // it reads: the sequential scans of many clients would take the CPU from the rebuild.
             // (A scan with a snapshot that is not MVCC cannot; it raises an ERROR, as all of them
             // did before.)
@@ -7375,7 +7375,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
                     reads.lock_whole();
                 }
                 st.waited = true;
-                debug1!("proven: index {} has no cache on this node yet: the scan reads the table", (*index).rd_id.to_u32());
+                debug1!("calipers: index {} has no cache on this node yet: the scan reads the table", (*index).rd_id.to_u32());
                 crate::tableread::note((*index).rd_id, crate::tableread::NO_CACHE);
                 st.table = Some((index, snapshot));
                 (st.active, st.done) = (true, false);
@@ -7409,7 +7409,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
                     static TOLD: std::cell::RefCell<std::collections::HashSet<u32>> = std::cell::RefCell::new(std::collections::HashSet::new());
                 }
                 if TOLD.with_borrow_mut(|t| t.insert((*index).rd_id.to_u32())) {
-                    log!("proven: index \"{}\" keeps {} rows as vectors, too many to search them in a backend: its scans read the table until the rebuild worker rebuilds it",
+                    log!("calipers: index \"{}\" keeps {} rows as vectors, too many to search them in a backend: its scans read the table until the rebuild worker rebuilds it",
                          std::ffi::CStr::from_ptr(pg_sys::get_rel_name((*index).rd_id)).to_string_lossy(), meta.unfolded());
                 }
                 crate::tableread::note((*index).rd_id, crate::tableread::TOO_BIG);
@@ -7421,7 +7421,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
                 return;
             }
         }
-        // (the scan answers from the index: `proven_table_reads` no longer lists it)
+        // (the scan answers from the index: `calipers_table_reads` no longer lists it)
         crate::tableread::clear((*index).rd_id);
         // (the heads are read by quals on filter columns, and by an unordered scan for the ids)
         let live = store::live(index, &meta, mapped.as_deref(), !ordered || !st.quals.is_empty());
@@ -7727,7 +7727,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
         if st.every_page {
             // (See amrescan: the index cannot hand out the rows it does not hold. The planner never
             // takes this path, priced out and disabled twice; an error rather than missing rows.)
-            error!("proven: an index scan needs an ORDER BY by distance or a ==> query; run it as a bitmap or a sequential scan");
+            error!("calipers: an index scan needs an ORDER BY by distance or a ==> query; run it as a bitmap or a sequential scan");
         }
         if !st.active {
             return false;
@@ -7763,13 +7763,13 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
             st.past = false;
             if !(*scan).kill_prior_tuple {
                 if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) {
-                    debug1!("proven: a row past the bound {} came out: the scan ends after {} rows", st.bound.map_or(f64::NAN, |b| b.0), st.given);
+                    debug1!("calipers: a row past the bound {} came out: the scan ends after {} rows", st.bound.map_or(f64::NAN, |b| b.0), st.given);
                 }
                 st.active = false;
                 return false;
             }
             if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) {
-                debug1!("proven: a row past the bound came back dead: the scan goes on");
+                debug1!("calipers: a row past the bound came back dead: the scan goes on");
             }
         }
         // The rows the scan's quals keep, from one pass over the table (`drain`), by exact distance:
@@ -7826,7 +7826,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
             st.ahead = Some(ahead);
             if ahead {
                 // (a row goes out once no row not measured can be nearer: those left are at least as
-                // far as the next one's bound, and all but proven so after the last search)
+                // far as the next one's bound, and all but calipers so after the last search)
                 let least = match st.hits.get(st.at) {
                     Some(h) => st.value_least(h.lower),
                     None if st.done => f64::INFINITY,
@@ -7874,7 +7874,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 // a larger search are all farther than the ones the smaller search returned).
                 let mut lower = st.value_least(h.lower);
                 // A row new to a later search whose bound is below a value already handed out was
-                // either proven farther than that value (then raising its bound to it is right), or,
+                // either calipers farther than that value (then raising its bound to it is right), or,
                 // if rows were dropped without proof, may be nearer. If its upper bound is below the
                 // value, it is nearer: it cannot be handed out in order any more, so it is left out,
                 // as the rows in unread lists are. Otherwise its bounds do not tell, and the
@@ -7882,7 +7882,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 // goes out under the value. Before, every such row was left out, and a scan came
                 // back with fewer rows than its LIMIT though the table held many more: 85 of 300
                 // where every row tied at one distance, and 297 of 300 under a filter, at
-                // proven.recall 0.9 (a fuzzer's finds). A stream of a MaxSim scan need not hand its
+                // calipers.recall 0.9 (a fuzzer's finds). A stream of a MaxSim scan need not hand its
                 // rows out in order: it gives such a row its own bound (`maxsim::Multi::step`), or that
                 // scan would take a near row for one at least as far as the stream has come.
                 if st.inner && st.guessed && lower < st.last {
@@ -7914,7 +7914,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                     if at > bound || (!inclusive && at >= bound) {
                         if st.probes == 0 {
                             if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) {
-                                debug1!("proven: the next row is at {at}, past the bound {bound}: the scan ends after {} rows", st.given);
+                                debug1!("calipers: the next row is at {at}, past the bound {bound}: the scan ends after {} rows", st.given);
                             }
                             st.active = false;
                             return false;
@@ -7945,7 +7945,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 }
                 return false;
             }
-            // The first search prepares for proven.k rows, or for the LIMIT the plan has above this
+            // The first search prepares for calipers.k rows, or for the LIMIT the plan has above this
             // scan (else 10) with as many more as the plan between will drop (`plan_scans`); each
             // time the executor wants more, four times as many.
             let mut covers = usize::MAX;
@@ -7969,7 +7969,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 // 1.4 ms; 11,264 rows of 4,624 lists, 50 ms), and the next reads them again. At
                 // four times each search, LangChain's JSONB path filter for one tenant (0.1% of the
                 // rows, which the planner guesses keeps 30%) searched 5 times, 44 rows to 11,264:
-                // 87 ms at proven.recall 0.8; sized for the share kept, 66 ms (open-search-bench
+                // 87 ms at calipers.recall 0.8; sized for the share kept, 66 ms (open-search-bench
     // JOURNAL P97). Where none came
                 // through when the first search's test said short, that test shows only that the
                 // share is below about a third of the plan's; then at most four times the rows,
@@ -8004,7 +8004,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                     // rows handed), its lists found about the rows handed before, a fifth of the rows
                     // it hands out, and missed for good many rows that pass among the rest: JSONB
                     // filters keeping 0.1% to 0.3% on Cohere 1M, which the planner guesses keep more,
-                    // found 0.70 to 0.90 of the true rows at proven.recall 0.9 to 0.99, and a filter
+                    // found 0.70 to 0.90 of the true rows at calipers.recall 0.9 to 0.99, and a filter
                     // keeping 75% (one more search for its last rows) 0.94 at 0.99
                     // (open-search-bench JOURNAL P94).
                     let reach = if st.limit >= 1.0 { (st.limit / next.max(1) as f64).min(st.passes) } else { st.passes };
@@ -8013,16 +8013,16 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                         if wider == 0 || wider > st.probes {
                             st.probes = wider;
                             if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as std::ffi::c_int) {
-                                debug1!("proven: {handed} rows handed out kept fewer than the LIMIT {}: a share {seen:.4} kept above; the next search hands out up to {next} rows, from {} lists", st.limit, st.probes);
+                                debug1!("calipers: {handed} rows handed out kept fewer than the LIMIT {}: a share {seen:.4} kept above; the next search hands out up to {next} rows, from {} lists", st.limit, st.probes);
                             }
                         }
                     }
                 }
-                // Lists the share did not widen (no filter, no LIMIT in reach, proven.probes set)
+                // Lists the share did not widen (no filter, no LIMIT in reach, calipers.probes set)
                 // are widened for the rows: four times the rows from four times the lists. A search
                 // of the same lists for more rows handed out their farther rows first, and a later
                 // search of more lists then found many rows nearer than those: a cursor read to its
-                // end at proven.probes 1 returned 1,755 of 2,000 rows (once.py X23).
+                // end at calipers.probes 1 returned 1,755 of 2,000 rows (once.py X23).
                 // (not where most rows handed out were dead: the widening for them follows)
                 if st.probes > 0 && st.probes == before && st.dead * 2 <= st.handed {
                     st.probes = wider(st.probes, st.mapped.as_ref().map_or(0, |m| m.seg.lists()));
@@ -8039,8 +8039,8 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 }
                 // A share the planner guessed, for a generic plan's parameters, is searched from only
                 // where the share test can widen the search: with a LIMIT the scan sees, and lists
-                // that proven.recall chose. Elsewhere (no LIMIT in reach: under an Incremental Sort,
-                // in a cursor, `LIMIT (SELECT ...)`; proven.probes set) each search reads every
+                // that calipers.recall chose. Elsewhere (no LIMIT in reach: under an Incremental Sort,
+                // in a cursor, `LIMIT (SELECT ...)`; calipers.probes set) each search reads every
                 // list, so that each row it drops is dropped with proof, and every later search
                 // does too (a review of b468b9d).
                 if st.unknown && (st.limit_state.is_null() || covers == usize::MAX || !(st.limit >= 1.0)) {
@@ -8055,7 +8055,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                         Some(w) => format!("; {} of {} rows kept, {} lists", if st.kept_rows == usize::MAX { w.alive } else { st.kept_rows }, w.alive, w.lists),
                         None => String::new(),
                     };
-                    debug1!("proven: the first search prepares {k} rows of {} lists (LIMIT {}, a share {:.4} kept above{}{kept})", st.probes, st.limit, st.passes, if st.unknown { ", as the planner guessed it for parameters" } else { "" });
+                    debug1!("calipers: the first search prepares {k} rows of {} lists (LIMIT {}, a share {:.4} kept above{}{kept})", st.probes, st.limit, st.passes, if st.unknown { ", as the planner guessed it for parameters" } else { "" });
                 }
                 k
             };
@@ -8147,7 +8147,7 @@ unsafe fn not_visible(heap: pg_sys::Relation, snapshot: pg_sys::Snapshot, ids: &
 /// row, once, at its nearest member) on a page the visibility map has all-visible is visible to
 /// every snapshot (as an index-only scan takes it), and is not read; any other is looked up in the
 /// table, as the executor will. 0 without a table or an MVCC snapshot.
-unsafe fn short_of_visible(heap: pg_sys::Relation, snapshot: pg_sys::Snapshot, hits: &[proven::Hit], need: usize, live: usize) -> usize {
+unsafe fn short_of_visible(heap: pg_sys::Relation, snapshot: pg_sys::Snapshot, hits: &[calipers::Hit], need: usize, live: usize) -> usize {
     // SAFETY: the caller's open table and registered snapshot.
     unsafe {
         if heap.is_null() || snapshot.is_null() || (*snapshot).snapshot_type != pg_sys::SnapshotType::SNAPSHOT_MVCC || need == 0 {
@@ -8189,9 +8189,9 @@ unsafe fn short_of_visible(heap: pg_sys::Relation, snapshot: pg_sys::Snapshot, h
 /// a row it dropped under that row's own bound, which can be far past the rows it found: on 64-d
 /// rows, 0.87 against 0.61 for the farthest found. The executor needs no more than the `need`-th
 /// smallest upper bound of the rows found to release `need` of them; a later search could hand out
-/// only rows proven farther than the larger value, and left out the rest. Under a row-level
+/// only rows calipers farther than the larger value, and left out the rest. Under a row-level
 /// security policy that kept 1 row in 25, a scan so came back with 7 rows of a LIMIT 10.
-fn cap_closing(hits: &mut [proven::Hit], need: usize) {
+fn cap_closing(hits: &mut [calipers::Hit], need: usize) {
     let Some(at) = hits.iter().position(|h| h.upper == f64::INFINITY) else { return };
     let mut uppers: Vec<f64> = hits.iter().map(|h| h.upper).filter(|u| u.is_finite()).collect();
     if need == 0 || uppers.len() < need {
@@ -8343,18 +8343,18 @@ unsafe extern "C-unwind" fn amendscan(scan: pg_sys::IndexScanDesc) {
     }
 }
 
-/// Runs `f` on an open proven index named by oid; an error for anything else, for a caller who
+/// Runs `f` on an open calipers index named by oid; an error for anything else, for a caller who
 /// may not SELECT from the index's table, and for an index not built yet (`with_index_or_unbuilt`).
 fn with_index<R>(index: pg_sys::Oid, f: impl FnOnce(pg_sys::Relation) -> R) -> R {
     match with_index_or_unbuilt(index, f) {
         Ok(out) => out,
         Err(Unusable::Gone) => {
-            pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_UNDEFINED_OBJECT, format!("proven: there is no index of oid {}", index.to_u32()), pgrx::function_name!())
+            pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_UNDEFINED_OBJECT, format!("calipers: there is no index of oid {}", index.to_u32()), pgrx::function_name!())
                 .report(PgLogLevel::ERROR);
             unreachable!()
         }
         Err(Unusable::Unbuilt(name)) => {
-            pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, format!("proven: index \"{name}\" is not built yet"), pgrx::function_name!())
+            pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, format!("calipers: index \"{name}\" is not built yet"), pgrx::function_name!())
                 .set_detail("CREATE INDEX CONCURRENTLY or REINDEX CONCURRENTLY (the rebuild worker's too) makes the index in the catalog first and builds it in a later transaction; pg_index.indisvalid is false until then.")
                 .report(PgLogLevel::ERROR);
             unreachable!()
@@ -8374,7 +8374,7 @@ enum Unusable {
 /// INDEX CONCURRENTLY or REINDEX CONCURRENTLY, the rebuild worker's too, has made in the catalog
 /// and not yet built, whose metapage would be read past the file's end; or a partitioned table's
 /// index, which has no storage) and for an oid with no index (one dropped since the caller read the
-/// catalog: a REINDEX CONCURRENTLY drops the old index). A query over every proven index of the
+/// catalog: a REINDEX CONCURRENTLY drops the old index). A query over every calipers index of the
 /// catalog finds both whenever a rebuild runs (once.py X54).
 fn with_index_or_unbuilt<R>(index: pg_sys::Oid, f: impl FnOnce(pg_sys::Relation) -> R) -> Result<R, Unusable> {
     // SAFETY: an oid with no index is `Gone`, also once the index's lock is taken (try_index_open);
@@ -8396,9 +8396,9 @@ fn with_index_or_unbuilt<R>(index: pg_sys::Oid, f: impl FnOnce(pg_sys::Relation)
         if rel.is_null() {
             return Err(Unusable::Gone);
         }
-        if (*(*rel).rd_rel).relam != pg_sys::get_index_am_oid(c"proven".as_ptr(), false) {
+        if (*(*rel).rd_rel).relam != pg_sys::get_index_am_oid(c"calipers".as_ptr(), false) {
             let name = std::ffi::CStr::from_ptr((*(*rel).rd_rel).relname.data.as_ptr()).to_string_lossy().into_owned();
-            ereport!(ERROR, PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE, format!("\"{name}\" is not a proven index"));
+            ereport!(ERROR, PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE, format!("\"{name}\" is not a calipers index"));
         }
         if (*(*rel).rd_rel).relkind == pg_sys::RELKIND_PARTITIONED_INDEX as std::ffi::c_char
             || pg_sys::RelationGetNumberOfBlocksInFork(rel, pg_sys::ForkNumber::MAIN_FORKNUM) == 0
@@ -8415,9 +8415,9 @@ fn with_index_or_unbuilt<R>(index: pg_sys::Oid, f: impl FnOnce(pg_sys::Relation)
 }
 
 /// What the index measured when it was built: for each number of lists searched, the share of the
-/// true 10 nearest found. `proven.recall` picks the first row that reaches its target.
+/// true 10 nearest found. `calipers.recall` picks the first row that reaches its target.
 #[pg_extern(stable, parallel_safe)]
-fn proven_recall(index: pg_sys::Oid) -> TableIterator<'static, (name!(lists, i32), name!(recall, f32))> {
+fn calipers_recall(index: pg_sys::Oid) -> TableIterator<'static, (name!(lists, i32), name!(recall, f32))> {
     // SAFETY: one of our indexes, open.
     let table = with_index(index, |rel| unsafe { store::read_meta(rel) }.recall);
     TableIterator::new(table.into_iter().filter(|&(p, _)| p > 0).map(|(p, r)| (p as i32, r)))
@@ -8425,11 +8425,11 @@ fn proven_recall(index: pg_sys::Oid) -> TableIterator<'static, (name!(lists, i32
 
 /// What the index measured when it was built under a filter that keeps one row in 100, picked at
 /// random: for each number of lists searched, the share of the true 10 nearest kept rows found.
-/// Under quals, `proven.recall` searches as many more lists as this needed more than
-/// `proven_recall` to reach its target. No rows where the build measured nothing (fewer than
+/// Under quals, `calipers.recall` searches as many more lists as this needed more than
+/// `calipers_recall` to reach its target. No rows where the build measured nothing (fewer than
 /// 10,000 rows, or an index built before 0.3.0 measured this).
 #[pg_extern(stable, parallel_safe)]
-fn proven_filtered_recall(index: pg_sys::Oid) -> TableIterator<'static, (name!(lists, i32), name!(recall, f32))> {
+fn calipers_filtered_recall(index: pg_sys::Oid) -> TableIterator<'static, (name!(lists, i32), name!(recall, f32))> {
     // SAFETY: one of our indexes, open.
     let (table, kept) = with_index(index, |rel| {
         let m = unsafe { store::read_meta(rel) };
@@ -8439,11 +8439,11 @@ fn proven_filtered_recall(index: pg_sys::Oid) -> TableIterator<'static, (name!(l
     TableIterator::new(table.into_iter().zip(kept).filter(move |&((p, _), _)| measured && p > 0).map(|((p, _), r)| (p as i32, if r > f32::MIN_POSITIVE { r } else { 0.0 })))
 }
 
-/// The table `proven_calibrate` measured on the queries it was given (lists searched, the share of
-/// their true k nearest found less its margin, how many queries, and k), which `proven.recall`
-/// reads in place of `proven_recall`'s. No rows where none was measured since the index was built.
+/// The table `calipers_calibrate` measured on the queries it was given (lists searched, the share of
+/// their true k nearest found less its margin, how many queries, and k), which `calipers.recall`
+/// reads in place of `calipers_recall`'s. No rows where none was measured since the index was built.
 #[pg_extern(stable, parallel_safe)]
-fn proven_calibration(index: pg_sys::Oid) -> TableIterator<'static, (name!(lists, i32), name!(recall, f32), name!(queries, i32), name!(k, i32))> {
+fn calipers_calibration(index: pg_sys::Oid) -> TableIterator<'static, (name!(lists, i32), name!(recall, f32), name!(queries, i32), name!(k, i32))> {
     // SAFETY: one of our indexes, open.
     let (table, queries, k) = with_index(index, |rel| {
         let m = unsafe { store::read_meta(rel) };
@@ -8452,25 +8452,25 @@ fn proven_calibration(index: pg_sys::Oid) -> TableIterator<'static, (name!(lists
     TableIterator::new(table.into_iter().filter(|&(p, _)| p > 0).map(move |(p, r)| (p as i32, r, queries, k)))
 }
 
-/// Stores a table `proven_calibrate` measured: `lists` searched (increasing), the share of the
+/// Stores a table `calipers_calibrate` measured: `lists` searched (increasing), the share of the
 /// true k nearest found at each, how many queries and k, for the build `generation` that
-/// `proven_index_info` names (refused if the index was built again since, or is no longer valid).
+/// `calipers_index_info` names (refused if the index was built again since, or is no longer valid).
 /// Empty arrays clear it.
-/// Only the table's owner may: the table changes what every role's searches at `proven.recall`
+/// Only the table's owner may: the table changes what every role's searches at `calipers.recall`
 /// find. Format 5 only.
 #[pg_extern(volatile, parallel_unsafe)]
-fn proven_set_calibration(index: pg_sys::Oid, generation: &str, lists: Vec<i32>, recall: Vec<f32>, queries: i32, k: i32) {
-    // SAFETY: as proven_fold.
+fn calipers_set_calibration(index: pg_sys::Oid, generation: &str, lists: Vec<i32>, recall: Vec<f32>, queries: i32, k: i32) {
+    // SAFETY: as calipers_fold.
     unsafe {
         if pg_sys::RecoveryInProgress() {
-            ereport!(ERROR, PgSqlErrorCode::ERRCODE_READ_ONLY_SQL_TRANSACTION, "proven: an index cannot be calibrated during recovery");
+            ereport!(ERROR, PgSqlErrorCode::ERRCODE_READ_ONLY_SQL_TRANSACTION, "calipers: an index cannot be calibrated during recovery");
         }
         let heap = pg_sys::IndexGetRelation(index, false);
         if !pg_sys::object_ownercheck(pg_sys::RelationRelationId, heap, pg_sys::GetUserId()) {
             pg_sys::aclcheck_error(pg_sys::AclResult::ACLCHECK_NOT_OWNER, pg_sys::ObjectType::OBJECT_TABLE, pg_sys::get_rel_name(heap));
         }
         let invalid = |what: &str| {
-            ereport!(ERROR, PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("proven_set_calibration: {what}"));
+            ereport!(ERROR, PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("calipers_set_calibration: {what}"));
         };
         if lists.len() != recall.len() || lists.len() > 16 {
             invalid("as many shares as list counts, 16 at most");
@@ -8487,12 +8487,12 @@ fn proven_set_calibration(index: pg_sys::Oid, generation: &str, lists: Vec<i32>,
             (table[i], last) = ((p as u32, r), p);
         }
         let rel = pg_sys::index_open(index, pg_sys::RowExclusiveLock as pg_sys::LOCKMODE);
-        if (*(*rel).rd_rel).relam != pg_sys::get_index_am_oid(c"proven".as_ptr(), false) {
-            ereport!(ERROR, PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE, "proven_set_calibration: not a proven index");
+        if (*(*rel).rd_rel).relam != pg_sys::get_index_am_oid(c"calipers".as_ptr(), false) {
+            ereport!(ERROR, PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE, "calipers_set_calibration: not a calipers index");
         }
         let meta = store::read_meta(rel);
         if !meta.v5() {
-            ereport!(ERROR, PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "proven: only a format 5 index can be calibrated (REINDEX it)");
+            ereport!(ERROR, PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "calipers: only a format 5 index can be calibrated (REINDEX it)");
         }
         // (a REINDEX CONCURRENTLY that swapped this index for a new one meanwhile leaves it invalid,
         // and then drops it: a table stored here would be lost with it. Opening it took in the
@@ -8502,7 +8502,7 @@ fn proven_set_calibration(index: pg_sys::Oid, generation: &str, lists: Vec<i32>,
         let built = u64::from_str_radix(generation, 16).unwrap_or(0);
         let (queries, k) = if lists.is_empty() { (0, 0) } else { (queries as u32, k as u32) };
         if !valid || !store::set_calibrated(rel, built, table, queries, k) {
-            ereport!(ERROR, PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "proven: the index was built again during the calibration; run it again");
+            ereport!(ERROR, PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "calipers: the index was built again during the calibration; run it again");
         }
         pg_sys::index_close(rel, pg_sys::RowExclusiveLock as pg_sys::LOCKMODE);
     }
@@ -8512,10 +8512,10 @@ extension_sql!(
     r#"
 -- Measures, on the queries given (an array of the indexed type: a sample of real queries), what
 -- share of their true k nearest a search of 1, 2, 4, ... lists finds, as the build measured on its
--- own rows, and stores that table: proven.recall reads it in place of the build's until the index
--- is built again. Each count is searched as proven.recall searches it, through the index and the
+-- own rows, and stores that table: calipers.recall reads it in place of the build's until the index
+-- is built again. Each count is searched as calipers.recall searches it, through the index and the
 -- executor's check of each distance, rows added since the build and all; the true nearest are the
--- exact search's (proven.recall = 1). The share stored for a count is the mean of the queries'
+-- exact search's (calipers.recall = 1). The share stored for a count is the mean of the queries'
 -- shares less a margin: two standard errors of that mean, and 1.5 |skewness| / sqrt(queries) more
 -- where the shares are skewed to the low side (a Cornish-Fisher correction: shares of at most 1
 -- with a tail of low ones give a sample mean that falls above the true mean more often than a
@@ -8526,17 +8526,17 @@ extension_sql!(
 -- often, and a NOTICE says so. The share stored is at most the Wilson lower bound of the share of all the true nearest found, so that a
 -- sample in which every query found the same share still keeps a margin. An empty array clears
 -- the table. Returns the table stored (recall) beside the mean (mean). Only the table's owner may
--- calibrate: the table changes what every role's searches at proven.recall find. It takes no lock
+-- calibrate: the table changes what every role's searches at calipers.recall find. It takes no lock
 -- but its queries': if the index is built again meanwhile (a REINDEX, the automatic one too), it
 -- stores nothing and says so. Format 5, and not an index of sets (whose build measures no counts).
 -- (the work, on the queries as text: each is cast to the indexed type in the queries below. The
 -- callers below call it with exact argument types, so that no overload of the same name in this
--- schema can capture the call: proven_calibrate's anyarray is polymorphic, which any overload of
+-- schema can capture the call: calipers_calibrate's anyarray is polymorphic, which any overload of
 -- a concrete type would match better.)
-CREATE FUNCTION proven_calibrate_text("index" regclass, queries text[], k int)
+CREATE FUNCTION calipers_calibrate_text("index" regclass, queries text[], k int)
 RETURNS TABLE (lists int, recall real, mean real) VOLATILE LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
-SET proven.probes = 0 SET proven.recall = 1 SET proven.tail = 0.5 SET proven.hedge = 0.4
+SET calipers.probes = 0 SET calipers.recall = 1 SET calipers.tail = 0.5 SET calipers.hedge = 0.4
 SET enable_seqscan = off SET enable_bitmapscan = off
 AS $$
 DECLARE
@@ -8544,52 +8544,52 @@ DECLARE
     query text; plan text; counts int[]; sum1 float8[]; sum2 float8[]; sum3 float8[]; hits float8[]; hit int; share float8; asked float8 := 0;
     means float8[]; bounds real[]; n int := 0; truth tid[]; got tid[]; q record;
 BEGIN
-    -- (the schema this function names, by name, must still be pg_proven's: red team round 35, U5)
-    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_proven') THEN
-        RAISE EXCEPTION 'pg_proven: the schema pg_proven was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
+    -- (the schema this function names, by name, must still be pg_calipers's: red team round 35, U5)
+    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_calipers') THEN
+        RAISE EXCEPTION 'pg_calipers: the schema pg_calipers was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
             USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
     -- (the checks that need no measurement come first: a calibration can take minutes)
     IF pg_is_in_recovery() THEN
-        RAISE EXCEPTION 'proven: an index cannot be calibrated during recovery' USING ERRCODE = 'read_only_sql_transaction';
+        RAISE EXCEPTION 'calipers: an index cannot be calibrated during recovery' USING ERRCODE = 'read_only_sql_transaction';
     END IF;
     SELECT x.indrelid::regclass, c.relowner, x.indisvalid INTO tbl, tbl_owner, valid
       FROM pg_index x JOIN pg_class c ON c.oid = x.indrelid WHERE x.indexrelid = "index";
     IF tbl IS NULL THEN
-        RAISE EXCEPTION 'proven_calibrate: % is not an index', "index" USING ERRCODE = 'wrong_object_type';
+        RAISE EXCEPTION 'calipers_calibrate: % is not an index', "index" USING ERRCODE = 'wrong_object_type';
     END IF;
     IF NOT pg_has_role(tbl_owner, 'USAGE') THEN
-        RAISE EXCEPTION 'proven_calibrate: must be owner of table %', tbl USING ERRCODE = 'insufficient_privilege';
+        RAISE EXCEPTION 'calipers_calibrate: must be owner of table %', tbl USING ERRCODE = 'insufficient_privilege';
     END IF;
     -- An expression (of a key, which the queries compute, or of a filter column) or a predicate can
     -- call functions of the table's owner, and would run as the caller: a superuser or a member of the owner's role
     -- may have rights the owner has not.
     IF (SELECT x.indexprs IS NOT NULL OR x.indpred IS NOT NULL FROM pg_index x WHERE x.indexrelid = "index")
        AND tbl_owner IS DISTINCT FROM (SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user) THEN
-        RAISE EXCEPTION 'proven_calibrate: index % has an expression or a predicate, which can call functions of the owner of table %; they would run as you, so only the owner may calibrate it', "index", tbl
+        RAISE EXCEPTION 'calipers_calibrate: index % has an expression or a predicate, which can call functions of the owner of table %; they would run as you, so only the owner may calibrate it', "index", tbl
             USING ERRCODE = 'insufficient_privilege';
     END IF;
-    -- (as proven_measure_recall: a table's row security policies can call functions of its owner, which would run
+    -- (as calipers_measure_recall: a table's row security policies can call functions of its owner, which would run
     -- as you; a superuser or a role with BYPASSRLS is exempt from them: red team round 36, V14)
     IF (SELECT c.relrowsecurity FROM pg_class c WHERE c.oid = tbl)
        AND tbl_owner IS DISTINCT FROM (SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user)
        AND NOT (SELECT r.rolsuper OR r.rolbypassrls FROM pg_roles r WHERE r.rolname = current_user) THEN
-        RAISE EXCEPTION 'proven_calibrate: table % has row security, whose policies can call functions of its owner; they would run as you, so only the owner may calibrate index %', tbl, "index"
+        RAISE EXCEPTION 'calipers_calibrate: table % has row security, whose policies can call functions of its owner; they would run as you, so only the owner may calibrate index %', tbl, "index"
             USING ERRCODE = 'insufficient_privilege';
     END IF;
     IF NOT valid THEN
-        RAISE EXCEPTION 'proven_calibrate: index % is not valid (a CREATE INDEX CONCURRENTLY or REINDEX that did not finish)', "index"
+        RAISE EXCEPTION 'calipers_calibrate: index % is not valid (a CREATE INDEX CONCURRENTLY or REINDEX that did not finish)', "index"
             USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
     IF k < 1 THEN
-        RAISE EXCEPTION 'proven_calibrate: k must be at least 1' USING ERRCODE = 'invalid_parameter_value';
+        RAISE EXCEPTION 'calipers_calibrate: k must be at least 1' USING ERRCODE = 'invalid_parameter_value';
     END IF;
-    SELECT i.generation, i.format INTO gen, fmt FROM @extschema@.proven_index_info("index"::pg_catalog.oid) i;
+    SELECT i.generation, i.format INTO gen, fmt FROM @extschema@.calipers_index_info("index"::pg_catalog.oid) i;
     IF fmt <> 5 THEN
-        RAISE EXCEPTION 'proven: only a format 5 index can be calibrated (REINDEX it)' USING ERRCODE = 'object_not_in_prerequisite_state';
+        RAISE EXCEPTION 'calipers: only a format 5 index can be calibrated (REINDEX it)' USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
     IF coalesce(cardinality(queries), 0) = 0 THEN
-        PERFORM @extschema@.proven_set_calibration("index"::pg_catalog.oid, gen::pg_catalog.text, '{}'::pg_catalog.int4[], '{}'::pg_catalog.float4[],
+        PERFORM @extschema@.calipers_set_calibration("index"::pg_catalog.oid, gen::pg_catalog.text, '{}'::pg_catalog.int4[], '{}'::pg_catalog.float4[],
                                                    0::pg_catalog.int4, 0::pg_catalog.int4);
         RETURN;
     END IF;
@@ -8615,15 +8615,15 @@ BEGIN
       JOIN pg_attribute ia ON ia.attrelid = x.indexrelid AND ia.attnum = 1
      WHERE x.indexrelid = "index";
     IF col IS NULL THEN
-        RAISE EXCEPTION 'proven_calibrate: % has no distance operator to order by', "index" USING ERRCODE = 'wrong_object_type';
+        RAISE EXCEPTION 'calipers_calibrate: % has no distance operator to order by', "index" USING ERRCODE = 'wrong_object_type';
     END IF;
     IF sets THEN
-        RAISE EXCEPTION 'proven_calibrate: % indexes sets of vectors, whose build measures no list counts (proven.recall searches every list there; proven.probes sets a count)', "index"
+        RAISE EXCEPTION 'calipers_calibrate: % indexes sets of vectors, whose build measures no list counts (calipers.recall searches every list there; calipers.probes sets a count)', "index"
             USING ERRCODE = 'feature_not_supported';
     END IF;
-    SELECT array_agg(r.lists ORDER BY r.lists) INTO counts FROM @extschema@.proven_recall("index"::pg_catalog.oid) r;
+    SELECT array_agg(r.lists ORDER BY r.lists) INTO counts FROM @extschema@.calipers_recall("index"::pg_catalog.oid) r;
     IF counts IS NULL THEN
-        RAISE EXCEPTION 'proven_calibrate: % has no list counts to measure (built on too few rows, or on none: proven.recall searches every list)', "index"
+        RAISE EXCEPTION 'calipers_calibrate: % has no list counts to measure (built on too few rows, or on none: calipers.recall searches every list)', "index"
             USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
     query := format('SELECT array_agg(ctid) FROM (SELECT ctid FROM ONLY %s%s ORDER BY %s OPERATOR(%s) $1::%s LIMIT %s) s',
@@ -8636,7 +8636,7 @@ BEGIN
         plan := NULL;
     END LOOP;
     IF plan IS NULL THEN
-        RAISE EXCEPTION 'proven_calibrate: the planner does not choose % for this query (another index on the column?)', "index"
+        RAISE EXCEPTION 'calipers_calibrate: the planner does not choose % for this query (another index on the column?)', "index"
             USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
     sum1 := array_fill(0::float8, ARRAY[cardinality(counts)]);
@@ -8645,13 +8645,13 @@ BEGIN
     hits := array_fill(0::float8, ARRAY[cardinality(counts)]);
     -- (a NULL query is skipped: a distance to NULL orders nothing, so the rows it returns are any)
     FOR q IN SELECT u.v FROM unnest(queries) AS u(v) WHERE u.v IS NOT NULL LOOP
-        PERFORM set_config('proven.probes', '0', true);
+        PERFORM set_config('calipers.probes', '0', true);
         EXECUTE query INTO truth USING q.v;
         CONTINUE WHEN truth IS NULL;
         n := n + 1;
         asked := asked + cardinality(truth);
         FOR i IN 1 .. cardinality(counts) LOOP
-            PERFORM set_config('proven.probes', counts[i]::text, true);
+            PERFORM set_config('calipers.probes', counts[i]::text, true);
             EXECUTE query INTO got USING q.v;
             hit := (SELECT count(*) FROM unnest(got) g WHERE g = ANY (truth));
             share := hit::float8 / cardinality(truth);
@@ -8662,10 +8662,10 @@ BEGIN
         END LOOP;
     END LOOP;
     IF n = 0 THEN
-        RAISE EXCEPTION 'proven_calibrate: no query found a row' USING ERRCODE = 'invalid_parameter_value';
+        RAISE EXCEPTION 'calipers_calibrate: no query found a row' USING ERRCODE = 'invalid_parameter_value';
     END IF;
     IF n < 100 THEN
-        RAISE NOTICE 'proven_calibrate: % queries measured; use 100 or more: with fewer, the margin stored is often too small', n;
+        RAISE NOTICE 'calipers_calibrate: % queries measured; use 100 or more: with fewer, the margin stored is often too small', n;
     END IF;
     -- (one query has no spread to measure: its standard error is taken as 0.5, the most a share
     -- has. g is the shares' skewness, from their first three moments; 1.5 = (2 z^2 + 1) / 6 at
@@ -8679,20 +8679,20 @@ BEGIN
                            LATERAL (SELECT a.s / n AS x, a.s2 / n - (a.s / n) ^ 2 AS v) d,
                            LATERAL (SELECT CASE WHEN d.v > 1e-12 THEN (a.s3 / n - 3 * d.x * a.s2 / n + 2 * d.x ^ 3) / d.v ^ 1.5 ELSE 0 END AS g) m
                      ORDER BY a.o);
-    PERFORM @extschema@.proven_set_calibration("index"::pg_catalog.oid, gen::pg_catalog.text, counts::pg_catalog.int4[], bounds::pg_catalog.float4[],
+    PERFORM @extschema@.calipers_set_calibration("index"::pg_catalog.oid, gen::pg_catalog.text, counts::pg_catalog.int4[], bounds::pg_catalog.float4[],
                                                n::pg_catalog.int4, k::pg_catalog.int4);
-    RETURN QUERY SELECT c.lists, c.recall, m.x::real FROM @extschema@.proven_calibration("index"::pg_catalog.oid) c JOIN unnest(counts, means) AS m(l, x) ON m.l = c.lists ORDER BY c.lists;
+    RETURN QUERY SELECT c.lists, c.recall, m.x::real FROM @extschema@.calipers_calibration("index"::pg_catalog.oid) c JOIN unnest(counts, means) AS m(l, x) ON m.l = c.lists ORDER BY c.lists;
 END
 $$;
-CREATE FUNCTION proven_calibrate("index" regclass, queries anyarray, k int DEFAULT 10)
+CREATE FUNCTION calipers_calibrate("index" regclass, queries anyarray, k int DEFAULT 10)
 RETURNS TABLE (lists int, recall real, mean real) VOLATILE LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE want oid; elem oid; base oid;
 BEGIN
-    -- (the schema this function names, by name, must still be pg_proven's: red team round 35, U5)
-    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_proven') THEN
-        RAISE EXCEPTION 'pg_proven: the schema pg_proven was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
+    -- (the schema this function names, by name, must still be pg_calipers's: red team round 35, U5)
+    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_calipers') THEN
+        RAISE EXCEPTION 'pg_calipers: the schema pg_calipers was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
             USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
     -- (the queries' type must be the type the index's distance operator takes, a domain over it, or text: a cast of
@@ -8702,29 +8702,29 @@ BEGIN
      WHERE x.indexrelid = "index" LIMIT 1;
     SELECT et.oid, NULLIF(et.typbasetype, 0) INTO elem, base
       FROM pg_catalog.pg_type at JOIN pg_catalog.pg_type et ON et.oid = at.typelem WHERE at.oid = pg_catalog.pg_typeof(queries);
-    -- (and with no such type found, as for a relation that is not a proven index, queries that are not text are
+    -- (and with no such type found, as for a relation that is not a calipers index, queries that are not text are
     -- refused too, before the cast below: red team round 37, W5)
     IF elem IS DISTINCT FROM 'pg_catalog.text'::pg_catalog.regtype AND want IS NULL THEN
-        RAISE EXCEPTION 'proven_calibrate: % is not a proven index', "index" USING ERRCODE = 'wrong_object_type';
+        RAISE EXCEPTION 'calipers_calibrate: % is not a calipers index', "index" USING ERRCODE = 'wrong_object_type';
     END IF;
     IF elem IS DISTINCT FROM 'pg_catalog.text'::pg_catalog.regtype AND coalesce(base, elem) IS DISTINCT FROM want THEN
-        RAISE EXCEPTION '%: the queries must be an array of %, of a domain over it, or of text', 'proven_calibrate', pg_catalog.format_type(want, NULL)
+        RAISE EXCEPTION '%: the queries must be an array of %, of a domain over it, or of text', 'calipers_calibrate', pg_catalog.format_type(want, NULL)
             USING ERRCODE = 'datatype_mismatch';
     END IF;
-    RETURN QUERY SELECT * FROM @extschema@.proven_calibrate_text("index"::pg_catalog.regclass,
+    RETURN QUERY SELECT * FROM @extschema@.calipers_calibrate_text("index"::pg_catalog.regclass,
         ARRAY(SELECT u.v::pg_catalog.text FROM pg_catalog.unnest(queries) WITH ORDINALITY AS u(v, o) ORDER BY u.o)::pg_catalog.text[], k::pg_catalog.int4);
 END
 $$;
 "#,
-    name = "proven_calibrate",
-    requires = [proven_set_calibration, proven_calibration, proven_index_info, proven_recall]
+    name = "calipers_calibrate",
+    requires = [calipers_set_calibration, calipers_calibration, calipers_index_info, calipers_recall]
 );
 
 extension_sql!(
     r#"
 -- Measures, on the queries given (an array of the indexed type: a sample of the queries your
 -- application ran, say the last hour's), the share of their true k nearest that a search at
--- proven.recall = target finds now, against the exact search (proven.recall = 1): the recall the
+-- calipers.recall = target finds now, against the exact search (calipers.recall = 1): the recall the
 -- target gives on your queries and your rows today, which moves as rows are added and as queries
 -- drift from those a calibration measured. It stores nothing. Any role that may read the table may
 -- call it, but only the table's owner where the index's first key is an expression or the index
@@ -8734,18 +8734,18 @@ extension_sql!(
 -- them (a tie, or a row written between the two searches). Run it in a REPEATABLE READ
 -- transaction so that both searches of a query see the same rows. Returns the queries that found
 -- a row (measured), the mean share (recall), that mean less a margin
--- (recall_low: proven_calibrate's margin, from the shares' spread and skew, and at most the Wilson
+-- (recall_low: calipers_calibrate's margin, from the shares' spread and skew, and at most the Wilson
 -- bound of all the true nearest found), the least share of one query (worst), the queries whose
 -- share was below the target (below: a target holds for the mean, not for each query), and the
 -- mean milliseconds of a search at the target and of the exact one. The searches use the caller's
--- proven.tail, proven.hedge and proven.half_basis: set them as the application does. Each query is
+-- calipers.tail, calipers.hedge and calipers.half_basis: set them as the application does. Each query is
 -- searched twice, and the exact search reads every list (about 40 ms at 1M rows of 768
 -- dimensions). Run it from pg_cron into a table to watch a recall objective.
-CREATE FUNCTION proven_measure_recall("index" regclass, target float8, queries anyarray, k int DEFAULT 10)
+CREATE FUNCTION calipers_measure_recall("index" regclass, target float8, queries anyarray, k int DEFAULT 10)
 RETURNS TABLE (measured int, recall real, recall_low real, worst real, below int, target_ms real, exact_ms real)
 VOLATILE LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
-SET proven.probes = 0 SET proven.recall = 1 SET proven.k = 0
+SET calipers.probes = 0 SET calipers.recall = 1 SET calipers.k = 0
 SET enable_seqscan = off SET enable_bitmapscan = off
 AS $$
 DECLARE
@@ -8757,17 +8757,17 @@ DECLARE
     want oid; elem oid; base oid;
 BEGIN
     IF target IS NULL OR NOT (target > 0 AND target <= 1) OR k IS NULL OR k < 1 OR k > 1000 THEN
-        RAISE EXCEPTION 'proven_measure_recall: target must be above 0 and at most 1, and k from 1 to 1000' USING ERRCODE = 'invalid_parameter_value';
+        RAISE EXCEPTION 'calipers_measure_recall: target must be above 0 and at most 1, and k from 1 to 1000' USING ERRCODE = 'invalid_parameter_value';
     END IF;
     SELECT x.indrelid::regclass, t.relowner, t.relrowsecurity, x.indisvalid, c.relkind, a.amname
       INTO tbl, tbl_owner, rls, valid, kind, am
       FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid JOIN pg_am a ON a.oid = c.relam JOIN pg_class t ON t.oid = x.indrelid
      WHERE x.indexrelid = "index";
-    IF tbl IS NULL OR am IS DISTINCT FROM 'proven' THEN
-        RAISE EXCEPTION 'proven_measure_recall: % is not a proven index', "index" USING ERRCODE = 'wrong_object_type';
+    IF tbl IS NULL OR am IS DISTINCT FROM 'calipers' THEN
+        RAISE EXCEPTION 'calipers_measure_recall: % is not a calipers index', "index" USING ERRCODE = 'wrong_object_type';
     END IF;
     IF kind = 'I' THEN
-        RAISE EXCEPTION 'proven_measure_recall: % is the index of a partitioned table: measure the index of each partition', "index"
+        RAISE EXCEPTION 'calipers_measure_recall: % is the index of a partitioned table: measure the index of each partition', "index"
             USING ERRCODE = 'wrong_object_type';
     END IF;
     -- An expression (the first key, which the queries compute) or a predicate can call functions of
@@ -8776,16 +8776,16 @@ BEGIN
     SELECT r.oid, r.rolsuper OR r.rolbypassrls INTO me, exempt FROM pg_roles r WHERE r.rolname = current_user;
     IF tbl_owner IS DISTINCT FROM me THEN
         IF (SELECT x.indexprs IS NOT NULL OR x.indpred IS NOT NULL FROM pg_index x WHERE x.indexrelid = "index") THEN
-            RAISE EXCEPTION 'proven_measure_recall: index % has an expression or a predicate, which can call functions of the owner of table %; they would run as you, so only the owner may measure it', "index", tbl
+            RAISE EXCEPTION 'calipers_measure_recall: index % has an expression or a predicate, which can call functions of the owner of table %; they would run as you, so only the owner may measure it', "index", tbl
                 USING ERRCODE = 'insufficient_privilege';
         END IF;
         IF rls AND NOT exempt THEN
-            RAISE EXCEPTION 'proven_measure_recall: table % has row security, whose policies can call functions of its owner; they would run as you, so only the owner may measure index %', tbl, "index"
+            RAISE EXCEPTION 'calipers_measure_recall: table % has row security, whose policies can call functions of its owner; they would run as you, so only the owner may measure index %', tbl, "index"
                 USING ERRCODE = 'insufficient_privilege';
         END IF;
     END IF;
     IF NOT valid THEN
-        RAISE EXCEPTION 'proven_measure_recall: index % is not valid (a CREATE INDEX CONCURRENTLY or REINDEX that did not finish)', "index"
+        RAISE EXCEPTION 'calipers_measure_recall: index % is not valid (a CREATE INDEX CONCURRENTLY or REINDEX that did not finish)', "index"
             USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
     -- (the queries' type must be the type the index's distance operator takes, a domain over it, or text: a cast of
@@ -8795,20 +8795,20 @@ BEGIN
      WHERE x.indexrelid = "index" LIMIT 1;
     SELECT et.oid, NULLIF(et.typbasetype, 0) INTO elem, base
       FROM pg_catalog.pg_type at JOIN pg_catalog.pg_type et ON et.oid = at.typelem WHERE at.oid = pg_catalog.pg_typeof(queries);
-    -- (and with no such type found, as for a relation that is not a proven index, queries that are not text are
+    -- (and with no such type found, as for a relation that is not a calipers index, queries that are not text are
     -- refused too, before the cast below: red team round 37, W5)
     IF elem IS DISTINCT FROM 'pg_catalog.text'::pg_catalog.regtype AND want IS NULL THEN
-        RAISE EXCEPTION 'proven_measure_recall: % is not a proven index', "index" USING ERRCODE = 'wrong_object_type';
+        RAISE EXCEPTION 'calipers_measure_recall: % is not a calipers index', "index" USING ERRCODE = 'wrong_object_type';
     END IF;
     IF elem IS DISTINCT FROM 'pg_catalog.text'::pg_catalog.regtype AND coalesce(base, elem) IS DISTINCT FROM want THEN
-        RAISE EXCEPTION 'proven_measure_recall: the queries must be an array of %, of a domain over it, or of text', pg_catalog.format_type(want, NULL)
+        RAISE EXCEPTION 'calipers_measure_recall: the queries must be an array of %, of a domain over it, or of text', pg_catalog.format_type(want, NULL)
             USING ERRCODE = 'datatype_mismatch';
     END IF;
     IF NOT EXISTS (SELECT 1 FROM unnest(queries) AS u(v) WHERE u.v IS NOT NULL) THEN
-        RAISE EXCEPTION 'proven_measure_recall: no queries given (or only NULLs)' USING ERRCODE = 'invalid_parameter_value';
+        RAISE EXCEPTION 'calipers_measure_recall: no queries given (or only NULLs)' USING ERRCODE = 'invalid_parameter_value';
     END IF;
     -- (the index's first key, the type its distance operator takes on the right, that operator and
-    -- the predicate, as proven_calibrate finds them)
+    -- the predicate, as calipers_calibrate finds them)
     SELECT '(' || pg_get_indexdef(x.indexrelid, 1, true) || ')'
              || CASE WHEN ia.atttypid <> oc.opcintype THEN '::' || format_type(oc.opcintype, NULL) ELSE '' END,
            format_type(o2.amoprighttype, CASE WHEN att.atttypid = o2.amoprighttype THEN att.atttypmod END),
@@ -8825,10 +8825,10 @@ BEGIN
       JOIN pg_attribute ia ON ia.attrelid = x.indexrelid AND ia.attnum = 1
      WHERE x.indexrelid = "index";
     IF col IS NULL THEN
-        RAISE EXCEPTION 'proven_measure_recall: % has no distance operator to order by', "index" USING ERRCODE = 'wrong_object_type';
+        RAISE EXCEPTION 'calipers_measure_recall: % has no distance operator to order by', "index" USING ERRCODE = 'wrong_object_type';
     END IF;
     IF sets THEN
-        RAISE EXCEPTION 'proven_measure_recall: % indexes sets of vectors, which proven.recall searches whole: there is nothing to measure', "index"
+        RAISE EXCEPTION 'calipers_measure_recall: % indexes sets of vectors, which calipers.recall searches whole: there is nothing to measure', "index"
             USING ERRCODE = 'feature_not_supported';
     END IF;
     -- (ONLY: an index covers its own table's rows, not those of tables that inherit from it; both
@@ -8842,17 +8842,17 @@ BEGIN
         plan := NULL;
     END LOOP;
     IF plan IS NULL THEN
-        RAISE EXCEPTION 'proven_measure_recall: the planner does not choose % for this query (another index on the column?)', "index"
+        RAISE EXCEPTION 'calipers_measure_recall: the planner does not choose % for this query (another index on the column?)', "index"
             USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
     FOR q IN SELECT u.v FROM unnest(queries) AS u(v) WHERE u.v IS NOT NULL LOOP
-        PERFORM set_config('proven.recall', '1', true);
+        PERFORM set_config('calipers.recall', '1', true);
         t0 := clock_timestamp();
         EXECUTE query INTO truth, dists USING q.v;
         t_exact := t_exact + extract(epoch FROM clock_timestamp() - t0);
         m := m + 1;
         CONTINUE WHEN truth IS NULL;
-        PERFORM set_config('proven.recall', target::text, true);
+        PERFORM set_config('calipers.recall', target::text, true);
         t0 := clock_timestamp();
         EXECUTE query INTO got, got_d USING q.v;
         t_target := t_target + extract(epoch FROM clock_timestamp() - t0);
@@ -8866,19 +8866,19 @@ BEGIN
         hits := hits + hit;
         asked := asked + cardinality(truth);
         least_share := least(least_share, share);
-        -- (as real, proven.recall's type: 8 of 10 is not below a target of 0.8)
+        -- (as real, calipers.recall's type: 8 of 10 is not below a target of 0.8)
         IF hit::real / cardinality(truth)::real < target::real THEN
             under := under + 1;
         END IF;
     END LOOP;
-    PERFORM set_config('proven.recall', '1', true);
+    PERFORM set_config('calipers.recall', '1', true);
     IF n = 0 THEN
-        RAISE EXCEPTION 'proven_measure_recall: no query found a row' USING ERRCODE = 'invalid_parameter_value';
+        RAISE EXCEPTION 'calipers_measure_recall: no query found a row' USING ERRCODE = 'invalid_parameter_value';
     END IF;
     IF n < 100 THEN
-        RAISE NOTICE 'proven_measure_recall: % queries measured; use 100 or more: with fewer, recall_low is often too high', n;
+        RAISE NOTICE 'calipers_measure_recall: % queries measured; use 100 or more: with fewer, recall_low is often too high', n;
     END IF;
-    -- (as proven_calibrate's margin: g is the shares' skewness, and 1.5 = (2 z^2 + 1) / 6 at z = 2)
+    -- (as calipers_calibrate's margin: g is the shares' skewness, and 1.5 = (2 z^2 + 1) / 6 at z = 2)
     mean := least(1, s1 / n);
     v := s2 / n - (s1 / n) ^ 2;
     g := CASE WHEN v > 1e-12 THEN (s3 / n - 3 * (s1 / n) * s2 / n + 2 * (s1 / n) ^ 3) / v ^ 1.5 ELSE 0 END;
@@ -8891,13 +8891,13 @@ BEGIN
 END
 $$;
 "#,
-    name = "proven_measure_recall",
-    requires = ["proven_calibrate"]
+    name = "calipers_measure_recall",
+    requires = ["calipers_calibrate"]
 );
 
 extension_sql!(
     r#"
--- Measures the index's recall table again, as proven_calibrate does, on the rows of the query its
+-- Measures the index's recall table again, as calipers_calibrate does, on the rows of the query its
 -- calibrate_with option holds (ALTER INDEX ... SET (calibrate_with = 'SELECT q FROM public.samples')),
 -- for the k its calibrate_k option holds (10 if not set). The query must return one column of the
 -- indexed type, at most 10,000 rows. It runs as the caller with the search_path pg_catalog, pg_temp,
@@ -8907,27 +8907,27 @@ extension_sql!(
 -- through a SECURITY DEFINER function another role calls). The automatic rebuild calls it, as the
 -- owner, after it rebuilds an index that has the option, so a calibrated table outlives the
 -- rebuild; it runs the query read-only, as a security-restricted operation, and stops it after
--- proven.recalibrate_timeout. After a REINDEX of your own, call it yourself.
-CREATE FUNCTION proven_recalibrate("index" regclass)
+-- calipers.recalibrate_timeout. After a REINDEX of your own, call it yourself.
+CREATE FUNCTION calipers_recalibrate("index" regclass)
 RETURNS TABLE (lists int, recall real, mean real) VOLATILE LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     tbl regclass; tbl_owner oid; src text; k int; sample record;
 BEGIN
-    -- (the schema this function names, by name, must still be pg_proven's: red team round 35, U5)
-    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_proven') THEN
-        RAISE EXCEPTION 'pg_proven: the schema pg_proven was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
+    -- (the schema this function names, by name, must still be pg_calipers's: red team round 35, U5)
+    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_calipers') THEN
+        RAISE EXCEPTION 'pg_calipers: the schema pg_calipers was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
             USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
     SELECT x.indrelid::regclass, c.relowner INTO tbl, tbl_owner
       FROM pg_index x JOIN pg_class c ON c.oid = x.indrelid WHERE x.indexrelid = "index";
     IF tbl IS NULL THEN
-        RAISE EXCEPTION 'proven_recalibrate: % is not an index', "index" USING ERRCODE = 'wrong_object_type';
+        RAISE EXCEPTION 'calipers_recalibrate: % is not an index', "index" USING ERRCODE = 'wrong_object_type';
     END IF;
     IF tbl_owner IS DISTINCT FROM (SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user)
        OR NOT pg_has_role(session_user, tbl_owner, 'SET') THEN
-        RAISE EXCEPTION 'proven_recalibrate: only the owner of table % may call it, in a session whose user may SET ROLE to the owner (it runs the index''s calibrate_with query as its caller)', tbl
+        RAISE EXCEPTION 'calipers_recalibrate: only the owner of table % may call it, in a session whose user may SET ROLE to the owner (it runs the index''s calibrate_with query as its caller)', tbl
             USING ERRCODE = 'insufficient_privilege';
     END IF;
     SELECT max(o.option_value) FILTER (WHERE o.option_name = 'calibrate_with'),
@@ -8935,7 +8935,7 @@ BEGIN
       INTO src, k
       FROM pg_class c, pg_options_to_table(c.reloptions) o WHERE c.oid = "index";
     IF src IS NULL THEN
-        RAISE EXCEPTION 'proven_recalibrate: index % has no calibrate_with option', "index"
+        RAISE EXCEPTION 'calipers_recalibrate: index % has no calibrate_with option', "index"
             USING ERRCODE = 'object_not_in_prerequisite_state',
                   HINT = 'ALTER INDEX ... SET (calibrate_with = ''SELECT q FROM public.samples'') names the queries to measure on.';
     END IF;
@@ -8943,24 +8943,24 @@ BEGIN
     -- ends a comment at its end)
     EXECUTE format(E'SELECT ARRAY(SELECT s.q::pg_catalog.text FROM (%s\n) s(q) LIMIT 10001) AS a', src) INTO sample;
     IF cardinality(sample.a) > 10000 THEN
-        RAISE EXCEPTION 'proven_recalibrate: the calibrate_with query of index % returns more than 10000 rows', "index"
+        RAISE EXCEPTION 'calipers_recalibrate: the calibrate_with query of index % returns more than 10000 rows', "index"
             USING ERRCODE = 'program_limit_exceeded',
-                  HINT = 'A sample of 100 to a few thousand queries is enough; proven_calibrate''s margin wants 100 or more.';
+                  HINT = 'A sample of 100 to a few thousand queries is enough; calipers_calibrate''s margin wants 100 or more.';
     END IF;
-    RETURN QUERY SELECT * FROM @extschema@.proven_calibrate_text("index"::pg_catalog.regclass, sample.a::pg_catalog.text[], coalesce(k, 10)::pg_catalog.int4);
+    RETURN QUERY SELECT * FROM @extschema@.calipers_calibrate_text("index"::pg_catalog.regclass, sample.a::pg_catalog.text[], coalesce(k, 10)::pg_catalog.int4);
 END
 $$;
 "#,
-    name = "proven_recalibrate",
-    requires = ["proven_calibrate"]
+    name = "calipers_recalibrate",
+    requires = ["calipers_calibrate"]
 );
 
 /// The cache file this node's searches of the index read, read whole from the file system now and
 /// checked against the checksum it ends with (`store::check_file`): its name, its bytes (the
 /// trailer's with them), and whether it is sound. No row where this node has no cache of the index
-/// yet. `proven_verify` calls it.
+/// yet. `calipers_verify` calls it.
 #[pg_extern(volatile, parallel_safe)]
-fn proven_check_cache(index: pg_sys::Oid) -> TableIterator<'static, (name!(cache_file, String), name!(bytes, i64), name!(sound, bool))> {
+fn calipers_check_cache(index: pg_sys::Oid) -> TableIterator<'static, (name!(cache_file, String), name!(bytes, i64), name!(sound, bool))> {
     let rows = with_index(index, |rel| {
         // SAFETY: one of our indexes, open.
         let meta = unsafe { store::read_meta(rel) };
@@ -8980,14 +8980,14 @@ extension_sql!(
 --   drops its map of the file before its next search, maps it again, reads it whole, removes it
 --   and has the cache made again from the table (searches read the table meanwhile).
 -- 'exact answers': takes `queries` rows of the table at random and uses each row's vector as a
---   query. For each, it compares the index's exact top k (proven.recall = 1) with a sequential
+--   query. For each, it compares the index's exact top k (calipers.recall = 1) with a sequential
 --   scan's in the same snapshot: the distances must be the same, in order, with no row twice. A
 --   row is its own nearest, so its own vector is the query that a damaged code of the row fails.
-CREATE FUNCTION proven_verify("index" regclass, queries int DEFAULT 100, k int DEFAULT 10)
+CREATE FUNCTION calipers_verify("index" regclass, queries int DEFAULT 100, k int DEFAULT 10)
 RETURNS TABLE ("check" text, ok bool, detail text) VOLATILE LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
-SET proven.recall = 1
-SET proven.probes = 0
+SET calipers.recall = 1
+SET calipers.probes = 0
 SET enable_indexscan = on
 SET enable_seqscan = off
 SET enable_bitmapscan = off
@@ -8998,13 +8998,13 @@ DECLARE
     f record; v record; r record; q text; s text; plan text; n int := 0; bad int := 0; first_bad text;
     t0 timestamptz := clock_timestamp();
 BEGIN
-    -- (the schema this function names, by name, must still be pg_proven's: red team round 35, U5)
-    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_proven') THEN
-        RAISE EXCEPTION 'pg_proven: the schema pg_proven was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
+    -- (the schema this function names, by name, must still be pg_calipers's: red team round 35, U5)
+    IF '@extschema@'::pg_catalog.regnamespace IS DISTINCT FROM (SELECT e.extnamespace FROM pg_catalog.pg_extension e WHERE e.extname OPERATOR(pg_catalog.=) 'pg_calipers') THEN
+        RAISE EXCEPTION 'pg_calipers: the schema pg_calipers was installed in was renamed, or another schema took its name; its functions name that schema, so they refuse to run'
             USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
     IF queries IS NULL OR k IS NULL OR queries < 0 OR k < 1 OR k > 1000 THEN
-        RAISE EXCEPTION 'proven_verify: queries must be 0 or more, and k from 1 to 1000' USING ERRCODE = 'invalid_parameter_value';
+        RAISE EXCEPTION 'calipers_verify: queries must be 0 or more, and k from 1 to 1000' USING ERRCODE = 'invalid_parameter_value';
     END IF;
     SELECT x.indrelid::regclass, c.relname::text, a.amname, c.relkind, x.indisvalid, pg_get_indexdef(x.indexrelid, 1, true),
            pg_get_expr(x.indpred, x.indrelid, true), c.reltuples, t.relpages, x.indexprs IS NOT NULL OR x.indpred IS NOT NULL,
@@ -9014,18 +9014,18 @@ BEGIN
       FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid JOIN pg_am a ON a.oid = c.relam
       JOIN pg_class t ON t.oid = x.indrelid
      WHERE x.indexrelid = "index";
-    IF tbl IS NULL OR am IS DISTINCT FROM 'proven' THEN
-        RAISE EXCEPTION 'proven_verify: % is not a proven index', "index" USING ERRCODE = 'wrong_object_type';
+    IF tbl IS NULL OR am IS DISTINCT FROM 'calipers' THEN
+        RAISE EXCEPTION 'calipers_verify: % is not a calipers index', "index" USING ERRCODE = 'wrong_object_type';
     END IF;
     IF kind = 'I' THEN
-        RAISE EXCEPTION 'proven_verify: % is the index of a partitioned table: verify the index of each partition', "index"
+        RAISE EXCEPTION 'calipers_verify: % is the index of a partitioned table: verify the index of each partition', "index"
             USING ERRCODE = 'wrong_object_type';
     END IF;
 
     -- The file on disk, read whole. Nothing is made or removed here: a file that fails is counted
     -- as damaged, and each backend's next search drops its map and finds the damage.
     "check" := 'cache file';
-    SELECT * INTO f FROM @extschema@.proven_check_cache("index"::pg_catalog.oid);
+    SELECT * INTO f FROM @extschema@.calipers_check_cache("index"::pg_catalog.oid);
     IF NOT FOUND THEN
         ok := NULL;
         detail := 'not checked: this node has no cache file of the index (searches read the table until a background worker makes it)';
@@ -9127,8 +9127,8 @@ BEGIN
 END
 $$;
 "#,
-    name = "proven_verify",
-    requires = [proven_check_cache]
+    name = "calipers_verify",
+    requires = [calipers_check_cache]
 );
 
 /// What the index's metapage says: its format (4: codes in pages, as 0.2.0; 5: codes in the cache
@@ -9142,7 +9142,7 @@ $$;
 /// `with_index_or_unbuilt`) gives format 0 and zeros, and an oid with no index (one dropped since
 /// the caller read the catalog) no row, not an error.
 #[pg_extern(stable, parallel_safe)]
-fn proven_index_info(index: pg_sys::Oid) -> TableIterator<'static, (name!(format, i32), name!(generation, String), name!(fold, i64), name!(nonce, String), name!(built_rows, i64), name!(built_bytes, i64), name!(model_bytes, i64), name!(delta_bytes, i64), name!(folded, i64), name!(cache_file, String), name!(build_crowd, f32), name!(fold_crowd, f32), name!(cache_layout, Option<String>))> {
+fn calipers_index_info(index: pg_sys::Oid) -> TableIterator<'static, (name!(format, i32), name!(generation, String), name!(fold, i64), name!(nonce, String), name!(built_rows, i64), name!(built_bytes, i64), name!(model_bytes, i64), name!(delta_bytes, i64), name!(folded, i64), name!(cache_file, String), name!(build_crowd, f32), name!(fold_crowd, f32), name!(cache_layout, Option<String>))> {
     // SAFETY: one of our indexes, open.
     let row = match with_index_or_unbuilt(index, |rel| unsafe {
         let m = store::read_meta(rel);
@@ -9155,20 +9155,20 @@ fn proven_index_info(index: pg_sys::Oid) -> TableIterator<'static, (name!(format
     TableIterator::new(row.into_iter().collect::<Vec<_>>())
 }
 
-/// The files this node keeps for the proven indexes of the current database, in every directory
-/// they may be in (`proven.cache_dir`, `$PGDATA/pg_proven` and its part that backups skip): what
+/// The files this node keeps for the calipers indexes of the current database, in every directory
+/// they may be in (`calipers.cache_dir`, `$PGDATA/pg_calipers` and its part that backups skip): what
 /// `pg_total_relation_size` does not count, as the index's pages hold about 16 bytes a built row
 /// and its cache some 600 at 768 dimensions (round 22, A6). One row a file: the index's oid (NULL
 /// where the name gives none), the kind (cache, mask, unfolded rows, temporary, lock, other), the
 /// bytes, whether the index still has that file (false for one the sweep will remove: its index
-/// dropped, REINDEXed or moved; a cache a fold replaced stays true until `proven.replaced_cache_keep`
+/// dropped, REINDEXed or moved; a cache a fold replaced stays true until `calipers.replaced_cache_keep`
 /// runs out; for a temporary file, whether the process writing it still runs), and the path:
 /// relative to the data directory, as `pg_relation_filepath` gives it, or absolute under
-/// `proven.cache_dir`. A directory it cannot read (other than one that does not exist) gets a warning. Also each
+/// `calipers.cache_dir`. A directory it cannot read (other than one that does not exist) gets a warning. Also each
 /// file already removed that a process of the server still maps (kind `removed, still mapped`, the processes after its
 /// path: `store::removed_but_mapped`). Only `pg_monitor` (and superusers) may run it: it shows paths.
 #[pg_extern(volatile, parallel_safe)]
-fn proven_files() -> TableIterator<'static, (name!(index, Option<pg_sys::Oid>), name!(kind, String), name!(bytes, i64), name!(kept, bool), name!(path, String))> {
+fn calipers_files() -> TableIterator<'static, (name!(index, Option<pg_sys::Oid>), name!(kind, String), name!(bytes, i64), name!(kept, bool), name!(path, String))> {
     // SAFETY: this backend's database, set before any query runs.
     let db = unsafe { pg_sys::MyDatabaseId }.to_u32();
     TableIterator::new(store::files_of(db).into_iter().map(|(id, kind, bytes, kept, path)| (id.map(pg_sys::Oid::from), kind.to_string(), bytes as i64, kept, path)))
@@ -9176,17 +9176,17 @@ fn proven_files() -> TableIterator<'static, (name!(index, Option<pg_sys::Oid>), 
 
 extension_sql!(
     r#"
--- proven_files shows paths on the server: for monitoring roles only.
-REVOKE ALL ON FUNCTION proven_files() FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION proven_files() TO pg_monitor;
+-- calipers_files shows paths on the server: for monitoring roles only.
+REVOKE ALL ON FUNCTION calipers_files() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION calipers_files() TO pg_monitor;
 "#,
-    name = "proven_files_grant",
-    requires = [proven_files],
+    name = "calipers_files_grant",
+    requires = [calipers_files],
 );
 
 /// Reads the index's mapped bytes once so later searches find them in memory; returns how many.
 #[pg_extern(volatile, parallel_safe)]
-fn proven_prewarm(index: pg_sys::Oid) -> i64 {
+fn calipers_prewarm(index: pg_sys::Oid) -> i64 {
     with_index(index, |rel| {
         // SAFETY: one of our indexes, open.
         let Some(mapped) = (unsafe { store::mapped(rel, &mut store::read_meta(rel)) }) else { return 0 };
@@ -9206,11 +9206,11 @@ fn proven_prewarm(index: pg_sys::Oid) -> i64 {
 /// gin_clean_pending_list does for GIN); returns how many rows were folded. Needs MAINTAIN on the
 /// table.
 #[pg_extern(volatile, parallel_unsafe)]
-fn proven_fold(index: pg_sys::Oid) -> i64 {
+fn calipers_fold(index: pg_sys::Oid) -> i64 {
     // SAFETY: as with_index, with the lock an insert takes, since a fold writes the index.
     unsafe {
         if pg_sys::RecoveryInProgress() {
-            ereport!(ERROR, PgSqlErrorCode::ERRCODE_READ_ONLY_SQL_TRANSACTION, "proven: an index cannot be folded during recovery");
+            ereport!(ERROR, PgSqlErrorCode::ERRCODE_READ_ONLY_SQL_TRANSACTION, "calipers: an index cannot be folded during recovery");
         }
         let heap = pg_sys::IndexGetRelation(index, false);
         let acl = pg_sys::pg_class_aclcheck(heap, pg_sys::GetUserId(), pg_sys::ACL_MAINTAIN as pg_sys::AclMode);
@@ -9218,8 +9218,8 @@ fn proven_fold(index: pg_sys::Oid) -> i64 {
             pg_sys::aclcheck_error(acl, pg_sys::ObjectType::OBJECT_TABLE, pg_sys::get_rel_name(heap));
         }
         let rel = pg_sys::index_open(index, pg_sys::RowExclusiveLock as pg_sys::LOCKMODE);
-        if (*(*rel).rd_rel).relam != pg_sys::get_index_am_oid(c"proven".as_ptr(), false) {
-            ereport!(ERROR, PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE, "proven_fold: not a proven index");
+        if (*(*rel).rd_rel).relam != pg_sys::get_index_am_oid(c"calipers".as_ptr(), false) {
+            ereport!(ERROR, PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE, "calipers_fold: not a calipers index");
         }
         file_waiting(rel);
         let unfolded = store::read_meta(rel).unfolded() as i64;
@@ -9235,7 +9235,7 @@ fn proven_fold(index: pg_sys::Oid) -> i64 {
     }
 }
 
-/// EXPLAIN ANALYZE's lines for a proven index scan (Postgres 18's `explain_per_node_hook`; red team
+/// EXPLAIN ANALYZE's lines for a calipers index scan (Postgres 18's `explain_per_node_hook`; red team
 /// round 26, A11): the searches of the cache and the lists they read of the index's, whether every
 /// row they dropped was dropped with proof, the searches answered from passes over the table (no
 /// cache on this node) and the passes over the table for a post-filter's rows. Summed over the
@@ -9258,7 +9258,7 @@ pub(crate) mod explain {
     #[pg_guard]
     unsafe extern "C-unwind" fn hook(planstate: *mut pg_sys::PlanState, ancestors: *mut pg_sys::List, relationship: *const std::ffi::c_char, plan_name: *const std::ffi::c_char, es: *mut pg_sys::ExplainState) {
         // SAFETY: the plan state and ExplainState EXPLAIN hands every hook; the scan's descriptor
-        // and its state, ours where the index is a proven index, live until ExecutorEnd, after the
+        // and its state, ours where the index is a calipers index, live until ExecutorEnd, after the
         // plan is printed.
         unsafe {
             if let Some(prev) = PREV {
@@ -9271,7 +9271,7 @@ pub(crate) mod explain {
             if desc.is_null() || (*desc).opaque.is_null() || (*desc).indexRelation.is_null() {
                 return;
             }
-            if (*(*(*desc).indexRelation).rd_rel).relam != pg_sys::get_index_am_oid(c"proven".as_ptr(), true) {
+            if (*(*(*desc).indexRelation).rd_rel).relam != pg_sys::get_index_am_oid(c"calipers".as_ptr(), true) {
                 return;
             }
             let st = &*(*desc).opaque.cast::<super::ScanState>();
@@ -9286,31 +9286,31 @@ pub(crate) mod explain {
                     shown.table_searches += s.table_searches;
                 }
                 let c = multi.counts;
-                pg_sys::ExplainPropertyInteger(c"Proven MaxSim Streams".as_ptr(), std::ptr::null(), c.streams as i64, es);
-                pg_sys::ExplainPropertyInteger(c"Proven MaxSim Stream Rows".as_ptr(), std::ptr::null(), c.stream_rows as i64, es);
-                pg_sys::ExplainPropertyInteger(c"Proven MaxSim Rows Scored".as_ptr(), std::ptr::null(), c.scored as i64, es);
+                pg_sys::ExplainPropertyInteger(c"Calipers MaxSim Streams".as_ptr(), std::ptr::null(), c.streams as i64, es);
+                pg_sys::ExplainPropertyInteger(c"Calipers MaxSim Stream Rows".as_ptr(), std::ptr::null(), c.stream_rows as i64, es);
+                pg_sys::ExplainPropertyInteger(c"Calipers MaxSim Rows Scored".as_ptr(), std::ptr::null(), c.scored as i64, es);
                 if c.unseen > 0 {
-                    pg_sys::ExplainPropertyInteger(c"Proven MaxSim Rows Not Visible".as_ptr(), std::ptr::null(), c.unseen as i64, es);
+                    pg_sys::ExplainPropertyInteger(c"Calipers MaxSim Rows Not Visible".as_ptr(), std::ptr::null(), c.unseen as i64, es);
                 }
                 if c.dropped > 0 {
-                    pg_sys::ExplainPropertyInteger(c"Proven MaxSim Rows Dropped".as_ptr(), std::ptr::null(), c.dropped as i64, es);
+                    pg_sys::ExplainPropertyInteger(c"Calipers MaxSim Rows Dropped".as_ptr(), std::ptr::null(), c.dropped as i64, es);
                 }
                 if c.passes > 0 {
-                    pg_sys::ExplainPropertyInteger(c"Proven MaxSim Table Passes".as_ptr(), std::ptr::null(), c.passes as i64, es);
+                    pg_sys::ExplainPropertyInteger(c"Calipers MaxSim Table Passes".as_ptr(), std::ptr::null(), c.passes as i64, es);
                 }
                 shown.guessed |= c.capped || c.dropped > 0;
             }
             if shown.searches > 0 {
-                pg_sys::ExplainPropertyInteger(c"Proven Searches".as_ptr(), std::ptr::null(), shown.searches as i64, es);
-                pg_sys::ExplainPropertyInteger(c"Proven Lists Read".as_ptr(), std::ptr::null(), shown.lists_read as i64, es);
-                pg_sys::ExplainPropertyInteger(c"Proven Lists".as_ptr(), std::ptr::null(), shown.lists as i64, es);
-                pg_sys::ExplainPropertyBool(c"Proven Exact".as_ptr(), !shown.guessed, es);
+                pg_sys::ExplainPropertyInteger(c"Calipers Searches".as_ptr(), std::ptr::null(), shown.searches as i64, es);
+                pg_sys::ExplainPropertyInteger(c"Calipers Lists Read".as_ptr(), std::ptr::null(), shown.lists_read as i64, es);
+                pg_sys::ExplainPropertyInteger(c"Calipers Lists".as_ptr(), std::ptr::null(), shown.lists as i64, es);
+                pg_sys::ExplainPropertyBool(c"Calipers Exact".as_ptr(), !shown.guessed, es);
             }
             if shown.table_searches > 0 {
-                pg_sys::ExplainPropertyInteger(c"Proven Table Searches".as_ptr(), std::ptr::null(), shown.table_searches as i64, es);
+                pg_sys::ExplainPropertyInteger(c"Calipers Table Searches".as_ptr(), std::ptr::null(), shown.table_searches as i64, es);
             }
             if shown.drains > 0 {
-                pg_sys::ExplainPropertyInteger(c"Proven Table Passes".as_ptr(), std::ptr::null(), shown.drains as i64, es);
+                pg_sys::ExplainPropertyInteger(c"Calipers Table Passes".as_ptr(), std::ptr::null(), shown.drains as i64, es);
             }
         }
     }

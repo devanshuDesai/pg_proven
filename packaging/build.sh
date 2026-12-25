@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds pg_proven for one Postgres and packs it: a Debian package, and a tar file with an install script for other Linux systems.
+# Builds pg_calipers for one Postgres and packs it: a Debian package, and a tar file with an install script for other Linux systems.
 #
 #   packaging/build.sh PG_CONFIG OUTDIR
 #
@@ -12,28 +12,28 @@ config=$(command -v "$1") out=$(realpath -m "$2")
 major=$("$config" --version | sed -E 's/^PostgreSQL ([0-9]+).*/\1/')
 version=$(sed -nE 's/^version = "(.*)"/\1/p' Cargo.toml | head -1)
 machine=$(uname -m)
-case $machine in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; *) echo "pg_proven is not tested on $machine" >&2; exit 1 ;; esac
+case $machine in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; *) echo "pg_calipers is not tested on $machine" >&2; exit 1 ;; esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$out"
 
 built=${BUILT:-$work/built}
 [ -n "${BUILT:-}" ] || cargo pgrx package --pg-config "$config" --no-default-features --features "pg$major" --out-dir "$built"
-so=$(find "$built" -name pg_proven.so) ext=$(dirname "$(find "$built" -name pg_proven.control)")
+so=$(find "$built" -name pg_calipers.so) ext=$(dirname "$(find "$built" -name pg_calipers.control)")
 # the oldest C library that has every function the library needs
 libc=$(objdump -T "$so" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1 | cut -d_ -f2)
 
 # the Debian package, for the Postgres packages of apt.postgresql.org, Debian and Ubuntu (and the official Docker image)
-name=postgresql-$major-pg-proven deb=$work/deb
-install -D -m 755 "$so" "$deb/usr/lib/postgresql/$major/lib/pg_proven.so"
+name=postgresql-$major-pg-calipers deb=$work/deb
+install -D -m 755 "$so" "$deb/usr/lib/postgresql/$major/lib/pg_calipers.so"
 install -d "$deb/usr/share/postgresql/$major/extension" "$deb/usr/share/doc/$name" "$deb/DEBIAN"
-install -m 644 "$ext"/pg_proven* "$deb/usr/share/postgresql/$major/extension/"
+install -m 644 "$ext"/pg_calipers* "$deb/usr/share/postgresql/$major/extension/"
 install -m 644 LICENSE-MIT LICENSE-APACHE "$deb/usr/share/doc/$name/"
 cat > "$deb/DEBIAN/control" <<CONTROL
 Package: $name
 Version: $version
 Architecture: $arch
-Maintainer: pg_proven <https://github.com/devanshuDesai/pg_proven/issues>
+Maintainer: pg_calipers <https://github.com/devanshuDesai/pg_proven/issues>
 Installed-Size: $(du -sk "$deb/usr" | cut -f1)
 Depends: postgresql-$major, libc6 (>= $libc), libgcc-s1
 Recommends: postgresql-$major-pgvector
@@ -47,10 +47,10 @@ CONTROL
 dpkg-deb --root-owner-group --build "$deb" "$out/${name}_${version}_$arch.deb"
 
 # the tar file
-tree=pg_proven-$version-pg$major-linux-$machine
+tree=pg_calipers-$version-pg$major-linux-$machine
 install -d "$work/$tree/lib" "$work/$tree/share/extension"
 install -m 755 "$so" "$work/$tree/lib/"
-install -m 644 "$ext"/pg_proven* "$work/$tree/share/extension/"
+install -m 644 "$ext"/pg_calipers* "$work/$tree/share/extension/"
 install -m 644 LICENSE-MIT LICENSE-APACHE "$work/$tree/"
 sed "s/@MAJOR@/$major/; s/@LIBC@/$libc/" packaging/install.sh > "$work/$tree/install.sh"
 chmod 755 "$work/$tree/install.sh"

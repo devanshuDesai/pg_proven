@@ -56,7 +56,7 @@ pub(crate) fn v5_bytes(seg: &Segment, hashes: &[u64], columns: &[u8]) -> (Vec<u8
     let model = seg.model_len().next_multiple_of(8);
     let n = seg.rows();
     let mut out = vec![0u8; model + 16 * n + columns.len()];
-    seg.write_model(&mut out[..model]).unwrap_or_else(|e| error!("proven: {e}"));
+    seg.write_model(&mut out[..model]).unwrap_or_else(|e| error!("calipers: {e}"));
     for (p, (&id, &h)) in seg.ids().iter().zip(hashes).enumerate() {
         out[model + 8 * p..][..8].copy_from_slice(&id.to_le_bytes());
         out[model + 8 * (n + p)..][..8].copy_from_slice(&h.to_le_bytes());
@@ -68,7 +68,7 @@ pub(crate) fn v5_bytes(seg: &Segment, hashes: &[u64], columns: &[u8]) -> (Vec<u8
 /// A model read from an index's pages, with the bytes it views.
 pub(crate) struct OwnedModel {
     // (fields drop in order: the view before the bytes)
-    pub(crate) model: proven::Model<'static>,
+    pub(crate) model: calipers::Model<'static>,
     _words: Vec<u64>,
 }
 
@@ -118,7 +118,7 @@ pub(crate) unsafe fn model(index: pg_sys::Relation, meta: &Meta) -> Rc<OwnedMode
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast::<u8>(), bytes.len()) };
     // SAFETY: the words live as long as the model, in the same struct, and are never changed.
     let view: &'static [u8] = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), bytes.len()) };
-    let model = proven::Model::from_bytes(view).unwrap_or_else(|e| error!("proven: the index's model is damaged: {e} (REINDEX it)"));
+    let model = calipers::Model::from_bytes(view).unwrap_or_else(|e| error!("calipers: the index's model is damaged: {e} (REINDEX it)"));
     let m = Rc::new(OwnedModel { model, _words: words });
     MODELS.with(|ms| ms.borrow_mut().insert(rel, (meta.generation, m.clone())));
     m
@@ -139,15 +139,15 @@ pub(crate) unsafe fn model_of_cache(index: pg_sys::Relation, meta: &Meta, m: &Ma
     let mut words = vec![0u64; len.div_ceil(8)];
     // SAFETY: the words hold at least len bytes, and nothing else views them yet.
     let out = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), len) };
-    m.seg.write_model(out).unwrap_or_else(|e| error!("proven: {e}"));
+    m.seg.write_model(out).unwrap_or_else(|e| error!("calipers: {e}"));
     if let Some(what) = m.seg.check_model() {
-        warning!("proven: the model in the index's cache is damaged ({what}): the cache is made again from the index's pages, and the insert encodes with its model");
+        warning!("calipers: the model in the index's cache is damaged ({what}): the cache is made again from the index's pages, and the insert encodes with its model");
         m.damaged();
         return None;
     }
     // SAFETY: the words live as long as the model, in the same struct, and are never changed.
     let view: &'static [u8] = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), len) };
-    let model = proven::Model::from_bytes(view).unwrap_or_else(|e| error!("proven: the index's model is damaged: {e} (REINDEX it)"));
+    let model = calipers::Model::from_bytes(view).unwrap_or_else(|e| error!("calipers: the index's model is damaged: {e} (REINDEX it)"));
     let m = Rc::new(OwnedModel { model, _words: words });
     MODELS.with(|ms| ms.borrow_mut().insert(rel, (meta.generation, m.clone())));
     Some(m)
@@ -249,7 +249,7 @@ unsafe fn alive_of(index: pg_sys::Relation, meta: &Meta, from: &Mapped, id: &Cac
     let rows = keep.iter().map(|w| w.count_ones() as usize).sum();
     if from.seg.checked() {
         if let Some(what) = from.seg.check_ids().map(|d| d.to_string()).or_else(|| from.read_failed()) {
-            warning!("proven: the index's cache file of fold {} is damaged ({what}): it is made again", id.fold);
+            warning!("calipers: the index's cache file of fold {} is damaged ({what}): it is made again", id.fold);
             from.damaged();
             return None;
         }
@@ -262,7 +262,7 @@ unsafe fn alive_of(index: pg_sys::Relation, meta: &Meta, from: &Mapped, id: &Cac
 
 /// The most rows (built rows and folded records) of an index whose view a scan makes itself
 /// (`overlay`), where the worker made none for the fold (one replayed while it folded forward):
-/// `proven.view_rows_max`, 2,000,000 by default. One backend of the node makes it while the others
+/// `calipers.view_rows_max`, 2,000,000 by default. One backend of the node makes it while the others
 /// wait; it reads 8 bytes a row from the pages and sorts them. Past this, scans wait for the worker,
 /// which makes the view before it folds forward.
 fn view_rows_max() -> u64 {
@@ -333,7 +333,7 @@ unsafe fn make_view(index: pg_sys::Relation, meta: &Meta, from: &Mapped, id: &Ca
         let wrote = if wrote { "" } else { "; mask not written" };
         if view.is_view() {
             log!(
-                "proven: index {} at fold {}: searches read the cache of fold {} ({} of its rows alive) and {} records past it while the cache is folded forward (view made by {by} in {:.2} s{wrote})",
+                "calipers: index {} at fold {}: searches read the cache of fold {} ({} of its rows alive) and {} records past it while the cache is folded forward (view made by {by} in {:.2} s{wrote})",
                 ident(index).0,
                 meta.fold,
                 id.fold,
@@ -343,7 +343,7 @@ unsafe fn make_view(index: pg_sys::Relation, meta: &Meta, from: &Mapped, id: &Ca
             );
         } else {
             log!(
-                "proven: index {} at fold {}: its cache is that of fold {} less {} rows vacuum removed (mask made by {by} in {:.2} s{wrote})",
+                "calipers: index {} at fold {}: its cache is that of fold {} less {} rows vacuum removed (mask made by {by} in {:.2} s{wrote})",
                 ident(index).0,
                 meta.fold,
                 id.fold,
@@ -363,8 +363,8 @@ unsafe fn make_view(index: pg_sys::Relation, meta: &Meta, from: &Mapped, id: &Ca
 fn open_readable(path: &Path) -> Option<File> {
     use std::os::unix::fs::FileExt;
     let file = File::open(path).ok()?;
-    let mut head = [0; proven::HEAD_BYTES];
-    (file.read_exact_at(&mut head, 0).is_ok() && proven::ids_at(&head).is_ok()).then_some(file)
+    let mut head = [0; calipers::HEAD_BYTES];
+    (file.read_exact_at(&mut head, 0).is_ok() && calipers::ids_at(&head).is_ok()).then_some(file)
 }
 
 /// The layout of the cache file this node has for the index (PROVEN09, or PROVEN10 with the int16
@@ -399,7 +399,7 @@ fn open_named(path: &Path, meta: &Meta) -> Option<Rc<Mapped>> {
 /// under its name since), so that the planner stops counting on it while it is made again.
 pub(crate) fn damaged(path: &Path, stat: &fs::Metadata) {
     use std::os::unix::fs::MetadataExt;
-    log!("proven: the cache file {} fails its checksum: it is removed, and the cache made again", path.display());
+    log!("calipers: the cache file {} fails its checksum: it is removed, and the cache made again", path.display());
     if fs::metadata(path).is_ok_and(|now| now.ino() == stat.ino() && now.dev() == stat.dev()) {
         let _ = fs::remove_file(path);
     }
@@ -463,7 +463,7 @@ pub(crate) unsafe fn find(index: pg_sys::Relation, meta: &mut Meta, how: Find) -
     let rel = rel(index);
     let key = (meta.generation, meta.fold);
     if let Some(m) = MAPPED.with(|m| m.borrow().get(&rel).filter(|(k, ..)| *k == key).map(|(.., m)| m.clone())).filter(|m| m.serves().is_some_and(|(_, nonce)| nonce == meta.fold_nonce)) {
-        // (`proven.erase_removed` on a standby: a mask over the older file only until the fold's own
+        // (`calipers.erase_removed` on a standby: a mask over the older file only until the fold's own
         // file is there, which holds none of the rows vacuum removed: then the older file is let go)
         if !(m.alive().is_some() && erasing_standby() && crate::store::published(index, meta)) {
             return Some(m);
@@ -485,7 +485,7 @@ pub(crate) unsafe fn find(index: pg_sys::Relation, meta: &mut Meta, how: Find) -
         return Some(remember(m, meta));
     }
     // (a fold that wrote no file, and the mask it wrote instead: as good as a file of its name. Not
-    // for a fold-forward on a standby with `proven.erase_removed`: that writes the whole file
+    // for a fold-forward on a standby with `calipers.erase_removed`: that writes the whole file
     // without the rows vacuum removed, `forward`)
     if let Some(m) = (how == Find::Named || !erasing_standby()).then(|| masked(index, meta)).flatten() {
         return Some(remember(m, meta));
@@ -502,7 +502,7 @@ pub(crate) unsafe fn find(index: pg_sys::Relation, meta: &mut Meta, how: Find) -
     found.map(|m| remember(m, meta))
 }
 
-/// A standby with `proven.erase_removed` on: it folds its cache forward to a whole file without the
+/// A standby with `calipers.erase_removed` on: it folds its cache forward to a whole file without the
 /// rows vacuum removed, and does not take a mask over the older file for the fold's cache.
 pub(crate) fn erasing_standby() -> bool {
     // SAFETY: reads shared memory's recovery flag.
@@ -522,7 +522,7 @@ unsafe fn forward(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>
         return Some(m);
     }
     // (a mask of this fold, the primary's or a view's a scan made: on a standby with
-    // `proven.erase_removed`, the whole file is written instead, and the mask taken only where
+    // `calipers.erase_removed`, the whole file is written instead, and the mask taken only where
     // there is no room for it, below)
     if let Some(m) = (!erasing_standby()).then(|| masked(index, meta)).flatten() {
         return Some(m);
@@ -544,7 +544,7 @@ unsafe fn forward(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>
         // mask of its rows alive in the pages, and nothing to write but the mask. Not for a file of
         // the index's file before a SET TABLESPACE: a mask is found by the index's name now, and
         // so is the file it is over (`masked`); that file is folded forward to the new name below.
-        // (`proven.erase_removed`: a whole file without those rows, as the primary's vacuum wrote;
+        // (`calipers.erase_removed`: a whole file without those rows, as the primary's vacuum wrote;
         // the mask only where there is no room for it, below)
         let maskable = id.folded == meta.folded && id.fold < meta.fold && is_own(index, &from_path);
         if maskable && !crate::ERASE_REMOVED.get() {
@@ -585,7 +585,7 @@ unsafe fn forward(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>
         };
         match folded {
             Ok((path, m)) => {
-                log!("proven: folded the cache of index {} forward from fold {} to fold {} ({} rows) in {:.1} s, without reading the table", ident(index).0, id.fold, meta.fold, m.seg.rows(), t0.elapsed().as_secs_f64());
+                log!("calipers: folded the cache of index {} forward from fold {} to fold {} ({} rows) in {:.1} s, without reading the table", ident(index).0, id.fold, meta.fold, m.seg.rows(), t0.elapsed().as_secs_f64());
                 if crate::fault("fold_forward_before_cleanup") {
                     return Some(m);
                 }
@@ -603,11 +603,11 @@ unsafe fn forward(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<Mapped>
                 return Some(m);
             }
             Err(e) => {
-                warning!("proven: could not fold the cache forward: {e}");
+                warning!("calipers: could not fold the cache forward: {e}");
                 // (not where the file folded from is damaged: `write_fold` removed it, and the next
                 // candidate, or the table, gives the cache)
                 if maskable && crate::ERASE_REMOVED.get() && !source_damaged(&e) {
-                    warning!("proven: index {} at fold {}: a mask hides the rows vacuum removed, and their codes stay in the cache file until a fold-forward has room (proven.erase_removed)", ident(index).0, meta.fold);
+                    warning!("calipers: index {} at fold {}: a mask hides the rows vacuum removed, and their codes stay in the cache file until a fold-forward has room (calipers.erase_removed)", ident(index).0, meta.fold);
                     // SAFETY: as above.
                     if let Some(m) = unsafe { mask_forward(index, meta, from, &id) } {
                         return Some(m);
@@ -663,7 +663,7 @@ unsafe fn mask_forward(index: pg_sys::Relation, meta: &Meta, from: Rc<Mapped>, i
     let (keep, rows) = unsafe { alive_of(index, meta, &from, id) }?;
     let wrote = roots().iter().any(|root| write_mask(&mask_path(root, index, meta.generation, meta.fold, meta.fold_nonce), meta.generation, meta.fold, meta.fold_nonce, id, from.seg.rows(), from.sum, &keep, rows).is_ok());
     log!(
-        "proven: index {} at fold {}: its cache is that of fold {} less {} rows vacuum removed ({}), in {:.2} s, without writing a cache",
+        "calipers: index {} at fold {}: its cache is that of fold {} less {} rows vacuum removed ({}), in {:.2} s, without writing a cache",
         ident(index).0,
         meta.fold,
         id.fold,
@@ -687,7 +687,7 @@ unsafe fn mask_forward(index: pg_sys::Relation, meta: &Meta, from: Rc<Mapped>, i
 /// The worker that folds forward writes the mask first (`forward`, `make_view`), so a scan reads
 /// it and does no more. A scan makes it itself only where the worker made none for this fold (a
 /// fold replayed while the worker folded forward to the one before), the index has at most
-/// `proven.view_rows_max` rows, and this server has read the file whole since it started (`held`): one
+/// `calipers.view_rows_max` rows, and this server has read the file whole since it started (`held`): one
 /// backend of the node makes it, under a lock on its name, while the others wait (answering a
 /// cancel and statement_timeout) and then read it. Where the folds since the file only removed rows
 /// (vacuum's), the view is the fold's own mask (`mask_forward`'s), written under the fold's name,
@@ -702,7 +702,7 @@ pub(crate) unsafe fn overlay(index: pg_sys::Relation, meta: &Meta) -> Option<(Rc
 
 thread_local! {
     /// Whether this backend's last `overlay` passed over a file whose view no backend had made, for
-    /// the index's size alone (`proven.view_rows_max`): a view worker can make it (`rebuild::request_view`).
+    /// the index's size alone (`calipers.view_rows_max`): a view worker can make it (`rebuild::request_view`).
     static SKIPPED_FOR_SIZE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -711,7 +711,7 @@ pub(crate) fn view_skipped_for_size() -> bool {
     SKIPPED_FOR_SIZE.get()
 }
 
-/// In a view worker (`rebuild::proven_view_main`): makes the mask of the view the scans search at
+/// In a view worker (`rebuild::calipers_view_main`): makes the mask of the view the scans search at
 /// the fold `meta` names, whatever the index's size, over a file it reads whole for its checksum
 /// where this server has not (`map_cache`); one maker at a time, as for a scan (`make_view`).
 pub(crate) unsafe fn view_in_worker(index: pg_sys::Relation, meta: &Meta) {

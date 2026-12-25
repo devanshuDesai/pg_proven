@@ -12,8 +12,8 @@
 //!   the row as the segment encodes it, or the vector itself in an index built empty), each marked
 //!   by vacuum when its row is gone.
 //!
-//! Searches read none of that directly. They read a cache file under `$PGDATA/pg_proven/` (or
-//! `proven.cache_dir`: see `roots`), which every backend maps: the built segment with the delta's
+//! Searches read none of that directly. They read a cache file under `$PGDATA/pg_calipers/` (or
+//! `calipers.cache_dir`: see `roots`), which every backend maps: the built segment with the delta's
 //! first `folded` bytes folded in (each list's rows followed by the rows added to it) and every row
 //! vacuum removed left out. A cache is derived data, named by the build, the number of folds since
 //! and a number the last of them drew (`Meta::fold_nonce`): a node without it (a standby, a
@@ -25,14 +25,14 @@
 //!
 //! A fold writes the cache anew and moves `folded` to the end of the delta. Vacuum folds whenever it
 //! removes rows, so no cache holds a row vacuum has removed; vacuum's cleanup folds what is left, as
-//! do an insert that leaves too many rows unfolded and `proven_fold()`. Folds take turns by way of
+//! do an insert that leaves too many rows unfolded and `calipers_fold()`. Folds take turns by way of
 //! a lock on the metapage's block number (as GIN's pending-list cleanup does), and so do backends
 //! that make a cache again from the pages.
 
 use crate::verified::{self, Seen};
 use memmap2::{Mmap, MmapMut};
 use pgrx::prelude::*;
-use proven::{Added, Extra, Metric, Segment, Source};
+use calipers::{Added, Extra, Metric, Segment, Source};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -64,11 +64,11 @@ const TRAILER5: u64 = u64::from_le_bytes(*b"PGPVSUM2");
 /// Bytes of a format 5 cache file after the cache: generation, fold, nonce, rows, folded, the
 /// checksum (of the cache and those five), then `TRAILER5`.
 const TRAILER5_LEN: usize = 56;
-/// The directory under `$PGDATA` that holds cache files, unless `proven.cache_dir` names another.
-const ROOT: &str = "pg_proven";
-/// Where caches go under `$PGDATA` while `proven.cache_in_backups` is off: a directory named with
+/// The directory under `$PGDATA` that holds cache files, unless `calipers.cache_dir` names another.
+const ROOT: &str = "pg_calipers";
+/// Where caches go under `$PGDATA` while `calipers.cache_in_backups` is off: a directory named with
 /// Postgres's prefix for temporary files, which pg_basebackup and pg_rewind skip.
-const ROOT_NOT_BACKED_UP: &str = "pg_proven/pgsql_tmp";
+const ROOT_NOT_BACKED_UP: &str = "pg_calipers/pgsql_tmp";
 /// A delta record's ctid once vacuum has removed the row.
 pub(crate) const GONE: u64 = u64::MAX;
 
@@ -133,8 +133,8 @@ pub(crate) struct Meta {
     /// found. All zeros where nothing was measured (too few rows, sets, a metapage written before
     /// this field).
     pub(crate) filtered: [f32; 16],
-    /// Measured by `proven_calibrate` on queries it was given, as `recall` is on the index's own
-    /// rows; `proven.recall` reads this table where it has one. All zeros where none was measured,
+    /// Measured by `calipers_calibrate` on queries it was given, as `recall` is on the index's own
+    /// rows; `calipers.recall` reads this table where it has one. All zeros where none was measured,
     /// and again after a build or `adopt`: other lists need other measurements.
     pub(crate) calibrated: [(u32, f32); 16],
     /// How many queries `calibrated` was measured on.
@@ -159,7 +159,7 @@ pub(crate) struct Meta {
     /// and a query like them reads those lists. 0 until such a fold.
     pub(crate) fold_crowd: f32,
     /// Measured at build with `recall`, at its list counts: the share of the true 100 nearest
-    /// found, by which `proven.recall` sizes a search under a LIMIT past 10 (`am::for_limit`). All
+    /// found, by which `calipers.recall` sizes a search under a LIMIT past 10 (`am::for_limit`). All
     /// zeros where nothing was measured (fewer than 1,000 rows, sets, a metapage written before
     /// this field: the top 10's table then serves every LIMIT, as it did before).
     pub(crate) recall100: [f32; 16],
@@ -188,7 +188,7 @@ pub(crate) fn crowd(off: &[u64]) -> f32 {
 
 /// For a fold: the mean, over the rows it adds, of the length of the list each goes to; and how
 /// many rows it adds.
-fn crowd_of_added(fold: &proven::Fold) -> (f64, usize) {
+fn crowd_of_added(fold: &calipers::Fold) -> (f64, usize) {
     let off = fold.off();
     let (mut sum, mut added) = (0.0, 0usize);
     for l in 0..off.len().saturating_sub(1) {
@@ -272,7 +272,7 @@ impl Meta {
     /// Whether the build wrote its filter columns' sums after them (`ColumnSum`), as the length of
     /// the built bytes in the pages says: they end with the columns, then the sums if it wrote them.
     /// A build writes them where its segment keeps read checks (PROVEN09, or PROVEN07 on kernels
-/// before 762872f); a build of pg_proven
+/// before 762872f); a build of pg_calipers
     /// from the read checks to the sums (798c198 to 9ed966d, never released) wrote PROVEN07 without
     /// them, and every cache made from such an index has none either (`column_sums`).
     pub(crate) fn built_column_sums(&self) -> bool {
@@ -351,7 +351,7 @@ pub(crate) fn word(record: &[u8], i: usize) -> u64 {
 }
 
 /// A record laid out from what `Segment::encode` gave.
-pub(crate) fn encoded_record(record: &mut Vec<u8>, row: &proven::Encoded) {
+pub(crate) fn encoded_record(record: &mut Vec<u8>, row: &calipers::Encoded) {
     record.extend_from_slice(&row.list.to_le_bytes());
     record.extend_from_slice(&row.norm.to_bits().to_le_bytes());
     record.extend(row.codes.iter().map(|&c| c as u8));
@@ -383,14 +383,14 @@ fn extra_of(meta: &Meta, seg: &Segment, records: &[u8]) -> Extra {
 }
 
 /// Whether a segment that starts with `head` keeps read checks (PROVEN07, or PROVEN09 since the
-/// first level has a section of its own again), by its first 8 bytes (`proven::checks_at`).
+/// first level has a section of its own again), by its first 8 bytes (`calipers::checks_at`).
 /// A cache of such a segment keeps its filter columns' sums after them if its build wrote them
 /// (`column_sums`). Builds on kernels before 762872f refuse PROVEN08 and PROVEN09 segments.
 /// Builds before 798c198 refuse a PROVEN07 segment; builds from 798c198 to 9ed966d
 /// (never released) read one, but must not read caches of this build, whose filter columns they
 /// would find 256 bytes a column late.
 pub(crate) fn sums_columns(head: &[u8]) -> bool {
-    proven::checks_at(head)
+    calipers::checks_at(head)
 }
 
 /// Whether a cache of the index `meta` describes, whose segment starts with `head`, keeps its
@@ -628,7 +628,7 @@ impl Column {
 /// times: a comparison other than `<>` that keeps at most one row in 8 then sets its rows' bits from
 /// their runs here, a binary search and a store a row, with no pass. Made from passes whose sums
 /// checked (before and after), so it is as sound as the bitmaps `kept` keeps; 4 bytes a row and 12
-/// a distinct value, within `proven.filter_order_memory` a backend (as `work_mem`, per backend).
+/// a distinct value, within `calipers.filter_order_memory` a backend (as `work_mem`, per backend).
 pub(crate) struct ColumnOrder {
     /// The column's distinct non-NULL values, ascending.
     pub(crate) keys: Vec<i64>,
@@ -644,7 +644,7 @@ pub(crate) const ORDER_AFTER: u32 = 4;
 /// value).
 const ORDER_KEYS: usize = 1 << 20;
 
-/// The most bytes of column orders a backend holds (`proven.filter_order_memory`).
+/// The most bytes of column orders a backend holds (`calipers.filter_order_memory`).
 fn order_bytes() -> usize {
     crate::FILTER_ORDER_MEMORY.get().max(0) as usize * 1024
 }
@@ -772,7 +772,7 @@ pub(crate) struct Mapped {
     file: (PathBuf, Option<Metadata>),
     /// Guards from `read_through` alive: while there is one, the whole map is read ahead in order.
     through: Cell<u32>,
-    /// Under `proven.prefetch = auto`: searches of this map left that ask for their rows ahead (`am::waited`).
+    /// Under `calipers.prefetch = auto`: searches of this map left that ask for their rows ahead (`am::waited`).
     pub(crate) advising: Cell<u32>,
     /// Whether the rows' first level is marked as read at random (`first_level_by_row`).
     first_by_row: Cell<bool>,
@@ -921,7 +921,7 @@ impl Live {
 
     /// If a read under the map of a batch's file failed (`sigbus`: a page of it now reads as
     /// zeros), or the search found the batch `damaged` (its place in `batches`) read bytes that do
-    /// not match their checksum (`proven::Damage::Added`), what to call it. The files that failed
+    /// not match their checksum (`calipers::Damage::Added`), what to call it. The files that failed
     /// are removed, to be made again (unless a backend has made one again already: a file of that
     /// name that is not the one mapped stays), and this backend lets go of the delta
     /// (`forget_live`).
@@ -1103,7 +1103,7 @@ fn timeline() -> u32 {
 
 /// The file of the block of records `first..end` past the cache `meta` names, laid out: the
 /// cache file's name less `.seg`, then `.t<timeline>.r<first>_<end>.run`, the records counted
-/// from the start of the delta. In `proven.cache_dir` if it is set, else in the directory that
+/// from the start of the delta. In `calipers.cache_dir` if it is set, else in the directory that
 /// backups skip (`ROOT_NOT_BACKED_UP`): it is made again from the pages whenever it is missing.
 /// The timeline keeps a node that came back on another (a promoted standby, a restore to a point
 /// in time, an old primary rewound) from mapping a file of records its timeline does not have.
@@ -1266,7 +1266,7 @@ fn write_run(path: &Path, lsn: u64, extra: &Extra, heads: &[u8], gone: bool, spa
             }
             if LOGGED.get().is_none_or(|t| t.elapsed().as_secs() >= 60) {
                 LOGGED.set(Some(std::time::Instant::now()));
-                log!("proven: could not write {}: {e}; this backend keeps the index's unfolded rows itself", path.display());
+                log!("calipers: could not write {}: {e}; this backend keeps the index's unfolded rows itself", path.display());
             }
             false
         }
@@ -1290,7 +1290,7 @@ fn map_run(path: &Path, seg: &Segment, head: usize, span: (u64, u64), generation
         }
     };
     let bad = |why: &str| {
-        debug1!("proven: {} is not sound ({why}): it is made again", path.display());
+        debug1!("calipers: {} is not sound ({why}): it is made again", path.display());
         remove();
         None
     };
@@ -1313,12 +1313,12 @@ fn map_run(path: &Path, seg: &Segment, head: usize, span: (u64, u64), generation
     if checksum(&map[..RUN_HEADER - 8]) != word(RUN_HEADER - 8) || (!held && checksum_ticked(&map[..len - 16], || pgrx::check_for_interrupts()) != sum) || map.failed().is_some() {
         // (in the server's log, as for a cache file: the bytes changed after they were written)
         verified::damaged(&before);
-        log!("proven: the file {} of the index's unfolded rows fails its checksum: it is made again", path.display());
+        log!("calipers: the file {} of the index's unfolded rows fails its checksum: it is made again", path.display());
         remove();
         return None;
     }
     if !held {
-        debug1!("proven: mapped {} (unfolded rows), read it whole and found it sound", path.display());
+        debug1!("calipers: mapped {} (unfolded rows), read it whole and found it sound", path.display());
         if file.metadata().is_ok_and(|after| Seen::of(&after, sum, name) == seen) {
             verified::note(&seen);
         }
@@ -1392,7 +1392,7 @@ impl Locked {
             let got = pg_sys::BufferGetBlockNumber(buf);
             let l = Locked(buf);
             if got != expect {
-                error!("proven: the index grew to block {got} where block {expect} was expected (REINDEX it)");
+                error!("calipers: the index grew to block {got} where block {expect} was expected (REINDEX it)");
             }
             l
         }
@@ -1414,7 +1414,7 @@ unsafe fn meta_of(page: *const u8) -> Meta {
     // SAFETY: a page of one of our indexes.
     let data = unsafe { page_data(page) };
     if data.len() < OLD_META {
-        error!("proven: the index's metapage is damaged");
+        error!("calipers: the index's metapage is damaged");
     }
     let mut bytes = [0u8; size_of::<Meta>()];
     let have = data.len().min(size_of::<Meta>());
@@ -1428,12 +1428,12 @@ unsafe fn meta_of(page: *const u8) -> Meta {
             unsafe { std::ptr::write_bytes((&raw mut meta).cast::<u8>().add(META4), 0, size_of::<Meta>() - META4) };
         }
         MAGIC5 => {}
-        _ => error!("proven: not a proven index, or one from another version of the extension (REINDEX it)"),
+        _ => error!("calipers: not a calipers index, or one from another version of the extension (REINDEX it)"),
     }
     // (an index's columns past its vector are its filter columns: fewer than INDEX_MAX_KEYS. Every
     // size computed from them, a record's or the cache's, then fits in a usize.)
     if meta.filter_columns as usize >= pg_sys::INDEX_MAX_KEYS as usize {
-        error!("proven: the index's metapage is damaged (REINDEX it)");
+        error!("calipers: the index's metapage is damaged (REINDEX it)");
     }
     meta
 }
@@ -1516,7 +1516,7 @@ pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber
     }
 }
 
-/// Writes the table `proven_calibrate` measured (all zeros clears it), on how many queries and for
+/// Writes the table `calipers_calibrate` measured (all zeros clears it), on how many queries and for
 /// which k, to the metapage of a format 5 index, if it is still the build `generation` the table was measured on (else false: rebuilt
 /// since, so the table is not its lists'). Under the fold lock: a fold or vacuum writes the
 /// metapage from a copy it read after taking that lock, and would otherwise put back the old table.
@@ -1564,7 +1564,7 @@ pub(crate) unsafe fn append(index: pg_sys::Relation, record: &[u8], dim: usize, 
             meta.dim = dim as u32;
         }
         if meta.dim as usize != dim {
-            error!("proven: the row has {dim} dimensions, the index {}", meta.dim);
+            error!("calipers: the row has {dim} dimensions, the index {}", meta.dim);
         }
         // A generic WAL record carries four pages: the metapage and the last three pages the record
         // reaches. A longer record (a row of more than 4,078 dimensions in an index with no segment,
@@ -1598,12 +1598,12 @@ pub(crate) unsafe fn append(index: pg_sys::Relation, record: &[u8], dim: usize, 
             lead = pg_sys::GenericXLogFinish(state);
         }
         if lead != 0 && crate::fault("append_before_metapage") {
-            error!("proven: injected fault append_before_metapage");
+            error!("calipers: injected fault append_before_metapage");
         }
         if lead != 0 && crate::fault("append_crash_before_metapage") {
             // (the earlier pages' records on disk, as a crash a moment later would leave them)
             pg_sys::XLogFlush(lead);
-            ereport!(PANIC, PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "proven: injected fault append_crash_before_metapage");
+            ereport!(PANIC, PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "calipers: injected fault append_crash_before_metapage");
         }
         let (state, mut held) = (pg_sys::GenericXLogStart(index), Vec::new());
         let meta_page = pg_sys::GenericXLogRegisterBuffer(state, meta_buf.0, 0).cast::<u8>();
@@ -1635,7 +1635,7 @@ unsafe fn read_run(index: pg_sys::Relation, first: pg_sys::BlockNumber, from: us
         lsn = lsn.max((l.xlogid as u64) << 32 | l.xrecoff as u64);
         let end = (to - at / CAPACITY * CAPACITY).min(CAPACITY);
         if data.len() < end {
-            error!("proven: an index page holds fewer bytes than the metapage says (REINDEX it)");
+            error!("calipers: an index page holds fewer bytes than the metapage says (REINDEX it)");
         }
         out.extend_from_slice(&data[at % CAPACITY..end]);
         at = at / CAPACITY * CAPACITY + end;
@@ -1660,7 +1660,7 @@ pub(crate) unsafe fn record_words(index: pg_sys::Relation, meta: &Meta, to: u64)
         let data = unsafe { page_data(page.page()) };
         let (base, lim) = (p * CAPACITY, (end - p * CAPACITY).min(CAPACITY));
         if data.len() < lim {
-            error!("proven: an index page holds fewer bytes than the metapage says (REINDEX it)");
+            error!("calipers: an index page holds fewer bytes than the metapage says (REINDEX it)");
         }
         // (the words that start on this page, and the rest of one begun on the page before)
         while out.len() < n && next + have < base + lim {
@@ -1810,7 +1810,7 @@ pub(crate) fn drop_maps_after_damage() {
     if let (Some(n), Some(())) = (dropped, live) {
         DAMAGE_SEEN.set(now);
         if n > 0 {
-            log!("proven: a cache file was found damaged: this backend drops its {n} map(s) and maps them again");
+            log!("calipers: a cache file was found damaged: this backend drops its {n} map(s) and maps them again");
         }
     }
 }
@@ -1852,9 +1852,9 @@ pub(crate) unsafe fn live(index: pg_sys::Relation, meta: &Meta, mapped: Option<&
         drop(failed);
         forget_live(index);
         if again {
-            error!("proven: the files of the index's unfolded rows fail their checks again ({what})");
+            error!("calipers: the files of the index's unfolded rows fail their checks again ({what})");
         }
-        warning!("proven: a file of the index's unfolded rows fails its checks ({what}): it is made again");
+        warning!("calipers: a file of the index's unfolded rows fails its checks ({what}): it is made again");
     }
     unreachable!()
 }
@@ -1921,7 +1921,7 @@ thread_local! {
 }
 
 /// Lets go of the deltas of the indexes this backend used least lately, until the rest hold at
-/// most `proven.delta_memory` of its own memory and `KEPT_MAPS` maps: as a search puts back
+/// most `calipers.delta_memory` of its own memory and `KEPT_MAPS` maps: as a search puts back
 /// `current`'s delta (which stays), and as a transaction ends (`None`: the delta searched last
 /// stays). Each index a backend searches keeps its delta between queries (`LIVE`): with no limit,
 /// a backend that has searched many partitions holds the unfolded rows of each (their vectors in
@@ -1993,9 +1993,9 @@ fn keep_within_budget(current: Option<(Rel, &Live)>) {
 }
 
 /// The directories cache files may be in, where new ones go first: this cluster's directory under
-/// `proven.cache_dir` if it is set (a RAM-backed file system, say, so that the index's bytes are on
-/// disk once, in its pages), then `$PGDATA/pg_proven`, or first `$PGDATA/pg_proven/pgsql_tmp`
-/// while `proven.cache_in_backups` is off (backups skip it). A cache is written to the first that
+/// `calipers.cache_dir` if it is set (a RAM-backed file system, say, so that the index's bytes are on
+/// disk once, in its pages), then `$PGDATA/pg_calipers`, or first `$PGDATA/pg_calipers/pgsql_tmp`
+/// while `calipers.cache_in_backups` is off (backups skip it). A cache is written to the first that
 /// takes it, and looked for, and removed, in all of them (so files written before the setting
 /// changed are used and cleaned up as well). (Every file is named by the index, its build and
 /// its fold, and checked for length and checksum (`verified`) when mapped, so a file in either is
@@ -2014,7 +2014,7 @@ pub(crate) fn roots() -> Vec<PathBuf> {
     roots
 }
 
-/// The marker files of this run of the server in `$PGDATA/pg_proven`: named for the postmaster's pid
+/// The marker files of this run of the server in `$PGDATA/pg_calipers`: named for the postmaster's pid
 /// and start time, so a marker of an earlier run (also one a backup or pg_rewind copied) is not
 /// taken for this run's.
 fn run_marker(kind: &str) -> PathBuf {
@@ -2023,11 +2023,11 @@ fn run_marker(kind: &str) -> PathBuf {
     Path::new(ROOT).join(format!("{kind}.{pid}.{start}"))
 }
 
-/// `proven.cache_dir` as this run of the server uses it: the value the first process to use it
+/// `calipers.cache_dir` as this run of the server uses it: the value the first process to use it
 /// after the server started read (red team round 27, A7). The setting can be reloaded, and a reload
 /// that moved it made every index on the node miss its cache and rebuild it from the table, with
 /// the old files left behind. Postgres allows a postmaster-only setting only to a library in
-/// `shared_preload_libraries`, which pg_proven does not require; so the first process writes the
+/// `shared_preload_libraries`, which pg_calipers does not require; so the first process writes the
 /// value it read to a marker file of this run (`run_marker`), and every process takes the value
 /// from there, warning once where the setting now says otherwise: a new value takes effect at the
 /// next restart.
@@ -2077,7 +2077,7 @@ fn active_cache_dir() -> Option<String> {
         let recent = fs::metadata(&marker).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < std::time::Duration::from_secs(60));
         if !recent {
             let _ = fs::write(&marker, b"");
-            log!("proven: proven.cache_dir was changed to '{now}' after the server started; the caches stay in '{active}' until the server restarts");
+            log!("calipers: calipers.cache_dir was changed to '{now}' after the server started; the caches stay in '{active}' until the server restarts");
         }
     }
     let active = Some(active);
@@ -2085,7 +2085,7 @@ fn active_cache_dir() -> Option<String> {
     active
 }
 
-/// Whether this cluster's directory under `proven.cache_dir` is safe to keep caches in (red team round
+/// Whether this cluster's directory under `calipers.cache_dir` is safe to keep caches in (red team round
 /// 25, A4): a directory of this server's OS user that no other user can write, under directories,
 /// up to /, that belong to that user or to root and that no other user can write unless they are
 /// sticky (as /dev/shm and /tmp, root's, are): so no other user can rename it. Postgres refuses
@@ -2094,7 +2094,7 @@ fn active_cache_dir() -> Option<String> {
 /// could delete the cache files, put crafted ones in their place, or plant links where the server
 /// writes. The directory is made here, for the server's user only, if it is missing. Checked once a
 /// backend for each setting; a directory that fails is not used (a WARNING says why) and caches go to
-/// `$PGDATA/pg_proven`.
+/// `$PGDATA/pg_calipers`.
 fn cache_dir_safe(dir: &str, root: &Path) -> bool {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     thread_local! {
@@ -2136,11 +2136,11 @@ fn cache_dir_safe(dir: &str, root: &Path) -> bool {
         let marker = run_marker("cache_dir_warned");
         let recent = fs::metadata(&marker).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < std::time::Duration::from_secs(60));
         if recent {
-            debug1!("proven: proven.cache_dir is not used, as {why}: cache files go to the data directory's pg_proven");
+            debug1!("calipers: calipers.cache_dir is not used, as {why}: cache files go to the data directory's pg_calipers");
         } else {
             let _ = fs::create_dir_all(ROOT);
             let _ = fs::write(&marker, b"");
-            warning!("proven: proven.cache_dir is not used, as {why}: cache files go to the data directory's pg_proven (said at most once a minute)");
+            warning!("calipers: calipers.cache_dir is not used, as {why}: cache files go to the data directory's pg_calipers (said at most once a minute)");
         }
     }
     CHECKED.with_borrow_mut(|c| *c = Some((dir.to_owned(), why.is_none())));
@@ -2262,16 +2262,16 @@ pub(crate) fn name_of(index: pg_sys::Relation) -> String {
 fn no_room(index: pg_sys::Relation, need: u64, free: u64) -> ! {
     pg_sys::panic::ErrorReport::new(
         PgSqlErrorCode::ERRCODE_DISK_FULL,
-        format!("proven: no room for a new cache of index \"{}\": it needs about {} MB, and the disk has {} MB free", name_of(index), need >> 20, free >> 20),
+        format!("calipers: no room for a new cache of index \"{}\": it needs about {} MB, and the disk has {} MB free", name_of(index), need >> 20, free >> 20),
         pgrx::function_name!(),
     )
     .set_detail("A fold writes the whole cache anew, beside the one it replaces. Until there is room, inserted rows stay unfolded (searches read them all) and VACUUM of the table cannot finish.")
-    .set_hint("Free space on the disk, or set proven.cache_dir to a file system with room. VACUUM (INDEX_CLEANUP OFF) vacuums the table without its indexes meanwhile.")
+    .set_hint("Free space on the disk, or set calipers.cache_dir to a file system with room. VACUUM (INDEX_CLEANUP OFF) vacuums the table without its indexes meanwhile.")
     .report(PgLogLevel::ERROR);
     unreachable!()
 }
 
-/// This cluster's directory under `proven.cache_dir`: its system identifier and a hash of its data
+/// This cluster's directory under `calipers.cache_dir`: its system identifier and a hash of its data
 /// directory's path, so that two clusters on one machine (a primary and its standby, which share the
 /// identifier) never share a file, whatever their indexes are called.
 fn cluster_name() -> String {
@@ -2566,7 +2566,7 @@ fn trailer(sum: u64, id: Option<&CacheId>) -> Vec<u8> {
 fn sync_dir(path: &Path) {
     if let Some(dir) = path.parent() {
         if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
-            log!("proven: could not sync directory {}: {e}", dir.display());
+            log!("calipers: could not sync directory {}: {e}", dir.display());
         }
     }
 }
@@ -2635,7 +2635,7 @@ fn write_mapped(to: &Path, len: usize, id: Option<&CacheId>, fill: impl FnOnce(&
     std::thread::scope(|s| {
         // (no thread, say at a process's thread limit: it all goes after the fill)
         let _ = quiet(|| {
-            std::thread::Builder::new().name("proven writeback".into()).spawn_scoped(s, || {
+            std::thread::Builder::new().name("calipers writeback".into()).spawn_scoped(s, || {
                 while !done.load(std::sync::atomic::Ordering::Relaxed) && failed.load(std::sync::atomic::Ordering::Relaxed) == 0 {
                     write_out(fd, len, &done, &failed);
                     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -2660,7 +2660,7 @@ fn write_mapped(to: &Path, len: usize, id: Option<&CacheId>, fill: impl FnOnce(&
     file.sync_all()
 }
 
-/// For tests (`proven.inject_fault = 'cache_map_cut'`): whether a file being written through a map
+/// For tests (`calipers.inject_fault = 'cache_map_cut'`): whether a file being written through a map
 /// is cut to nothing under it, so that each write through the map faults, as on a full
 /// copy-on-write file system (round 27, A5). On the backend's own thread only.
 pub(crate) fn cut_for_tests() -> bool {
@@ -2685,7 +2685,7 @@ pub(crate) fn quiet<R>(f: impl FnOnce() -> R) -> R {
         let (mut all, mut before): (libc::sigset_t, libc::sigset_t) = (std::mem::zeroed(), std::mem::zeroed());
         libc::sigfillset(&mut all);
         // (not the signals a fault raises: blocked, a fault's kills the process whatever its handler,
-        // and pg_proven's SIGBUS handler must reach a read of a cache file on any thread: `sigbus`.
+        // and pg_calipers's SIGBUS handler must reach a read of a cache file on any thread: `sigbus`.
         // SIGFPE stays blocked: Rust raises no floating-point trap, and Postgres's handler for it
         // raises an ERROR, which on a thread of ours would jump into the backend's stack.)
         for fault in [libc::SIGBUS, libc::SIGSEGV, libc::SIGILL] {
@@ -2716,7 +2716,7 @@ pub(crate) fn on_threads<R: Send>(bytes: usize, step: impl FnOnce() -> R + Send)
         Ok(pool) => pool.install(step),
         Err(e) => match ALONE.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(1).use_current_thread().build().ok()) {
             Some(alone) => alone.install(step),
-            None => error!("proven: could not start threads: {e}"),
+            None => error!("calipers: could not start threads: {e}"),
         },
     }
 }
@@ -2899,7 +2899,7 @@ fn ident_of(stem: &str) -> Option<Ident> {
     Some((oid, spc, number))
 }
 
-/// The files in database `db`'s directories, one in each root (`am::proven_files`): the index's
+/// The files in database `db`'s directories, one in each root (`am::calipers_files`): the index's
 /// oid as the name gives it (None where it gives none), the kind, the bytes, whether the index still
 /// has that file (false for one the sweep will remove: its index dropped, REINDEXed or moved; for a
 /// temporary file, whether the process that writes it still runs), and the path (relative to the
@@ -2912,7 +2912,7 @@ pub(crate) fn files_of(db: u32) -> Vec<(Option<u32>, &'static str, u64, bool, St
         match fs::read_dir(&dir) {
             Ok(list) => entries.extend(list.flatten()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => warning!("proven: could not list {}: {e}", dir.display()),
+            Err(e) => warning!("calipers: could not list {}: {e}", dir.display()),
         }
     }
     for entry in entries {
@@ -3053,7 +3053,7 @@ fn alive(id: Ident) -> bool {
     }
 }
 
-/// Does another proven index now have the file a cache of index `id` is named for (its tablespace and
+/// Does another calipers index now have the file a cache of index `id` is named for (its tablespace and
 /// file number)? A binary-coercible ALTER COLUMN TYPE on an indexed column (varchar(36) to
 /// varchar(64), numeric(10,2) to numeric(12,2)) drops the index and makes it again under a new oid
 /// that keeps the old file and skips the build (round 23, A6): its pages are the old build's, and so
@@ -3080,7 +3080,7 @@ fn held_by_file((oid, spc, number): Ident) -> bool {
         }
         let data = (*tuple).t_data;
         let class = data.cast::<u8>().add((*data).t_hoff as usize).cast::<pg_sys::FormData_pg_class>();
-        let am = pg_sys::get_am_oid(c"proven".as_ptr(), true);
+        let am = pg_sys::get_am_oid(c"calipers".as_ptr(), true);
         let ours = (*class).relkind as u8 == b'i' && am != pg_sys::InvalidOid && (*class).relam == am;
         pg_sys::ReleaseSysCache(tuple);
         ours
@@ -3213,7 +3213,7 @@ fn remove_other_runs(db: u32, build: &str, stem: &str) {
 /// before the fold and opens the old file just after makes it again from the pages: work wasted,
 /// not a wrong answer.) Only files named before `path` go (one named after it is a later fold's,
 /// which a backend that read the metapage before that fold may meet here). The newest of them,
-/// the file `path` replaced, stays while `path` is newer than `proven.replaced_cache_keep`: a
+/// the file `path` replaced, stays while `path` is newer than `calipers.replaced_cache_keep`: a
 /// backup that listed the directory before the fold and copies the file after it finds it, and a
 /// node restored from that backup folds it forward (once the time is past, the next fold or the
 /// first map of `path` in a backend removes it). Best effort; not in a parallel worker
@@ -3231,7 +3231,7 @@ fn remove_others(path: &Path) {
     // (when the file was given its name: the rename that does so comes after its last write, and
     // sets its change time)
     let named = |m: &Metadata| m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128;
-    // (`proven.erase_removed`: none kept, as it may hold rows vacuum removed)
+    // (`calipers.erase_removed`: none kept, as it may hold rows vacuum removed)
     let keep = if crate::ERASE_REMOVED.get() { 0 } else { crate::REPLACED_CACHE_KEEP.get().max(0) as i128 * 1_000_000_000 };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128);
     let Ok(mine) = fs::metadata(path).map(|m| named(&m)) else { return };
@@ -3361,7 +3361,7 @@ enum Check {
 fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool) -> Option<Rc<Mapped>> {
     let t0 = std::time::Instant::now();
     // SAFETY: a read-only map of a file that is only ever replaced by rename, never rewritten.
-    let map = crate::sigbus::Guarded::new(unsafe { Mmap::map(file) }.unwrap_or_else(|e| error!("proven: could not map {}: {e}", path.display())));
+    let map = crate::sigbus::Guarded::new(unsafe { Mmap::map(file) }.unwrap_or_else(|e| error!("calipers: could not map {}: {e}", path.display())));
     let end = map.len().checked_sub(16)?;
     let word = |at: usize| u64::from_le_bytes(map[at..at + 8].try_into().unwrap());
     let id = match word(end + 8) {
@@ -3386,18 +3386,18 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
         let (flight, waited) = if verified::holds(&seen) { (Flight(None), None) } else { Flight::take(&before, &seen) };
         if verified::holds(&seen) {
             match waited {
-                None => debug1!("proven: mapped {} ({} MB) in {mapped:.2} ms, without reading it: this server found it sound before", path.display(), len >> 20),
-                Some(w) => debug1!("proven: mapped {} ({} MB) in {mapped:.2} ms, without reading it: another backend read it whole and found it sound while this one waited {w:.1} ms", path.display(), len >> 20),
+                None => debug1!("calipers: mapped {} ({} MB) in {mapped:.2} ms, without reading it: this server found it sound before", path.display(), len >> 20),
+                Some(w) => debug1!("calipers: mapped {} ({} MB) in {mapped:.2} ms, without reading it: another backend read it whole and found it sound while this one waited {w:.1} ms", path.display(), len >> 20),
             }
         } else {
             if let Some(w) = waited.filter(|_| flight.0.is_none()) {
-                debug1!("proven: waited {w:.0} ms for another backend's read of {}, which came on none for 10 s, and reads it whole itself", path.display());
+                debug1!("calipers: waited {w:.0} ms for another backend's read of {}, which came on none for 10 s, and reads it whole itself", path.display());
             }
             let t1 = std::time::Instant::now();
             // (answering a cancel and statement_timeout every 32 MB, 1 to 2 s at 10M rows; and keeping
             // how far it has come, from which the next read goes on if this one is cancelled (round
-            // 24, A1). For tests, `proven_pause_whole_read` in the data directory holds the read at
-            // its first tick, and `proven_pause_whole_read_more` at each later one, after it kept its
+            // 24, A1). For tests, `calipers_pause_whole_read` in the data directory holds the read at
+            // its first tick, and `calipers_pause_whole_read_more` at each later one, after it kept its
             // progress.)
             let from = verified::progress(&seen);
             let mut ahead = LargeRead::new(file);
@@ -3417,7 +3417,7 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
                 return None;
             }
             let resumed = from.map_or(String::new(), |f| format!(", going on from another read's {} MB", (f.0 * 32) >> 20));
-            debug1!("proven: mapped {} ({} MB) in {mapped:.2} ms, read it whole and found it sound in {:.1} ms{resumed}", path.display(), len >> 20, ms(t1));
+            debug1!("calipers: mapped {} ({} MB) in {mapped:.2} ms, read it whole and found it sound in {:.1} ms{resumed}", path.display(), len >> 20, ms(t1));
             // (noted only if nothing changed the file while it was read: a change after the
             // first `fstat` shows in this one)
             if file.metadata().is_ok_and(|after| Seen::of(&after, sum, name) == seen) {
@@ -3436,7 +3436,7 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
         let what = map.failed()?;
         match &stat {
             Some(stat) => once::damaged(path, stat),
-            None => log!("proven: the cache file {} is damaged ({what})", path.display()),
+            None => log!("calipers: the cache file {} is damaged ({what})", path.display()),
         }
         Some(())
     };
@@ -3447,7 +3447,7 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
         // file is read whole again, and is damaged if it fails its checksum now, not an ERROR at
         // every search, insert and VACUUM until something reads it whole; round 39, C6)
         Err(_) if sealed_sum(checksum_ticked(bytes, || pgrx::check_for_interrupts()), id.as_ref()) != word(end) || map.failed().is_some() => return None,
-        Err(e) => error!("proven: {e} ({})", path.display()),
+        Err(e) => error!("calipers: {e} ({})", path.display()),
     };
     read_at_random(&seg);
     // The columns end the cache, after the segment: found from the end, by their size and (a cache
@@ -3464,7 +3464,7 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
         if failed(&map).is_some() {
             return None;
         }
-        error!("proven: the index's filter columns do not fit its rows (REINDEX it)");
+        error!("calipers: the index's filter columns do not fit its rows (REINDEX it)");
     }
     let at_sums = at_sums.unwrap_or_else(|| unreachable!("checked above"));
     let seg_bytes = bytes.len() - at_sums - sums_len;
@@ -3535,7 +3535,7 @@ pub(crate) fn check_plan(index: pg_sys::Relation, meta: &Meta) -> Option<CheckPl
 }
 
 /// `check_file`'s second step: reads the file `plan` names whole, calling `pace` with the bytes read
-/// so far every 32 MB (the periodic verification sleeps there to keep to `proven.verify_io_limit`).
+/// so far every 32 MB (the periodic verification sleeps there to keep to `calipers.verify_io_limit`).
 pub(crate) fn check_planned(plan: &CheckPlan, pace: &mut dyn FnMut(u64)) -> Option<(String, i64, bool)> {
     let (path, want, mask) = match plan {
         CheckPlan::Done(verdict) => return Some(verdict.clone()),
@@ -3579,7 +3579,7 @@ fn check_path(path: &Path, want: &CacheId, pace: &mut dyn FnMut(u64)) -> Option<
         return damaged(name);
     }
     // SAFETY: a read-only map of a file that is only ever replaced by rename, never rewritten.
-    let map = crate::sigbus::Guarded::new(unsafe { Mmap::map(&file) }.unwrap_or_else(|e| error!("proven: could not map {}: {e}", path.display())));
+    let map = crate::sigbus::Guarded::new(unsafe { Mmap::map(&file) }.unwrap_or_else(|e| error!("calipers: could not map {}: {e}", path.display())));
     let _ = map.advise(memmap2::Advice::Sequential);
     let end = map.len() - 16;
     let word = |at: usize| u64::from_le_bytes(map[at..at + 8].try_into().unwrap());
@@ -3650,7 +3650,7 @@ impl Drop for LockedBasis {
 
 /// Locks the pages of the segment's basis in this process's memory (`mlock`) and has the kernel
 /// check the basis once (`Segment::trust_basis`), so that searches that rotate with it (every exact
-/// search, and every search at 1,024 dimensions or fewer: `proven.half_basis`; not those that rotate
+/// search, and every search at 1,024 dimensions or fewer: `calipers.half_basis`; not those that rotate
 /// with its int16 copy, `lock_short`) read it without checking it again. The read checks are there for bytes that change under the map after they
 /// were checked: a page the system dropped and then read again from a damaged block. A locked page
 /// is never dropped. The basis is the largest unit such a search reads whole (512 x 768 floats,
@@ -3661,13 +3661,13 @@ impl Drop for LockedBasis {
 /// lock ends when the map does (`munmap`), with the returned guard, which the map keeps; a child
 /// process does not keep it, nor the trust (the kernel keeps it for this process's id).
 fn lock_basis(seg: &Segment) -> LockedBasis {
-    if seg.check_kind() == proven::CheckKind::None {
+    if seg.check_kind() == calipers::CheckKind::None {
         return LockedBasis(0);
     }
     let locked = lock_pages(seg.basis_bytes(), "basis");
     // (a basis that fails its check is not trusted: searches check it, and report the damage)
     if locked.0 > 0 && !seg.trust_basis() {
-        debug1!("proven: the basis failed its check when it was locked in memory");
+        debug1!("calipers: the basis failed its check when it was locked in memory");
     }
     locked
 }
@@ -3696,7 +3696,7 @@ impl Mapped {
             let locked = lock_pages(self.seg.short_basis_bytes(), "int16 copy of the basis");
             let trusted = locked.0 > 0 && self.seg.trust_short_basis();
             if locked.0 > 0 && !trusted {
-                log!("proven: the int16 copy of the basis in the cache file {} failed its check: this search uses the stored basis, and the cache is made again", self.file.0.display());
+                log!("calipers: the int16 copy of the basis in the cache file {} failed its check: this search uses the stored basis, and the cache is made again", self.file.0.display());
                 self.damaged();
             }
             (locked, trusted)
@@ -3716,14 +3716,14 @@ fn lock_pages(bytes: &[u8], what: &str) -> LockedBasis {
     let (from, to) = (bytes.as_ptr() as usize / page * page, (bytes.as_ptr() as usize + bytes.len()).next_multiple_of(page));
     let held = LOCKED.load(Relaxed);
     if held + (to - from) > LOCK_AT_MOST {
-        debug1!("proven: the {what} ({} kB) not locked in memory: this backend holds {} kB of bases locked, and locks at most {} MB", bytes.len() >> 10, held >> 10, LOCK_AT_MOST >> 20);
+        debug1!("calipers: the {what} ({} kB) not locked in memory: this backend holds {} kB of bases locked, and locks at most {} MB", bytes.len() >> 10, held >> 10, LOCK_AT_MOST >> 20);
         return LockedBasis(0);
     }
     // SAFETY: pages of the map: the section lies in it, and the map covers whole pages, the file's
     // last page too. mlock changes no contents; it reads the pages in and keeps them.
     if unsafe { libc::mlock(from as *const libc::c_void, to - from) } != 0 {
         let e = io::Error::last_os_error();
-        debug1!("proven: the {what} ({} kB) not locked in memory ({e})", bytes.len() >> 10);
+        debug1!("calipers: the {what} ({} kB) not locked in memory ({e})", bytes.len() >> 10);
         return LockedBasis(0);
     }
     LOCKED.fetch_add(to - from, Relaxed);
@@ -3772,7 +3772,7 @@ impl Mapped {
                 let t0 = std::time::Instant::now();
                 match ColumnOrder::of(&self.columns[column], self.seg.rows())? {
                     Some(o) => {
-                        debug1!("proven: made the order of the index's column {} ({} values, {} rows, {} bytes) in {:.1} ms", column + 2, o.keys.len(), o.rows.len(), o.bytes(), t0.elapsed().as_secs_f64() * 1e3);
+                        debug1!("calipers: made the order of the index's column {} ({} values, {} rows, {} bytes) in {:.1} ms", column + 2, o.keys.len(), o.rows.len(), o.bytes(), t0.elapsed().as_secs_f64() * 1e3);
                         let o = Rc::new(o);
                         orders[column] = OrderState::Made(o.clone());
                         Ok(Some(o))
@@ -3820,7 +3820,7 @@ impl Mapped {
     }
 
     pub(crate) fn found_damaged(&self, what: &dyn std::fmt::Display) {
-        warning!("proven: a search of the index's cache read damaged bytes ({what}): the query reads the table instead, and the cache is made again");
+        warning!("calipers: a search of the index's cache read damaged bytes ({what}): the query reads the table instead, and the cache is made again");
         self.damaged();
     }
 
@@ -3829,7 +3829,7 @@ impl Mapped {
         match &self.file {
             (path, Some(stat)) => once::damaged(path, stat),
             (path, None) => {
-                log!("proven: the cache file {} is damaged", path.display());
+                log!("calipers: the cache file {} is damaged", path.display());
                 verified::count_damage();
             }
         }
@@ -3841,7 +3841,7 @@ impl Mapped {
         }
         match &self.file {
             (path, Some(stat)) => once::damaged(path, stat),
-            (path, None) => log!("proven: the cache file {} fails its checksum", path.display()),
+            (path, None) => log!("calipers: the cache file {} fails its checksum", path.display()),
         }
         false
     }
@@ -4055,7 +4055,7 @@ unsafe fn rebuild(index: pg_sys::Relation, meta: &mut Meta) -> Result<Rc<Mapped>
         if !parallel_worker() {
             for (path, stat) in paths.iter().filter_map(|path| fs::metadata(path).ok().map(|s| (path, s))) {
                 if fs::remove_file(path).is_ok() {
-                    log!("proven: the cache file {} has not the length or the checksum it should: it is made again from the index's pages", path.display());
+                    log!("calipers: the cache file {} has not the length or the checksum it should: it is made again from the index's pages", path.display());
                     verified::damaged(&stat);
                 }
             }
@@ -4075,24 +4075,24 @@ unsafe fn rebuild(index: pg_sys::Relation, meta: &mut Meta) -> Result<Rc<Mapped>
                 // says so, at once and not again from the pages in this backend: `mapped_for_fold`
                 // lets VACUUM go on.)
                 Err(e) if source_damaged(&e) => {
-                    let why = format!("proven: the index's pages are damaged: {e} (REINDEX it)");
+                    let why = format!("calipers: the index's pages are damaged: {e} (REINDEX it)");
                     DAMAGED_PAGES.with(|d| d.borrow_mut().insert(rel(index), (meta.generation, why.clone())));
                     return Err(why);
                 }
                 Err(e) => failed = Some(format!("could not build cache file {}: {e}", path.display())),
             }
         }
-        let Some((path, (tmp, len))) = made else { error!("proven: {}", failed.unwrap_or_default()) };
+        let Some((path, (tmp, len))) = made else { error!("calipers: {}", failed.unwrap_or_default()) };
         if let Some(why) = failed {
-            log!("proven: the index's cache went to {} ({why})", path.display());
+            log!("calipers: the index's cache went to {} ({why})", path.display());
         }
         if len == meta.cache_bytes {
-            tmp.publish(&path).unwrap_or_else(|e| error!("proven: could not write cache file {}: {e}", path.display()));
+            tmp.publish(&path).unwrap_or_else(|e| error!("calipers: could not write cache file {}: {e}", path.display()));
             remove_others(&path);
             if let Some(db) = db_of(&path) {
                 sweep(db, None);
             }
-            let file = File::open(&path).unwrap_or_else(|e| error!("proven: could not open cache file {}: {e}", path.display()));
+            let file = File::open(&path).unwrap_or_else(|e| error!("calipers: could not open cache file {}: {e}", path.display()));
             return Ok(map_cache(&path, meta, &file, Check::Own, false).expect("a cache file just written"));
         }
         // SAFETY: as above.
@@ -4102,9 +4102,9 @@ unsafe fn rebuild(index: pg_sys::Relation, meta: &mut Meta) -> Result<Rc<Mapped>
         }
         if meta.fold == 0 {
             // (no dead-row bits go into a build's cache: its pages differ from what the build wrote)
-            warning!("proven: the index's pages do not give the cache its build made (REINDEX it)");
+            warning!("calipers: the index's pages do not give the cache its build made (REINDEX it)");
         }
-        let file = File::open(&*tmp).unwrap_or_else(|e| error!("proven: could not open cache file {}: {e}", tmp.display()));
+        let file = File::open(&*tmp).unwrap_or_else(|e| error!("calipers: could not open cache file {}: {e}", tmp.display()));
         return Ok(map_cache(&tmp, meta, &file, Check::Own, true).expect("a cache file just written"));
         // (the temporary file is removed here; its map lives on)
     }
@@ -4204,9 +4204,9 @@ fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], 
             pgrx::check_for_interrupts();
             watch.stop_if_failed(to);
         };
-        fold.write_on(&mut out[..fold.len()], every, |last| on_threads(fold.len(), last)).unwrap_or_else(|e| error!("proven: {e}"));
+        fold.write_on(&mut out[..fold.len()], every, |last| on_threads(fold.len(), last)).unwrap_or_else(|e| error!("calipers: {e}"));
         if sums_columns(out) != sums_columns(from.bytes) {
-            error!("proven: a fold's segment does not keep the read checks its source keeps");
+            error!("calipers: a fold's segment does not keep the read checks its source keeps");
         }
         let (values, rest) = out[seg_bytes..].split_at_mut(columns * 8 * n);
         let (nulls, sum_bytes) = rest.split_at_mut(columns * 8 * words);
@@ -4255,7 +4255,7 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
         let meta = read_meta(index);
         let (size, end, verdict) = (meta.record_len(), meta.delta_bytes as usize, gone.is_some());
         let mut dead = |id: u64| id != GONE && gone.as_mut().is_some_and(|g| g(id));
-        // `proven.erase_removed`: the rows vacuum removed leave the cache file now (a whole cache
+        // `calipers.erase_removed`: the rows vacuum removed leave the cache file now (a whole cache
         // written without them, not a mask), and their records' bytes after the ctid are zeroed in
         // the pages (codes, or in an index with no segment, the vectors), with those of rows removed
         // before. (Every reader of a record checks for `GONE` before it reads the rest.)
@@ -4269,8 +4269,8 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
                 (meta.model_bytes as usize, meta.rows as usize)
             } else {
                 let mut head = Vec::new();
-                read_run(index, meta.seg_start(), 0, proven::HEAD_BYTES, &mut head);
-                proven::ids_at(&head).unwrap_or_else(|e| error!("proven: {e} (REINDEX it)"))
+                read_run(index, meta.seg_start(), 0, calipers::HEAD_BYTES, &mut head);
+                calipers::ids_at(&head).unwrap_or_else(|e| error!("calipers: {e} (REINDEX it)"))
             };
             let (mut bits, mut ids) = (Vec::new(), Vec::new());
             read_run(index, meta.dead_start, 0, n.div_ceil(8), &mut bits);
@@ -4386,7 +4386,7 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
             let worth = maskable && !erase && chain < (HISTORY / 2) as u64 && 4 * kept >= 3 * from.seg.rows() && unfolded.len() / size < crate::am::fold_line(from.seg.rows());
             if maskable && (worth || !fold_room(&meta).0) {
                 if erase {
-                    warning!("proven: no room for a cache of index \"{}\" without the rows vacuum removed: a mask hides them, and their codes stay in the cache file until a fold has room (proven.erase_removed)", name_of(index));
+                    warning!("calipers: no room for a cache of index \"{}\" without the rows vacuum removed: a mask hides them, and their codes stay in the cache file until a fold has room (calipers.erase_removed)", name_of(index));
                 }
                 let keep = keep.expect("a verdict");
                 let base = from.id.expect("format 5");
@@ -4400,7 +4400,7 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
                     if from.seg.checked() {
                         from.damaged();
                     }
-                    error!("proven: the cache vacuum folds is damaged ({what}): it is made again; run VACUUM again");
+                    error!("calipers: the cache vacuum folds is damaged ({what}): it is made again; run VACUUM again");
                 }
                 let nonce = new_generation().max(1);
                 // (best effort: a node without the mask reads the verdict from the pages instead, `once::forward`)
@@ -4417,7 +4417,7 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
                     }
                 }
                 if let Some(why) = failed {
-                    log!("proven: could not write the mask of index \"{}\" ({why}): each backend reads it from the pages instead", name_of(index));
+                    log!("calipers: could not write the mask of index \"{}\" ({why}): each backend reads it from the pages instead", name_of(index));
                 }
                 (next.fold, next.fold_nonce) = (meta.fold + 1, nonce);
                 // (`next.folded` is the metapage's: the unfolded records stay so, those removed marked gone)
@@ -4447,7 +4447,7 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
                                 next.fold_crowd = crowd as f32;
                             }
                             if let Some(why) = &failed {
-                                log!("proven: the index's cache went to {} ({why})", path.display());
+                                log!("calipers: the index's cache went to {} ({why})", path.display());
                             }
                             written = Some(path);
                             break;
@@ -4461,7 +4461,7 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
                     }
                 }
                 if written.is_none() {
-                    error!("proven: {}", failed.unwrap_or_default());
+                    error!("calipers: {}", failed.unwrap_or_default());
                 }
             }
         } else if removed > 0 || (gone_past > 0 && meta.v5() && meta.bytes > 0) {
@@ -4513,7 +4513,7 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
             change(*block, &|data| ranges.iter().for_each(|&(s, n)| std::ptr::write_bytes(data.add(s), 0, n)));
         }
         if (!bit_pages.is_empty() || !mark_pages.is_empty()) && crate::fault("fold_before_metapage") {
-            error!("proven: injected fault fold_before_metapage");
+            error!("calipers: injected fault fold_before_metapage");
         }
         let mut lsn = 0;
         if next.fold != meta.fold {
@@ -4531,7 +4531,7 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
             // between the two would otherwise leave the metapage naming a cache that is gone.
             if lsn != 0 && !pg_sys::RecoveryInProgress() {
                 if crate::fault("fold_before_flush") {
-                    ereport!(PANIC, PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "proven: injected fault fold_before_flush");
+                    ereport!(PANIC, PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "calipers: injected fault fold_before_flush");
                 }
                 pg_sys::XLogFlush(lsn);
             }
@@ -4643,7 +4643,7 @@ pub(crate) unsafe fn adopt(index: pg_sys::Relation, meta: &Meta, made: &Made, mu
         for record in between.chunks_exact(old_size).filter(|r| word(r, 0) != GONE) {
             let Some(mut new) = encode(record) else { return false };
             if new.len() > next.record_len() {
-                error!("proven: an encoded record is longer than its layout");
+                error!("calipers: an encoded record is longer than its layout");
             }
             new.resize(next.record_len(), 0);
             if next.v5() {

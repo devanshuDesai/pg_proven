@@ -74,7 +74,7 @@ jobs:
           docker exec db psql -h localhost -U postgres -v ON_ERROR_STOP=1 -f /src/packaging/smoke.sql
       - name: The same from the tar file
         run: |
-          docker exec db sh -c 'dpkg -r postgresql-${{ matrix.pg }}-pg-proven && cd /tmp && tar xzf /src/packages/*.tar.gz && ./pg_proven-*/install.sh'
+          docker exec db sh -c 'dpkg -r postgresql-${{ matrix.pg }}-pg-calipers && cd /tmp && tar xzf /src/packages/*.tar.gz && ./pg_calipers-*/install.sh'
           docker exec db createdb -h localhost -U postgres two
           docker exec db psql -h localhost -U postgres -d two -v ON_ERROR_STOP=1 -f /src/packaging/smoke.sql
       - if: failure()
@@ -97,5 +97,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
         run: |
-          cp tools/proven_migrate.py packages/
+          cp tools/calipers_migrate.py packages/
           cd packages && sha256sum * > SHA256SUMS && gh release upload "$TAG" * --clobber

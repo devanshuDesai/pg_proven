@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tools/proven_migrate.py against a real server of each store it reads.
+"""tools/calipers_migrate.py against a real server of each store it reads.
 
     ONCE_ROOT=DIR ONCE_BIN=PG/bin python tests/migrate.py qdrant|weaviate|chroma|milvus|pinecone|opensearch|elasticsearch|standin SERVER_BINARY
 
@@ -718,10 +718,10 @@ def main():
         once.check(f"{name}: a copy stopped at a third and run again beside an application that writes to both stores gives every record, to the last bit",
                    N // 3 <= part < N + n_app[0] and not errors and n_app[0] > 50 and not bad and there == here and scaled <= n_app[0], f"{part:,} rows at the stop; {n_app[0]} writes by the application, errors {errors}; "
                    f"before prune {len(left[0])} differ; after it {len(bad)} of {there:,} {bad[:3]}, {scaled} the same but for their length")
-        found = [float(x) for x in re.findall(r"proven at 0.99, over the connection: found ([0-9.]+)", checked)]
-        once.check(f"{name}: check finds the same, and proven's recall on it at least 0.97", "the same in both" in checked and "DIFFERENT" not in checked and found and min(found) >= 0.97, f"{found}")
-        used = [r[0] for r in node.sql("SELECT indexname FROM pg_indexes WHERE tablename = 'docs' AND indexdef LIKE '%USING proven%' ORDER BY 1")]
-        once.check(f"{name}: each vector has its proven index, which holds the filters", len(used) == {"qdrant": 3, "opensearch": 2, "elasticsearch": 2, "standin": 2}.get(name, 1), f"{used}")
+        found = [float(x) for x in re.findall(r"calipers at 0.99, over the connection: found ([0-9.]+)", checked)]
+        once.check(f"{name}: check finds the same, and calipers's recall on it at least 0.97", "the same in both" in checked and "DIFFERENT" not in checked and found and min(found) >= 0.97, f"{found}")
+        used = [r[0] for r in node.sql("SELECT indexname FROM pg_indexes WHERE tablename = 'docs' AND indexdef LIKE '%USING calipers%' ORDER BY 1")]
+        once.check(f"{name}: each vector has its calipers index, which holds the filters", len(used) == {"qdrant": 3, "opensearch": 2, "elasticsearch": 2, "standin": 2}.get(name, 1), f"{used}")
 
         # two writers of one record (M2 of the review of 0.3.1): A deletes it in the store and is held up; B writes it again to both; then A deletes the row
         lock = re.search(r"SELECT (pg_advisory_xact_lock\(.*\));", made)
@@ -799,16 +799,16 @@ def main():
         mark = tool("check", "--queries", str(root / "q.jsonl"), *two)
         once.check(f"{name}: check takes the user's queries", f"{5 + len(spaces)} searches by embedding" in mark and "your queries" in mark, "")
         # what must not be deleted or filled by mistake
-        node.sql("UPDATE proven_migrate_progress SET source = 'qdrant http://elsewhere docs' WHERE target = 'public.docs2'")
+        node.sql("UPDATE calipers_migrate_progress SET source = 'qdrant http://elsewhere docs' WHERE target = 'public.docs2'")
         wrong = tool("prune", *two, fails=True)
-        node.sql("DELETE FROM proven_migrate_progress WHERE target = 'public.docs2'")
+        node.sql("DELETE FROM calipers_migrate_progress WHERE target = 'public.docs2'")
         unknown = tool("prune", *two, fails=True)
         kept_all = node.one("SELECT count(*) FROM docs2") == here
         node.sql("DROP TABLE docs2")
         again = tool("copy", "--stop-after", "1000", *two)
         full = node.one("SELECT count(*) FROM docs2")
         node.sql("TRUNCATE docs2")
-        node.sql("UPDATE proven_migrate_progress SET done = true, cursor = NULL WHERE target = 'public.docs2'")
+        node.sql("UPDATE calipers_migrate_progress SET done = true, cursor = NULL WHERE target = 'public.docs2'")
         tool("copy", "--stop-after", "1000", *two)
         unfinished = tool("check", "--queries-from-rows", "5", *two, fails=True)
         # 400 rows with ids that the store could hold, one with an id that it could not
@@ -837,11 +837,11 @@ def main():
                    and "Nothing was deleted" in many and safe == full + 400 and rest <= full and "has not ended" in unfinished, f"{full} rows in the table made again; {safe} kept, {rest} after --many")
         node.sql("DROP TABLE docs2")
         tool("copy", "--batch", "2000", *two)
-        node.sql("DROP INDEX docs2_embedding_proven")
+        node.sql("DROP INDEX docs2_embedding_calipers")
         bare = tool("check", *two, fails=True)
         tool("copy", *two)
         tool("check", "--queries-from-rows", "10", *two)
-        once.check(f"{name}: check does not pass a table with no index; copy makes it", "no whole proven index on embedding" in bare, "")
+        once.check(f"{name}: check does not pass a table with no index; copy makes it", "no whole calipers index on embedding" in bare, "")
         # the table's name on another table (M1 of the review of 0.3.1)
         old_rows = node.one("SELECT count(*) FROM docs2")
         node.sql("ALTER TABLE docs2 RENAME TO docs2_kept")
@@ -863,7 +863,7 @@ def main():
             got[f"one like it: {' '.join(step[:2])}"] = "is not the table that this tool filled" in said and "--adopt" in said and node.one("SELECT count(*) FROM docs2") == 2
         # a dump of that table and of the tool's own, restored in another database: the same names there, and other tables
         dump = root / "dump.sql"
-        dump.write_text(node.pg("pg_dump", "-h", "localhost", "-p", node.port, "-U", "bench", "-t", "docs2", "-t", "proven_migrate_progress", "postgres").stdout)
+        dump.write_text(node.pg("pg_dump", "-h", "localhost", "-p", node.port, "-U", "bench", "-t", "docs2", "-t", "calipers_migrate_progress", "postgres").stdout)
         node.sql("CREATE DATABASE restored")
         once.extensions(node, db="restored")
         r = subprocess.run([str(node.bin / "psql"), "-h", "localhost", "-p", str(node.port), "-U", "bench", "-q", "-v", "ON_ERROR_STOP=1", "-d", "restored", "-f", str(dump)], capture_output=True, text=True)
@@ -876,14 +876,14 @@ def main():
         tool("prune", "--wait", "0", *two)
         got["after it, without"] = node.one("SELECT count(*) FROM docs2") == 1
         # a table that someone else filled, of which the tool has no record
-        node.sql("DELETE FROM proven_migrate_progress WHERE target = 'public.docs2'")
+        node.sql("DELETE FROM calipers_migrate_progress WHERE target = 'public.docs2'")
         said = tool("copy", *two, fails=True)
         got["no record"] = "this tool did not make it" in said and node.one("SELECT count(*) FROM docs2") == 1
         node.sql("DROP TABLE docs2")
         node.sql("ALTER TABLE docs2_kept RENAME TO docs2")
         # what 0.3.1 left has no identity: the first step asks, once
         tool("copy", "--adopt", *two)
-        node.sql("ALTER TABLE proven_migrate_progress DROP COLUMN IF EXISTS identity")
+        node.sql("ALTER TABLE calipers_migrate_progress DROP COLUMN IF EXISTS identity")
         said = tool("prune", "--wait", "0", *two, fails=True)
         got["a version before"] = "before 0.3.2" in said and "--adopt" in said and node.one("SELECT count(*) FROM docs2") == old_rows
         tool("prune", "--wait", "0", "--adopt", *two)

@@ -3,7 +3,7 @@
 //! query's vectors, of each one's distance to its nearest member of `doc`. Under cosine, for vectors
 //! of unit length, that is the number of query vectors less ColBERT's MaxSim score (the sum of each
 //! query vector's largest dot product with a member), so the nearest sets by `<<=>>` are those of the
-//! highest MaxSim; `proven_maxsim` gives the score itself.
+//! highest MaxSim; `calipers_maxsim` gives the score itself.
 //!
 //! An index of sets (`vector_set_cosine_ops` and the like) orders by these operators. Its scan reads
 //! one ordered scan of the same index for each query vector (a stream: rows by their nearest member's
@@ -14,7 +14,7 @@
 //! the sum, as the sum of the streams' last bounds. A row met but not scored yet is at least as far
 //! as the sum of its own bounds where streams handed it out and the streams' last bounds where they
 //! did not. The scan hands out the scored row of least distance once no row it has not scored can be
-//! nearer: with every list searched (proven.recall 1, the default), the rows come out exactly in the
+//! nearer: with every list searched (calipers.recall 1, the default), the rows come out exactly in the
 //! operator's order. Scoring a row reads it from the table (and its set from TOAST) and costs about as
 //! much as a few dozen rows of the streams, so a row met is scored only once its bounds can no longer
 //! rise above the next row's distance, or after `LOOKAHEAD` stream rows.
@@ -28,7 +28,7 @@
 
 use crate::am::{self, Kind};
 use pgrx::prelude::*;
-use proven::Metric;
+use calipers::Metric;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 
@@ -41,7 +41,7 @@ pub(crate) const MOST_QUERY_VECTORS: usize = 1024;
 /// The rows each stream's first search prepares for (later searches, four times as many each). A stream
 /// reads about a hundred rows before the scan has its LIMIT (32 query vectors, LIMIT 10, on 25,000
 /// documents of 12 to 52 tokens); from 10 rows, as a scan with no LIMIT starts, it took three searches.
-/// On those documents at 3,000 lists and proven.probes 1, 64 rows took as long at the median and 40%
+/// On those documents at 3,000 lists and calipers.probes 1, 64 rows took as long at the median and 40%
 /// longer on average, 32 rows 2.7 times as long, 256 rows 1.5 times.
 const STREAM_ROWS: usize = 128;
 
@@ -88,7 +88,7 @@ impl Prepared {
         if self.zero.is_empty() {
             self.dim = v.len();
         } else if v.len() != self.dim {
-            error!("proven: different vector dimensions {} and {}", self.dim, v.len());
+            error!("calipers: different vector dimensions {} and {}", self.dim, v.len());
         }
         let s = scale(self.metric, v);
         am::reserve(&mut self.vectors, v.len(), "a query set's vectors");
@@ -103,7 +103,7 @@ impl Prepared {
 }
 
 /// The squared distance between two scaled vectors, summed in eight lanes and then in a fixed order:
-/// the same value wherever it is computed (by the operators, `proven_maxsim` and the index scan).
+/// the same value wherever it is computed (by the operators, `calipers_maxsim` and the index scan).
 /// Copies compiled for AVX2 and AVX-512 do the same operations in the same order (Rust does not fuse
 /// a multiply and an add), so they give the same bits, faster; the one this CPU has is used.
 #[inline(always)]
@@ -207,7 +207,7 @@ impl Near {
     /// no direction: `<=>` from a set to a vector leaves it out too).
     fn add(&mut self, v: &[f32], q: &Prepared) {
         if v.len() != q.dim {
-            error!("proven: different vector dimensions {} and {}", v.len(), q.dim);
+            error!("calipers: different vector dimensions {} and {}", v.len(), q.dim);
         }
         if q.metric == Metric::Cosine && v.iter().all(|&x| x == 0.0) {
             return;
@@ -279,13 +279,13 @@ unsafe fn sets(fcinfo: pg_sys::FunctionCallInfo, metric: Metric) -> Option<f64> 
 }
 
 #[pg_extern(sql = false)]
-fn proven_sets_l2_distance(fcinfo: pg_sys::FunctionCallInfo) -> Option<f64> {
+fn calipers_sets_l2_distance(fcinfo: pg_sys::FunctionCallInfo) -> Option<f64> {
     // SAFETY: the function manager's call (STRICT).
     unsafe { sets(fcinfo, Metric::L2) }
 }
 
 #[pg_extern(sql = false)]
-fn proven_sets_cosine_distance(fcinfo: pg_sys::FunctionCallInfo) -> Option<f64> {
+fn calipers_sets_cosine_distance(fcinfo: pg_sys::FunctionCallInfo) -> Option<f64> {
     // SAFETY: the function manager's call (STRICT).
     unsafe { sets(fcinfo, Metric::Cosine) }
 }
@@ -295,7 +295,7 @@ fn proven_sets_cosine_distance(fcinfo: pg_sys::FunctionCallInfo) -> Option<f64> 
 /// dot product). NULL for a set with no member that is not zero. For the same query, the larger the
 /// score, the smaller `doc <<=>> query`.
 #[pg_extern(sql = false)]
-fn proven_maxsim(fcinfo: pg_sys::FunctionCallInfo) -> Option<f64> {
+fn calipers_maxsim(fcinfo: pg_sys::FunctionCallInfo) -> Option<f64> {
     // SAFETY: the function manager's call (STRICT), as `sets`.
     unsafe {
         let args = (*fcinfo).args.as_slice(2);
@@ -340,7 +340,7 @@ impl Ord for Key {
 struct Stream {
     desc: pg_sys::IndexScanDesc,
     done: bool,
-    /// Done because it handed out `proven.maxsim_depth` rows, not because it ran out.
+    /// Done because it handed out `calipers.maxsim_depth` rows, not because it ran out.
     capped: bool,
     given: usize,
 }
@@ -363,7 +363,7 @@ pub(crate) struct Counts {
     pub(crate) unseen: u64,
     /// Rows scored below a distance already handed out (only when a stream drops rows without proof).
     pub(crate) dropped: u64,
-    /// Did a stream stop at proven.maxsim_depth?
+    /// Did a stream stop at calipers.maxsim_depth?
     pub(crate) capped: bool,
     /// Passes over the table in place of the streams (`Multi::pass`).
     pub(crate) passes: u64,
@@ -485,7 +485,7 @@ impl Multi {
         }
     }
 
-    /// Starts again the streams stopped at proven.maxsim_depth, to twice the depth; false if none was.
+    /// Starts again the streams stopped at calipers.maxsim_depth, to twice the depth; false if none was.
     fn uncap(&mut self) -> bool {
         let mut any = false;
         for s in self.streams.iter_mut().filter(|s| s.capped) {
@@ -526,9 +526,9 @@ impl Multi {
                     return;
                 }
                 error!(
-                    "proven: this MaxSim scan holds more than work_mem allows ({entries} entries of 16 bytes, {others} held by other scans of \
+                    "calipers: this MaxSim scan holds more than work_mem allows ({entries} entries of 16 bytes, {others} held by other scans of \
                      this session, {budget} at most), and the index's predicate calls code of the owner of its table, so that a pass over \
-                     the table cannot take its place in your session; set proven.maxsim_depth, use fewer query vectors, or raise work_mem"
+                     the table cannot take its place in your session; set calipers.maxsim_depth, use fewer query vectors, or raise work_mem"
                 );
             }
             self.held = None;
@@ -631,7 +631,7 @@ impl Multi {
             let id = am::pack(*tid);
             // (A row that a later search of a stream of some lists found nearer than the stream had come
             // has its own bound, below that. Taken to be as far as the stream had come, near rows were never
-            // scored: of 40 nearest sets, proven.probes 1 found 3.)
+            // scored: of 40 nearest sets, calipers.probes 1 found 3.)
             let bound = if self.flat { self.cur[i] } else { value.min(self.cur[i]) };
             let late = bound < self.cur[i];
             const WHAT: &str = "the rows a MaxSim scan met";
@@ -773,11 +773,11 @@ pub(crate) unsafe fn rescan(scan: pg_sys::IndexScanDesc, old: Option<Box<Multi>>
             return None;
         }
         if heap.is_null() || snapshot.is_null() || (*snapshot).snapshot_type != pg_sys::SnapshotType::SNAPSHOT_MVCC {
-            error!("proven: an index scan ordered by a set of vectors needs an MVCC snapshot");
+            error!("calipers: an index scan ordered by a set of vectors needs an MVCC snapshot");
         }
         let column = (*(*index).rd_index).indkey.values.as_slice(1)[0] as i32;
         if column <= 0 {
-            error!("proven: an index on an expression cannot order by a set of vectors; index the column itself");
+            error!("calipers: an index on an expression cannot order by a set of vectors; index the column itself");
         }
         let array_type = *(*index).rd_opcintype;
         let element = pg_sys::get_element_type(array_type);
@@ -826,9 +826,9 @@ pub(crate) unsafe fn rescan(scan: pg_sys::IndexScanDesc, old: Option<Box<Multi>>
                     column,
                     fetch,
                     slot,
-                    streams_memory: child_context(parent, c"proven MaxSim streams"),
-                    keys_memory: child_context(parent, c"proven MaxSim keys"),
-                    row_memory: child_context(parent, c"proven MaxSim row"),
+                    streams_memory: child_context(parent, c"calipers MaxSim streams"),
+                    keys_memory: child_context(parent, c"calipers MaxSim keys"),
+                    row_memory: child_context(parent, c"calipers MaxSim row"),
                     near: Near::default(),
                     recheck: false,
                     bound: None,
@@ -844,11 +844,11 @@ pub(crate) unsafe fn rescan(scan: pg_sys::IndexScanDesc, old: Option<Box<Multi>>
         let array = pg_sys::pg_detoast_datum_copy(key.sk_argument.cast_mut_ptr()).cast::<pg_sys::ArrayType>();
         pg_sys::MemoryContextSwitchTo(old_cx);
         if (*array).elemtype != element {
-            error!("proven: the query's vectors are not of the column's element type");
+            error!("calipers: the query's vectors are not of the column's element type");
         }
         let mut datums = crate::vquery::elements_strict(pg_sys::Datum::from(array.cast::<std::ffi::c_void>()), "a query set's vectors");
         if datums.len() > MOST_QUERY_VECTORS {
-            error!("proven: an index scan ordered by a set of vectors takes at most {MOST_QUERY_VECTORS} query vectors, not {}", datums.len());
+            error!("calipers: an index scan ordered by a set of vectors takes at most {MOST_QUERY_VECTORS} query vectors, not {}", datums.len());
         }
         let mut query = Prepared::new(metric);
         let mut buf = Vec::new();
@@ -1003,7 +1003,7 @@ pub(crate) unsafe fn next(scan: pg_sys::IndexScanDesc, m: &mut Multi) -> bool {
                 return hand_out(scan, m, s, id);
             }
             let all_done = m.live == 0;
-            // Streams stopped at proven.maxsim_depth that met fewer rows than the LIMIT wants go twice as
+            // Streams stopped at calipers.maxsim_depth that met fewer rows than the LIMIT wants go twice as
             // deep before a row past what they prove goes out: a row met later and nearer than one handed
             // out could not be handed out in order. (Red team round 39, A5: at depth 1, a LIMIT of 20 came
             // back with 3 rows.)
@@ -1054,7 +1054,7 @@ pub(crate) unsafe fn next(scan: pg_sys::IndexScanDesc, m: &mut Multi) -> bool {
             }
             if all_done {
                 if top.is_none() && candidate.is_none() {
-                    // Streams stopped at proven.maxsim_depth go twice as deep, rather than hand out fewer rows
+                    // Streams stopped at calipers.maxsim_depth go twice as deep, rather than hand out fewer rows
                     // than there are.
                     if m.uncap() {
                         continue;
@@ -1138,7 +1138,7 @@ struct RowSize {
     vectors: f64,
 }
 
-/// From the table's size, and from the rows that the proven index of its column (`index`, or one the
+/// From the table's size, and from the rows that the calipers index of its column (`index`, or one the
 /// planner knows of) holds, one a vector, as its first page counts them (pg_class counts them only until
 /// an ANALYZE, which writes the table's rows there); without such an index, or with an empty one, the
 /// bytes at `dims` elements of `width` bytes a vector.
@@ -1151,8 +1151,8 @@ unsafe fn row_size(rel: *mut pg_sys::RelOptInfo, relid: pg_sys::Oid, column: i32
         let bytes = if tuples >= 1.0 && pages > 0.0 { (pages + toasted) * page / tuples } else { 32.0 * dims * width };
         let mut index = index;
         if index == pg_sys::InvalidOid && !rel.is_null() {
-            let proven = pg_sys::get_index_am_oid(c"proven".as_ptr(), true);
-            let of_column = |i: &*mut pg_sys::IndexOptInfo| (**i).relam == proven && *(**i).indexkeys == column && (**i).indpred.is_null() && !(**i).hypothetical;
+            let calipers = pg_sys::get_index_am_oid(c"calipers".as_ptr(), true);
+            let of_column = |i: &*mut pg_sys::IndexOptInfo| (**i).relam == calipers && *(**i).indexkeys == column && (**i).indpred.is_null() && !(**i).hypothetical;
             index = pgrx::PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).iter_ptr().find(of_column).map_or(pg_sys::InvalidOid, |i| (*i).indexoid);
         }
         // (a partitioned table's index has no pages)
@@ -1178,7 +1178,7 @@ fn score_us(row: &RowSize, n: f64, dims: f64) -> f64 {
 }
 
 /// Microseconds a stream's first search takes, for `STREAM_ROWS` rows among `entries` vectors: every list
-/// (19 to 26 ms on 97,000 vectors, 72 to 167 ms on 805,000), or `proven.probes` lists (0.5 ms at 1, 1.5
+/// (19 to 26 ms on 97,000 vectors, 72 to 167 ms on 805,000), or `calipers.probes` lists (0.5 ms at 1, 1.5
 /// to 1.8 at 16 to 256).
 fn first_search_us(entries: f64) -> f64 {
     let every = 0.1 * entries + (0.15 * entries).min(15_000.0);
@@ -1203,10 +1203,10 @@ pub(crate) unsafe fn scan_price(query: *mut pg_sys::Node, relid: u32, root: *mut
     }
 }
 
-/// The planner's support function of the MaxSim operators' functions and `proven_maxsim`: what a call
+/// The planner's support function of the MaxSim operators' functions and `calipers_maxsim`: what a call
 /// costs (SupportRequestCost). Any other request is not answered.
 #[pg_extern(sql = false)]
-fn proven_sets_support(request: pgrx::Internal) -> pgrx::Internal {
+fn calipers_sets_support(request: pgrx::Internal) -> pgrx::Internal {
     let answer = request.unwrap().filter(|r| {
         let node = r.cast_mut_ptr::<pg_sys::Node>();
         // SAFETY: a support function's argument is a node; its tag says which.

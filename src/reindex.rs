@@ -6,7 +6,7 @@
 //! and loaded to 800,000 rows had 156 lists, and took 1.75 to 2.3 times as long at equal recall as
 //! the same rows indexed after the load (open-search-bench `lab/vec/grow.py`).
 //!
-//! So after a fold, an index that holds `proven.reindex_growth` times the rows its build had (4 by
+//! So after a fold, an index that holds `calipers.reindex_growth` times the rows its build had (4 by
 //! default; 0 never) is rebuilt by a background worker with `REINDEX INDEX CONCURRENTLY`:
 //! Postgres's own, which builds a new index beside the old one while inserts and queries go on,
 //! adds the rows inserted meanwhile, swaps the two and drops the old one. Standbys replay it as they
@@ -24,7 +24,7 @@
 //! index: on Cohere, with half of 200,000 rows given a new model's vectors in place, the index's
 //! lists had their build's rows, and a query like the new rows took 265 to 393 ms where it took
 //! 0.6 to 0.8 ms (open-search-bench `lab/vec/reembed.py`). So the worker also rebuilds an index
-//! whose last fold of many rows (`store::CROWD_ROWS`) filed them under lists `proven.reindex_growth`
+//! whose last fold of many rows (`store::CROWD_ROWS`) filed them under lists `calipers.reindex_growth`
 //! times as long, for its rows, as the build's are for its own (`Meta::build_crowd`,
 //! `Meta::fold_crowd`), once the rows added since the build reach an eighth of the build's. Where
 //! rows are added as the build's were, the two lengths grow as the index does, and this asks
@@ -64,7 +64,7 @@
 //! It passes over indexes of temporary tables and standbys. An index whose `lists` the user named is
 //! not rebuilt for its growth, since a rebuild keeps that number of lists; it is rebuilt, with the
 //! same `lists`, when vacuum has removed as many rows as its build had, or when rows unlike the
-//! build's crowd its lists `proven.reindex_growth` times past what the index's growth explains.
+//! build's crowd its lists `calipers.reindex_growth` times past what the index's growth explains.
 
 use crate::rebuild::catalog_search_path;
 use crate::store;
@@ -82,7 +82,7 @@ pub(crate) static RECALIBRATE_TIMEOUT: GucSetting<i32> = GucSetting::<i32>::new(
 
 const SLOTS: usize = 64;
 // (a new name with the new size: a server that loaded the 16-slot library keeps its table)
-const NAME: &CStr = c"pg_proven reindexes 2";
+const NAME: &CStr = c"pg_calipers reindexes 2";
 
 // A slot's states.
 const FREE: u32 = 0;
@@ -199,7 +199,7 @@ fn crowded(meta: &store::Meta, g: f64, named: bool) -> bool {
     meta.build_crowd > 0.0 && meta.fold_crowd as f64 >= g * grown * meta.build_crowd as f64 && 8 * (now - built) >= built
 }
 
-/// Whether automatic rebuilds are on (`proven.reindex_growth` not 0).
+/// Whether automatic rebuilds are on (`calipers.reindex_growth` not 0).
 pub(crate) fn automatic() -> bool {
     growth() > 0.0
 }
@@ -319,10 +319,10 @@ unsafe fn register(i: usize, oid: u32) -> bool {
     }
     // SAFETY: all zeros is an empty worker description, filled in below.
     let mut w: pg_sys::BackgroundWorker = unsafe { std::mem::zeroed() };
-    put(&mut w.bgw_name, format!("proven reindex of index {oid}").as_bytes());
-    put(&mut w.bgw_type, b"proven reindex");
-    put(&mut w.bgw_library_name, b"pg_proven");
-    put(&mut w.bgw_function_name, b"proven_reindex_main");
+    put(&mut w.bgw_name, format!("calipers reindex of index {oid}").as_bytes());
+    put(&mut w.bgw_type, b"calipers reindex");
+    put(&mut w.bgw_library_name, b"pg_calipers");
+    put(&mut w.bgw_function_name, b"calipers_reindex_main");
     w.bgw_flags = (pg_sys::BGWORKER_SHMEM_ACCESS | pg_sys::BGWORKER_BACKEND_DATABASE_CONNECTION) as std::ffi::c_int;
     w.bgw_start_time = pg_sys::BgWorkerStartTime::BgWorkerStart_ConsistentState;
     w.bgw_restart_time = pg_sys::BGW_NEVER_RESTART;
@@ -385,9 +385,9 @@ unsafe fn start(db: u32, oid: u32, owner: u32) {
 }
 
 /// The automatic REINDEXes of this server's indexes: queued, starting, running, or failed and
-/// waiting (round 25, A8); `proven_reindexes` shows the current database's.
+/// waiting (round 25, A8); `calipers_reindexes` shows the current database's.
 #[pg_extern(volatile, parallel_safe)]
-fn proven_reindexes_info() -> TableIterator<'static, (name!(database, pg_sys::Oid), name!(index, pg_sys::Oid), name!(state, String), name!(pid, i32), name!(since, Option<pgrx::datum::TimestampWithTimeZone>), name!(next_try, Option<pgrx::datum::TimestampWithTimeZone>))> {
+fn calipers_reindexes_info() -> TableIterator<'static, (name!(database, pg_sys::Oid), name!(index, pg_sys::Oid), name!(state, String), name!(pid, i32), name!(since, Option<pgrx::datum::TimestampWithTimeZone>), name!(next_try, Option<pgrx::datum::TimestampWithTimeZone>))> {
     let mut rows = Vec::new();
     // (other databases' rows only to members of pg_monitor: round 28, A4)
     // SAFETY: the session's user, the catalog's role membership, and this backend's database.
@@ -416,17 +416,17 @@ fn proven_reindexes_info() -> TableIterator<'static, (name!(database, pg_sys::Oi
 
 extension_sql!(
     r#"
--- The automatic REINDEXes of the current database's proven indexes: queued (one runs at a time on
+-- The automatic REINDEXes of the current database's calipers indexes: queued (one runs at a time on
 -- the server), starting, running, or failed (four tries, then the index waits an hour: next_try).
-CREATE VIEW proven_reindexes AS
+CREATE VIEW calipers_reindexes AS
 SELECT r.index::pg_catalog.regclass AS index, r.index AS index_oid, r.state, r.pid, r.since, r.next_try
-FROM @extschema@.proven_reindexes_info() r,
+FROM @extschema@.calipers_reindexes_info() r,
      (SELECT oid FROM pg_catalog.pg_database WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database()) d
 WHERE r.database OPERATOR(pg_catalog.=) d.oid;
-GRANT SELECT ON proven_reindexes TO pg_monitor;
+GRANT SELECT ON calipers_reindexes TO pg_monitor;
 "#,
-    name = "proven_reindexes_view",
-    requires = [proven_reindexes_info]
+    name = "calipers_reindexes_view",
+    requires = [calipers_reindexes_info]
 );
 
 thread_local! {
@@ -438,7 +438,7 @@ thread_local! {
 /// The worker's entry point: `arg` is its slot.
 #[pg_guard]
 #[no_mangle]
-pub extern "C-unwind" fn proven_reindex_main(arg: pg_sys::Datum) {
+pub extern "C-unwind" fn calipers_reindex_main(arg: pg_sys::Datum) {
     let i = arg.value();
     let Some(t) = shared() else { return };
     // SAFETY: a background worker's start, as the fold worker's.
@@ -506,10 +506,10 @@ pub extern "C-unwind" fn proven_reindex_main(arg: pg_sys::Datum) {
             true
         });
         if !paused {
-            log!("proven: the REINDEX of index {} is not tried again now: {MAX_PAUSED} other REINDEXes wait to try again", u32::from(oid));
+            log!("calipers: the REINDEX of index {} is not tried again now: {MAX_PAUSED} other REINDEXes wait to try again", u32::from(oid));
             break;
         }
-        log!("proven: the REINDEX of index {} is tried again in {minutes} min", u32::from(oid));
+        log!("calipers: the REINDEX of index {} is tried again in {minutes} min", u32::from(oid));
         // SAFETY: a worker of the server, its slot paused; then a connected worker, outside a
         // transaction.
         unsafe {
@@ -535,7 +535,7 @@ pub extern "C-unwind" fn proven_reindex_main(arg: pg_sys::Datum) {
         }
     }
     if !done {
-        log!("proven: index {} was not rebuilt; a fold an hour or more from now tries it again", u32::from(oid));
+        log!("calipers: index {} was not rebuilt; a fold an hour or more from now tries it again", u32::from(oid));
     }
     locked(t, || {
         let s = &t.slots[i];
@@ -573,7 +573,7 @@ unsafe fn settings() {
 }
 
 /// Waits `ms` milliseconds; SIGTERM ends the worker, and SIGHUP rereads the configuration (so
-/// that a `proven.reindex_growth` of 0 set meanwhile holds).
+/// that a `calipers.reindex_growth` of 0 set meanwhile holds).
 unsafe fn pause(ms: u64) {
     let t0 = std::time::Instant::now();
     // SAFETY: the worker's own latch and flags.
@@ -671,7 +671,7 @@ impl Target {
     }
 }
 
-/// One try: rebuilds index `oid` with REINDEX CONCURRENTLY if it is still a valid proven index
+/// One try: rebuilds index `oid` with REINDEX CONCURRENTLY if it is still a valid calipers index
 /// that has outgrown its lists, and drops what a REINDEX that stopped left. Whether there is
 /// nothing to try again (done, or no longer needed). `last` is the index as an earlier try found
 /// it: if that try's REINDEX swapped the new index in and then stopped, `oid` is now the old index
@@ -742,17 +742,17 @@ fn room(target: &Target) -> bool {
         None
     };
     if let Some(why) = &short {
-        log!("proven: index \"{}\" holds {}, but {why}: not rebuilt", target.shown(), target.held());
+        log!("calipers: index \"{}\" holds {}, but {why}: not rebuilt", target.shown(), target.held());
     }
     short.is_none()
 }
 
 /// The REINDEX itself, of the index the target names if that is still `oid`. Whether it was done,
-/// and how many queries a table `proven_calibrate` stored for the old index was measured on (0:
+/// and how many queries a table `calipers_calibrate` stored for the old index was measured on (0:
 /// none).
 unsafe fn rebuild(target: &Target, oid: pg_sys::Oid) -> (bool, u32) {
     let t0 = std::time::Instant::now();
-    // How many queries a table `proven_calibrate` stored was measured on (0: none stored), read
+    // How many queries a table `calipers_calibrate` stored was measured on (0: none stored), read
     // with the index held, so that no calibration stored after the read goes unreported.
     let calibrated = Cell::new(0u32);
     // SAFETY: a connected worker, outside a transaction, holding the table and the index.
@@ -773,7 +773,7 @@ unsafe fn rebuild(target: &Target, oid: pg_sys::Oid) -> (bool, u32) {
     crate::am::REBUILD_NORM.set(None);
     if done {
         log!(
-            "proven: index \"{}\" held {}: rebuilt it with REINDEX CONCURRENTLY in {:.1} s",
+            "calipers: index \"{}\" held {}: rebuilt it with REINDEX CONCURRENTLY in {:.1} s",
             target.shown(),
             target.held(),
             t0.elapsed().as_secs_f64()
@@ -794,21 +794,21 @@ unsafe fn swapped(target: &Target, oid: pg_sys::Oid) -> bool {
     };
     let swapped = looked && now.get() != pg_sys::InvalidOid && now.get() != oid;
     if swapped {
-        log!("proven: the REINDEX of index \"{}\" stopped after it put the new index in place of the old", target.shown());
+        log!("calipers: the REINDEX of index \"{}\" stopped after it put the new index in place of the old", target.shown());
     }
     swapped
 }
 
 /// After a rebuild, with nothing held: other lists need other measurements, so the new index has
 /// the build's recall table alone. If it has a `calibrate_with` query (REINDEX CONCURRENTLY
-/// carries the option over), `proven_recalibrate` measures the table again on that query's rows,
+/// carries the option over), `calipers_recalibrate` measures the table again on that query's rows,
 /// run as the table's owner, the role this worker is; if not, and the old index had a table
-/// `proven_calibrate` stored (`calibrated` queries), a warning says the rebuild cleared it.
+/// `calipers_calibrate` stored (`calibrated` queries), a warning says the rebuild cleared it.
 ///
 /// The measurement runs as Postgres runs an index's expressions in maintenance (ANALYZE, REINDEX):
 /// in a security-restricted operation, here also in a read-only transaction, so that the query
 /// can neither change the session nor write a table; and it stops after
-/// `proven.recalibrate_timeout`. Each way it does not measure is logged.
+/// `calipers.recalibrate_timeout`. Each way it does not measure is logged.
 unsafe fn after_rebuild(target: &Target, calibrated: u32) {
     enum Found {
         Measured(i32),
@@ -825,7 +825,7 @@ unsafe fn after_rebuild(target: &Target, calibrated: u32) {
             let (mut user, mut context) = (pg_sys::InvalidOid, 0);
             pg_sys::GetUserIdAndSecContext(&mut user, &mut context);
             pg_sys::SetUserIdAndSecContext(user, context | pg_sys::SECURITY_RESTRICTED_OPERATION as i32);
-            // (the index of that name in the index's schema, if it is still a valid proven index
+            // (the index of that name in the index's schema, if it is still a valid calipers index
             // of the table: a rename or a drop since the rebuild leaves nothing to measure)
             let oid = pg_sys::get_relname_relid(target.name.as_ptr(), target.namespace);
             let result = if oid == pg_sys::InvalidOid {
@@ -835,11 +835,11 @@ unsafe fn after_rebuild(target: &Target, calibrated: u32) {
                     let mut row = None;
                     for r in c.select(
                         "SELECT x.indrelid OPERATOR(pg_catalog.=) $2 AND x.indisvalid
-                                AND i.relam OPERATOR(pg_catalog.=) (SELECT a.oid FROM pg_catalog.pg_am a WHERE a.amname OPERATOR(pg_catalog.=) 'proven'),
+                                AND i.relam OPERATOR(pg_catalog.=) (SELECT a.oid FROM pg_catalog.pg_am a WHERE a.amname OPERATOR(pg_catalog.=) 'calipers'),
                             EXISTS (SELECT FROM pg_catalog.pg_options_to_table(i.reloptions) o WHERE o.option_name OPERATOR(pg_catalog.=) 'calibrate_with'),
                             (SELECT pg_catalog.quote_ident(n.nspname::pg_catalog.text) FROM pg_catalog.pg_extension e
                              JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) e.extnamespace
-                             WHERE e.extname OPERATOR(pg_catalog.=) 'pg_proven')
+                             WHERE e.extname OPERATOR(pg_catalog.=) 'pg_calipers')
                          FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class i ON i.oid OPERATOR(pg_catalog.=) x.indexrelid
                          WHERE x.indexrelid OPERATOR(pg_catalog.=) $1",
                         None,
@@ -850,18 +850,18 @@ unsafe fn after_rebuild(target: &Target, calibrated: u32) {
                     let schema = match row {
                         Some((true, true, Some(schema))) => schema,
                         Some((true, false, _)) => return Ok(Found::NoOption),
-                        Some((true, true, None)) => return Ok(Found::Skipped("pg_proven's schema was not found")),
-                        _ => return Ok(Found::Skipped("the index of its name is not a valid proven index of its table now")),
+                        Some((true, true, None)) => return Ok(Found::Skipped("pg_calipers's schema was not found")),
+                        _ => return Ok(Found::Skipped("the index of its name is not a valid calipers index of its table now")),
                     };
                     if limit > 0 {
                         pg_sys::enable_timeout_after(pg_sys::TimeoutId::STATEMENT_TIMEOUT, limit);
                     }
                     // (two statements: the second reads the table the first stored)
-                    // (exact argument types: an overload in pg_proven's schema cannot capture the call,
+                    // (exact argument types: an overload in pg_calipers's schema cannot capture the call,
                     // red team round 34, T3)
-                    c.update(&format!("SELECT pg_catalog.count(*) FROM {schema}.proven_recalibrate($1::pg_catalog.regclass)"), None, &[oid.into()])?;
+                    c.update(&format!("SELECT pg_catalog.count(*) FROM {schema}.calipers_recalibrate($1::pg_catalog.regclass)"), None, &[oid.into()])?;
                     let mut queries = 0;
-                    for r in c.select(&format!("SELECT c.queries FROM {schema}.proven_calibration($1::pg_catalog.oid) c LIMIT 1"), None, &[oid.into()])? {
+                    for r in c.select(&format!("SELECT c.queries FROM {schema}.calipers_calibration($1::pg_catalog.oid) c LIMIT 1"), None, &[oid.into()])? {
                         queries = r.get::<i32>(1)?.unwrap_or(0);
                     }
                     Ok::<_, pgrx::spi::SpiError>(Found::Measured(queries))
@@ -880,7 +880,7 @@ unsafe fn after_rebuild(target: &Target, calibrated: u32) {
     let cleared = || {
         if calibrated > 0 {
             warning!(
-                "proven: the rebuild of index \"{}\" cleared the table proven_calibrate measured on {} queries; proven.recall reads the build's table until proven_calibrate runs again (an index's calibrate_with option has the rebuild measure it again)",
+                "calipers: the rebuild of index \"{}\" cleared the table calipers_calibrate measured on {} queries; calipers.recall reads the build's table until calipers_calibrate runs again (an index's calibrate_with option has the rebuild measure it again)",
                 target.shown(),
                 calibrated
             );
@@ -888,15 +888,15 @@ unsafe fn after_rebuild(target: &Target, calibrated: u32) {
     };
     match found.into_inner() {
         Some(Found::Measured(n)) => log!(
-            "proven: measured the recall table of index \"{}\" again on {} queries of its calibrate_with query in {:.1} s",
+            "calipers: measured the recall table of index \"{}\" again on {} queries of its calibrate_with query in {:.1} s",
             target.shown(),
             n,
             t0.elapsed().as_secs_f64()
         ),
         Some(Found::NoOption) => cleared(),
-        Some(Found::Skipped(why)) => log!("proven: the recall table of rebuilt index \"{}\" was not measured again: {why}", target.shown()),
+        Some(Found::Skipped(why)) => log!("calipers: the recall table of rebuilt index \"{}\" was not measured again: {why}", target.shown()),
         None if !done => warning!(
-            "proven: the measurement of the recall table of rebuilt index \"{}\" stopped (see the log line before); proven.recall reads the build's table until proven_recalibrate runs again",
+            "calipers: the measurement of the recall table of rebuilt index \"{}\" stopped (see the log line before); calipers.recall reads the build's table until calipers_recalibrate runs again",
             target.shown()
         ),
         None => {}
@@ -962,7 +962,7 @@ unsafe fn run(sql: &CStr) {
     }
 }
 
-/// The index `oid`, if it is a valid proven index of this node that has outgrown its lists.
+/// The index `oid`, if it is a valid calipers index of this node that has outgrown its lists.
 unsafe fn look(oid: pg_sys::Oid) -> Option<Target> {
     // SAFETY: catalog lookups and an index open in the worker's transaction.
     unsafe {
@@ -971,12 +971,12 @@ unsafe fn look(oid: pg_sys::Oid) -> Option<Target> {
             return None;
         }
         let ours = (*(*rel).rd_rel).relkind == pg_sys::RELKIND_INDEX as std::ffi::c_char
-            && (*(*rel).rd_rel).relam == pg_sys::get_index_am_oid(c"proven".as_ptr(), true);
+            && (*(*rel).rd_rel).relam == pg_sys::get_index_am_oid(c"calipers".as_ptr(), true);
         let target = if ours {
             let meta = store::read_meta(rel);
             if (*(*rel).rd_rel).relowner != pg_sys::GetUserId() {
                 // (a new owner: the next fold starts a worker as that role)
-                log!("proven: index {} has a new owner since its fold: not rebuilt by this worker", u32::from(oid));
+                log!("calipers: index {} has a new owner since its fold: not rebuilt by this worker", u32::from(oid));
                 pg_sys::relation_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
                 return None;
             }
@@ -1050,7 +1050,7 @@ unsafe fn hold(rels: &[pg_sys::Oid], target: &Target) -> bool {
         })
     };
     if asked && !got {
-        log!("proven: index \"{}\": its table was not free for {} min: not rebuilt now", target.shown(), HOLD_WAIT / 60);
+        log!("calipers: index \"{}\": its table was not free for {} min: not rebuilt now", target.shown(), HOLD_WAIT / 60);
     }
     asked && got
 }
@@ -1084,7 +1084,7 @@ fn leftover_of(name: &[u8], index: &[u8]) -> bool {
     !stem.is_empty() && index.starts_with(stem)
 }
 
-/// Drops what an interrupted REINDEX CONCURRENTLY of the index left on its table: invalid proven
+/// Drops what an interrupted REINDEX CONCURRENTLY of the index left on its table: invalid calipers
 /// indexes in its schema named after it. The caller holds the table (`hold`), so no REINDEX or
 /// CREATE INDEX CONCURRENTLY is under way there that could own one; each is dropped with DROP
 /// INDEX CONCURRENTLY. Whether none is left.
@@ -1100,7 +1100,7 @@ unsafe fn drop_leftovers(target: &Target) -> bool {
                     "SELECT i.indexrelid FROM pg_catalog.pg_index i
                      JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) i.indexrelid
                      JOIN pg_catalog.pg_am a ON a.oid OPERATOR(pg_catalog.=) c.relam
-                     WHERE i.indrelid OPERATOR(pg_catalog.=) $1 AND NOT i.indisvalid AND a.amname OPERATOR(pg_catalog.=) 'proven'::pg_catalog.name",
+                     WHERE i.indrelid OPERATOR(pg_catalog.=) $1 AND NOT i.indisvalid AND a.amname OPERATOR(pg_catalog.=) 'calipers'::pg_catalog.name",
                     None,
                     &[target.table.into()],
                 )?;
@@ -1144,7 +1144,7 @@ unsafe fn drop_leftovers(target: &Target) -> bool {
             });
             release(&[o]);
             if dropped {
-                log!("proven: dropped index \"{shown}\", left by an earlier REINDEX CONCURRENTLY");
+                log!("calipers: dropped index \"{shown}\", left by an earlier REINDEX CONCURRENTLY");
             }
             if !done {
                 return false;
@@ -1170,7 +1170,7 @@ unsafe fn top_level(what: &str, snapshot: bool, f: impl FnOnce()) -> bool {
     unsafe {
         let statement = pg_sys::AllocSetContextCreateInternal(
             pg_sys::TopMemoryContext,
-            c"proven reindex statement".as_ptr(),
+            c"calipers reindex statement".as_ptr(),
             pg_sys::ALLOCSET_DEFAULT_MINSIZE as usize,
             pg_sys::ALLOCSET_DEFAULT_INITSIZE as usize,
             pg_sys::ALLOCSET_DEFAULT_MAXSIZE as usize,
@@ -1223,7 +1223,7 @@ unsafe fn top_level(what: &str, snapshot: bool, f: impl FnOnce()) -> bool {
         pg_sys::PortalContext = outer_portal;
         pg_sys::MemoryContextDelete(statement);
         if let Some(message) = &failed {
-            log!("proven: {what} stopped ({message})");
+            log!("calipers: {what} stopped ({message})");
         }
         failed.is_none()
     }

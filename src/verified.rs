@@ -19,7 +19,7 @@
 //!   renamed over) has another change time or inode: read whole again. So is one changed while a
 //!   backend read it whole: that backend `fstat`s it before and after, and notes it only if the two
 //!   agree. (A write through a shared map of the file changes its times on disk file systems, but
-//!   not on tmpfs, where `proven.cache_dir` may be: only a process of the server's own user could
+//!   not on tmpfs, where `calipers.cache_dir` may be: only a process of the server's own user could
 //!   do that, and none of ours does.)
 //! - a fold or a rebuild writes a new file (a new inode, and for a fold a new name), which its
 //!   writer notes; a note of the file it replaced matches nothing any more;
@@ -27,7 +27,7 @@
 //!   crashed takes its notes with it;
 //! - a file whose bytes change under the file system without its knowing (bad media, a fault below
 //!   it, a write to the device) keeps its times: it is not read again until a check reads it whole
-//!   (`proven_verify`) or the server restarts. A backend that has the file mapped never reads it
+//!   (`calipers_verify`) or the server restarts. A backend that has the file mapped never reads it
 //!   again either. So a backend that finds a file damaged, by any read of it whole, forgets its note
 //!   and counts the damage (`damaged`); every backend compares that count with the one it saw last
 //!   before it uses a map it holds, and drops all its maps when it changed
@@ -53,9 +53,9 @@ const SLOTS: usize = 65_536;
 const WAYS: usize = 8;
 /// The table's name in the DSM registry: a library of another layout, loaded by new backends
 /// while older ones still run, must not take this one's segment for its own (change the number).
-const NAME: &std::ffi::CStr = c"pg_proven verified caches 2";
+const NAME: &std::ffi::CStr = c"pg_calipers verified caches 2";
 /// The count of cache files found damaged in this run of the server, a segment of its own.
-const DAMAGE: &std::ffi::CStr = c"pg_proven damaged caches 1";
+const DAMAGE: &std::ffi::CStr = c"pg_calipers damaged caches 1";
 
 /// A slot: its sequence number (odd while being written, 0 if never), then a `Seen`.
 #[repr(C)]
@@ -236,7 +236,7 @@ fn forget(dev: u64, ino: u64) {
 /// and inode, under a sequence number as the notes are (a writer that finds it being written gives
 /// up; a reader that finds it written meanwhile does not trust it). The table is shared memory, gone
 /// with a restart as the notes are.
-const PROGRESS: &std::ffi::CStr = c"pg_proven read progress 1";
+const PROGRESS: &std::ffi::CStr = c"pg_calipers read progress 1";
 const PSLOTS: usize = 4_096;
 
 /// A slot: its sequence number, then the file's `Seen` (7 words), the chunks read and the lanes.

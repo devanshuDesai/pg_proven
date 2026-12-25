@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""Moves embeddings to a proven index, and checks the move.
+"""Moves embeddings to a calipers index, and checks the move.
 
 From pgvector, in the same table, while the application runs:
 
-    proven_migrate.py pgvector --dsn DSN --table items --column embedding --filter tenant_id build
-    proven_migrate.py pgvector --dsn DSN --table items --column embedding compare
-    proven_migrate.py pgvector --dsn DSN --table items --column embedding switch   # the searches use proven
-    proven_migrate.py pgvector --dsn DSN --table items --column embedding finish   # drops the old index
+    calipers_migrate.py pgvector --dsn DSN --table items --column embedding --filter tenant_id build
+    calipers_migrate.py pgvector --dsn DSN --table items --column embedding compare
+    calipers_migrate.py pgvector --dsn DSN --table items --column embedding switch   # the searches use calipers
+    calipers_migrate.py pgvector --dsn DSN --table items --column embedding finish   # drops the old index
 
 Between `switch` and `finish`, `back` gives the searches the old index again; then `switch` before `finish`.
 
 From Qdrant, Weaviate, Chroma, Milvus, Pinecone, OpenSearch or Elasticsearch, into a new table:
 
-    proven_migrate.py qdrant --url http://localhost:6333 --name docs --dsn DSN --table docs look
-    proven_migrate.py qdrant --url http://localhost:6333 --name docs --dsn DSN --table docs --filter tenant_id:bigint create
-    proven_migrate.py qdrant --url http://localhost:6333 --name docs --dsn DSN --table docs --filter tenant_id:bigint copy
-    proven_migrate.py qdrant --url http://localhost:6333 --name docs --dsn DSN --table docs prune
-    proven_migrate.py qdrant --url http://localhost:6333 --name docs --dsn DSN --table docs check
+    calipers_migrate.py qdrant --url http://localhost:6333 --name docs --dsn DSN --table docs look
+    calipers_migrate.py qdrant --url http://localhost:6333 --name docs --dsn DSN --table docs --filter tenant_id:bigint create
+    calipers_migrate.py qdrant --url http://localhost:6333 --name docs --dsn DSN --table docs --filter tenant_id:bigint copy
+    calipers_migrate.py qdrant --url http://localhost:6333 --name docs --dsn DSN --table docs prune
+    calipers_migrate.py qdrant --url http://localhost:6333 --name docs --dsn DSN --table docs check
 
 `create` makes the table and prints what the application runs to write to both stores. `copy` can be stopped and run again: it
 goes on from the last batch it committed. A row that is in the table already stays as it is, so an application that writes to
@@ -35,7 +35,7 @@ CASTS = {"text", "bigint", "integer", "float8", "numeric", "boolean", "uuid"}
 
 
 def stop(message):
-    sys.exit(f"proven_migrate: {message}")
+    sys.exit(f"calipers_migrate: {message}")
 
 
 # ---- the stores to read from ----
@@ -508,7 +508,7 @@ def column(name):
     return re.sub(r"\W", "_", name) if name else "embedding"
 
 
-def names_for(table, col, ops, end="_proven"):
+def names_for(table, col, ops, end="_calipers"):
     """The names that an index may take, the plain one first. Postgres keeps 63 bytes of a name, and `a_b`.`c` and `a`.`b_c` would
     give one name: then a hash of the whole is put in."""
     whole = f"{table}_{col}{end}"
@@ -516,11 +516,11 @@ def names_for(table, col, ops, end="_proven"):
     return ([whole] if len(whole.encode()) <= 63 else []) + [hashed]
 
 
-def index_name(conn, schema, table, col, ops, end="_proven"):
-    """The name for the proven index on a column: one that names it already, or a free one."""
+def index_name(conn, schema, table, col, ops, end="_calipers"):
+    """The name for the calipers index on a column: one that names it already, or a free one."""
     whole, hashed = f"{table}_{col}{end}", names_for(table, col, ops, end)[-1]
     for name in names_for(table, col, ops, end):
-        got = conn.execute("""SELECT x.indrelid = to_regclass(%s) AND x.indpred IS NULL AND o.opcname = %s AND m.amname = 'proven'
+        got = conn.execute("""SELECT x.indrelid = to_regclass(%s) AND x.indpred IS NULL AND o.opcname = %s AND m.amname = 'calipers'
                 AND x.indkey[0] = (SELECT attnum FROM pg_attribute WHERE attrelid = x.indrelid AND attname = %s)
             FROM pg_class c LEFT JOIN pg_index x ON x.indexrelid = c.oid LEFT JOIN pg_opclass o ON o.oid = x.indclass[0] LEFT JOIN pg_am m ON m.oid = c.relam
             WHERE c.oid = to_regclass(%s)""", (written([(None, schema, table)]), ops, col, written([(None, schema, name)]))).fetchone()
@@ -599,10 +599,10 @@ def source_of(a):
 
 def progress(conn, a):
     """What the last `copy` into the table left: its cursor, the rows written, whether it ended, and which table that was."""
-    if not conn.execute("SELECT to_regclass('public.proven_migrate_progress')").fetchone()[0]:
+    if not conn.execute("SELECT to_regclass('public.calipers_migrate_progress')").fetchone()[0]:
         return None
     # (as JSON: a version before 0.3.2 made the table without this column)
-    got = conn.execute("SELECT source, cursor, copied, done, to_jsonb(p) ->> 'identity' FROM public.proven_migrate_progress p WHERE target = %s", (".".join(qualified(a.table)),)).fetchone()
+    got = conn.execute("SELECT source, cursor, copied, done, to_jsonb(p) ->> 'identity' FROM public.calipers_migrate_progress p WHERE target = %s", (".".join(qualified(a.table)),)).fetchone()
     if got and got[0] != source_of(a):
         stop(f"{a.table} was filled from {got[0]}, not {source_of(a)}")
     return got and got[1:]
@@ -616,16 +616,16 @@ def identity(conn, a):
 
 def note(conn, a, cursor=None, copied=0, done=False):
     """Records how far the copy into the table is, and which table that is."""
-    conn.execute("""INSERT INTO public.proven_migrate_progress (target, source, cursor, copied, done, identity) VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (target)
+    conn.execute("""INSERT INTO public.calipers_migrate_progress (target, source, cursor, copied, done, identity) VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (target)
         DO UPDATE SET source = excluded.source, cursor = excluded.cursor, copied = excluded.copied, done = excluded.done, identity = excluded.identity""",
                  (".".join(qualified(a.table)), source_of(a), None if cursor is None else json.dumps(cursor), copied, done, identity(conn, a)))
 
 
 def ledger(conn):
     """The table that keeps the progress of each copy."""
-    conn.execute("CREATE TABLE IF NOT EXISTS public.proven_migrate_progress (target text PRIMARY KEY, source text NOT NULL, cursor jsonb, copied bigint NOT NULL, done boolean NOT NULL, identity text)")
-    if not conn.execute("SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'public.proven_migrate_progress'::regclass AND attname = 'identity')").fetchone()[0]:
-        conn.execute("ALTER TABLE public.proven_migrate_progress ADD COLUMN identity text")  # (a version before 0.3.2 made it)
+    conn.execute("CREATE TABLE IF NOT EXISTS public.calipers_migrate_progress (target text PRIMARY KEY, source text NOT NULL, cursor jsonb, copied bigint NOT NULL, done boolean NOT NULL, identity text)")
+    if not conn.execute("SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'public.calipers_migrate_progress'::regclass AND attname = 'identity')").fetchone()[0]:
+        conn.execute("ALTER TABLE public.calipers_migrate_progress ADD COLUMN identity text")  # (a version before 0.3.2 made it)
 
 
 def same_table(conn, a):
@@ -684,7 +684,7 @@ def create(conn, a, store):
     ledger(conn)
     if not conn.execute(sql.SQL("SELECT EXISTS (SELECT FROM {})").format(sql.Identifier(schema, table))).fetchone()[0]:
         # (a new table, or one dropped or emptied since: the copy starts at the first record)
-        conn.execute("DELETE FROM public.proven_migrate_progress WHERE target = %s", (f"{schema}.{table}",))
+        conn.execute("DELETE FROM public.calipers_migrate_progress WHERE target = %s", (f"{schema}.{table}",))
         note(conn, a)
     elif not progress(conn, a) and not a.adopt:
         stop(f"{a.table} has rows, and this tool did not make it: prune would delete those that the source does not have. Give a table of another name. If every row there is from this source, pass --adopt")
@@ -707,8 +707,8 @@ def write(conn, a, store, rows):
     ids = sql.SQL(", ").join(map(sql.Identifier, cols))
     with conn.cursor() as cur:
         make = [sql.SQL("{} {}").format(sql.Identifier(c), sql.SQL(k)) for c, k in zip(cols, kinds)]
-        cur.execute(sql.SQL("CREATE TEMP TABLE IF NOT EXISTS proven_batch ({}) ON COMMIT DELETE ROWS").format(sql.SQL(", ").join(make)))
-        with cur.copy(sql.SQL("COPY proven_batch ({}) FROM STDIN (FORMAT binary)").format(ids)) as copy:
+        cur.execute(sql.SQL("CREATE TEMP TABLE IF NOT EXISTS calipers_batch ({}) ON COMMIT DELETE ROWS").format(sql.SQL(", ").join(make)))
+        with cur.copy(sql.SQL("COPY calipers_batch ({}) FROM STDIN (FORMAT binary)").format(ids)) as copy:
             copy.set_types(["text" if k == "text" else "bytea" for k in kinds])
             for r in rows:
                 vs = []
@@ -727,7 +727,7 @@ def write(conn, a, store, rows):
             clash = sql.SQL("({}) DO UPDATE SET {} WHERE ({}) IS DISTINCT FROM ({})").format(
                 sql.SQL(", ").join(map(sql.Identifier, key)), sql.SQL(", ").join(sql.SQL("{0} = excluded.{0}").format(sql.Identifier(c)) for c in rest),
                 sql.SQL(", ").join(was), sql.SQL(", ").join(now))
-        cur.execute(sql.SQL("INSERT INTO {} AS t ({}) SELECT {} FROM proven_batch ON CONFLICT {}").format(sql.Identifier(schema, table), ids, pick, clash))
+        cur.execute(sql.SQL("INSERT INTO {} AS t ({}) SELECT {} FROM calipers_batch ON CONFLICT {}").format(sql.Identifier(schema, table), ids, pick, clash))
         return cur.rowcount
 
 
@@ -742,7 +742,7 @@ def index(conn, a, store):
             continue
         t0 = time.time()
         room = headroom(conn, a, name, sql.Identifier(schema, table), column(n), a.type) if metric == "ip" else sql.SQL("")
-        conn.execute(sql.SQL("CREATE INDEX CONCURRENTLY {} ON {} USING proven ({} {}, {}){}").format(
+        conn.execute(sql.SQL("CREATE INDEX CONCURRENTLY {} ON {} USING calipers ({} {}, {}){}").format(
             sql.Identifier(name), sql.Identifier(schema, table), sql.Identifier(column(n)), sql.SQL(ops), sql.SQL(", ").join(map(sql.Identifier, rest)), room))
         print(f"index {name}: {time.time() - t0:.0f} s")
     conn.execute(sql.SQL("ANALYZE {}").format(sql.Identifier(schema, table)))
@@ -768,9 +768,9 @@ def headroom(conn, a, name, at, col, kind):
 def supported(store, a):
     for n, (d, metric, multi) in store.vectors.items():
         if metric not in OPS:
-            stop(f"vector {n or 'embedding'!r} uses the distance {metric}, which a proven index does not serve; pgvector's HNSW serves L1 (vector_l1_ops)")
+            stop(f"vector {n or 'embedding'!r} uses the distance {metric}, which a calipers index does not serve; pgvector's HNSW serves L1 (vector_l1_ops)")
         if multi and metric == "ip":
-            stop(f"{n!r} holds a set of vectors for each record, by inner product, which a proven index does not serve")
+            stop(f"{n!r} holds a set of vectors for each record, by inner product, which a calipers index does not serve")
     if store.sparse and not a.skip_sparse:
         stop(f"the source has sparse vectors ({', '.join(store.sparse)}), which this tool does not copy; search the text itself for keywords (docs/switch.md), and pass --skip-sparse")
 
@@ -870,7 +870,7 @@ def prune(a, store):
         same_table(conn, a)
         use_type(conn, a, store)
         gone, foreign, n = {}, [], 0
-        with conn.cursor("proven_prune") as cur:
+        with conn.cursor("calipers_prune") as cur:
             cur.execute(sql.SQL("SELECT {}, id, xmin::text FROM {}").format(ns, at))
             while rows := cur.fetchmany(a.batch):
                 n += len(rows)
@@ -951,12 +951,12 @@ def one_snapshot(conn):
 
 
 def exactly(conn):
-    """Sets each of pg_proven's settings for this session as it is by default, whatever the server, the role or PGOPTIONS say (proven.probes comes
-    before proven.recall, for one). By default a search is exact."""
-    conn.execute("LOAD 'pg_proven'")
+    """Sets each of pg_calipers's settings for this session as it is by default, whatever the server, the role or PGOPTIONS say (calipers.probes comes
+    before calipers.recall, for one). By default a search is exact."""
+    conn.execute("LOAD 'pg_calipers'")
     conn.execute("""SELECT set_config(name, boot_val, false) FROM pg_settings
-        WHERE name LIKE 'proven.%' AND context = 'user' AND name <> 'proven.hide_indexes' AND setting IS DISTINCT FROM boot_val""")
-    conn.execute("SELECT set_config('proven.probes', '0', false), set_config('proven.recall', '1', false)")
+        WHERE name LIKE 'calipers.%' AND context = 'user' AND name <> 'calipers.hide_indexes' AND setting IS DISTINCT FROM boot_val""")
+    conn.execute("SELECT set_config('calipers.probes', '0', false), set_config('calipers.recall', '1', false)")
 
 
 def check(a, store):
@@ -969,7 +969,7 @@ def check(a, store):
         part = not progress(conn, a)[2]
         whole = dict(conn.execute("""SELECT c.attname, i.relname FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_am m ON m.oid = i.relam
             JOIN pg_attribute c ON c.attrelid = x.indrelid AND c.attnum = x.indkey[0]
-            WHERE x.indrelid = %s::regclass AND m.amname = 'proven' AND x.indisvalid AND x.indpred IS NULL""", (name_of(a),)).fetchall())
+            WHERE x.indrelid = %s::regclass AND m.amname = 'calipers' AND x.indisvalid AND x.indpred IS NULL""", (name_of(a),)).fetchall())
         lacks = [column(n) for n in names if column(n) not in whole]
         # (an application that writes to both stores is ahead in one for a moment: the count may be the source's before or after)
         for left in reversed(range(1 if part else 5)):
@@ -1043,7 +1043,7 @@ def check(a, store):
         if part:
             stop("these records are not the same" if bad else "the records so far are the same. The copy has not ended: run copy again, then check")
         if lacks:
-            stop(f"no whole proven index on {', '.join(lacks)}: run copy again, which makes it")
+            stop(f"no whole calipers index on {', '.join(lacks)}: run copy again, which makes it")
         given = [(ns, q) for ns, q, _ in given_queries(a)]
         if given and not any(len(q) == d for _, q in given for d, _, multi in store.vectors.values() if not multi):
             stop(f"no query in {a.queries} has the dimensions of a vector here")
@@ -1066,12 +1066,12 @@ def check(a, store):
                 where = sql.SQL("WHERE namespace = {}").format(sql.Literal(ns)) if store.namespaces else sql.SQL("WHERE true")
                 stmt = sql.SQL("SELECT id, {0} FROM {1} {2} ORDER BY {0} LIMIT {3}").format(far, at, where, sql.Literal(a.k))
                 with one_snapshot(conn):
-                    conn.execute("SET proven.recall = 1")
+                    conn.execute("SET calipers.recall = 1")
                     truth = conn.execute(stmt).fetchall()
                     t0 = time.perf_counter()
                     got = store.search(ns, n, q, a.k)
                     t_old.append(time.perf_counter() - t0)
-                    conn.execute(sql.SQL("SET proven.recall = {}").format(sql.Literal(a.recall)))
+                    conn.execute(sql.SQL("SET calipers.recall = {}").format(sql.Literal(a.recall)))
                     plan = plan or "\n".join(x[0] for x in conn.execute(sql.SQL("EXPLAIN (COSTS OFF) ") + stmt).fetchall())
                     t0 = time.perf_counter()
                     close = conn.execute(stmt).fetchall()
@@ -1084,7 +1084,7 @@ def check(a, store):
                 stop(f"no query found a row by {column(n)}: do the namespaces in --queries exist?")
             print(f"{len(new)} searches by {column(n)}, LIMIT {a.k}, {'within a namespace' if store.namespaces else 'with no filter'}, against the exact answer ({'your queries' if asked else 'stored vectors as queries: give your own with --queries'}):")
             show("the source, over its API", old, t_old)
-            show(f"proven at {a.recall}, over the connection", new, t_new)
+            show(f"calipers at {a.recall}, over the connection", new, t_new)
             if whole[column(n)] not in plan:  # (on a small table Postgres can rightly take a scan of the table)
                 print(f"  note: Postgres did not take the index for these: {plan.splitlines()[0].strip()}, {plan.splitlines()[-1].strip()}")
     if bad:
@@ -1095,7 +1095,7 @@ def check(a, store):
 
 
 def parse_names(value):
-    """The names in proven.hide_indexes, as pg_proven reads them: (database or None, schema or None, index)."""
+    """The names in calipers.hide_indexes, as pg_calipers reads them: (database or None, schema or None, index)."""
     names = []
     for item in re.findall(r'(?:"(?:[^"]|"")*"|[^,"])+', value or ""):
         parts = [p[1:-1].replace('""', '"') if p.startswith('"') else re.sub("[A-Z]", lambda m: m[0].lower(), p) for p in re.findall(r'"(?:[^"]|"")*"|[^."\s]+', item)]
@@ -1117,7 +1117,7 @@ class InPlace:
     def __init__(self, a):
         self.a, (self.schema, self.table) = a, qualified(a.table)
         self.conn = psycopg.connect(a.dsn, autocommit=True, prepare_threshold=None)
-        self.conn.execute("LOAD 'pg_proven'")
+        self.conn.execute("LOAD 'pg_calipers'")
         self.db = self.conn.execute("SELECT current_database()").fetchone()[0]
         self.at = sql.Identifier(self.schema, self.table)
         self.standbys, self.guard = [psycopg.connect(d, autocommit=True) for d in a.standby], None
@@ -1125,12 +1125,12 @@ class InPlace:
             there, db = s.execute("SELECT pg_is_in_recovery(), current_database()").fetchone()
             if not there or db != self.db:
                 stop(f"give each --standby as the DSN of a standby, with the database {self.db}")
-            s.execute("LOAD 'pg_proven'")
+            s.execute("LOAD 'pg_calipers'")
         for s in [self.conn, *self.standbys]:
             self.library(s)
         self.partitioned = self.conn.execute("SELECT relkind = 'p' FROM pg_class WHERE oid = %s::regclass", (name_of(a),)).fetchone()[0]
         rows = self.indexes()
-        proven = [r for r in rows if r[1] == "proven" and not r[6]]
+        calipers = [r for r in rows if r[1] == "calipers" and not r[6]]
         found = [r for r in rows if r[1] in ("hnsw", "ivfflat", "vchordrq", "vchordg", "diskann")]  # pgvector's, VectorChord's, pgvectorscale's
         whole = [r for r in found if not r[6]]
         # (one move is about the index named, or the only one: every other index stays, as nobody asked for its end)
@@ -1138,34 +1138,34 @@ class InPlace:
             self.old = [next((r for r in found if r[0] == n), None) or stop(f"{a.table}.{a.column} has no index {n}") for n in dict.fromkeys(a.old)]
             for r in self.old:
                 if r[6]:
-                    stop(f"{r[0]} holds only some rows (WHERE): this tool moves whole indexes. Make the proven index with the same WHERE, hidden by proven.hide_indexes")
+                    stop(f"{r[0]} holds only some rows (WHERE): this tool moves whole indexes. Make the calipers index with the same WHERE, hidden by calipers.hide_indexes")
             if len({r[2] for r in self.old}) > 1:
                 stop("--old names indexes by several distances: move one distance at a time")
         else:
-            # (after build, the proven index's distance says which move is on its way)
-            self.old = [r for r in whole if a.step == "build" or r[2] in {p[2] for p in proven}] or whole
+            # (after build, the calipers index's distance says which move is on its way)
+            self.old = [r for r in whole if a.step == "build" or r[2] in {p[2] for p in calipers}] or whole
             if len(self.old) > 1:
                 stop(f"{a.table}.{a.column} has several indexes ({', '.join(f'{r[0]}: {r[2]}' for r in self.old)}): name the one to replace with --old, at each step. The others stay")
-        self.new = [r for r in proven if r[2] in {o[2] for o in self.old}]
+        self.new = [r for r in calipers if r[2] in {o[2] for o in self.old}]
         self.stay = [r for r in found if r not in self.old]
         self.beside = [r for r in self.stay if not r[6] and r[2] in {o[2] for o in self.old}]  # (those that serve the same searches)
 
     def library(self, server):
-        """Stops where the server runs an older pg_proven than its catalog or this tool needs. A server that loads the library at its start (shared_preload_libraries)
+        """Stops where the server runs an older pg_calipers than its catalog or this tool needs. A server that loads the library at its start (shared_preload_libraries)
         goes on with that one after the file is replaced, and so does each session that connects later; ALTER EXTENSION changes the catalog alone."""
         at, runs = f"{server.info.host}:{server.info.port}", None
-        restart = "Restart the server if pg_proven is in its shared_preload_libraries; if not, connect again"
-        if not server.execute("SELECT count(*) FROM pg_settings WHERE name = 'proven.hide_indexes'").fetchone()[0]:
-            stop(f"the server at {at} runs a pg_proven library from before 0.3.1, which has no proven.hide_indexes, whatever version its catalog shows. Install the new library. {restart}")
-        catalog = server.execute("SELECT extversion FROM pg_extension WHERE extname = 'pg_proven'").fetchone()
+        restart = "Restart the server if pg_calipers is in its shared_preload_libraries; if not, connect again"
+        if not server.execute("SELECT count(*) FROM pg_settings WHERE name = 'calipers.hide_indexes'").fetchone()[0]:
+            stop(f"the server at {at} runs a pg_calipers library from before 0.3.1, which has no calipers.hide_indexes, whatever version its catalog shows. Install the new library. {restart}")
+        catalog = server.execute("SELECT extversion FROM pg_extension WHERE extname = 'pg_calipers'").fetchone()
         if server.info.server_version >= 180000:
-            runs = server.execute("SELECT version FROM pg_get_loaded_modules() WHERE module_name = 'pg_proven'").fetchone()
-        elif server.execute("""SELECT coalesce((pg_stat_file((SELECT setting FROM pg_config WHERE name = 'PKGLIBDIR') || '/pg_proven.so', true)).change > pg_postmaster_start_time(), false)
-                AND current_setting('shared_preload_libraries') ~ '\\mpg_proven\\M'""").fetchone()[0]:  # (17 does not tell a library's version)
-            print(f"note: the pg_proven library at {at} was replaced after the server started, and the server loads it at its start: it goes on with the one from before until it restarts")
+            runs = server.execute("SELECT version FROM pg_get_loaded_modules() WHERE module_name = 'pg_calipers'").fetchone()
+        elif server.execute("""SELECT coalesce((pg_stat_file((SELECT setting FROM pg_config WHERE name = 'PKGLIBDIR') || '/pg_calipers.so', true)).change > pg_postmaster_start_time(), false)
+                AND current_setting('shared_preload_libraries') ~ '\\mpg_calipers\\M'""").fetchone()[0]:  # (17 does not tell a library's version)
+            print(f"note: the pg_calipers library at {at} was replaced after the server started, and the server loads it at its start: it goes on with the one from before until it restarts")
         number = lambda v: [int(x) for x in re.findall("[0-9]+", v[0] or "")] if v else []
         if number(runs) and number(catalog) and number(runs) < number(catalog):
-            stop(f"the server at {at} runs the library of pg_proven {runs[0]}, and its catalog is at {catalog[0]}. Install the library of {catalog[0]}. {restart}")
+            stop(f"the server at {at} runs the library of pg_calipers {runs[0]}, and its catalog is at {catalog[0]}. Install the library of {catalog[0]}. {restart}")
 
     def indexes(self):
         """The column's indexes: name, method, operator class, type of the column, definition, is it whole, does it hold only some rows."""
@@ -1223,7 +1223,7 @@ class InPlace:
         for _ in range(50):
             time.sleep(0.1)
             now, source = server.execute("SELECT setting, source FROM pg_settings WHERE name = %s", (name,)).fetchone()
-            if now == value or (name == "proven.recall" and now and value and float(now) == float(value)):
+            if now == value or (name == "calipers.recall" and now and value and float(now) == float(value)):
                 break
             if source in ("command line", "environment variable"):
                 stop(f"{name} is set on the server's command line, which comes before ALTER SYSTEM: change it there")
@@ -1235,7 +1235,7 @@ class InPlace:
 
     def hidden(self, server):
         """The names that a server hides."""
-        r = self.files(server, "proven.hide_indexes")
+        r = self.files(server, "calipers.hide_indexes")
         return parse_names(r[-1][1]) if r else []
 
     @contextlib.contextmanager
@@ -1266,7 +1266,7 @@ class InPlace:
         servers = self.servers()
         with self.alone():
             for server in servers:
-                self.set(server, "proven.hide_indexes", written([n for n in self.hidden(server) if not any(covers(n, f) for f in [*hide, *show])] + list(hide)))
+                self.set(server, "calipers.hide_indexes", written([n for n in self.hidden(server) if not any(covers(n, f) for f in [*hide, *show])] + list(hide)))
 
     def own_settings(self):
         """Settings of a role or a database, which come before the server's: (whose, name, value, the statement that takes it back)."""
@@ -1274,15 +1274,15 @@ class InPlace:
                 CASE WHEN s.setrole = 0 AND s.setdatabase <> 0 THEN 'ALTER DATABASE ' || quote_ident(d.datname)
                     ELSE 'ALTER ROLE ' || coalesce(quote_ident(r.rolname), 'ALL') || coalesce(' IN DATABASE ' || quote_ident(d.datname), '') END || ' RESET ' || split_part(c, '=', 1)
             FROM pg_db_role_setting s LEFT JOIN pg_roles r ON r.oid = s.setrole LEFT JOIN pg_database d ON d.oid = s.setdatabase, unnest(s.setconfig) c
-            WHERE (c LIKE 'proven.hide_indexes=%' OR c LIKE 'proven.recall=%' OR c LIKE 'proven.probes=%') AND (s.setdatabase = 0 OR d.datname = current_database()) ORDER BY 1, 2""").fetchall()
+            WHERE (c LIKE 'calipers.hide_indexes=%' OR c LIKE 'calipers.recall=%' OR c LIKE 'calipers.probes=%') AND (s.setdatabase = 0 OR d.datname = current_database()) ORDER BY 1, 2""").fetchall()
 
     def tell_of_own_settings(self):
         for whose, name, value, _ in self.own_settings():
-            print(f"note: {whose} has its own {name} ({value}), which this step does not change{', and which comes before proven.recall' if name == 'proven.probes' and value != '0' else ''}")
+            print(f"note: {whose} has its own {name} ({value}), which this step does not change{', and which comes before calipers.recall' if name == 'calipers.probes' and value != '0' else ''}")
 
     def others(self, hide, show):
         """The roles and databases whose own list comes before the server's and does not hide `hide`, or hides one of `show`: their sessions do not follow this step."""
-        lists = [(s, parse_names(s[2])) for s in self.own_settings() if s[1] == "proven.hide_indexes"]
+        lists = [(s, parse_names(s[2])) for s in self.own_settings() if s[1] == "calipers.hide_indexes"]
         return [s for s, names in lists if not all(any(covers(n, f) for n in names) for f in self.full(hide)) or any(covers(n, f) for n in names for f in self.with_parts(show))]
 
     def caught_up(self):
@@ -1292,7 +1292,7 @@ class InPlace:
             return
         # (a commit that this server flushes takes every record before it to the disk, and so to the standbys)
         self.conn.execute("SET synchronous_commit = local")
-        self.conn.execute("SELECT pg_logical_emit_message(true, 'proven_migrate', '')")
+        self.conn.execute("SELECT pg_logical_emit_message(true, 'calipers_migrate', '')")
         lsn, end = self.conn.execute("SELECT pg_current_wal_flush_lsn()::text").fetchone()[0], time.monotonic() + self.a.standby_wait
         for s in self.standbys:
             while True:
@@ -1305,7 +1305,7 @@ class InPlace:
                 time.sleep(0.2)
             print(f"the standby at {s.info.host}:{s.info.port} has the new index; it makes its cache of it now, if it has none", flush=True)
             for r in self.new:
-                s.execute("""SELECT proven_rebuild(c.oid) FROM (SELECT relid FROM pg_partition_tree(%s::regclass) UNION SELECT %s::regclass) t JOIN pg_class c ON c.oid = t.relid WHERE c.relkind = 'i'""",
+                s.execute("""SELECT calipers_rebuild(c.oid) FROM (SELECT relid FROM pg_partition_tree(%s::regclass) UNION SELECT %s::regclass) t JOIN pg_class c ON c.oid = t.relid WHERE c.relkind = 'i'""",
                           (written([(None, self.schema, r[0])]),) * 2)
 
     # -- the steps --
@@ -1316,11 +1316,11 @@ class InPlace:
         others = [r[0] for r in self.conn.execute("""SELECT i.relname FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_am am ON am.oid = i.relam
             WHERE x.indrelid = %s::regclass AND x.indkey[0] = 0 AND am.amname IN ('hnsw', 'ivfflat', 'vchordrq', 'vchordg', 'diskann')""", (name_of(self.a),)).fetchall()]
         stop(f"no whole HNSW, IVFFlat, VectorChord or DiskANN index is on {self.a.table}.{self.a.column}"
-             + (f". {', '.join(others)} is on an expression, which this tool does not move: make the proven index on it by hand, hidden by proven.hide_indexes" if others else ""))
+             + (f". {', '.join(others)} is on an expression, which this tool does not move: make the calipers index on it by hand, hidden by calipers.hide_indexes" if others else ""))
 
     def ready(self):
         if not self.new:
-            stop("no proven index yet: run build")
+            stop("no calipers index yet: run build")
         if not self.new[0][5]:
             stop(f"{self.new[0][0]} is of a build that did not end: run build again")
 
@@ -1340,22 +1340,22 @@ class InPlace:
     def build(self):
         name, method, ops, type_, _, _, _ = self.kind()
         if self.new and self.new[0][5]:
-            stop(f"{self.a.table}.{self.a.column} has a proven index already: {self.new[0][0]}")
+            stop(f"{self.a.table}.{self.a.column} has a calipers index already: {self.new[0][0]}")
         if not re.fullmatch(r"(vector|halfvec|sparsevec|bit)_(cosine|l2|ip|hamming)_ops", ops):
-            stop(f"{name} uses {ops}, which a proven index does not serve: keep it")
+            stop(f"{name} uses {ops}, which a calipers index does not serve: keep it")
         # (finish gives the index its last name: until then it has one that no list of the application's own can have for long)
-        mine = self.new[0][0] if self.new else index_name(self.conn, self.schema, self.table, self.a.column, ops, "_proven_new")
+        mine = self.new[0][0] if self.new else index_name(self.conn, self.schema, self.table, self.a.column, ops, "_calipers_new")
         keys = [self.a.column, *(f.partition(":")[0] for f in self.a.filter)]
         cols = sql.SQL(", ").join([sql.SQL("{} {}").format(sql.Identifier(keys[0]), sql.SQL(ops)), *map(sql.Identifier, keys[1:])])
         hide = [(self.db, self.schema, mine)]
         with self.alone():
             # (a role's or database's own list comes before the server's: with it the new index would be in use when it is ready)
             for whose, setting, value, _ in self.own_settings():
-                if setting == "proven.hide_indexes" and not any(covers(n, hide[0]) for n in parse_names(value)):
-                    stop(f"{whose} has its own proven.hide_indexes ({value}), which comes before the server's: put {written(hide)} in it too, connect its sessions again, and run build again")
+                if setting == "calipers.hide_indexes" and not any(covers(n, hide[0]) for n in parse_names(value)):
+                    stop(f"{whose} has its own calipers.hide_indexes ({value}), which comes before the server's: put {written(hide)} in it too, connect its sessions again, and run build again")
             self.everywhere(hide)  # (hidden first, so that no query takes the new index the moment it is ready)
         room = headroom(self.conn, self.a, mine, self.at, self.a.column, type_) if "_ip_" in ops else sql.SQL("")
-        create = lambda how, ix, on: sql.SQL("CREATE INDEX " + how + " {} ON {} USING proven ({}){}").format(sql.Identifier(ix), on, cols, room)
+        create = lambda how, ix, on: sql.SQL("CREATE INDEX " + how + " {} ON {} USING calipers ({}){}").format(sql.Identifier(ix), on, cols, room)
         t0 = time.time()
         if self.partitioned:
             self.build_partitions(mine, ops, keys, create)
@@ -1384,7 +1384,7 @@ class InPlace:
                 stop(f"{self.a.table} has partitions of partitions: run each step for each partition that has them, with --table")
             if not left:
                 break
-            names = [(s, t, index_name(self.conn, s, t, self.a.column, ops, "_proven_new" if mine.endswith("_proven_new") else "_proven")) for s, t, _, _ in left]
+            names = [(s, t, index_name(self.conn, s, t, self.a.column, ops, "_calipers_new" if mine.endswith("_calipers_new") else "_calipers")) for s, t, _, _ in left]
             self.everywhere([(self.db, s, ix) for s, _, ix in names])
             for s, t, ix in names:
                 if not leftover(self.conn, s, ix, keys):
@@ -1435,7 +1435,7 @@ class InPlace:
         c, a, col, free = self.conn, self.a, sql.Identifier(self.a.column), any(cond is not None for cond, _ in searches)
         op = {"cosine": "<=>", "l2": "<->", "ip": "<#>", "hamming": "<~>"}[ops.split("_")[1]]
         everything = self.full(self.old + self.beside + self.new)
-        runs = {"exact": (None if a.scan else self.new[0][0], 1), f"{name} (as set now)": (name, None), f"proven at {a.recall}": (self.new[0][0], a.recall)}
+        runs = {"exact": (None if a.scan else self.new[0][0], 1), f"{name} (as set now)": (name, None), f"calipers at {a.recall}": (self.new[0][0], a.recall)}
         used = lambda plan: ({plan["Index Name"]} if "Index Name" in plan else set()).union(*(used(p) for p in plan.get("Plans", ())))
         stmt = lambda cond, q: sql.SQL("SELECT {0} " + op + " {1}::" + type_ + " FROM {2}{3} ORDER BY 1 LIMIT {4}").format(col, sql.Literal(q), self.at, sql.SQL(" WHERE {}").format(cond) if cond else sql.SQL(""), sql.Literal(a.k))
         answers, times, plans = {r: [] for r in runs}, {r: [] for r in runs}, {r: collections.Counter() for r in runs}
@@ -1444,9 +1444,9 @@ class InPlace:
 
         def be(run):
             wanted, recall = runs[run]
-            c.execute("SELECT set_config('proven.hide_indexes', %s, false)", (written(n for n in everything if n[2] != wanted),))
+            c.execute("SELECT set_config('calipers.hide_indexes', %s, false)", (written(n for n in everything if n[2] != wanted),))
             if recall is not None:
-                c.execute(sql.SQL("SET proven.recall = {}").format(sql.Literal(recall)))
+                c.execute(sql.SQL("SET calipers.recall = {}").format(sql.Literal(recall)))
 
         def ask(cond, q):
             # (no distance, or one that is not a number, is of a row that no index gives: one with no vector, or a zero vector by cosine)
@@ -1488,19 +1488,19 @@ class InPlace:
         with self.alone():
             own = self.others(self.old, self.new)
             if own and not self.a.partial:
-                stop(f"these have a proven.hide_indexes of their own, which comes before the server's, and would stay with {self.old[0][0]}: {'; '.join(f'{w} ({v})' for w, _, v, _ in own)}. No setting was changed. "
+                stop(f"these have a calipers.hide_indexes of their own, which comes before the server's, and would stay with {self.old[0][0]}: {'; '.join(f'{w} ({v})' for w, _, v, _ in own)}. No setting was changed. "
                      f"Run {'; '.join(s for *_, s in own)}, connect their sessions again, and run switch again. Or pass --partial to move the others alone")
             # (the recall target first: a session that takes the new index without it searches exactly)
-            before = self.files(self.conn, "proven.recall")
+            before = self.files(self.conn, "calipers.recall")
             for server in self.servers():
-                self.set(server, "proven.recall", str(self.a.recall))
+                self.set(server, "calipers.recall", str(self.a.recall))
             self.everywhere(self.full(self.old), self.with_parts(self.new))
         self.tell_who(self.new[0][0], self.old[0][0], own)
         print("Both indexes are kept up to date. To return: back. To drop the old index: finish")
-        print(f"proven.recall is {self.a.recall} for every proven index on the server (it was {before[-1][1] if before else '1, exact'})")
-        probes = self.files(self.conn, "proven.probes")
+        print(f"calipers.recall is {self.a.recall} for every calipers index on the server (it was {before[-1][1] if before else '1, exact'})")
+        probes = self.files(self.conn, "calipers.probes")
         if probes and probes[-1][1] != "0":
-            print(f"note: proven.probes is {probes[-1][1]} on the server, and comes before proven.recall: ALTER SYSTEM RESET proven.probes")
+            print(f"note: calipers.probes is {probes[-1][1]} on the server, and comes before calipers.recall: ALTER SYSTEM RESET calipers.probes")
         self.tell_of_the_rest()
         self.tell_of_own_settings()
 
@@ -1508,8 +1508,8 @@ class InPlace:
         """Which sessions take an index after a step, and which this tool cannot know of."""
         print(f"the server's setting gives the searches {now} from now on, in the sessions that are connected too")
         for whose, _, value, back in own:
-            print(f"NOT those of {whose}, whose own proven.hide_indexes ({value}) comes first. To change that: {back}, then connect its sessions again")
-        print(f"A session that set proven.hide_indexes itself keeps its value until it ends, and so does one whose role or database had a value when it connected. No other session can read it: "
+            print(f"NOT those of {whose}, whose own calipers.hide_indexes ({value}) comes first. To change that: {back}, then connect its sessions again")
+        print(f"A session that set calipers.hide_indexes itself keeps its value until it ends, and so does one whose role or database had a value when it connected. No other session can read it: "
               f"see whether {before} is still used, in idx_scan and last_idx_scan of pg_stat_user_indexes")
 
     def back(self):
@@ -1522,11 +1522,11 @@ class InPlace:
         for r in self.new:
             if "_ip_" in r[2]:
                 print(f"note: {r[0]} still gets every write, and refuses a vector longer than its limit. To end that, drop it: DROP INDEX {'' if self.partitioned else 'CONCURRENTLY '}{written([(None, self.schema, r[0])])}")
-        now = self.files(self.conn, "proven.recall")
+        now = self.files(self.conn, "calipers.recall")
         if now:
-            print(f"proven.recall stays {now[-1][1]} for the server's other proven indexes; ALTER SYSTEM RESET proven.recall makes their searches exact")
+            print(f"calipers.recall stays {now[-1][1]} for the server's other calipers indexes; ALTER SYSTEM RESET calipers.recall makes their searches exact")
         self.tell_of_own_settings()
-        self.tell_who(self.old[0][0], self.new[0][0] if self.new else "the proven index", own)
+        self.tell_who(self.old[0][0], self.new[0][0] if self.new else "the calipers index", own)
         if own:
             stop(f"not every session is back on {self.old[0][0]}: see above")
 
@@ -1540,7 +1540,7 @@ class InPlace:
                 if not all(any(covers(n, f) for n in names) for f in self.full(self.old)) or any(covers(n, f) for n in names for f in self.with_parts(self.new)):
                     stop("a server still uses the old index: run switch first")
             for whose, name, value, back in self.own_settings():
-                if name == "proven.hide_indexes" and any(covers(n, f) for n in parse_names(value) for f in self.with_parts(self.new)):
+                if name == "calipers.hide_indexes" and any(covers(n, f) for n in parse_names(value) for f in self.with_parts(self.new)):
                     stop(f"{whose} still hides the new index: {back} first")
             self.everywhere(self.full(self.old), self.with_parts(self.new))  # (says the same again, and sees that the servers took it)
         gone = self.with_parts(self.old)
@@ -1558,16 +1558,16 @@ class InPlace:
     def rename(self, r):
         """Gives the new index, and those of its partitions, a name that no session can hide. A session whose own value hides the index by the name it had (from a
         role's setting since taken back, or a SET of its own) would have neither index once the old one is gone, and no other session can read or change that value."""
-        listed = [n for s in self.own_settings() if s[1] == "proven.hide_indexes" for n in parse_names(s[2])] + [n for s in [self.conn, *self.standbys] for n in self.hidden(s)]
+        listed = [n for s in self.own_settings() if s[1] == "calipers.hide_indexes" for n in parse_names(s[2])] + [n for s in [self.conn, *self.standbys] for n in self.hidden(s)]
         for schema, name, _, table, level in self.tree(r[0]):
-            if level and not name.endswith("_proven_new"):
+            if level and not name.endswith("_calipers_new"):
                 continue  # (a partition made since: Postgres named its index, and no list has that name)
-            names = [names_for(table, self.a.column, r[2], end)[which] for which in (0, -1) for end in ("_proven", *(f"_proven_{i}" for i in range(2, 10)))]
+            names = [names_for(table, self.a.column, r[2], end)[which] for which in (0, -1) for end in ("_calipers", *(f"_calipers_{i}" for i in range(2, 10)))]
             free = next((n for n in names if n != name and not any(covers(x, (self.db, schema, n)) for x in listed)
                          and not self.conn.execute("SELECT to_regclass(%s)", (written([(None, schema, n)]),)).fetchone()[0]), None) or stop(f"no name is free for {name}: rename or drop {names[0]}")
             self.patient(sql.SQL("ALTER INDEX {} RENAME TO {}").format(sql.Identifier(schema, name), sql.Identifier(free)))
             if not level:
-                print(f"{name} is now {free}: a session whose own proven.hide_indexes still has the old name sees the index from now on")
+                print(f"{name} is now {free}: a session whose own calipers.hide_indexes still has the old name sees the index from now on")
 
     def again(self, name):
         """The statements that make an index again. (Postgres's definition of a partitioned index is of the parent ONLY: alone it makes an index with nothing in it, which no search can
@@ -1598,9 +1598,9 @@ def main():
     p.add_argument("--standby-wait", type=float, default=60, metavar="SECONDS", help="pgvector: how long switch and finish wait for a standby to have the new index")
     p.add_argument("--partial", action="store_true", help="switch: go on though a role or a database keeps the old index by a setting of its own")
     p.add_argument("--norm-headroom", type=float, metavar="TIMES", help="an index by inner product: how many times the longest vector now a later one may be (1.1 if all have one length, else 2)")
-    p.add_argument("--scan", action="store_true", help="compare: take the exact answers from the table with every vector index hidden, not from the proven index (slow)")
+    p.add_argument("--scan", action="store_true", help="compare: take the exact answers from the table with every vector index hidden, not from the calipers index (slow)")
     p.add_argument("--filter", action="append", default=[], metavar="KEY[:TYPE]", help="a column the index filters by; from another store, a metadata key made a column")
-    p.add_argument("--recall", type=float, default=0.99, help="proven.recall for comparisons and after the switch")
+    p.add_argument("--recall", type=float, default=0.99, help="calipers.recall for comparisons and after the switch")
     p.add_argument("--k", type=int, default=10, help="LIMIT of the searches compared")
     p.add_argument("--queries", help='a file of query vectors, one a line: a JSON array, or {"vector": [...], "namespace": ...}; for compare also {"vector": [...], "where": "a condition in SQL"}')
     p.add_argument("--queries-from-rows", type=int, default=100, help="without --queries: how many stored vectors to use")

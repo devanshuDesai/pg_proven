@@ -1,4 +1,4 @@
-//! `proven.preload`: a launcher worker that has every database's format 5 indexes' caches made in
+//! `calipers.preload`: a launcher worker that has every database's format 5 indexes' caches made in
 //! the background, so that a node is ready before its first query needs them (a standby after a
 //! REINDEX on the primary, a restart with the caches on a RAM-backed file system).
 //!
@@ -10,20 +10,20 @@
 //! times more over the next half minute (the catalog's update that names the new file is replayed
 //! after the file is made); every database is checked at startup and every five minutes besides,
 //! every 30 s on a standby, each at its own point in the interval. At most
-//! `proven.max_check_workers` checks run at once, over all databases. A standby's caches so follow the folds it
+//! `calipers.max_check_workers` checks run at once, over all databases. A standby's caches so follow the folds it
 //! replays, which make no file in the database's directory: one that serves no queries would
 //! otherwise hold the cache of its last check, and after a promotion its first scans would wait for
 //! a fold-forward (at 10M rows, the whole 7 GB cache written again). A check is a short-lived worker connected to the database: it
-//! lists the proven indexes and, for each with no cache on this node and none to fold forward
+//! lists the calipers indexes and, for each with no cache on this node and none to fold forward
 //! from, starts its rebuild (`rebuild::cache_ready`), as a query would. Once the caches are noted
 //! it holds its connection for milliseconds; at start, and during each verification, for as long
 //! as its reads take (minutes at 10M rows), and `DROP DATABASE`, `ALTER DATABASE ... RENAME` and
 //! `CREATE DATABASE ... TEMPLATE` fail meanwhile (a superuser's `DROP DATABASE ... WITH (FORCE)`
 //! ends it: SIGTERM is Postgres's `die`, round 29, A1).
 //!
-//! Every `proven.verify_interval` (a day by default; not at startup, when the first map of each file
-//! reads it whole), a database's check also reads each cache file whole first, as `proven_verify`
-//! does (`store::check_plan`, `store::check_planned`), at no more than `proven.verify_io_limit`
+//! Every `calipers.verify_interval` (a day by default; not at startup, when the first map of each file
+//! reads it whole), a database's check also reads each cache file whole first, as `calipers_verify`
+//! does (`store::check_plan`, `store::check_planned`), at no more than `calipers.verify_io_limit`
 //! a second over the whole check (the rate the check started with), holding neither the index's
 //! lock nor a snapshot while it reads (it finds the files under the lock, then reads them after
 //! letting it go and popping its snapshot). One check verifies at a time, and each database's
@@ -38,14 +38,14 @@ use pgrx::prelude::*;
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime};
 
-/// Is the launcher started (with the server: pg_proven in `shared_preload_libraries`)?
+/// Is the launcher started (with the server: pg_calipers in `shared_preload_libraries`)?
 pub(crate) static PRELOAD: GucSetting<bool> = GucSetting::<bool>::new(false);
-/// `proven.verify_interval`, in seconds: how often each database's check reads every cache file
+/// `calipers.verify_interval`, in seconds: how often each database's check reads every cache file
 /// whole (0: never).
 pub(crate) static VERIFY_INTERVAL: GucSetting<i32> = GucSetting::<i32>::new(86_400);
-/// `proven.max_check_workers`: checks at once, over all databases.
+/// `calipers.max_check_workers`: checks at once, over all databases.
 pub(crate) static MAX_CHECK_WORKERS: GucSetting<i32> = GucSetting::<i32>::new(2);
-/// `proven.verify_io_limit`, in MB a second (0: no limit).
+/// `calipers.verify_io_limit`, in MB a second (0: no limit).
 pub(crate) static VERIFY_IO_LIMIT: GucSetting<i32> = GucSetting::<i32>::new(64);
 /// The bit of a check's argument that asks it to read every cache file whole (`verify`).
 const VERIFY: u64 = 1 << 32;
@@ -59,10 +59,10 @@ const EVERY_STANDBY: Duration = Duration::from_secs(30);
 
 /// Registers the launcher (in `_PG_init`, while the server loads `shared_preload_libraries`).
 pub(crate) fn register() {
-    BackgroundWorkerBuilder::new("proven preload launcher")
-        .set_type("proven preload launcher")
-        .set_function("proven_preload_launcher")
-        .set_library("pg_proven")
+    BackgroundWorkerBuilder::new("calipers preload launcher")
+        .set_type("calipers preload launcher")
+        .set_function("calipers_preload_launcher")
+        .set_library("pg_calipers")
         .enable_spi_access() // (a connection to no database: `connectable` reads the shared pg_database)
         .set_start_time(BgWorkerStartTime::ConsistentState)
         .set_restart_time(Some(Duration::from_secs(10)))
@@ -163,10 +163,10 @@ fn fnv(bytes: &[u8]) -> u64 {
 
 /// Starts a check of database `db` (`verify`: one that reads every cache file whole first).
 fn start_check(db: u32, verify: bool) -> Option<DynamicBackgroundWorker> {
-    BackgroundWorkerBuilder::new(&format!("proven preload check of database {db}"))
-        .set_type("proven preload check")
-        .set_function("proven_preload_check")
-        .set_library("pg_proven")
+    BackgroundWorkerBuilder::new(&format!("calipers preload check of database {db}"))
+        .set_type("calipers preload check")
+        .set_function("calipers_preload_check")
+        .set_library("pg_calipers")
         .set_argument(Some(pg_sys::Datum::from(db as u64 | if verify { VERIFY } else { 0 })))
         .enable_spi_access()
         .set_start_time(BgWorkerStartTime::ConsistentState)
@@ -179,7 +179,7 @@ fn start_check(db: u32, verify: bool) -> Option<DynamicBackgroundWorker> {
 
 #[pg_guard]
 #[unsafe(no_mangle)]
-pub extern "C-unwind" fn proven_preload_launcher(_arg: pg_sys::Datum) {
+pub extern "C-unwind" fn calipers_preload_launcher(_arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM);
     // SIGTERM is Postgres's `die`, as in the other workers, so that it ends the launcher also in a
     // lock wait of its catalog scan (exit code 1: started again 10 s later, but not at a shutdown);
@@ -199,7 +199,7 @@ pub extern "C-unwind" fn proven_preload_launcher(_arg: pg_sys::Datum) {
     // SAFETY: this worker's own settings, after it connected, as the other workers set theirs (no
     // lock timeout: an ERROR there would restart the launcher and lose its schedule; round 31, A2).
     unsafe { crate::worker_settings(c"0") };
-    log!("proven: the preload launcher started");
+    log!("calipers: the preload launcher started");
     let (mut seen, mut due, mut running) = (HashMap::<u32, u64>::new(), HashMap::<u32, Vec<Instant>>::new(), HashMap::<u32, DynamicBackgroundWorker>::new());
     let mut known = HashMap::new();
     // (when each database's files are next read whole: not at startup, when the first map of each
@@ -209,7 +209,7 @@ pub extern "C-unwind" fn proven_preload_launcher(_arg: pg_sys::Datum) {
     // once, round 27, A3)
     let mut periodic_at = HashMap::<u32, Instant>::new();
     // (the databases whose running check verifies: one at a time, so that a long verification
-    // leaves the other slots of proven.max_check_workers to the short checks; round 28, A3)
+    // leaves the other slots of calipers.max_check_workers to the short checks; round 28, A3)
     let mut verifying = std::collections::HashSet::<u32>::new();
     loop {
         let now = Instant::now();
@@ -248,7 +248,7 @@ pub extern "C-unwind" fn proven_preload_launcher(_arg: pg_sys::Datum) {
         let busy = |h: &DynamicBackgroundWorker| matches!(h.pid(), Ok(_) | Err(pgrx::bgworkers::BackgroundWorkerStatus::NotYetStarted));
         running.retain(|_, h| busy(h));
         verifying.retain(|db| running.contains_key(db));
-        // (the databases due, the longest due first; at most proven.max_check_workers checks at
+        // (the databases due, the longest due first; at most calipers.max_check_workers checks at
         // once: one past the cap is checked when a check ends, at a later turn of this loop)
         // (by each database's oldest time past due: a periodic check's time is put first in its list,
         // ahead of older ones; round 28's notes)
@@ -261,7 +261,7 @@ pub extern "C-unwind" fn proven_preload_launcher(_arg: pg_sys::Datum) {
                 break;
             }
             if !running.contains_key(&db) && !can.get_or_insert_with(connectable).contains(&db) {
-                debug1!("proven: preload: database {db} is invalid, a template, allows no connections or has no row in pg_database: not checked");
+                debug1!("calipers: preload: database {db} is invalid, a template, allows no connections or has no row in pg_database: not checked");
                 // (its times to come are kept: a database whose row is not yet committed, as during
                 // CREATE DATABASE, is checked at the next; round 30, A6)
                 if let Some(times) = due.get_mut(&db) {
@@ -289,7 +289,7 @@ pub extern "C-unwind" fn proven_preload_launcher(_arg: pg_sys::Datum) {
                             verifying.insert(db);
                         }
                     }
-                    None => debug1!("proven: no worker slot for a preload check of database {db} (max_worker_processes)"),
+                    None => debug1!("calipers: no worker slot for a preload check of database {db} (max_worker_processes)"),
                 }
             }
         }
@@ -311,9 +311,9 @@ pub extern "C-unwind" fn proven_preload_launcher(_arg: pg_sys::Datum) {
 
 #[pg_guard]
 #[unsafe(no_mangle)]
-pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
+pub extern "C-unwind" fn calipers_preload_check(arg: pg_sys::Datum) {
     let (db, verify) = (arg.value() as u64 as u32, arg.value() as u64 & VERIFY != 0);
-    // SAFETY: a background worker's start: SIGTERM is Postgres's `die`, as in pg_proven's other
+    // SAFETY: a background worker's start: SIGTERM is Postgres's `die`, as in pg_calipers's other
     // workers, so that the next check for interrupts (each 32 MB of a read) ends the check. With
     // pgrx's handler a SIGTERM only set a flag that the reads never looked at: a fast shutdown, or
     // pg_terminate_backend, waited for a check's whole startup read (round 29, A1).
@@ -344,17 +344,17 @@ pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
             .unwrap_or(false)
     });
     if !allowed {
-        debug1!("proven: preload: database {db} allows no connections: not checked");
+        debug1!("calipers: preload: database {db} allows no connections: not checked");
         return;
     }
     // The verification first, in two steps: each index's files found under its lock, the lock let
     // go at once; then the files read, holding no lock and no snapshot (a transaction that runs no
-    // query takes none), at no more than proven.verify_io_limit a second.
+    // query takes none), at no more than calipers.verify_io_limit a second.
     let (mut sound, mut damaged) = (0, 0);
     if verify {
         let plans = BackgroundWorker::transaction(|| {
             let mut plans = Vec::new();
-            for oid in proven_oids() {
+            for oid in calipers_oids() {
                 // SAFETY: an index of ours by the catalog, opened (if it is still there) and closed here.
                 let plan = unsafe { crate::rebuild::in_subtransaction("a preload check could not look at an index", || {
                     let rel = pg_sys::try_index_open(pg_sys::Oid::from(oid as u32), pg_sys::AccessShareLock as pg_sys::LOCKMODE);
@@ -397,7 +397,7 @@ pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
                 match verdict {
                     Some(Some((_, _, true))) => sound += 1,
                     Some(Some((name, _, false))) => {
-                        warning!("proven: the cache file {name} of index {oid} fails its checksum: every backend drops its map of it, and the cache is made again from the table");
+                        warning!("calipers: the cache file {name} of index {oid} fails its checksum: every backend drops its map of it, and the cache is made again from the table");
                         damaged += 1;
                     }
                     _ => {}
@@ -409,7 +409,7 @@ pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
         });
     }
     let started = BackgroundWorker::transaction(|| {
-        let oids = proven_oids();
+        let oids = calipers_oids();
         // (with no snapshot from here: a startup read of a file, and a fold-forward the check makes
         // itself when no rebuild worker is free, write or read for seconds to a minute at 10M
         // rows, and on a standby a snapshot's xmin is a recovery conflict with replayed cleanup,
@@ -484,25 +484,25 @@ pub extern "C-unwind" fn proven_preload_check(arg: pg_sys::Datum) {
     });
     let (started, read, forwarded) = started;
     if verify {
-        log!("proven: verify: read the cache files of {} index(es) of database {db} whole: {sound} sound, {damaged} damaged", sound + damaged);
+        log!("calipers: verify: read the cache files of {} index(es) of database {db} whole: {sound} sound, {damaged} damaged", sound + damaged);
     }
     if started > 0 {
-        log!("proven: preload: {started} index(es) of database {db} have no cache on this node: their rebuilds are started");
+        log!("calipers: preload: {started} index(es) of database {db} have no cache on this node: their rebuilds are started");
     }
     if read > 0 {
-        log!("proven: preload: the caches of {read} index(es) of database {db} are read and noted");
+        log!("calipers: preload: the caches of {read} index(es) of database {db} are read and noted");
     }
     if forwarded > 0 {
-        log!("proven: preload: the caches of {forwarded} index(es) of database {db} are of an earlier fold: rebuild workers fold them forward");
+        log!("calipers: preload: the caches of {forwarded} index(es) of database {db} are of an earlier fold: rebuild workers fold them forward");
     }
 }
 
-/// The proven indexes of this worker's database (in a transaction).
-fn proven_oids() -> Vec<i64> {
+/// The calipers indexes of this worker's database (in a transaction).
+fn calipers_oids() -> Vec<i64> {
     // (a read-only query: a standby assigns no transaction id; every name in pg_catalog, so that
     // nothing of the database's owner's is run as the superuser this worker is)
     Spi::connect(|c| {
-        c.select("SELECT pg_catalog.array_agg(c.oid::pg_catalog.int8) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_am a ON a.oid OPERATOR(pg_catalog.=) c.relam WHERE a.amname OPERATOR(pg_catalog.=) 'proven'::pg_catalog.name AND c.relkind OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\"", None, &[])
+        c.select("SELECT pg_catalog.array_agg(c.oid::pg_catalog.int8) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_am a ON a.oid OPERATOR(pg_catalog.=) c.relam WHERE a.amname OPERATOR(pg_catalog.=) 'calipers'::pg_catalog.name AND c.relkind OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\"", None, &[])
             .and_then(|t| t.first().get_one::<Vec<i64>>())
     })
     .ok()

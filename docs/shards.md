@@ -3,7 +3,7 @@
 Use this when the index no longer fits in the memory of one machine, or when one machine cannot serve the load of writes. If only the searches are
 too many, do not split the table: add standbys, which search the same index.
 
-pg_proven does not split a table by itself. You split it: each machine is an ordinary Postgres with pg_proven and a part of the rows. There are two ways.
+pg_calipers does not split a table by itself. You split it: each machine is an ordinary Postgres with pg_calipers and a part of the rows. There are two ways.
 
 ## By tenant: each search asks one machine
 
@@ -13,16 +13,16 @@ machine, and the capacity grows with the machines. Backup, failover and transact
 ## By id: each search asks all machines
 
 Put a row on machine `id % n`. A search asks each machine for its k nearest rows at the same time, then keeps the k nearest of them all. If each machine's answer is
-exact, so is the whole. With `proven.recall` below 1, each machine aims at the target on its own rows.
+exact, so is the whole. With `calipers.recall` below 1, each machine aims at the target on its own rows.
 
 The application can do this with one connection a machine. A Postgres can also do it for the application: a coordinator, which holds no rows. It uses `dblink`,
 which ships with Postgres. On each shard:
 
 ```sql shard
 CREATE EXTENSION IF NOT EXISTS vector;
-CREATE EXTENSION IF NOT EXISTS pg_proven;
+CREATE EXTENSION IF NOT EXISTS pg_calipers;
 CREATE TABLE items (id bigint PRIMARY KEY, embedding halfvec(768) NOT NULL);
-CREATE INDEX items_embedding ON items USING proven (embedding halfvec_cosine_ops);
+CREATE INDEX items_embedding ON items USING calipers (embedding halfvec_cosine_ops);
 ```
 
 On the coordinator, name each shard as a server. `options` sets the recall that each shard searches with:
@@ -30,8 +30,8 @@ On the coordinator, name each shard as a server. `options` sets the recall that 
 ```sql coordinator
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS dblink;
-CREATE SERVER shard0 FOREIGN DATA WRAPPER dblink_fdw OPTIONS (host '10.0.0.10', port '5432', dbname 'app', options '-c proven.recall=0.99');
-CREATE SERVER shard1 FOREIGN DATA WRAPPER dblink_fdw OPTIONS (host '10.0.0.11', port '5432', dbname 'app', options '-c proven.recall=0.99');
+CREATE SERVER shard0 FOREIGN DATA WRAPPER dblink_fdw OPTIONS (host '10.0.0.10', port '5432', dbname 'app', options '-c calipers.recall=0.99');
+CREATE SERVER shard1 FOREIGN DATA WRAPPER dblink_fdw OPTIONS (host '10.0.0.11', port '5432', dbname 'app', options '-c calipers.recall=0.99');
 CREATE USER MAPPING FOR CURRENT_USER SERVER shard0 OPTIONS (user 'app', password 'secret');
 CREATE USER MAPPING FOR CURRENT_USER SERVER shard1 OPTIONS (user 'app', password 'secret');
 CREATE TABLE shards (name text PRIMARY KEY);
