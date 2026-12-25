@@ -3561,7 +3561,8 @@ def t_w2_worker_faults():
                 if pid in seen:
                     continue
                 seen.add(pid)
-                time.sleep(random.uniform(0.01, 0.06))
+                # (such a fold takes some 130 ms, the last half of it in one sync of its file, which nothing stops)
+                time.sleep(random.uniform(0, 0.025))
                 t0 = time.time()
                 if p.sql("SELECT pg_terminate_backend(%s)", pid)[0][0]:
                     kills.append(pid)
@@ -4648,21 +4649,25 @@ def t_v6_range_query_checks_what_it_reads():
         n.destroy()
 
 
+# The cache layout that a build with default options writes, by the index's format (4: codes_in_pages).
+LAYOUT = {"5": "PROVEN10", "4": "PROVEN09"}
+
+
 def t_v7_read_checks_option():
     """V7: WITH (read_checks = false) builds a cache without read checks (PROVEN06, the layout earlier builds read), and
-    a fold keeps it; the default builds PROVEN07, and a fold keeps that. For each, in formats 5 and 4: the cache file's
+    a fold keeps it; int16_basis = false builds PROVEN09, and a fold keeps that. For each, in formats 5 and 4: the cache file's
     first 8 bytes after the build and after 500 inserts and proven_fold, and 40 exact searches by the index, which must
-    match a sequential scan. The option int16_basis builds PROVEN10, and a fold keeps it; without read checks or in
-    format 4 it changes nothing. (On an x86 machine with AVX2; elsewhere it changes nothing either.)"""
+    match a sequential scan. The default builds PROVEN10 (with the basis's int16 copy), and a fold keeps it; without read
+    checks or in format 4 there is no copy. (On an x86 machine with AVX2; elsewhere there is none either.)"""
     p = Node("pri", 28999).init().start()
     extensions(p)
     try:
         load(p, n=20_000)
         p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
         out, start = [], 20_000
-        for opts, want in (("read_checks = false", b"PROVEN08"), ("read_checks = true", b"PROVEN09"), ("", b"PROVEN09"),
+        for opts, want in (("read_checks = false", b"PROVEN08"), ("read_checks = true", b"PROVEN10"), ("", b"PROVEN10"),
                            ("read_checks = false, codes_in_pages = true", b"PROVEN08"), ("codes_in_pages = true", b"PROVEN09"),
-                           ("int16_basis = true", b"PROVEN10"), ("int16_basis = true, read_checks = false", b"PROVEN08"),
+                           ("int16_basis = false", b"PROVEN09"), ("int16_basis = true, read_checks = false", b"PROVEN08"),
                            ("int16_basis = true, codes_in_pages = true", b"PROVEN09")):
             p.sql("DROP INDEX IF EXISTS items_ix")
             p.sql(f"CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops){' WITH (' + opts + ')' if opts else ''}")
@@ -4675,7 +4680,7 @@ def t_v7_read_checks_option():
             magic1 = open(p.cache_files("items_ix")[-1], "rb").read(8)
             out.append((opts or "(default)", want, magic0, magic1, bad0 + bad1, plans0 | plans1))
         ok = all(m0 == want and m1 == want and bad == 0 and plans == {"index"} for _, want, m0, m1, bad, plans in out) and not crashed(p.log())
-        check("V7: read_checks = false builds and folds PROVEN08; the default, PROVEN09; int16_basis = true, PROVEN10 (format 5 with read checks only); all answer exactly", ok,
+        check("V7: read_checks = false builds and folds PROVEN08; int16_basis = false, PROVEN09; the default, PROVEN10 (format 5 with read checks only); all answer exactly", ok,
               "; ".join(f"{o}: built {m0.decode(errors='replace')}, folded {m1.decode(errors='replace')}, {bad} of 40 differ ({plans})"
                         for o, _, m0, m1, bad, plans in out) + f"; crashed {crashed(p.log())[:1]}")
     finally:
@@ -4949,7 +4954,7 @@ def t_v9_filter_columns_checked():
                             new=sbad(got2) == 0, new_got=(sbad(got2), None), new_plans=(plan2,)))
         checked = [o for o in out if "without" not in o["fmt"]]
         control = [o for o in out if "without" in o["fmt"]]
-        ok = (all(o["before"] and o["magic"] == "PROVEN09" and o["changed"] > 0 and o["right1"] and o["plan1"] == "index" and o["warned"]
+        ok = (all(o["before"] and o["magic"] == LAYOUT[o["fmt"][0]] and o["changed"] > 0 and o["right1"] and o["plan1"] == "index" and o["warned"]
                   and o["removed"] and o["new"] for o in checked)
               and all(o["before"] and o["magic"] == "PROVEN08" and o["changed"] > 0 and o["right1"] == (o["scan"] == "bitmap")
                       and o["plan1"] == "index" and not o["warned"] and o["new"] for o in control)
@@ -5070,9 +5075,9 @@ def t_v10_columns_without_sums_read():
             o["probe_warned"] = "read damaged bytes (the values of filter column 0" in p.log()[log1:]
             o["steps"] = steps
             out.append(o)
-        ok = (all(o["built"] == "PROVEN09" and o["folded"] == "PROVEN09" and o["remade"] == "PROVEN09" and o.get("no_sums", True)
+        ok = (all(o["built"] == o["folded"] == o["remade"] == LAYOUT[o["fmt"]] and o.get("no_sums", True)
                   and all(s["right"] and s["index"] for s in o["steps"].values()) and not o["noise"]
-                  and o["reindexed_magic"] == b"PROVEN09" and o["probe_changed"] > 0 and o["probe_right"] and o["probe_warned"] for o in out)
+                  and o["reindexed_magic"].decode() == LAYOUT[o["fmt"]] and o["probe_changed"] > 0 and o["probe_right"] and o["probe_warned"] for o in out)
               and not crashed(p.log()))
         check("V10: an index whose build wrote PROVEN07 caches without column sums reads them as such: right after its build, "
               "a fold, VACUUM and a lost cache (formats 5 and 4), with no word of damage; REINDEX gives it column sums", ok,
@@ -5662,17 +5667,17 @@ def wide_rows(node, vs, table="wide"):
 
 def t_v13_int16_basis_option():
     """V13: the index option int16_basis (the basis's int16 copy in the cache, PROVEN10) is taken by a build alone. An
-    index built without it, then ALTER INDEX SET (int16_basis = true): a fold and a cache made again from the table keep
-    PROVEN09; REINDEX writes PROVEN10. After ALTER INDEX RESET (int16_basis), a fold and a cache made again keep
-    PROVEN10; REINDEX CONCURRENTLY writes PROVEN09, and with the option set again, PROVEN10. An index created empty with
-    the option gets a PROVEN10 cache with its segment. At each step 10 exact searches by the index, with
+    index built WITH (int16_basis = false), then ALTER INDEX RESET (int16_basis): a fold and a cache made again from the
+    table keep PROVEN09; REINDEX writes PROVEN10, the default. After ALTER INDEX SET (int16_basis = false), a fold and a cache
+    made again keep PROVEN10; REINDEX CONCURRENTLY writes PROVEN09, and with the option on again, PROVEN10. An index
+    created empty with the default options gets a PROVEN10 cache with its segment. At each step 10 exact searches by the index, with
     proven.int16_basis on and off, must match a sequential scan, and proven_index_info must show the file's layout."""
     p = Node("pri", 28999).init().start()
     extensions(p)
     try:
         load(p, n=20_000)
         p.sql("ALTER TABLE items SET (autovacuum_enabled = off)")
-        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat)")
+        p.sql("CREATE INDEX items_ix ON items USING proven (embedding halfvec_cosine_ops, cat) WITH (int16_basis = false)")
         out, start = [], [20_000]
 
         def step(name, want, table="items", index="items_ix"):
@@ -5697,26 +5702,26 @@ def t_v13_int16_basis_option():
             for f in p.cache_files("items_ix"):
                 f.unlink()
 
-        step("default", b"PROVEN09")
-        p.sql("ALTER INDEX items_ix SET (int16_basis = true)")
+        step("built without", b"PROVEN09")
+        p.sql("ALTER INDEX items_ix RESET (int16_basis)")
         fold()
-        step("set, folded", b"PROVEN09")
+        step("reset, folded", b"PROVEN09")
         lose()
         step("cache lost", b"PROVEN09")
         p.sql("REINDEX INDEX items_ix")
         step("REINDEX", b"PROVEN10")
-        p.sql("ALTER INDEX items_ix RESET (int16_basis)")
+        p.sql("ALTER INDEX items_ix SET (int16_basis = false)")
         fold()
-        step("reset, folded", b"PROVEN10")
+        step("off, folded", b"PROVEN10")
         lose()
         step("cache lost", b"PROVEN10")
         p.sql("REINDEX INDEX CONCURRENTLY items_ix")
         step("REINDEX CONCURRENTLY", b"PROVEN09")
         p.sql("ALTER INDEX items_ix SET (int16_basis = true)")
         p.sql("REINDEX INDEX CONCURRENTLY items_ix")
-        step("set, REINDEX CONCURRENTLY", b"PROVEN10")
+        step("on, REINDEX CONCURRENTLY", b"PROVEN10")
         p.sql("CREATE TABLE grown (LIKE items)")
-        p.sql("CREATE INDEX grown_ix ON grown USING proven (embedding halfvec_cosine_ops) WITH (int16_basis = true)")
+        p.sql("CREATE INDEX grown_ix ON grown USING proven (embedding halfvec_cosine_ops)")
         p.sql("INSERT INTO grown SELECT * FROM items WHERE id < 15000")
         p.sql("SELECT proven_fold('grown_ix'::regclass)")
         p.sql("ANALYZE grown")
@@ -5731,18 +5736,18 @@ def t_v13_int16_basis_option():
 
 def t_v14_int16_basis_and_the_build_before():
     """V14: a server on the build before the option int16_basis (ONCE_PREV, pg_proven c2bc9ce), beside and after this
-    one. Two tables of the same rows, one index with the default options and one WITH (int16_basis = true), made by this
-    build on the primary. (a) A streaming standby on the build before: the default index must answer exactly. It cannot
+    one. Two tables of the same rows, one index built WITH (int16_basis = false), its option then reset, and one WITH
+    (int16_basis = true), made by this build on the primary. (a) A streaming standby on the build before: the index without the copy must answer exactly. It cannot
     make the other's cache (its worker says so), so searches of that table, with proven.rebuild_wait at 0 and at its
     default, -1, must be exact through a sequential scan, with no error. That is a standby without the primary's cache
     files. One made by an ordinary base backup, which copies them, has the PROVEN10 file: there each search of that
     table gives an ERROR that names the file, until the file is deleted on the standby, and then it answers as above;
-    the default index answers exactly by the index throughout. (b) The standby stopped and started on this build: both exact.
-    (c) The primary stopped and started on the build before (a rollback): the default index exact, still written to and
+    the index without the copy answers exactly by the index throughout. (b) The standby stopped and started on this build: both exact.
+    (c) The primary stopped and started on the build before (a rollback): the index without the copy exact, still written to and
     folded; searches of the other table, an insert into it and a VACUUM of it give an ERROR, and after REINDEX under that
     build (its option still set) it is PROVEN09 and exact, though that build refuses to set another option of it until
     the option is reset. (d) The primary back on this build: both exact. (e) The steps the README gives before a
-    rollback: ALTER INDEX RESET (int16_basis) and REINDEX, after which proven_index_info shows PROVEN09; then on the
+    rollback: ALTER INDEX SET (int16_basis = false), REINDEX and RESET, after which proven_index_info shows PROVEN09; then on the
     build before, with no other step, both are exact, take inserts, and are folded. No crash. Skipped where ONCE_PREV is missing or for another
     Postgres major version."""
     major = lambda b: run([b / "pg_config", "--version"]).stdout.split()[1].split(".")[0]
@@ -5770,10 +5775,11 @@ def t_v14_int16_basis_and_the_build_before():
 
     good = lambda o: o[0] == 0 and o[1] == {"index"} and not o[2]
     try:
-        for t, opts in (("items", ""), ("short", " WITH (int16_basis = true)")):
+        for t, opts in (("items", " WITH (int16_basis = false)"), ("short", " WITH (int16_basis = true)")):
             load(p, table=t, n=20_000)
             p.sql(f"ALTER TABLE {t} SET (autovacuum_enabled = off)")
             p.sql(f"CREATE INDEX {t}_ix ON {t} USING proven (embedding halfvec_cosine_ops){opts}")
+        p.sql("ALTER INDEX items_ix RESET (int16_basis)")
         out["made"] = [cache_magic(p.cache_files(f"{t}_ix")[-1]).decode() for t in ("items", "short")]
         # (a)
         s = Node("sby", 28998, bin=PREV).standby_of(p).start()
@@ -5841,9 +5847,10 @@ def t_v14_int16_basis_and_the_build_before():
         out["d, reindexed"] = ask(p, "short")
         out["d magic"] = cache_magic(p.cache_files("short_ix")[-1]).decode()
         # (e)
-        p.sql("ALTER INDEX short_ix RESET (int16_basis)")
+        p.sql("ALTER INDEX short_ix SET (int16_basis = false)")
         before = info(p, "short_ix")["cache_layout"]
         p.sql("REINDEX INDEX short_ix")
+        p.sql("ALTER INDEX short_ix RESET (int16_basis)")
         out["e, layout before and after REINDEX"] = [before, info(p, "short_ix")["cache_layout"]]
         p.stop()
         p.bin = PREV
@@ -5864,8 +5871,8 @@ def t_v14_int16_basis_and_the_build_before():
               and out["e, layout before and after REINDEX"] == ["PROVEN10", "PROVEN09"] and all(map(good, out["e"])) and good(out["e, after a fold"])
               and good(out["c, reindexed"]) and out["reindexed magic"] == "PROVEN09" and all(map(good, out["d"]))
               and good(out["d, reindexed"]) and out["d magic"] == "PROVEN10" and not crashed(p.log()) and not crashed(slog))
-        check("V14: with the default options, a standby and a rollback on the build before int16_basis search the index exactly; an index "
-              "with the option gives errors there, or the table's rows, but no wrong rows, and a REINDEX under either build mends it", ok, "; ".join(f"{k}: {v}" for k, v in out.items()))
+        check("V14: without the int16 copy, a standby and a rollback on the build before int16_basis search the index exactly; an index "
+              "with it gives errors there, or the table's rows, but no wrong rows, and a REINDEX under either build mends it", ok, "; ".join(f"{k}: {v}" for k, v in out.items()))
     finally:
         if s is not None:
             s.destroy()
@@ -15141,6 +15148,199 @@ def t_t11_guide_commands():
     print(r.stdout + r.stderr, flush=True)
     left = [x[0] for x in n.sql("SELECT indexname FROM pg_indexes WHERE tablename = 'items'")]
     check("T11: the guide's commands, in the guide's order, end with the proven index alone", r.returncode == 0 and left == ["items_embedding_proven"], f"status {r.returncode}, {r.stderr.strip()[:200]}; {left}")
+    n.destroy()
+
+
+def t_x93_vectors_read_from_toast():
+    """X93: under a LIMIT the scan orders its rows itself, by their own distances, and reads their vectors from the table's TOAST
+    relation by a guess of the page (src/toast.rs), not through its index. The rows and distances must be a sequential scan's in
+    the same snapshot, unfiltered and under a filter, exactly and with some lists read (there each row returned must have its true
+    distance, in order): (a) after a load, where 20 searches must not touch the TOAST index at all; (b) after a third of the vectors
+    were updated, a tenth in a transaction that rolled back; (c) in a REPEATABLE READ transaction older than those updates and than a
+    VACUUM; (d) after deletes, a VACUUM and inserts that take the freed space; (e) after CLUSTER by a random column, where no page
+    follows from a value's id, and where the backend must soon stop guessing; (f) with values Postgres compressed, and with vectors
+    kept in the row; (g) under a MergeAppend over 8 partitions, in a LATERAL join, with OFFSET, WITH TIES and FOR UPDATE; (h) in an
+    index on an expression of the vector column. And as well as when the executor orders the rows: (i) a plan that stops early must
+    not make the scan read its whole LIMIT; (j) rows skipped above it (SKIP LOCKED) and (k) rows deleted and not yet removed must
+    not cost a search of some lists more of the others."""
+    n = Node("x93", 28993).init(conf="autovacuum = off\n").start()
+    extensions(n)
+    rows = 20_000
+    load(n, n=rows, typ="vector")
+    n.sql("CREATE INDEX items_id ON items (id)")
+    n.sql("CREATE INDEX items_ix ON items USING proven (embedding vector_cosine_ops, cat)")
+
+    def differ(what="items", conn=None):
+        return [exact(n, table=what, typ="vector", plan="index", where=w, k=k, conn=conn)[0] for w, k in (("", 10), ("WHERE cat = 3", 10), ("WHERE cat = 7", 200))]
+
+    def some_lists(table="items"):
+        """Queries whose rows from a few lists are not distinct rows of the table in order, each at its true distance."""
+        bad = 0
+        with n.connect() as c:
+            c.execute("SET enable_seqscan = off; SET proven.probes = 20")
+            for q in queries(20):
+                got = [r[0] for r in c.execute(f"SELECT id FROM {table} WHERE cat < 9 ORDER BY embedding <=> %s LIMIT 20", (Vector(q),)).fetchall()]
+                true = dict(c.execute(f"SELECT id, embedding <=> %s FROM {table} WHERE id = ANY(%s)", (Vector(q), got)).fetchall())
+                d = [true.get(i, -1) for i in got]
+                bad += len(set(got)) != 20 or d != sorted(d) or min(d) < 0
+        return bad
+
+    def toast_index_blocks():
+        return n.one("SELECT tidx_blks_read + tidx_blks_hit FROM pg_statio_all_tables WHERE relid = 'items'::regclass")
+
+    with n.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        before = toast_index_blocks()
+        for q in queries(20):
+            c.execute("SELECT id FROM items WHERE cat = 3 ORDER BY embedding <=> %s LIMIT 10", (Vector(q),)).fetchall()
+        c.execute("SELECT pg_stat_force_next_flush()")
+        c.execute("SELECT 1")
+    read = toast_index_blocks() - before
+    bad = differ() + [some_lists()]
+    check("X93 (a): vectors in TOAST: exact, and 20 searches read no page of the TOAST index", sum(bad) == 0 and read == 0, f"differing {bad}; TOAST index pages read {read}")
+
+    old = n.connect(autocommit=False)
+    old.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+    old.execute("SELECT count(*) FROM items").fetchall()
+    n.sql("UPDATE items SET embedding = (SELECT b.embedding FROM items b WHERE b.id = (items.id * 7 + 1) % 20000) WHERE id % 3 = 0")
+    with n.connect(autocommit=False) as c:
+        c.execute("UPDATE items SET embedding = (embedding::real[])[2:768] || (embedding::real[])[1:1] WHERE id % 10 = 1")
+        c.execute("ROLLBACK")
+    n.sql("VACUUM items")
+    bad_new = differ() + [some_lists()]
+    bad_old = 0
+    old.execute("SET LOCAL enable_seqscan = off")
+    for q in queries(20):
+        got = []
+        for setting in ("off", "on"):
+            old.execute(f"SET LOCAL enable_seqscan = {setting}")
+            old.execute(f"SET LOCAL enable_indexscan = {'on' if setting == 'off' else 'off'}")
+            got.append(old.execute("SELECT id, embedding <=> %s FROM items WHERE cat = 3 ORDER BY 2 LIMIT 10", (Vector(q),)).fetchall())
+        bad_old += [r[1] for r in got[0]] != [r[1] for r in got[1]]
+    old.execute("COMMIT")
+    old.close()
+    check("X93 (b, c): exact after updates and a rollback, in a new snapshot and in one from before them", sum(bad_new) + bad_old == 0, f"differing {bad_new}; in the old snapshot {bad_old} of 20")
+
+    n.sql("DELETE FROM items WHERE id % 4 = 2")
+    n.sql("VACUUM items")
+    n.sql("INSERT INTO items SELECT id + 100000, embedding, cat FROM items WHERE id % 5 = 0")
+    bad = differ() + [some_lists()]
+    check("X93 (d): exact after deletes, a VACUUM and inserts into the freed space", sum(bad) == 0, f"differing {bad}")
+
+    n.sql("ALTER TABLE items ADD COLUMN r float8 DEFAULT random()")
+    n.sql("UPDATE items SET r = random()")
+    n.sql("CREATE INDEX items_r ON items (r)")
+    n.sql("CLUSTER items USING items_r")
+    n.sql("ANALYZE items")
+    with n.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        c.execute("SELECT count(*) FROM items")
+        reads = []
+        for i, q in enumerate(np.concatenate([queries(40)] * 2)):
+            plan = c.execute("EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) SELECT id FROM items WHERE cat = 3 ORDER BY embedding <=> %s LIMIT 10", (Vector(q),)).fetchall()
+            reads.append(sum(int(x) for x in re.findall(r"(?:hit|read)=(\d+)", next(r[0] for r in plan if "Buffers" in r[0]))))
+    bad = differ() + [some_lists()]
+    check("X93 (e): exact after CLUSTER by a random column, and later searches of the backend read no more pages than Postgres does by the TOAST index",
+          sum(bad) == 0 and np.mean(reads[20:]) <= 100, f"differing {bad}; pages a search: the first 5 {np.mean(reads[:5]):.0f}, after 20 {np.mean(reads[20:]):.0f}")
+
+    n.sql("CREATE TABLE packed (id int, embedding vector(768), cat int)")
+    n.sql("ALTER TABLE packed ALTER COLUMN embedding SET STORAGE EXTENDED")
+    n.sql("INSERT INTO packed SELECT i, array_fill((i % 97 + 1)::real, ARRAY[700])::real[] || (SELECT array_agg((sin(i * j) * 50)::real) FROM generate_series(1, 68) j), i % 10 FROM generate_series(1, 3000) i")
+    n.sql("CREATE TABLE inrow (id int, embedding vector(768), cat int)")
+    n.sql("ALTER TABLE inrow ALTER COLUMN embedding SET STORAGE PLAIN")
+    n.sql("INSERT INTO inrow SELECT id, embedding, cat FROM items WHERE id < 3000")
+    packed = n.one("SELECT count(*) FILTER (WHERE pg_column_compression(embedding) IS NOT NULL) FROM packed")
+    bad = []
+    for t in ("packed", "inrow"):
+        n.sql(f"CREATE INDEX {t}_ix ON {t} USING proven (embedding vector_cosine_ops, cat)")
+        n.sql(f"ANALYZE {t}")
+        bad += differ(t) + [some_lists(t)]
+    check("X93 (f): exact with compressed vectors and with vectors in the row", sum(bad) == 0 and packed > 0, f"differing {bad}; {packed} of 3000 compressed")
+
+    n.sql("CREATE TABLE parts (id int, embedding vector(768), cat int) PARTITION BY HASH (id)")
+    for i in range(8):
+        n.sql(f"CREATE TABLE parts_{i} PARTITION OF parts FOR VALUES WITH (MODULUS 8, REMAINDER {i})")
+    n.sql("INSERT INTO parts SELECT id, embedding, cat FROM items")
+    n.sql("CREATE INDEX parts_ix ON parts USING proven (embedding vector_cosine_ops, cat)")
+    n.sql("ANALYZE parts")
+    bad = differ("parts")
+    shapes = {"OFFSET": "SELECT id FROM items WHERE cat = 3 ORDER BY embedding <=> %s OFFSET 7 LIMIT 9",
+              "WITH TIES": "SELECT id FROM items WHERE cat = 3 ORDER BY embedding <=> %s FETCH FIRST 9 ROWS WITH TIES",
+              "FOR UPDATE": "SELECT id FROM items WHERE cat = 3 ORDER BY embedding <=> %s LIMIT 9 FOR UPDATE",
+              "MergeAppend": "SELECT id FROM parts WHERE cat = 3 ORDER BY embedding <=> %s LIMIT 9",
+              "LATERAL": "SELECT q.id, x.id FROM (SELECT id, embedding FROM inrow WHERE id < 40) q, LATERAL (SELECT id FROM items WHERE cat = 3 AND id <> 5 ORDER BY embedding <=> q.embedding LIMIT 9) x WHERE %s IS NOT NULL"}
+    wrong, plans = {}, {}
+    with n.connect() as c:
+        for name, sql in shapes.items():
+            for q in queries(1 if name == "LATERAL" else 10):
+                got = []
+                for index in ("on", "off"):
+                    c.execute(f"SET enable_indexscan = {index}; SET enable_seqscan = {'off' if index == 'on' else 'on'}")
+                    got.append(c.execute(sql, (Vector(q),)).fetchall())
+                    if index == "on":
+                        plans[name] = "Order By: (embedding" in str(c.execute("EXPLAIN " + sql, (Vector(q),)).fetchall())
+                wrong[name] = wrong.get(name, 0) + (sorted(got[0]) != sorted(got[1]) if name == "LATERAL" else got[0] != got[1])
+    check("X93 (g): exact over partitions, in a LATERAL join, with OFFSET, WITH TIES and FOR UPDATE", sum(bad) + sum(wrong.values()) == 0 and all(plans.values()), f"differing {bad}, {wrong}; by the index {plans}")
+
+    n.sql("CREATE INDEX items_expr ON items USING proven ((embedding::halfvec(768)) halfvec_cosine_ops)")
+    wrong = 0
+    with n.connect() as c:
+        for q in queries(20):
+            got = []
+            for index in ("on", "off"):
+                c.execute(f"SET enable_indexscan = {index}; SET enable_seqscan = {'off' if index == 'on' else 'on'}")
+                got.append(c.execute("SELECT id, embedding::halfvec(768) <=> %s FROM items ORDER BY 2 LIMIT 10", (HalfVector(q),)).fetchall())
+            # (some rows hold one vector: at one distance, either may come first)
+            wrong += [r[1] for r in got[0]] != [r[1] for r in got[1]] or len({r[0] for r in got[0]}) != 10
+        c.execute("SET enable_indexscan = on; SET enable_seqscan = off")
+        by = "items_expr" in str(c.execute("EXPLAIN SELECT id FROM items ORDER BY embedding::halfvec(768) <=> %s LIMIT 10", (HalfVector(q),)).fetchall())
+    check("X93 (h): exact with an index on a cast of the vector column", wrong == 0 and by, f"{wrong} of 20 differ; by the index {by}")
+
+    # the same rows twice, with their vectors in TOAST and in the row, where the executor orders them
+    n.sql("DROP TABLE packed, parts")
+    for t in ("far", "near"):
+        n.sql(f"CREATE TABLE {t} (id int, embedding vector(768) STORAGE {'EXTERNAL' if t == 'far' else 'PLAIN'}, cat int)")  # (`near` has no TOAST relation)
+        n.sql(f"INSERT INTO {t} SELECT id, embedding, cat FROM items ORDER BY id")
+        n.sql(f"CREATE INDEX {t}_ix ON {t} USING proven (embedding vector_cosine_ops, cat)")
+        n.sql(f"ANALYZE {t}")
+    pages = {}
+    with n.connect() as c:
+        c.execute("SET enable_seqscan = off")
+        for name, sql in (("5 of 1,000", "SELECT * FROM (SELECT id FROM far ORDER BY embedding <=> %s LIMIT 1000) s LIMIT 5"), ("1,000", "SELECT id FROM far ORDER BY embedding <=> %s LIMIT 1000")):
+            for _ in range(2):
+                plan = c.execute("EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) " + sql, (Vector(queries(1)[0]),)).fetchall()
+            pages[name] = sum(int(x) for x in re.findall(r"(?:hit|read)=(\d+)", next(r[0] for r in plan if "Buffers" in r[0])))
+    check("X93 (i): a plan that stops early, below a larger LIMIT, reads only the rows it takes", pages["5 of 1,000"] * 5 < pages["1,000"], f"pages {pages}")
+
+    def found(prepare, setting, sql, lost, k):
+        """The share of the true `k` nearest rows left that each table's search finds, where `prepare` takes the `lost` nearest away."""
+        share = {}
+        for t in ("far", "near"):
+            hits = 0
+            for q in queries(40):
+                with n.connect(autocommit=False) as other, n.connect() as c:
+                    c.execute("SET enable_indexscan = off")
+                    true = [r[0] for r in c.execute(f"SELECT id FROM {t} ORDER BY embedding <=> %s LIMIT {lost + k}", (Vector(q),)).fetchall()]
+                    prepare(other, t, true[:lost])
+                    c.execute(f"SET enable_indexscan = on; SET enable_seqscan = off; {setting}")
+                    got = [r[0] for r in c.execute(sql.format(t=t), (Vector(q),)).fetchall()]
+                    other.rollback()
+                hits += len(set(got) & set(true[lost:]))
+            share[t] = hits / (40 * k)
+        return share
+
+    def lock(c, t, ids):
+        c.execute(f"SELECT id FROM {t} WHERE id = ANY(%s) FOR UPDATE", (ids,)).fetchall()
+    share = found(lock, "SET proven.recall = 0.9", "SELECT id FROM {t} ORDER BY embedding <=> %s LIMIT 50 FOR UPDATE SKIP LOCKED", 25, 50)
+    check("X93 (j): rows skipped above the scan cost it no more of the others than the executor's order does", share["far"] >= share["near"] - 0.02, f"found {share}")
+    assert n.one("SELECT bool_and((reltoastrelid <> 0) = (relname = 'far')) FROM pg_class WHERE relname IN ('far', 'near')")
+
+    def delete(c, t, ids):
+        c.execute("SET LOCAL synchronous_commit = on")  # (else its rows are not known dead until the WAL is flushed)
+        c.execute(f"DELETE FROM {t} WHERE id = ANY(%s)", (ids,))
+        c.commit()
+    share = found(delete, "SET proven.probes = 2", "SELECT id FROM {t} ORDER BY embedding <=> %s LIMIT 10", 5, 10)
+    check("X93 (k): rows deleted and not yet removed widen a search of some lists as the executor's order does", share["far"] >= share["near"] - 0.02, f"found {share}")
     n.destroy()
 
 

@@ -80,8 +80,8 @@ pgvector's distance functions; a library upgraded without `ALTER EXTENSION vecto
 indexes built before an upgrade, are not checked, so run `proven_verify` on each index after
 upgrading pgvector), and
 cargo-pgrx 0.20.1. It builds and runs
-on Postgres 17 too (`--features pg17`). The code of 0.3.2 passed the whole `tests/once.py` with
-pgvector 0.8.7: 356 checks on 18.7, and 350 on 17.12, where P3/P4 and X68 are skipped (P3/P4's 0.2.0 library is built for
+on Postgres 17 too (`--features pg17`). The code of 0.4.0 passed the whole `tests/once.py` with
+pgvector 0.8.7: 366 checks on 18.7, and 360 on 17.12, where P3/P4 and X68 are skipped (P3/P4's 0.2.0 library is built for
 Postgres 18 only, and X68 tests a hook that only 18 has). The last whole run with pgvector 1.0.0 was 0.3.1's, on 18.7.
 On 17 the planner never takes a scan with only filter-column quals (Postgres 18 counts disabled
 plan nodes before cost; 17 does not), so the tests that read the cache through one check only the
@@ -306,6 +306,11 @@ ctid with a *lower bound* of the ORDER BY value and sets `xs_recheckorderby`, an
 computes the real distance with the query's own operator and reorders. So the rows come out in the
 order a sort would give, and the index needs no copy of the vectors. The bounds are widened by what
 pgvector's float4 sums can be off by, so they hold for the value the executor computes.
+
+Since 0.4.0 the scan computes these distances itself in the most common plan: a LIMIT over the scan, a table that has a
+TOAST relation, and no other filter or distance limit in the plan than those the index holds. It uses the query's own
+operator, on the rows that the query's snapshot sees, one row at a time as the plan asks for them. The distance at each place of the
+result is the same as before. Rows at an equal distance can come in another order, which SQL leaves open. It costs less, as the scan can read the vectors from TOAST without its index (see "Vectors read from TOAST").
 
 - **Storage.** The build writes the segment into a cache file under `$PGDATA/pg_proven/`, which
   searches read and every backend maps. The index's pages (format 5, the default) hold what it
@@ -889,27 +894,36 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   `WITH (read_checks = false)` builds an index without them (the PROVEN08 layout): no cost at
   each read, and the cache is still checked whole when a server first maps it and by
   `proven_verify`. Builds before 762872f do not read this layout either (see Upgrading).
-- **An int16 copy of the basis (`int16_basis`, off by default).** Before it reads a row, a
-  search rotates the query with the index's basis. `WITH (int16_basis = true)` (format 5 with
-  read checks, x86 with AVX2) also keeps the basis in the cache in 16-bit integers, half the
+- **An int16 copy of the basis (`int16_basis`, on by default since 0.4.0).** Before it reads a row, a
+  search rotates the query with the index's basis. An index of format 5 with read checks, built on x86 with AVX2,
+  also keeps the basis in the cache in 16-bit integers, half the
   bytes (0.8 MB at 768 dimensions), with a proved bound on what the copy changes in the rotated
   query. Searches add that bound to every row's bounds, so an exact search still proves its
-  answer. On Cohere 1M (768 dimensions, one client, two runs) it took 5% to 6% off a backend's time a
-  query under a filter that keeps 1 row in 1,000, and 8% to 15% at 1 in 10,000. Exact searches of
-  all rows took the same time (within 2.5%). Other searches showed no clear difference, in single
-  pairs of runs (JOURNAL P146 and P147 in open-search-bench). Set it for an index with many small tenants. It is taken at CREATE INDEX
+  answer. On Cohere 1M (768 dimensions, vectors in TOAST, 8 clients, an index with the copy and one without in turn), it
+  took 6% off the server's CPU time a query under a filter that keeps 1 row in 1,000, 21% at 1 in 10,000, and 5% to 10% at 1 in 100
+  (recall 0.989). Exact searches of all rows took the same time (within 2.5%). (open-search-bench JOURNAL P146, P147, P161.)
+  `WITH (int16_basis = false)` builds an index without it. The option is taken at CREATE INDEX
   and REINDEX; a fold, and a cache made again from the table, keep what the last build made. A
   backend locks the copy's pages in memory and checks them the first time it searches with it;
   `proven.int16_basis = off` makes a session search with the stored basis, and lock none for the
   copy. Only 200 and 768 dimensions were timed. At 1,536 the copy takes 3.2 MB, and under the
   default 8 MB of `RLIMIT_MEMLOCK` a backend has room to lock it unless it has locked the stored
   basis too (6.4 MB), as it does after a search with `proven.int16_basis` off. At 3,072 a build
-  keeps none. A build that is asked for a copy and keeps none says so in a NOTICE, and why
+  keeps none. A build whose options ask for a copy, and that keeps none, says so in a NOTICE, and why
   (too many dimensions, no AVX2, or an index without read checks or with `codes_in_pages`), and
   `proven_index_info` shows each index's `cache_layout` (PROVEN10 has the copy). Before kernel
   68cedbb an exact search with the copy could return no rows: where a query's values were near the
   end of the float range and the rows' near zero (rows of 1e-6, a query of 1e34), the bound
-  overflowed (red team round 39). Earlier builds cannot read an index with the copy (see Upgrading).
+  overflowed (red team round 39). Builds before 0.3.0 cannot read an index with the copy (see Upgrading).
+- **2 MB pages for the cache.** On Linux, a backend asks the kernel to keep a cache file in memory in pages of 2 MB, not 4 kB
+  (`MADV_HUGEPAGE`), when it writes the file or reads it whole for the first time, if the file takes no more than half of the
+  machine's memory (or of its memory cgroup's limit). A search then needs fewer page translations. It needs
+  `/sys/kernel/mm/transparent_hugepage/enabled` at `madvise` or `always`, and a file system that keeps large folios; elsewhere
+  nothing changes. Measured on ext4 and Linux 6.18 only, on Cohere 1M (a cache of 772 MB, 8 clients): 8% off the server's CPU time a
+  query under a filter that keeps 1 row in 1,000, 5% at 1 in 100, 2% at 1 in 10,000; and the first search after a cold start
+  took 1.2 s, not 1.8 (P161). In a memory limit of 1.6 or 1.8 GB, beside a reader of the whole table, it was no slower
+  outside the noise. Searches never ask for 2 MB themselves: where memory
+  is short, a page fault still reads 4 kB.
 - **Giving the disk back.** An index's cache file is removed as the transaction commits (or
   prepares) that drops the index (`DROP INDEX`, `TABLE`, `SCHEMA`, `EXTENSION`, `OWNED`, a
   temporary table's `ON COMMIT DROP`, and `REINDEX CONCURRENTLY`'s old index), gives it a new file
@@ -2083,6 +2097,17 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   1 in 100 it was 0.5% to 4%, inside the spread between passes. Recall did not change (open-search-bench JOURNAL P91). A query that shows the distance, `LIMIT
   ... WITH TIES`, `FOR UPDATE`, and plans with a sort, a merge or a Gather above the scan are left
   as they were. `proven.skip_unread_distance = off` turns this off.
+- **Vectors read from TOAST.** Postgres finds a value in a TOAST relation through that relation's B-tree: for each
+  vector it opens the index, goes down it, and then reads the page. The ids of the values come from one counter, so a
+  table that was loaded, or grows at its end, holds them in the order of the ids. A scan that orders its rows itself (see
+  "How it works in Postgres") therefore guesses the page from the ids it met on other pages, and reads it. It takes the value
+  only if every chunk is on the page (or those next to it), written by a committed transaction, not deleted, and of the
+  right id, order and length. If not, Postgres reads the value as before. A backend that reads 12 pages in vain leaves the
+  table to Postgres for the next 4,096 searches, so a table whose rows were updated in place for months loses little.
+  On Cohere 1M (8 clients), a search under a filter that keeps 1 row in 1,000 read 39 pages of Postgres's buffers, not 76, and took
+  12% less of the server's CPU time; at 1 in 10,000 it took 22% less (P161).
+  A damaged page of the TOAST relation can stop a query that would not have read it by the index, with the ERROR that names
+  the block.
 - **Store the vectors inline.** For each row a scan returns, the executor computes the distance
   from the table's row. Postgres keeps a `vector` of more than about 500 floats out of line, in
   TOAST, by default, so each of those rows costs a TOAST index lookup and chunk reads (about 5
@@ -2093,7 +2118,8 @@ pgvector's float4 sums can be off by, so they hold for the value the executor co
   under 1 in 1,000, 13% to 17% under 1 in 100 at settings that read lists (10% for exact search),
   and 5% to 18% with no filter (open-search-bench
   JOURNAL P90). With one read, the gain is smaller: compared across runs, not in turn, in-row CPU
-  was about 8% to 16% below TOAST's (P91). The setting is a trade: a scan that reads no vector now reads
+  was about 8% to 16% below TOAST's (P91). Since 0.4.0 proven reads a vector from TOAST for less, so expect
+  less than that (not measured again). The setting is a trade: a scan that reads no vector now reads
   every vector (a count over the table took 526 ms against 22 to 30), and an update of another
   column writes the vector again (4.4 times the WAL). A table whose other columns are scanned or
   updated often can keep the vectors, and the columns that searches filter on, in a table of their
@@ -2378,7 +2404,8 @@ output folder).
   `(meta->>'year')::integer` is another expression than `meta->>'year'`. A call such as
   `jsonb_path_match(meta, ...)` is not covered.
 - `SELECT ctid ... ORDER BY ... LIMIT` returns invalid ctids for rows that passed through the
-  executor's reorder queue: a Postgres quirk that affects every index using this protocol.
+  executor's reorder queue: a Postgres quirk that affects every index using this protocol. Where the
+  scan orders its rows itself (see "How it works in Postgres"), the ctids are right.
 - `sparsevec` of more than 16,000 dimensions: the kernel codes dense coordinates in a PCA basis,
   which a sparse vector of 100,000 dimensions does not fit. Jaccard distance on `bit`.
 - L1 distance (`<+>`, pgvector's `vector_l1_ops` and `halfvec_l1_ops`): the kernel bounds Euclidean
@@ -2531,6 +2558,11 @@ On Postgres 18, `SELECT version FROM pg_get_loaded_modules() WHERE module_name =
 it (`LOAD 'pg_proven'`). `tools/proven_migrate.py` compares it with the catalog's and stops if the library is the older one. Postgres 17 tells no version: there the
 tool stops at a library from before 0.3.1, and warns if the server preloads a library whose file was replaced after the server started.
 
+**From 0.3.2 to 0.4.0**, only the library changes: `ALTER EXTENSION pg_proven UPDATE` changes the version that the catalog shows.
+Searches take less of the server's time (the scan orders its rows itself, and reads their vectors from TOAST without its index; 2 MB
+pages for the cache). An index keeps the layout its last build gave it. To give it the int16 copy of the basis,
+which is on by default now, `REINDEX` it. You can go back to 0.3.x with no step, and to earlier builds with the steps below.
+
 **From 0.3.1 to 0.3.2**, `proven_calibrate` and `proven_measure_recall` change: they could measure another index on the same column, if its name differs from the one
 asked for only where that has an underscore (`annx1` for `ann_1`). `proven_calibrate` stored what it measured. If you have two such indexes, run it again.
 An index keeps the recall table that its build measured, so the repairs of that table (see Recall) come with the next build: `REINDEX` an index by
@@ -2540,8 +2572,8 @@ inner product, and one of more than a million rows, or run `proven_calibrate` on
 cache formats are the same, so you can go back the same way. `ALTER EXTENSION pg_proven UPDATE` changes only the version
 that the catalog shows.
 
-`ALTER EXTENSION pg_proven UPDATE` takes an install of 0.2.0 or later to 0.3.2 (`sql/pg_proven--*--*.sql`,
-installed by `cargo pgrx install` beside the generated `pg_proven--0.3.2.sql`). An install of 0.1.0
+`ALTER EXTENSION pg_proven UPDATE` takes an install of 0.2.0 or later to 0.4.0 (`sql/pg_proven--*--*.sql`,
+installed by `cargo pgrx install` beside the generated `pg_proven--0.4.0.sql`). An install of 0.1.0
 cannot be updated under a 0.3 library: drop the extension, which drops its indexes, and create
 both again. `tests/once.py` P3 checks that each operator class's operators and the
 names of the extension's functions and views then match a fresh `CREATE EXTENSION` (not their
@@ -2581,40 +2613,42 @@ this build refuses with an ERROR that says to REINDEX. Caches from 9ed966d have 
 filter columns: this build reads those columns without checks, and checks the rest; a REINDEX
 adds the sums.
 
-`WITH (int16_basis = true)` (off by default) gives a format 5 index with read checks one more
-section, an int16 copy of the basis, in its cache and in the model its pages keep (PROVEN10).
-Builds before the option cannot read such an index:
+Since 0.4.0 a build gives a format 5 index with read checks one more section, an int16 copy of the basis, in its cache and
+in the model its pages keep (PROVEN10), unless the index has `int16_basis = false`. Versions 0.3.0 to 0.3.2 made the copy only
+WITH (int16_basis = true), but they read it. So you can go back from 0.4.0 to them, and a standby can run them,
+with no step.
 
-- A standby on an earlier build that has the index's cache file stops each search of that index with
+Builds before 0.3.0 cannot read such an index:
+
+- A standby on such a build that has the index's cache file stops each search of that index with
   the ERROR above, which names the file. An ordinary base backup copies the file, so most standbys
-  have it; so does a standby that ran this build and was taken back. You cannot REINDEX on a standby:
+  have it; so does a standby that ran a newer build and was taken back. You cannot REINDEX on a standby:
   delete the file it names there (`$PGDATA/pg_proven/5/...seg`), or REINDEX the index on the primary
-  without the option.
-- A standby on an earlier build without the file answers from a sequential scan: the same rows, but
+  with `int16_basis = false`.
+- A standby on such a build without the file answers from a sequential scan: the same rows, but
   slowly. Its worker cannot make the cache, says so in the log ("a model's kind of read checks is
   unknown"), and tries again after growing pauses. A session there that sets `proven.rebuild_wait`
   above 0 waits that long at each search.
-- A primary taken back to an earlier build stops each search that uses the index, each insert
+- A primary taken back to such a build stops each search that uses the index, each insert
   into its table and each VACUUM of the table with the ERROR above, until you REINDEX it. That build
   ignores the option at REINDEX and writes PROVEN09, but until you `RESET (int16_basis)` it refuses
   to `SET` another option of the index, and `ALTER TABLE ... ALTER COLUMN ... TYPE` and `CREATE
   TABLE ... (LIKE ... INCLUDING INDEXES)` fail with `unrecognized parameter "int16_basis"`.
 
-So upgrade every standby before you build an index with the option. Before you go back to an
-earlier build, for each index with the option:
+So upgrade every standby to 0.3.0 or later before you build an index with 0.4.0. Before you go back to a build
+before 0.3.0, for each index whose `cache_layout` in `proven_index_info` is PROVEN10:
 
-1. Run `ALTER INDEX ... RESET (int16_basis)`.
+1. Run `ALTER INDEX ... SET (int16_basis = false)`.
 2. Run `REINDEX INDEX CONCURRENTLY ...`.
-3. Check that `cache_layout` in `proven_index_info` is PROVEN09. (The option shows what the next
-   build makes, not what the index has.)
+3. Check that its `cache_layout` is PROVEN09.
+4. Run `ALTER INDEX ... RESET (int16_basis)`. (The earlier build does not know the option.) Do not build the index again
+   with 0.4.0 before you go back.
 
-Postgres cannot RESET an option of a partitioned index. Reset and REINDEX the index of each
-partition; a partition added later still takes the option from the parent, so drop the partitioned
-index and make it again without the option, or make no partition under the earlier build. Without
-the option this build writes PROVEN09, as the builds before it do, and a rollback or a standby on an
-earlier build needs no step for this. `tests/once.py` V14 checks the standby with and without the
-file, the rollback's searches, inserts, VACUUM and REINDEX, and steps 1 to 3 on a plain index,
-against the build before the option (c2bc9ce) on Postgres 17 and 18; the partitioned index and the
+Postgres cannot set an option of a partitioned index. Do the steps on the index of each
+partition, and make no partition before you go back; or drop the partitioned index and make it again under the
+earlier build. `tests/once.py` V14 checks the standby with and without the
+file, the rollback's searches, inserts, VACUUM and REINDEX, and steps 1 to 4 on a plain index,
+against the build before the option (c2bc9ce) on Postgres 17 and 18; the
 two ALTER and CREATE TABLE errors were checked by hand.
 
 Between builds of one layout, a rollback needs no step (but see MaxSim below). `lab/vec/rollback.py` (in

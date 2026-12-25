@@ -756,7 +756,7 @@ pub(crate) struct Mapped {
     /// its bits instead of the columns again. (Made from columns whose sums checked: the bits are
     /// in this backend's memory, not on the device, and are not checked again.) With each: the
     /// share of them that truly pass (`am::true_share`), and how many bits are set.
-    pub(crate) kept: RefCell<Vec<(QualsKey, Rc<[u64]>, f64, usize)>>,
+    pub(crate) kept: RefCell<Vec<KeptSet>>,
     /// For each array filter column a scan's quals have read, its `Signatures` (made once a map).
     pub(crate) signatures: RefCell<Vec<(usize, Rc<Signatures>)>>,
     /// For each filter column, its `ColumnOrder` once made (`Mapped::order`).
@@ -828,6 +828,48 @@ pub(crate) struct Signatures {
 
 /// A scan's filter quals as `Mapped::kept` knows them: (column, strategy, values) each.
 pub(crate) type QualsKey = Vec<(usize, u16, Vec<i64>)>;
+
+/// A set of quals, the rows it keeps, the share of them that truly pass, and how many they are.
+pub(crate) type KeptSet = (QualsKey, KeptRows, f64, usize);
+
+/// The segment rows a search may return: a bit a row, or, where they are few, their places in the
+/// segment, ascending.
+#[derive(Clone)]
+pub(crate) enum KeptRows {
+    Bits(Rc<[u64]>),
+    Rows(Rc<[u32]>),
+}
+
+impl KeptRows {
+    /// The bytes it holds.
+    pub(crate) fn bytes(&self) -> usize {
+        match self {
+            KeptRows::Bits(b) => 8 * b.len(),
+            KeptRows::Rows(r) => 4 * r.len(),
+        }
+    }
+
+    /// ... if nobody else holds them, else 0.
+    pub(crate) fn own_bytes(&self) -> usize {
+        let holders = match self {
+            KeptRows::Bits(b) => Rc::strong_count(b),
+            KeptRows::Rows(r) => Rc::strong_count(r),
+        };
+        if holders == 1 { self.bytes() } else { 0 }
+    }
+
+    /// A bit a row of a segment of `rows`.
+    pub(crate) fn bits(&self, rows: usize) -> Rc<[u64]> {
+        match self {
+            KeptRows::Bits(b) => b.clone(),
+            KeptRows::Rows(list) => {
+                let mut bits = crate::am::filled(rows.div_ceil(64), 0u64, "the rows a filter keeps");
+                list.iter().for_each(|&r| bits[r as usize / 64] |= 1 << (r % 64));
+                bits.into()
+            }
+        }
+    }
+}
 
 /// The delta's records past the cache, as this backend last read them.
 #[derive(Clone, Default)]
@@ -2568,6 +2610,7 @@ fn write_mapped(to: &Path, len: usize, id: Option<&CacheId>, fill: impl FnOnce(&
     reserve(&file, len + tlen)?;
     // SAFETY: our own new file, mapped by nothing else.
     let mut map = crate::sigbus::GuardedMut::new(unsafe { MmapMut::map_mut(&file)? });
+    in_large_pages(&map);
     if cut_for_tests() {
         let _ = file.set_len(0);
     }
@@ -2724,6 +2767,83 @@ pub(crate) fn cache_paths(index: pg_sys::Relation, generation: u64) -> Vec<(Path
         .collect()
 }
 
+/// Asks the system to keep the pages of a cache file that `map` maps in memory 2 MB at a time, where
+/// it brings them in through this map (`MADV_HUGEPAGE`). One entry of the processor's address
+/// tables then covers 2 MB of the file, not 4 kB, for every process that maps it afterwards: a
+/// search that reads a thousand rows from all over the file waited on address translation for a
+/// good part of its time (Cohere 1M, 1 row in 1,000 kept: 8% less CPU a query; and a cache is
+/// mapped in 2,000 page faults, not 200,000). For the maps that write a file, or read it whole. The
+/// maps that search it never ask: a fault under the advice reads 2 MB, where one row of a cache
+/// larger than memory needs 4 kB. Only where memory holds the file twice, for the same reason. The
+/// system takes the advice where the file system keeps files in large pages (XFS from Linux 5.18,
+/// ext4 from about 6.16) and `transparent_hugepage/enabled` is not `never`; elsewhere it changes
+/// nothing.
+fn in_large_pages(map: &[u8]) {
+    if map.len() <= memory() / 2 {
+        advise_all(map, libc::MADV_HUGEPAGE);
+    }
+}
+
+/// Reads a cache file into memory in pages of 2 MB if the system can (`in_large_pages`), ahead of a
+/// read of it from start to end.
+struct LargeRead<'a> {
+    file: &'a File,
+    size: usize,
+    done: usize,
+}
+
+impl LargeRead<'_> {
+    fn new(file: &File) -> LargeRead<'_> {
+        let size = file.metadata().map_or(0, |m| m.len() as usize);
+        LargeRead { file, size: if size <= memory() / 2 { size } else { 0 }, done: 0 }
+    }
+
+    /// Called as the read comes to byte `at`, every 32 MB: brings in what it reads next and the 32 MB
+    /// after that. (Read-ahead that the system starts by itself comes in small pages, and once
+    /// started keeps ahead of any later request: so the read never comes to a page that is not
+    /// there, and this map has no read-ahead, `MADV_RANDOM`.) A failure changes nothing: the pages
+    /// come in as they are read.
+    fn reached(&mut self, at: usize) {
+        let (from, to) = (self.done.max(at / LARGE * LARGE), (at + (64 << 20)).min(self.size));
+        if from >= to {
+            return;
+        }
+        // SAFETY: a map of its own, never read through here; `MADV_POPULATE_READ` (Linux 5.14)
+        // returns an error, and raises no signal, where a page cannot be read.
+        if let Ok(map) = unsafe { memmap2::MmapOptions::new().offset(from as u64).len(to - from).map(self.file) } {
+            for advice in [libc::MADV_RANDOM, libc::MADV_HUGEPAGE, libc::MADV_POPULATE_READ] {
+                advise_all(&map, advice);
+            }
+        }
+        self.done = to.next_multiple_of(LARGE);
+    }
+}
+
+const LARGE: usize = 2 << 20;
+
+/// The memory this server may use: the machine's, or less where its control group has a limit.
+fn memory() -> usize {
+    static MEMORY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MEMORY.get_or_init(|| {
+        // SAFETY: sysconf has no preconditions.
+        let machine = usize::try_from(unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) }).unwrap_or(0).saturating_mul(page_size());
+        let groups = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        let mut limits: Vec<PathBuf> = vec!["/sys/fs/cgroup/memory.max".into(), "/sys/fs/cgroup/memory/memory.limit_in_bytes".into()];
+        for group in groups.lines() {
+            // (version 2: `0::/path`; version 1: `4:memory:/path`)
+            let mut parts = group.splitn(3, ':');
+            let (_, kind, path) = (parts.next(), parts.next().unwrap_or(""), parts.next().unwrap_or("").trim_start_matches('/'));
+            let (root, file) = match kind {
+                "" => ("/sys/fs/cgroup", "memory.max"),
+                "memory" => ("/sys/fs/cgroup/memory", "memory.limit_in_bytes"),
+                _ => continue,
+            };
+            limits.extend(Path::new(path).ancestors().map(|p| Path::new(root).join(p).join(file)));
+        }
+        limits.iter().filter_map(|p| fs::read_to_string(p).ok()?.trim().parse().ok()).fold(machine, usize::min)
+    })
+}
+
 /// A new file of `len` zeroed bytes at `tmp`, its blocks reserved, mapped for writing (a write that
 /// faults marks the map: `GuardedMut::failed`, which the writer asks before it uses the file).
 /// `cut`: `cut_for_tests`, asked on the backend's own thread (a build calls this from one of its
@@ -2739,6 +2859,7 @@ pub(crate) fn create_mapped(tmp: &Path, len: usize, cut: bool) -> io::Result<cra
     reserved?;
     // SAFETY: our own new file, mapped by nothing else.
     let map = crate::sigbus::GuardedMut::new(unsafe { MmapMut::map_mut(&file)? });
+    in_large_pages(&map);
     if cut {
         let _ = file.set_len(0);
     }
@@ -2753,7 +2874,9 @@ pub(crate) fn shorten_mapped(map: crate::sigbus::GuardedMut, tmp: &Path, len: us
     let file = OpenOptions::new().read(true).write(true).open(tmp)?;
     file.set_len(len as u64)?;
     // SAFETY: our own new file, mapped by nothing else.
-    Ok(crate::sigbus::GuardedMut::new(unsafe { MmapMut::map_mut(&file)? }))
+    let map = crate::sigbus::GuardedMut::new(unsafe { MmapMut::map_mut(&file)? });
+    in_large_pages(&map);
+    Ok(map)
 }
 
 /// Ends a build's cache, written through `create_mapped`, with its checksum, syncs it and gives it
@@ -3277,6 +3400,7 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
             // its first tick, and `proven_pause_whole_read_more` at each later one, after it kept its
             // progress.)
             let from = verified::progress(&seen);
+            let mut ahead = LargeRead::new(file);
             let tick = |n: u64, lanes: &[u64; 4]| {
                 if n > 0 && map.failed().is_none() && !from.is_some_and(|f| n <= f.0) {
                     verified::keep_progress(&seen, n, *lanes);
@@ -3285,6 +3409,7 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
                 crate::exit_if_orphaned();
                 // SAFETY: a backend's or a worker's latch, as any wait.
                 unsafe { crate::rebuild::pause(if n == 0 { "whole_read" } else { "whole_read_more" }) };
+                ahead.reached(n as usize * 32);
             };
             let whole = checksum_from(&map[..len], from.unwrap_or((0, SUM_K)), tick);
             verified::end_progress(&seen);
@@ -3470,12 +3595,13 @@ fn check_path(path: &Path, want: &CacheId, pace: &mut dyn FnMut(u64)) -> Option<
         return damaged(name);
     }
     let body = map.len() - if id.is_some() { TRAILER5_LEN } else { TRAILER_LEN };
-    let mut read = 0u64;
+    let (mut read, mut ahead) = (0u64, LargeRead::new(&file));
     let sum = sealed_sum(
         checksum_ticked(&map[..body], || {
             pgrx::check_for_interrupts();
             crate::exit_if_orphaned();
             pace(read);
+            ahead.reached(read as usize);
             read += 32 << 20;
         }),
         id.as_ref(),
@@ -3559,7 +3685,7 @@ impl Mapped {
         }
     }
 
-    /// Where the cache keeps the basis's int16 copy (PROVEN10, `WITH (int16_basis = true)`), locks
+    /// Where the cache keeps the basis's int16 copy (PROVEN10, the index option `int16_basis`), locks
     /// its pages as `lock_basis` does the basis's and has the kernel check it once
     /// (`Segment::trust_short_basis`); whether searches may read it. Where the lock or the check
     /// fails they use the basis, and this map does not try again. A copy that fails its check is

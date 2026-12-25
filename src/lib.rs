@@ -24,6 +24,7 @@ mod serial;
 mod sigbus;
 mod store;
 mod tableread;
+mod toast;
 mod verified;
 mod vquery;
 
@@ -163,7 +164,7 @@ pub(crate) fn half_basis(d: usize) -> bool {
 
 /// Whether a search rotates the query with the basis's int16 copy (`proven::Tail::short_basis`),
 /// whose error is proved, so searches of every list may use it too. The copy is in the cache file
-/// where the build stored it (`WITH (int16_basis = true)`, PROVEN10), and a backend reads it only
+/// where the build stored it (the index option `int16_basis`, PROVEN10), and a backend reads it only
 /// once it has locked its pages and the kernel has checked it (`store::Mapped::lock_for`);
 /// elsewhere the search rotates with the stored f32 basis.
 pub(crate) static INT16_BASIS: GucSetting<bool> = GucSetting::<bool>::new(true);
@@ -340,8 +341,8 @@ pub extern "C-unwind" fn _PG_init() {
     );
     GucRegistry::define_bool_guc(
         c"proven.int16_basis",
-        c"Rotate the query with the int16 copy of the index's basis where the index was built WITH (int16_basis = true).",
-        c"Before it reads a row, a search rotates the query with the index's basis. An index built WITH (int16_basis = true) also keeps the basis in 16-bit integers with one scale a row (half the bytes: 0.8 MB at 768 dimensions) and a proved bound on what the copy changes in the rotated query, in its cache file. With this on, a search rotates with that copy and adds the bound to every row's bounds, so a search of every list still proves its answer. A backend uses it only once it has locked the copy's pages in memory and checked it, which its first search with this on does (off, it locks none for it); where the lock fails (RLIMIT_MEMLOCK), or for an index built without the copy, searches use the stored basis. Where proven.half_basis applies, the 16-bit float copy is used instead. Only on x86 machines with AVX2; elsewhere it does nothing.",
+        c"Rotate the query with the int16 copy of the index's basis where the index has one.",
+        c"Before it reads a row, a search rotates the query with the index's basis. An index (unless built WITH (int16_basis = false)) also keeps the basis in 16-bit integers with one scale a row (half the bytes: 0.8 MB at 768 dimensions) and a proved bound on what the copy changes in the rotated query, in its cache file. With this on, a search rotates with that copy and adds the bound to every row's bounds, so a search of every list still proves its answer. A backend uses it only once it has locked the copy's pages in memory and checked it, which its first search with this on does (off, it locks none for it); where the lock fails (RLIMIT_MEMLOCK), or for an index built without the copy, searches use the stored basis. Where proven.half_basis applies, the 16-bit float copy is used instead. Only on x86 machines with AVX2; elsewhere it does nothing.",
         &INT16_BASIS,
         GucContext::Userset,
         GucFlags::default(),
@@ -672,8 +673,8 @@ pub extern "C-unwind" fn _PG_init() {
         pg_sys::add_bool_reloption(
             RELOPT_KIND as pg_sys::bits32,
             c"int16_basis".as_ptr(),
-            c"Keep a 16-bit integer copy of the index's basis in the cache too, with a proved bound on its error, for searches to rotate the query with (proven.int16_basis): less of a backend's time a query under filters that keep few rows, and nothing to measure elsewhere (the README has the figures); 0.8 MB more of cache, and of locked memory in each backend that uses it. pg_proven builds before this option cannot read such an index (searches give an ERROR there, on a standby too): upgrade every standby first, and REINDEX without it before going back to one. Format 5 with read checks only, only on x86 machines with AVX2, and not where the basis is too large (3,072 dimensions): elsewhere no copy is kept, and the build says so. Folds keep the build's choice. Taken at CREATE INDEX, REINDEX, and when an index built empty gets its segment".as_ptr(),
-            false,
+            c"Keep a 16-bit integer copy of the index's basis in the cache too, with a proved bound on its error, for searches to rotate the query with (proven.int16_basis): less of a backend's time a query, most where a filter keeps few rows (the README has the figures), for 0.8 MB more of cache at 768 dimensions. On by default. pg_proven before 0.3.0 cannot read such an index (searches give an ERROR there, on a standby too). Format 5 with read checks only, only on x86 machines with AVX2, and not where the basis is too large (3,072 dimensions): elsewhere no copy is kept, and a build that was asked for one says so. Folds keep the build's choice. Taken at CREATE INDEX, REINDEX, and when an index built empty gets its segment".as_ptr(),
+            true,
             pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE,
         );
         pg_sys::add_bool_reloption(

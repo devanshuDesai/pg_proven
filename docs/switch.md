@@ -31,14 +31,14 @@ Your data will differ: run `compare` or `check` on it. The runs, their settings 
 | From | No filter | A filter that keeps 1 row in 100 or 1,000 |
 |---|---|---|
 | pgvector HNSW | At its default (`ef_search` 40): 0.976 of the true nearest in 0.76 ms, against 0.950 in 1.46. At `ef_search` 200: 0.995 in 1.0 ms, against 0.990 in 4.9. With 8 clients near 0.99, 3.4 to 3.9 times the queries a second, and 5.8 to 6.5 times on a later machine. | A tenant of 1,000 rows: exact in 0.7 ms, against 4.4 ms for a B-tree on the tenant and a sort, and 227 ms for 0.98 with HNSW's iterative scan. |
-| Qdrant 1.20.3 | On its server: the same CPU near 0.98, 26% less near 0.99, 2.4 times less at 0.995 against its 0.993. One client waits 30% to 62% less. On an earlier machine the lead was larger. | **proven uses more CPU and answers fewer queries a second.** Qdrant set up for tenants uses 40% less CPU at 1 in 10,000, 53% less at 1 in 1,000, and 30% to 60% less at 1 in 100. It gives 1.2 to 2.3 times the queries a second. One client waits about as long with either, and less with proven at 1 in 10,000 (0.41 ms against 0.73). |
+| Qdrant 1.20.3, on two machines (0.4.0 ran only on the second) | First machine, 0.3.x: the same server CPU near 0.98, 26% less near 0.99, 2.4 times less at 0.995 against its 0.993; one client waits 30% to 62% less. Second machine, 0.4.0: 41% less near 0.98, 55% less near 0.99. | With 0.4.0, and Qdrant set up for tenants: at 1 in 10,000, 8% less server CPU. **At 1 in 1,000, 10% more. At 1 in 100, 35% more near 0.98 and 15% more near 0.99,** and 14% less near 0.994. One client waits 18% to 66% less. (Before 0.4.0 proven used up to 2.5 times Qdrant's CPU here.) |
 | Weaviate 1.41.3 | 1.9 to 4.3 times faster for one client, 1.4 to 4.4 times the queries a second with 8. | Exact in 1.8 ms at 1 in 100, against 10.5 ms. |
 | OpenSearch 3.10.1, 250,000 vectors | At its default: 0.993 in 0.6 to 0.7 ms, against 0.969 in 1.2 to 1.4. At like recall (0.993), 6.1 to 7.9 times the queries a second with 8 clients. | Both exact at 1 in 100: about 0.5 ms against 1.0, and 1.9 to 2.4 times the queries a second. |
 | Milvus 3.0.8, 250,000 vectors | At like recall (0.993): 0.6 to 0.7 ms against 4.9 to 5.4, and 6.9 to 9.7 times the queries a second with 8 clients. | Both exact at 1 in 100: about 0.5 ms against 2.4 to 2.9, and 5.7 to 6.6 times the queries a second. |
 | Chroma, Pinecone, Elasticsearch, others | Not measured. | Not measured. |
 
 The clients for Weaviate and Milvus are their Python clients, on the server's own cores. They cost more CPU than Postgres's client, so those two rows favor proven somewhat.
-If most of your searches have a narrow filter and CPU is your limit, Qdrant costs less than proven.
+If most of your searches keep about 1 row in 100, a recall below 0.99 is enough, and CPU is your limit, Qdrant costs less than proven.
 
 A search that reads the index from disk is slower, and at 10 million vectors the slowest searches in 20 take longer than
 with some other indexes. The report has both.

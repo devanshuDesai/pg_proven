@@ -30,8 +30,9 @@ scan raises where the query vector's length is outside 1e-15 to 1e15 and a seque
 One case in five (every one with FUZZ_SETS=1) has a column of sets, `vector(d)[]` or `halfvec(d)[]`, and orders by a
 set's nearest member (`embedding <=> q`) or, with several query vectors, by the sum of their nearest members'
 distances (`embedding <<=>> qs`, MaxSim), over an index of sets; some with a fault that ends a MaxSim
-scan with one pass over the table, or that keeps it to its streams. One in five of the cases an index can have it in stores the int16 copy of the
-basis (int16_basis). Both are drawn from a random generator of their own, so the other cases stay what their seeds
+scan with one pass over the table, or that keeps it to its streams. One in five of the cases an index can have it in is built without the int16 copy of
+the basis (int16_basis), and three in ten of those without sets keep their vectors in TOAST (every one with FUZZ_TOAST=1).
+All are drawn from a random generator of their own, so the other cases stay what their seeds
 made before.
 
 One throwaway cluster, /root/vecbench/once-fuzz on localhost:28998, run by the pg-F build through
@@ -276,8 +277,9 @@ def extra_params(P, seed):
     """What cases gained after the seeds noted in this repository were run (red team round 39): sets of vectors, and
     the int16 copy of the basis."""
     rng = random.Random(seed ^ 0x39039)
+    # (the copy is the default since 0.4.0: some cases build without it)
     if "codes_in_pages" not in P["opts"] and P["opts"].get("read_checks") != "false" and rng.random() < 0.2:
-        P["opts"]["int16_basis"] = "true"
+        P["opts"]["int16_basis"] = "false"
     P["sets"] = None
     if rng.random() < (1 if os.environ.get("FUZZ_SETS") else 0.2) and P["d"] <= 512:
         P["sets"] = rng.choice(["nearest", "maxsim", "maxsim"])
@@ -293,6 +295,13 @@ def extra_params(P, seed):
         if P["lists"] is not None:
             P["opts"]["lists"] = P["lists"] = min(P["lists"], max(1, N // 4))
         P["op"] = {"l2": "<->", "cos": "<=>"}[P["metric"]] if P["sets"] == "nearest" else {"l2": "<<->>", "cos": "<<=>>"}[P["metric"]]
+    # vectors out of the row, in the table's TOAST relation (each row holds 2 kB that Postgres may not move out, so
+    # it moves the rest): the scan then measures its rows itself (src/toast.rs)
+    P["toast"] = P["sets"] is None and rng.random() < (1 if os.environ.get("FUZZ_TOAST") else 0.3)
+    if P["toast"] and P["N0"] > 5000:
+        P["N0"] = rng.choice([2000, 3000, 5000])
+        if P["lists"] is not None:
+            P["opts"]["lists"] = P["lists"] = min(P["lists"], P["N0"] // 4)
 
 
 def index_sql(P, opts=None):
@@ -308,7 +317,7 @@ def schema_sql(P):
     return [
         "DROP TABLE IF EXISTS t",
         "DROP TABLE IF EXISTS t_side",
-        f"CREATE TABLE t (id int PRIMARY KEY, embedding {P['typ']}({P['d']}){'[]' if P.get('sets') else ''}, tenant int, big bigint, tag text, uid uuid, tags int[], meta jsonb, note text, score float8, price numeric(10,2), amt numeric) "
+        f"CREATE TABLE t (id int PRIMARY KEY, embedding {P['typ']}({P['d']}){'[]' if P.get('sets') else ''}, tenant int, big bigint, tag text, uid uuid, tags int[], meta jsonb, note text, score float8, price numeric(10,2), amt numeric{', pad text STORAGE PLAIN NOT NULL DEFAULT repeat(chr(120), 2040)' if P.get('toast') else ''}) "
         f"WITH (fillfactor = {P['fillfactor']}, autovacuum_enabled = off)",
         f"CREATE TABLE t_side AS SELECT g AS tenant, g % 5 AS grp, 'tag' || (g % {P['K']}) AS tag FROM generate_series(0, {P['T'] + 1}) g",
         "INSERT INTO t_side VALUES (NULL, 0, NULL)",
