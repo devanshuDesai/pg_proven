@@ -1,5 +1,7 @@
 # Storing the index once
 
+(A design from the time when this extension was pg_proven and its kernel `proven`. The names are of that time.)
+
 Status: design, with measurements (branch `store-once`, from main at dc3c29f). Nothing here is built
 yet except the measuring code: `src/onceproto.rs` (two SQL functions, to be removed before any
 merge), a kernel prototype (`docs/storage-once/kernel-reencode.patch`, against `proven` 67029a5),

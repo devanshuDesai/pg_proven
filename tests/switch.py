@@ -3,9 +3,9 @@
 
     ONCE_ROOT=DIR ONCE_BIN=PG/bin python tests/switch.py
 
-Each ```sql block whose first line is a `-- name` runs on 20,000 rows. A search must use a proven index, and must give the
-rows that Postgres gives with every proven index hidden (proven.hide_indexes), so from a scan of the table. Searches run at
-proven.recall = 1, where the two must be equal, and again at 0.95, where the share of rows in common is told."""
+Each ```sql block whose first line is a `-- name` runs on 20,000 rows. A search must use a calipers index, and must give the
+rows that Postgres gives with every calipers index hidden (calipers.hide_indexes), so from a scan of the table. Searches run at
+calipers.recall = 1, where the two must be equal, and again at 0.95, where the share of rows in common is told."""
 import json, random, re, sys, textwrap
 from pathlib import Path
 
@@ -61,7 +61,7 @@ def main():
     c.execute("VACUUM ANALYZE docs")
     c.execute(text("groups"))
     c.execute(text("mmr"))
-    c.execute("LOAD 'pg_proven'")
+    c.execute("LOAD 'pg_calipers'")
     try:
         c.execute("LOAD 'auto_explain'")
         plans = True
@@ -83,7 +83,7 @@ def main():
     }
 
     def raw_page(q):
-        c.execute("SET proven.hide_indexes = 'docs_embedding'")
+        c.execute("SET calipers.hide_indexes = 'docs_embedding'")
         return c.execute("SELECT embedding <=> %s, id FROM docs ORDER BY 1, 2 OFFSET 9 LIMIT 1", (q,)).fetchone()
 
     searches = [name for name in b if name.startswith(("filter", "search", "hybrid", "only", "order", "recommend", "many", "next")) and name != "search as a tenant"]
@@ -91,11 +91,11 @@ def main():
         sql, wrong, share, no_index, empty, uses = text(name), [], [], 0, 0, set()
         for q in qs:
             a = args.get(name, lambda q: (q,))(q)
-            c.execute("SET proven.hide_indexes = 'docs_embedding, docs_title'")
+            c.execute("SET calipers.hide_indexes = 'docs_embedding, docs_title'")
             want = raw.execute(sql, a).fetchall()
-            c.execute("SET proven.hide_indexes = ''")
+            c.execute("SET calipers.hide_indexes = ''")
             for recall in (1, 0.95):
-                c.execute(f"SET proven.recall = {recall}")
+                c.execute(f"SET calipers.recall = {recall}")
                 notes.clear()
                 got = raw.execute(sql, a).fetchall()
                 plan = "\n".join(notes)
@@ -111,18 +111,18 @@ def main():
                     key = lambda rows: {r[1] if name in ("search by group", "many queries at once", "search for variety") else r[0] for r in rows}
                     share.append(len(key(got) & key(want)) / max(1, len(key(want))))
         need = {"docs_embedding", "docs_title"} if name == "search by two vectors" else {"docs_embedding"}
-        check(f"{name}: the rows a scan of the table gives, through the proven index", not wrong and (not plans or uses >= need and no_index <= 2) and empty <= 2,
-              f"{len(wrong)} of {len(qs)} differ, {empty} empty, {no_index if plans else 'not known how many'} by another plan; at proven.recall 0.95, {sum(share) / len(share):.3f} of the rows")
+        check(f"{name}: the rows a scan of the table gives, through the calipers index", not wrong and (not plans or uses >= need and no_index <= 2) and empty <= 2,
+              f"{len(wrong)} of {len(qs)} differ, {empty} empty, {no_index if plans else 'not known how many'} by another plan; at calipers.recall 0.95, {sum(share) / len(share):.3f} of the rows")
 
-    c.execute("SET proven.recall = 1")
+    c.execute("SET calipers.recall = 1")
     # (two sides that share rows, and rows where a side is NULL: the answer is that of the plain OR, and what the guide warns of is so)
     form, plain = text("filter by either of two columns"), "SELECT id FROM docs WHERE lang = 'fr' OR tags @> '{red}' ORDER BY embedding <=> $1, id LIMIT 10"
     apart = form.replace("UNION", "UNION ALL").replace("tags @> '{red}'", "tags @> '{red}' AND (lang = 'fr') IS NOT TRUE")  # (README.md: two sides that share no row need no key)
     wrong, wrong2, lost, shared, doubled = 0, 0, 0, 0, 0
     for q in qs:
-        c.execute("SET proven.hide_indexes = 'docs_embedding, docs_title'")
+        c.execute("SET calipers.hide_indexes = 'docs_embedding, docs_title'")
         want = [r[0] for r in raw.execute(plain, (q,)).fetchall()]
-        c.execute("SET proven.hide_indexes = ''")
+        c.execute("SET calipers.hide_indexes = ''")
         wrong += [r[0] for r in raw.execute(form, (q,)).fetchall()] != want
         wrong2 += [r[0] for r in raw.execute(apart, (q,)).fetchall()] != want
         lost += [r[0] for r in raw.execute(apart.replace("(lang = 'fr') IS NOT TRUE", "lang <> 'fr'"), (q,)).fetchall()] != want

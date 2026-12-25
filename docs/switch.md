@@ -1,8 +1,8 @@
-# Move to a proven index
+# Move to a calipers index
 
 This guide is for a team that already serves embeddings: from pgvector (HNSW or IVFFlat), or from Qdrant, Weaviate,
 Chroma, Milvus, Pinecone, OpenSearch or Elasticsearch. It tells you how to move, how to go back, and how to write each feature you use now.
-[`tools/proven_migrate.py`](../tools/proven_migrate.py) does the steps. It is one file and needs `psycopg` 3.
+[`tools/calipers_migrate.py`](../tools/calipers_migrate.py) does the steps. It is one file and needs `psycopg` 3.
 
 ## Check first that it fits
 
@@ -31,14 +31,14 @@ Your data will differ: run `compare` or `check` on it. The runs, their settings 
 | From | No filter | A filter that keeps 1 row in 100 or 1,000 |
 |---|---|---|
 | pgvector HNSW | At its default (`ef_search` 40): 0.976 of the true nearest in 0.76 ms, against 0.950 in 1.46. At `ef_search` 200: 0.995 in 1.0 ms, against 0.990 in 4.9. With 8 clients near 0.99, 3.4 to 3.9 times the queries a second, and 5.8 to 6.5 times on a later machine. | A tenant of 1,000 rows: exact in 0.7 ms, against 4.4 ms for a B-tree on the tenant and a sort, and 227 ms for 0.98 with HNSW's iterative scan. |
-| Qdrant 1.20.3, on two machines (0.4.0 ran only on the second) | First machine, 0.3.x: the same server CPU near 0.98, 26% less near 0.99, 2.4 times less at 0.995 against its 0.993; one client waits 30% to 62% less. Second machine, 0.4.0: 41% less near 0.98, 55% less near 0.99. | With 0.4.0, and Qdrant set up for tenants: at 1 in 10,000, 8% less server CPU. **At 1 in 1,000, 10% more. At 1 in 100, 35% more near 0.98 and 15% more near 0.99,** and 14% less near 0.994. One client waits 18% to 66% less. (Before 0.4.0 proven used up to 2.5 times Qdrant's CPU here.) |
+| Qdrant 1.20.3, on two machines (0.4.0 ran only on the second; it and 0.3.x were named pg_proven) | First machine, 0.3.x: the same server CPU near 0.98, 26% less near 0.99, 2.4 times less at 0.995 against its 0.993; one client waits 30% to 62% less. Second machine, 0.4.0: 41% less near 0.98, 55% less near 0.99. | With 0.4.0, and Qdrant set up for tenants: at 1 in 10,000, 8% less server CPU. **At 1 in 1,000, 10% more. At 1 in 100, 35% more near 0.98 and 15% more near 0.99,** and 14% less near 0.994. One client waits 18% to 66% less. (Before 0.4.0 calipers used up to 2.5 times Qdrant's CPU here.) |
 | Weaviate 1.41.3 | 1.9 to 4.3 times faster for one client, 1.4 to 4.4 times the queries a second with 8. | Exact in 1.8 ms at 1 in 100, against 10.5 ms. |
 | OpenSearch 3.10.1, 250,000 vectors | At its default: 0.993 in 0.6 to 0.7 ms, against 0.969 in 1.2 to 1.4. At like recall (0.993), 6.1 to 7.9 times the queries a second with 8 clients. | Both exact at 1 in 100: about 0.5 ms against 1.0, and 1.9 to 2.4 times the queries a second. |
 | Milvus 3.0.8, 250,000 vectors | At like recall (0.993): 0.6 to 0.7 ms against 4.9 to 5.4, and 6.9 to 9.7 times the queries a second with 8 clients. | Both exact at 1 in 100: about 0.5 ms against 2.4 to 2.9, and 5.7 to 6.6 times the queries a second. |
 | Chroma, Pinecone, Elasticsearch, others | Not measured. | Not measured. |
 
-The clients for Weaviate and Milvus are their Python clients, on the server's own cores. They cost more CPU than Postgres's client, so those two rows favor proven somewhat.
-If most of your searches keep about 1 row in 100, a recall below 0.99 is enough, and CPU is your limit, Qdrant costs less than proven.
+The clients for Weaviate and Milvus are their Python clients, on the server's own cores. They cost more CPU than Postgres's client, so those two rows favor calipers somewhat.
+If most of your searches keep about 1 row in 100, a recall below 0.99 is enough, and CPU is your limit, Qdrant costs less than calipers.
 
 A search that reads the index from disk is slower, and at 10 million vectors the slowest searches in 20 take longer than
 with some other indexes. The report has both.
@@ -48,7 +48,7 @@ with some other indexes. The report has both.
 Your table, types and queries do not change. pgvector stays installed.
 
 ```sh
-export M="tools/proven_migrate.py pgvector --table items --column embedding"
+export M="tools/calipers_migrate.py pgvector --table items --column embedding"
 python $M --filter tenant_id build     # makes the new index beside the old one; no query uses it yet
 python $M --filter tenant_id --queries queries.jsonl compare   # your queries: recall and time of both indexes
 python $M switch                       # the searches use the new index
@@ -64,9 +64,9 @@ python $M finish                       # drops the old index
 2. `compare` asks each index your queries and the exact answer, in its own session only. Each query's three answers come from
    one snapshot, so writes meanwhile change nothing. The exact answer is the new index's with every setting at its
    default, or with `--scan` that of a scan of the table.
-3. `switch` sets `proven.recall` (0.99 unless you give `--recall`), then hides the old index. It needs no restart, and
+3. `switch` sets `calipers.recall` (0.99 unless you give `--recall`), then hides the old index. It needs no restart, and
    prepared statements follow. Both indexes stay up to date, so `back` works at any time until `finish`.
-4. `finish` renames the new index (`items_embedding_proven_new` becomes `items_embedding_proven`), drops the old one, and
+4. `finish` renames the new index (`items_embedding_calipers_new` becomes `items_embedding_calipers`), drops the old one, and
    prints the statements that make it again: for a partitioned table, also each partition's index and what joins it. Keep
    that output. After you run the statements, `back` returns to the old index.
 
@@ -92,26 +92,26 @@ The limit is 1.1 times the longest vector in the table if all have one length, a
 each partition has its own. Set it with `--norm-headroom TIMES`; more room makes searches slower. If you cannot say how
 long your vectors can get, keep the HNSW index. `copy` from another store does the same for a collection by inner product.
 
-The setting behind this is `proven.hide_indexes`: a list of index names that the planner does not see. You can use it
+The setting behind this is `calipers.hide_indexes`: a list of index names that the planner does not see. You can use it
 yourself. To try the new index in one session:
 
 ```sql
-SET proven.hide_indexes = 'items_embedding_idx';  -- the HNSW index
-SET proven.recall = 0.99;                         -- without this, the search is exact and slower
+SET calipers.hide_indexes = 'items_embedding_idx';  -- the HNSW index
+SET calipers.recall = 0.99;                         -- without this, the search is exact and slower
 ```
 
-To move one application first, set both for its role: `ALTER ROLE app SET proven.hide_indexes = '...'`. New sessions of
+To move one application first, set both for its role: `ALTER ROLE app SET calipers.hide_indexes = '...'`. New sessions of
 that role then use the new index.
 
-**Set `proven.recall` before a proven index is visible.** The default is an exact search. On a large table it takes
-longer than the approximate search that your application has now, and Postgres prefers the proven index.
+**Set `calipers.recall` before a calipers index is visible.** The default is an exact search. On a large table it takes
+longer than the approximate search that your application has now, and Postgres prefers the calipers index.
 
 `build`, `switch`, `back` and `finish` change `postgresql.auto.conf` with `ALTER SYSTEM`, which a superuser may do. Three
 things follow from that:
 
-- **`proven.recall` then holds for every proven index on the server.** For one database or role, use `ALTER DATABASE` or
+- **`calipers.recall` then holds for every calipers index on the server.** For one database or role, use `ALTER DATABASE` or
   `ALTER ROLE` instead.
-- **A name in `proven.hide_indexes` can mean an index in more than one database.** The tool writes
+- **A name in `calipers.hide_indexes` can mean an index in more than one database.** The tool writes
   `database.schema.index`. Do the same in a setting that holds for the whole server.
 - **A standby has its own `postgresql.auto.conf`.** The index reaches it by replication, and the setting does not. Give
   each standby as `--standby DSN` at each step, also one that follows another standby. The tool stops if more
@@ -124,7 +124,7 @@ Two runs in two databases of one server take turns: they share that file.
 names the role or database, and prints the statement that takes the value back. With `--partial` it moves the others. `back` moves
 the others at once, names those that did not come, and ends with an error.
 
-**A session can have its own value too, and no other session can read it.** It is one that ran `SET proven.hide_indexes`, or that
+**A session can have its own value too, and no other session can read it.** It is one that ran `SET calipers.hide_indexes`, or that
 connected while its role or database had a value: a connection in a pool can be both. It keeps the old index after `switch`. See
 whether one does: `last_idx_scan` of the old index in `pg_stat_user_indexes` goes on. `finish` gives the new index a new name for this
 reason. A list with the old name then hides nothing, so such a session uses the new index too. If a script of yours names the index, change
@@ -132,10 +132,10 @@ the name there.
 
 After each change the tool waits until the server has the new value. It stops if a configuration file has an error, since Postgres
 then applies nothing. It also stops if the server still runs an older library than its catalog shows. That happens after
-an upgrade with no restart, if `shared_preload_libraries` has `pg_proven`.
+an upgrade with no restart, if `shared_preload_libraries` has `pg_calipers`.
 
 Keep the HNSW index for L1 distance, for Jaccard distance, and for `sparsevec` of more than 16,000 dimensions. A
-proven index does not serve those.
+calipers index does not serve those.
 
 ## From a managed Postgres: keep it, and add a search server
 
@@ -149,16 +149,16 @@ On the managed database, turn on logical replication (RDS: `rds.logical_replicat
 CREATE PUBLICATION search FOR TABLE docs (id, tenant_id, embedding);
 ```
 
-On your own Postgres, with `vector` and `pg_proven` installed, in this order:
+On your own Postgres, with `vector` and `pg_calipers` installed, in this order:
 
 ```sql
 CREATE TABLE docs (id bigint PRIMARY KEY, tenant_id int NOT NULL, embedding vector(768));  -- types as there
 CREATE SUBSCRIPTION search CONNECTION 'host=... user=... dbname=... sslmode=verify-full' PUBLICATION search WITH (binary = true);
 SELECT srrelid::regclass, srsubstate FROM pg_subscription_rel;  -- wait for 'r': the first copy is done
-CREATE INDEX CONCURRENTLY docs_embedding_proven ON docs USING proven (embedding vector_cosine_ops, tenant_id);
+CREATE INDEX CONCURRENTLY docs_embedding_calipers ON docs USING calipers (embedding vector_cosine_ops, tenant_id);
 ```
 
-Search there with `proven.recall` set as you need, and read the rest of each row from the database by its id. To go back, send
+Search there with `calipers.recall` set as you need, and read the rest of each row from the database by its id. To go back, send
 the searches to the database again: nothing changed there except the publication.
 
 Know this before you start:
@@ -186,14 +186,14 @@ leaves an unchanged value of more than about 2 kB out of what it sends. To send 
 `SET embedding_v2 = (embedding_v2::real[])::vector(1024)`. Then compare the two servers:
 `SELECT count(*), count(embedding_v2) FROM docs`.
 
-In `tests/once.py`, X89 does this from a Postgres 17 that never had pg_proven to a Postgres 18, with a role that only has `LOGIN` and
+In `tests/once.py`, X89 does this from a Postgres 17 that never had pg_calipers to a Postgres 18, with a role that only has `LOGIN` and
 `REPLICATION`. It restarts each server under writes, and adds a column as above. Then both held the same rows, and 0 of 40 searches differed from a sequential
 scan of the source. We did not run it against a managed service.
 
 ## From another store
 
 ```sh
-export M="tools/proven_migrate.py qdrant --url http://localhost:6333 --name docs --table docs"
+export M="tools/calipers_migrate.py qdrant --url http://localhost:6333 --name docs --table docs"
 python $M look                                        # the records, the vectors, the metadata keys
 python $M --filter tenant_id:bigint --type halfvec create  # the table, and how the application writes to it
 python $M --filter tenant_id:bigint copy              # the rows, then the index
@@ -265,7 +265,7 @@ try `look`, a copy with `--stop-after 1000`, and `check`. The refusals for OpenS
 
 ## Your features in SQL
 
-`tests/switch.py` runs each block below from this file. It checks that the search uses the proven index and that the
+`tests/switch.py` runs each block below from this file. It checks that the search uses the calipers index and that the
 rows are those that Postgres finds with no index. The blocks use this table:
 
 ```sql
@@ -293,9 +293,9 @@ CREATE TABLE docs (
 
 ```sql
 -- indexes
-CREATE INDEX docs_embedding ON docs USING proven
+CREATE INDEX docs_embedding ON docs USING calipers
     (embedding halfvec_cosine_ops, tenant_id, lang, price, tags, lat, lon, created_at, expires_at, metadata);
-CREATE INDEX docs_title ON docs USING proven (title_embedding halfvec_cosine_ops, tenant_id);
+CREATE INDEX docs_title ON docs USING calipers (title_embedding halfvec_cosine_ops, tenant_id);
 CREATE INDEX docs_words ON docs USING gin (words);
 CREATE INDEX docs_parent ON docs (parent_id);
 ```
@@ -628,4 +628,4 @@ ALTER TABLE docs ADD COLUMN embedding_v2 halfvec(1024);
 
 ColBERT's MaxSim (`<<=>>`) and queries over several named vectors (`==>`) are in the [README](../README.md).
 Quantization needs no choice: the index keeps short codes and checks the full vectors. For recall, set
-`proven.recall`; `proven_measure_recall` tells what your own queries get.
+`calipers.recall`; `calipers_measure_recall` tells what your own queries get.

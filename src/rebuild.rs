@@ -8,15 +8,15 @@
 //! chunks, each in a transaction of its own holding AccessShareLock on the table and the index
 //! (so a recovery conflict cancels one chunk, which is read again); for each row walks the HOT
 //! chain from its root and takes the member whose vector has the row's hash; encodes the rows
-//! with the build's own second pass (`proven::Reencoder`) on other threads while it reads on;
+//! with the build's own second pass (`calipers::Reencoder`) on other threads while it reads on;
 //! then, under the fold lock, reads the dead bits again, leaves out rows now dead, folds in the
 //! records up to the metapage's fold, and publishes the cache as the one the metapage names.
 //! Its temporary files are removed on ERROR, cancel or exit, and the sweep removes what a crash
-//! leaves. `proven_rebuilds` shows the rebuilds under way.
+//! leaves. `calipers_rebuilds` shows the rebuilds under way.
 //!
 //! A backend has its rebuild started by `request`; an index scan that finds no cache waits for it
-//! up to `proven.rebuild_wait` (`wait_for_cache`), then answers from a pass over the table
-//! (`am::each_table_row`). At the default (-1) it waits only while `proven.rebuild_passes` other
+//! up to `calipers.rebuild_wait` (`wait_for_cache`), then answers from a pass over the table
+//! (`am::each_table_row`). At the default (-1) it waits only while `calipers.rebuild_passes` other
 //! scans of the index read the table (`TablePass`): a node under load serves a few queries from
 //! the table and leaves the rest of its CPU to the rebuild. Inserts never wait.
 //! Which indexes this node has a cache of is kept in the same table (`have`, `noted`), for the
@@ -29,7 +29,7 @@ use pgrx::prelude::*;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 
-/// `proven.max_rebuild_workers`: rebuilds that start or run in workers at once (`request`).
+/// `calipers.max_rebuild_workers`: rebuilds that start or run in workers at once (`request`).
 pub(crate) static MAX_REBUILD_WORKERS: GucSetting<i32> = GucSetting::<i32>::new(2);
 /// Threads that encode a rebuild's rows; 0 takes max_parallel_maintenance_workers + 1.
 pub(crate) static REBUILD_THREADS: GucSetting<i32> = GucSetting::<i32>::new(0);
@@ -45,7 +45,7 @@ const HAVE: usize = 1024;
 const PASSES: usize = 1024;
 // (5: its times are on the monotonic clock since round 28; a library swapped in without a restart
 // makes its own segment rather than read the old one's wall-clock times)
-const NAME: &std::ffi::CStr = c"pg_proven rebuilds 5";
+const NAME: &std::ffi::CStr = c"pg_calipers rebuilds 5";
 
 // A slot's states.
 const FREE: u32 = 0;
@@ -54,7 +54,7 @@ const RUNNING: u32 = 2;
 const DONE: u32 = 3;
 const FAILED: u32 = 4; // the last attempt failed: not tried again before `retry_at`
 
-// A rebuild's phases (`proven_rebuilds.phase`).
+// A rebuild's phases (`calipers_rebuilds.phase`).
 // (4 and 5: a format 4 index's cache, made from its pages; 5 when it could not be published, as
 // during a standby's replay of a fold: `mapped_for_scan` then makes it in the backend, and does not
 // start a worker again for that fold. 6: a format 5 index's cache, folded forward from an older one.)
@@ -270,7 +270,7 @@ pub(crate) unsafe fn forward_in_worker(index: pg_sys::Relation, meta: &mut Meta)
 }
 
 /// For the planner, on a node with no cache of `index` (`cache_ready` false): will a scan wait for
-/// it? Yes with `proven.rebuild_wait` not 0 and a rebuild of the index's build starting or under
+/// it? Yes with `calipers.rebuild_wait` not 0 and a rebuild of the index's build starting or under
 /// way (not one that failed, nor none for want of a slot). The planner then keeps the index: its
 /// scans wait for the cache (at -1, those that find no table pass free), and leave the CPU to the
 /// rebuild, which the sequential scans of many clients would otherwise take (a standby under load
@@ -352,7 +352,7 @@ pub(crate) unsafe fn request(index: pg_sys::Relation, meta: &Meta) -> Option<usi
                 _ => {}
             }
         }
-        // (round 24, A6: at most proven.max_rebuild_workers rebuilds start or run at once, as for
+        // (round 24, A6: at most calipers.max_rebuild_workers rebuilds start or run at once, as for
         // folds: they share max_worker_processes with parallel query, logical replication and other
         // extensions, and after an event that removes many caches (pg_upgrade, a restore past
         // REINDEXes, a node of many partitions that lost its cache directory) one worker an index
@@ -390,10 +390,10 @@ pub(crate) unsafe fn request(index: pg_sys::Relation, meta: &Meta) -> Option<usi
     if launch {
         // SAFETY: our own process id.
         let pid = unsafe { pg_sys::MyProcPid };
-        let worker = pgrx::bgworkers::BackgroundWorkerBuilder::new(&format!("proven rebuild of index {oid}"))
-            .set_type("proven rebuild")
-            .set_library("pg_proven")
-            .set_function("proven_rebuild_main")
+        let worker = pgrx::bgworkers::BackgroundWorkerBuilder::new(&format!("calipers rebuild of index {oid}"))
+            .set_type("calipers rebuild")
+            .set_library("pg_calipers")
+            .set_function("calipers_rebuild_main")
             .set_argument(Some(pg_sys::Datum::from(i)))
             .enable_spi_access()
             .set_start_time(pgrx::bgworkers::BgWorkerStartTime::ConsistentState)
@@ -412,9 +412,9 @@ pub(crate) unsafe fn request(index: pg_sys::Relation, meta: &Meta) -> Option<usi
     Some(i)
 }
 
-/// Starts a view worker for the fold `meta` names, once for that fold (`proven_view_main`), where slot
+/// Starts a view worker for the fold `meta` names, once for that fold (`calipers_view_main`), where slot
 /// `i`'s worker folds the index's cache forward to an earlier fold and the scans may not make the
-/// view's mask themselves (an index of more than `proven.view_rows_max` rows): else the scans would
+/// view's mask themselves (an index of more than `calipers.view_rows_max` rows): else the scans would
 /// wait for the whole fold-forward, then for another (red team round 20, B1). Best effort.
 pub(crate) fn request_view(index: pg_sys::Relation, meta: &Meta, i: usize) {
     let Some(t) = shared() else { return };
@@ -428,10 +428,10 @@ pub(crate) fn request_view(index: pg_sys::Relation, meta: &Meta, i: usize) {
     if !launch {
         return;
     }
-    let worker = pgrx::bgworkers::BackgroundWorkerBuilder::new(&format!("proven view of index {oid}"))
-        .set_type("proven view")
-        .set_library("pg_proven")
-        .set_function("proven_view_main")
+    let worker = pgrx::bgworkers::BackgroundWorkerBuilder::new(&format!("calipers view of index {oid}"))
+        .set_type("calipers view")
+        .set_library("pg_calipers")
+        .set_function("calipers_view_main")
         .set_argument(Some(pg_sys::Datum::from(i)))
         .enable_spi_access()
         .set_start_time(pgrx::bgworkers::BgWorkerStartTime::ConsistentState)
@@ -452,10 +452,10 @@ pub(crate) fn request_view(index: pg_sys::Relation, meta: &Meta, i: usize) {
 /// C2), and leaves the slot to that worker.
 #[pg_guard]
 #[no_mangle]
-pub extern "C-unwind" fn proven_view_main(arg: pg_sys::Datum) {
+pub extern "C-unwind" fn calipers_view_main(arg: pg_sys::Datum) {
     let i = arg.value();
     let Some(t) = shared() else { return };
-    // SAFETY: a background worker's start: its signals, as `proven_rebuild_main` sets them.
+    // SAFETY: a background worker's start: its signals, as `calipers_rebuild_main` sets them.
     unsafe {
         crate::set_signal(pg_sys::SIGTERM, crate::fold::ON_SIGTERM);
         crate::set_signal(pg_sys::SIGHUP, Some(crate::handlers::SignalHandlerForConfigReload));
@@ -502,7 +502,7 @@ fn failed(t: &Shared, i: usize, why: &str) {
         s.retry_at.store(now() + (1_000_000i64 << n.min(9)).min(300_000_000), Relaxed);
         n
     });
-    log!("proven: the rebuild of the cache of index {} failed ({n} in a row): {why}", s.index.load(Relaxed));
+    log!("calipers: the rebuild of the cache of index {} failed ({n} in a row): {why}", s.index.load(Relaxed));
 }
 
 /// Marks slot `i`'s rebuild not started: no background worker slot was free (max_worker_processes),
@@ -544,13 +544,13 @@ fn no_worker(t: &Shared, i: usize) {
     LOGGED.set((at, 0));
     let more = if misses > 0 { format!(" ({misses} more misses in this backend since its last such line)") } else { String::new() };
     log!(
-        "proven: no background worker slot was free (max_worker_processes) for the rebuild of the cache of index {}: tried again in a second{more}",
+        "calipers: no background worker slot was free (max_worker_processes) for the rebuild of the cache of index {}: tried again in a second{more}",
         s.index.load(Relaxed)
     );
 }
 
 /// A pass over an index's table that a scan holds while the node makes the index's cache (at
-/// `proven.rebuild_wait` -1): one of `proven.rebuild_passes`, held while the scan reads the table
+/// `calipers.rebuild_wait` -1): one of `calipers.rebuild_passes`, held while the scan reads the table
 /// and given back after (`am::ScanState::table_pass`). Given back when dropped, which the scan's
 /// memory context does at the scan's end, after an ERROR too; the entry of a backend that exited
 /// without that is cleared by the next scan of the index that counts. Entries hold the pid of the
@@ -581,7 +581,7 @@ fn group_pid() -> i32 {
     }
 }
 
-/// One of the `proven.rebuild_passes` table passes of index `oid` of database `db`, if one is free
+/// One of the `calipers.rebuild_passes` table passes of index `oid` of database `db`, if one is free
 /// or this backend's lock group already holds one.
 fn take_pass(t: &Shared, db: u32, oid: u32) -> Option<TablePass> {
     let most = REBUILD_PASSES.get().max(1) as usize;
@@ -634,7 +634,7 @@ fn worker_blocked(t: &Shared, i: usize, since: &mut Option<i64>) -> bool {
     at - *since.get_or_insert(at) >= 1_000_000
 }
 
-/// For a scan that reads the table again (a later search, or a rescan) at `proven.rebuild_wait`
+/// For a scan that reads the table again (a later search, or a rescan) at `calipers.rebuild_wait`
 /// -1: a table pass, waited for while the index's rebuild is under way and the passes are taken;
 /// `None` (read at once) with no rebuild under way or its worker blocked on a lock.
 pub(crate) unsafe fn wait_pass(index: pg_sys::Relation) -> Option<TablePass> {
@@ -673,11 +673,11 @@ fn slot_of(t: &Shared, db: u32, oid: u32, generation: u64) -> Option<usize> {
 }
 
 /// The index's cache, for an index scan that found none: has this node's rebuild of it started,
-/// and waits for it up to `proven.rebuild_wait` (honouring cancellation and statement_timeout).
+/// and waits for it up to `calipers.rebuild_wait` (honouring cancellation and statement_timeout).
 /// No cache if it is not there by then: the scan answers from the table instead, unless `or_error`
 /// (a scan that cannot), which raises an ERROR. Without `patient` it only looks, and does not
-/// wait. At `proven.rebuild_wait` -1 a patient scan waits while the index's rebuild is under way
-/// and `proven.rebuild_passes` other scans read its table, and returns the pass it then takes; with
+/// wait. At `calipers.rebuild_wait` -1 a patient scan waits while the index's rebuild is under way
+/// and `calipers.rebuild_passes` other scans read its table, and returns the pass it then takes; with
 /// no rebuild under way (none started, or the last failed) it reads the table at once, holding none.
 /// `meta` may move on to a later fold.
 pub(crate) unsafe fn wait_for_cache(index: pg_sys::Relation, meta: &mut Meta, or_error: bool, patient: bool) -> (Option<Rc<Mapped>>, Option<TablePass>) {
@@ -693,9 +693,9 @@ pub(crate) unsafe fn wait_for_cache(index: pg_sys::Relation, meta: &mut Meta, or
     }
     let got = Some(got.unwrap_or_else(|(done, all, why)| {
         let pct = if all > 0 { 100 * done / all } else { 0 };
-        pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, format!("proven: the index's cache is being made again from the table ({pct}% done)"), pgrx::function_name!())
+        pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, format!("calipers: the index's cache is being made again from the table ({pct}% done)"), pgrx::function_name!())
             .set_detail(format!("This node has no cache of the index's current build (a standby after a REINDEX, a restored backup, or a file that failed its checksum), so a background worker reads the table to make it{why}. New plans use a sequential scan meanwhile."))
-            .set_hint("Retry once it is done (see the view proven_rebuilds), or SET enable_indexscan = off for the same rows from a sequential scan; proven.rebuild_wait makes index scans wait for it.")
+            .set_hint("Retry once it is done (see the view calipers_rebuilds), or SET enable_indexscan = off for the same rows from a sequential scan; calipers.rebuild_wait makes index scans wait for it.")
             .report(PgLogLevel::ERROR);
         unreachable!()
     }));
@@ -703,11 +703,11 @@ pub(crate) unsafe fn wait_for_cache(index: pg_sys::Relation, meta: &mut Meta, or
 }
 
 thread_local! {
-    /// Is this process a rebuild worker (`proven_rebuild_main`)? Its map of a format 4 index makes
+    /// Is this process a rebuild worker (`calipers_rebuild_main`)? Its map of a format 4 index makes
     /// the cache from the pages itself.
     static IN_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// (index, generation, fold) this backend last asked a worker to fold forward to a whole file
-    /// over a mask, under `proven.erase_removed` on a standby (`forward_for_scan`).
+    /// over a mask, under `calipers.erase_removed` on a standby (`forward_for_scan`).
     static ASKED_WHOLE: std::cell::Cell<Option<(u32, u64, u64)>> = const { std::cell::Cell::new(None) };
 }
 
@@ -782,7 +782,7 @@ pub(crate) unsafe fn mapped_for_scan(index: pg_sys::Relation, meta: &mut Meta) -
         // SAFETY: as above.
         let now_meta = unsafe { store::read_meta(index) };
         if now_meta.generation != meta.generation {
-            error!("proven: the index was built again while this scan waited for its cache");
+            error!("calipers: the index was built again while this scan waited for its cache");
         }
         *meta = now_meta;
         if let Some(m) = store::mapped_if_there(index, meta) {
@@ -812,7 +812,7 @@ pub(crate) unsafe fn mapped_for_scan(index: pg_sys::Relation, meta: &mut Meta) -
 /// (`FORWARD`), honouring cancellation and statement_timeout. A worker that found
 /// nothing to fold forward from after all (the file failed its checksum, or the fold-forward
 /// failed, as on a full disk) reads the table: the scan then stops waiting for it and gives `None`,
-/// so that it waits as for any rebuild (`wait_for_cache`, at `proven.rebuild_wait`). A worker that
+/// so that it waits as for any rebuild (`wait_for_cache`, at `calipers.rebuild_wait`). A worker that
 /// ended without the file the metapage names now (a fold replayed while it folded forward) is
 /// started again, from its newer file, up to 8 times. With no worker process free, the scan waits
 /// for one up to `NO_WORKER_WAIT`. It folds forward itself, as before, when that wait runs out,
@@ -823,7 +823,7 @@ unsafe fn forward_for_scan(index: pg_sys::Relation, meta: &mut Meta) -> Option<R
     // SAFETY: an open index of ours (for each call below).
     if let Some(m) = unsafe { once::find(index, meta, once::Find::Named) } {
         store::drop_overlay(index);
-        // (`proven.erase_removed` on a standby: a mask over the older file, a view's a scan made
+        // (`calipers.erase_removed` on a standby: a mask over the older file, a view's a scan made
         // or one the worker fell back to, is the fold's cache only until the worker writes the
         // fold's own file without the rows vacuum removed. Asked once a fold by each backend: a
         // worker without room for the file falls back to the mask again.)
@@ -905,7 +905,7 @@ unsafe fn forward_for_scan(index: pg_sys::Relation, meta: &mut Meta) -> Option<R
         pgrx::check_for_interrupts();
         let now_meta = unsafe { store::read_meta(index) };
         if now_meta.generation != meta.generation {
-            error!("proven: the index was built again while this scan waited for its cache");
+            error!("calipers: the index was built again while this scan waited for its cache");
         }
         *meta = now_meta;
         if let Some(m) = unsafe { once::find(index, meta, once::Find::Named) } {
@@ -932,7 +932,7 @@ unsafe fn view_for_scan(index: pg_sys::Relation, meta: &mut Meta) -> Option<Rc<M
     Some(m)
 }
 
-/// `wait_for_cache` at `proven.rebuild_wait` -1: the cache once it is there, or a table pass once
+/// `wait_for_cache` at `calipers.rebuild_wait` -1: the cache once it is there, or a table pass once
 /// one is free, whichever comes first; the table at once (holding no pass) with no rebuild under
 /// way, or with its worker blocked on a lock (`worker_blocked`). While the worker runs it looks only
 /// at the shared slots: the cache's directories are listed again once the worker is done.
@@ -975,7 +975,7 @@ unsafe fn wait_or_pass(index: pg_sys::Relation, meta: &mut Meta) -> (Option<Rc<M
         // SAFETY: as above.
         let now_meta = unsafe { store::read_meta(index) };
         if now_meta.generation != meta.generation {
-            error!("proven: the index was built again while this scan waited for its cache");
+            error!("calipers: the index was built again while this scan waited for its cache");
         }
         if now_meta.fold() != meta.fold() {
             look = true;
@@ -1021,17 +1021,17 @@ unsafe fn wait(index: pg_sys::Relation, meta: &mut Meta, limit: Option<i64>) -> 
         // SAFETY: as above.
         let now_meta = unsafe { store::read_meta(index) };
         if now_meta.generation != meta.generation {
-            error!("proven: the index was built again while this scan waited for its cache");
+            error!("calipers: the index was built again while this scan waited for its cache");
         }
         *meta = now_meta;
     }
 }
 
-/// `proven_rebuild(index, wait)`: has this node's cache of a format 5 index made (folded forward
+/// `calipers_rebuild(index, wait)`: has this node's cache of a format 5 index made (folded forward
 /// from an older cache, or made again from the table) if it has none; with `wait`, waits for it.
 /// Returns the name of the file the metapage names. A format 4 index's cache is made from its pages.
 #[pg_extern(volatile, parallel_unsafe)]
-fn proven_rebuild(index: pg_sys::Oid, wait: default!(bool, true)) -> String {
+fn calipers_rebuild(index: pg_sys::Oid, wait: default!(bool, true)) -> String {
     // SAFETY: the index is opened and closed here, under AccessShareLock.
     unsafe {
         // (what a query that uses the index may do: so SELECT on its table; checked before the
@@ -1039,15 +1039,15 @@ fn proven_rebuild(index: pg_sys::Oid, wait: default!(bool, true)) -> String {
         // round 34, T14)
         let heap = pg_sys::IndexGetRelation(index, true);
         if heap == pg_sys::InvalidOid {
-            error!("proven: not a proven index");
+            error!("calipers: not a calipers index");
         }
         let acl = pg_sys::pg_class_aclcheck(heap, pg_sys::GetUserId(), pg_sys::ACL_SELECT as pg_sys::AclMode);
         if acl != pg_sys::AclResult::ACLCHECK_OK {
             pg_sys::aclcheck_error(acl, pg_sys::ObjectType::OBJECT_TABLE, pg_sys::get_rel_name(heap));
         }
         let rel = pg_sys::index_open(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
-        if (*(*rel).rd_rel).relam != pg_sys::get_am_oid(c"proven".as_ptr(), false) {
-            error!("proven: not a proven index");
+        if (*(*rel).rd_rel).relam != pg_sys::get_am_oid(c"calipers".as_ptr(), false) {
+            error!("calipers: not a calipers index");
         }
         let mut meta = store::read_meta(rel);
         if !meta.v5() {
@@ -1063,9 +1063,9 @@ fn proven_rebuild(index: pg_sys::Oid, wait: default!(bool, true)) -> String {
     }
 }
 
-/// The rebuilds this node has under way, or did last: `proven_rebuilds` shows them.
+/// The rebuilds this node has under way, or did last: `calipers_rebuilds` shows them.
 #[pg_extern(volatile, parallel_safe)]
-fn proven_rebuilds_info() -> TableIterator<'static, (name!(database, pg_sys::Oid), name!(index, pg_sys::Oid), name!(state, String), name!(phase, String), name!(pid, i32), name!(rows_done, i64), name!(rows_total, i64), name!(failures, i32), name!(started, Option<pgrx::datum::TimestampWithTimeZone>))> {
+fn calipers_rebuilds_info() -> TableIterator<'static, (name!(database, pg_sys::Oid), name!(index, pg_sys::Oid), name!(state, String), name!(phase, String), name!(pid, i32), name!(rows_done, i64), name!(rows_total, i64), name!(failures, i32), name!(started, Option<pgrx::datum::TimestampWithTimeZone>))> {
     let mut rows = Vec::new();
     // (other databases' rows only to members of pg_monitor, here as in the view, so that a direct
     // call shows no more: round 28, A4)
@@ -1092,22 +1092,22 @@ extension_sql!(
 -- The rebuilds of indexes' caches (from the table, or from the pages for a format 4 index) that
 -- this node has under way, or did last (one row per index). Rows of other databases are shown only
 -- to members of pg_monitor, and with the index's oid only.
-CREATE VIEW proven_rebuilds AS
+CREATE VIEW calipers_rebuilds AS
 SELECT r.database, CASE WHEN r.database OPERATOR(pg_catalog.=) d.oid THEN r.index::pg_catalog.regclass END AS index, r.index AS index_oid,
        r.state, r.phase, r.pid, r.rows_done, r.rows_total, r.failures, r.started
-FROM @extschema@.proven_rebuilds_info() r,
+FROM @extschema@.calipers_rebuilds_info() r,
      (SELECT oid FROM pg_catalog.pg_database WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database()) d
 WHERE r.database OPERATOR(pg_catalog.=) d.oid
    OR pg_catalog.pg_has_role('pg_monitor'::pg_catalog.name, 'USAGE'::pg_catalog.text);
-GRANT SELECT ON proven_rebuilds TO pg_monitor;
+GRANT SELECT ON calipers_rebuilds TO pg_monitor;
 "#,
-    name = "proven_rebuilds_view",
-    requires = [proven_rebuilds_info]
+    name = "calipers_rebuilds_view",
+    requires = [calipers_rebuilds_info]
 );
 
 // --- The worker ---------------------------------------------------------------------------------
 
-/// Rows of a chunk read from the table, as the kernel reads them (`proven::Rows`): the floats the
+/// Rows of a chunk read from the table, as the kernel reads them (`calipers::Rows`): the floats the
 /// build read, lifted under inner product as they are read.
 struct Chunk<'r> {
     floats: Vec<f32>,
@@ -1115,7 +1115,7 @@ struct Chunk<'r> {
     reader: &'r RowReader,
 }
 
-impl proven::Rows for Chunk<'_> {
+impl calipers::Rows for Chunk<'_> {
     fn len(&self) -> usize {
         self.floats.len() / self.d.max(1)
     }
@@ -1147,7 +1147,7 @@ struct Found {
 /// The rebuild worker's entry point: `arg` is its slot.
 #[pg_guard]
 #[no_mangle]
-pub extern "C-unwind" fn proven_rebuild_main(arg: pg_sys::Datum) {
+pub extern "C-unwind" fn calipers_rebuild_main(arg: pg_sys::Datum) {
     let i = arg.value();
     let Some(t) = shared() else { return };
     // SAFETY: a background worker's start. Registered once in this process, before the slot is
@@ -1189,7 +1189,7 @@ pub extern "C-unwind" fn proven_rebuild_main(arg: pg_sys::Datum) {
     let phase = if matches!(outcome, Outcome::Pages(false)) { UNPUBLISHED } else { 3 };
     match outcome {
         Outcome::Made(rows, found) => log!(
-            "proven: made the cache of index {oid} again from the table in {:.1} s: {rows} rows ({} read; {} left out as past the table's end, {} as pruned; {} whose vector did not match); {:.1} s reading the table, {:.1} s waiting for the encoding, {:.1} s finishing it, {:.1} s writing the cache",
+            "calipers: made the cache of index {oid} again from the table in {:.1} s: {rows} rows ({} read; {} left out as past the table's end, {} as pruned; {} whose vector did not match); {:.1} s reading the table, {:.1} s waiting for the encoding, {:.1} s finishing it, {:.1} s writing the cache",
             t0.elapsed().as_secs_f64(),
             found.read,
             found.truncated,
@@ -1200,8 +1200,8 @@ pub extern "C-unwind" fn proven_rebuild_main(arg: pg_sys::Datum) {
             found.secs[2],
             found.secs[3]
         ),
-        Outcome::Found => log!("proven: the cache of index {oid} was there (or folded forward) when its rebuild began: the table was not read"),
-        Outcome::Gone(why) => log!("proven: the rebuild of index {oid} stopped: {why}"),
+        Outcome::Found => log!("calipers: the cache of index {oid} was there (or folded forward) when its rebuild began: the table was not read"),
+        Outcome::Gone(why) => log!("calipers: the rebuild of index {oid} stopped: {why}"),
         Outcome::Pages(_) => {}
     }
     locked(t, || {
@@ -1253,11 +1253,11 @@ unsafe fn transaction<R>(f: impl FnOnce() -> R) -> Option<R> {
         pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot());
         let r = pg_sys::PgTryBuilder::new(std::panic::AssertUnwindSafe(|| Some(f())))
             .catch_when(PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE, |e| {
-                log!("proven: a rebuild's chunk was cancelled ({}): reading it again", caught_message(&e));
+                log!("calipers: a rebuild's chunk was cancelled ({}): reading it again", caught_message(&e));
                 None
             })
             .catch_when(PgSqlErrorCode::ERRCODE_T_R_DEADLOCK_DETECTED, |e| {
-                log!("proven: a rebuild's chunk was cancelled ({}): reading it again", caught_message(&e));
+                log!("calipers: a rebuild's chunk was cancelled ({}): reading it again", caught_message(&e));
                 None
             })
             .execute();
@@ -1295,7 +1295,7 @@ pub(crate) unsafe fn in_subtransaction<R>(what: &str, f: impl FnOnce() -> R) -> 
         .catch_others(|e| {
             pg_sys::MemoryContextSwitchTo(cx);
             pg_sys::RollbackAndReleaseCurrentSubTransaction();
-            pgrx::debug1!("proven: {what} ({}): passed over", caught_message(&e));
+            pgrx::debug1!("calipers: {what} ({}): passed over", caught_message(&e));
             None
         })
         .execute();
@@ -1320,7 +1320,7 @@ unsafe fn retrying<R>(mut f: impl FnMut() -> R) -> R {
             return r;
         }
         if attempt >= 1000 {
-            error!("proven: a rebuild's chunk was cancelled by recovery conflicts 1,000 times");
+            error!("calipers: a rebuild's chunk was cancelled by recovery conflicts 1,000 times");
         }
         // SAFETY: a short sleep on the worker's latch.
         unsafe {
@@ -1372,17 +1372,17 @@ fn set_phase(t: &Shared, i: usize, phase: u32, done: u64) {
     });
 }
 
-/// For tests: while the file `proven_pause_<point>` is in the data directory, the worker (or, at
+/// For tests: while the file `calipers_pause_<point>` is in the data directory, the worker (or, at
 /// `table_pass`, a scan that holds a table pass) waits there, answering interrupts.
 pub(crate) unsafe fn pause(point: &str) {
     // SAFETY: the data directory's path, set at startup.
     let dir = unsafe { std::ffi::CStr::from_ptr(pg_sys::DataDir) }.to_string_lossy().into_owned();
-    let path = std::path::Path::new(&dir).join(format!("proven_pause_{point}"));
+    let path = std::path::Path::new(&dir).join(format!("calipers_pause_{point}"));
     if !path.exists() {
         return;
     }
     let who = if IN_WORKER.get() { "a rebuild" } else { "a scan" };
-    log!("proven: {who} pauses at {point} while {} exists", path.display());
+    log!("calipers: {who} pauses at {point} while {} exists", path.display());
     while path.exists() {
         // SAFETY: the worker's latch.
         unsafe {
@@ -1391,15 +1391,15 @@ pub(crate) unsafe fn pause(point: &str) {
         }
         pgrx::check_for_interrupts();
     }
-    log!("proven: {who} goes on from {point}");
+    log!("calipers: {who} goes on from {point}");
 }
 
-/// For tests: while the file `proven_slow_chunks` is in the data directory, each chunk holds its
+/// For tests: while the file `calipers_slow_chunks` is in the data directory, each chunk holds its
 /// locks 1.5 s longer (so that recovery conflicts meet it).
 unsafe fn slow_chunk() {
     // SAFETY: the data directory's path, set at startup.
     let dir = unsafe { std::ffi::CStr::from_ptr(pg_sys::DataDir) }.to_string_lossy().into_owned();
-    if !std::path::Path::new(&dir).join("proven_slow_chunks").exists() {
+    if !std::path::Path::new(&dir).join("calipers_slow_chunks").exists() {
         return;
     }
     for _ in 0..15 {
@@ -1448,7 +1448,7 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
                     t.slots[i].fold.store(meta.fold(), Relaxed);
                 }
                 log!(
-                    "proven: made the cache of index {} from its pages in {:.1} s{}",
+                    "calipers: made the cache of index {} from its pages in {:.1} s{}",
                     u32::from(oid),
                     t0.elapsed().as_secs_f64(),
                     if published { "" } else { ", but could not publish it (its length differs from the metapage's, as while a fold replays): scans make it themselves until the next fold" }
@@ -1505,7 +1505,7 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
                 let columns = once::built_columns(index, &meta);
                 if meta.built_column_sums() {
                     if let Err(what) = store::check_column_bytes(&columns, meta.filter_columns(), meta.rows()) {
-                        error!("proven: the index's pages are damaged: {what} (REINDEX it)");
+                        error!("calipers: the index's pages are damaged: {what} (REINDEX it)");
                     }
                 }
                 let model = once::model(index, &meta);
@@ -1513,7 +1513,7 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
                 let reader = RowReader::of(index, meta.norm_bound);
                 let d = meta.dim as usize;
                 if reader.kernel_dims(d) != model.model.dims() || ids.len() != model.model.rows() {
-                    error!("proven: the index's model does not fit its rows (REINDEX it)");
+                    error!("calipers: the index's model does not fit its rows (REINDEX it)");
                 }
                 Ok(Some(Plan { dead: once::dead_bits(index, &meta), columns, meta, model, ids, hashes, reader, d }))
             };
@@ -1528,7 +1528,7 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
     };
     let Plan { meta, model, ids, hashes, dead, columns, reader, d } = plan;
     let n = ids.len();
-    log!("proven: making the cache of index {} again from the table: {n} built rows (this node has no cache of its build {:016x})", u32::from(oid), meta.generation);
+    log!("calipers: making the cache of index {} again from the table: {n} built rows (this node has no cache of its build {:016x})", u32::from(oid), meta.generation);
     // SAFETY: a test's pause point.
     unsafe { pause("after_read") };
 
@@ -1558,10 +1558,10 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
                 made = Some((tmp, map, root));
                 break;
             }
-            Err(e) => log!("proven: could not write a rebuild's file {}: {e}", tmp.display()),
+            Err(e) => log!("calipers: could not write a rebuild's file {}: {e}", tmp.display()),
         }
     }
-    let Some((tmp, mut map, root)) = made else { error!("proven: could not write a rebuild's file in any cache directory") };
+    let Some((tmp, mut map, root)) = made else { error!("calipers: could not write a rebuild's file in any cache directory") };
     // (a write that faults, as on a full copy-on-write file system, ends the rebuild at its next
     // chunk, and the file goes with the unwinding: `sigbus::Watch`)
     let watch = map.watch();
@@ -1579,15 +1579,15 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
         let c = (64usize << 20) + t * (96 << 20) + 16 * d * d;
         (c, c + total)
     }, "the cache's rebuild");
-    let pool = store::quiet(|| rayon::ThreadPoolBuilder::new().num_threads(threads).build()).unwrap_or_else(|e| error!("proven: could not start the rebuild's threads: {e}"));
+    let pool = store::quiet(|| rayon::ThreadPoolBuilder::new().num_threads(threads).build()).unwrap_or_else(|e| error!("calipers: could not start the rebuild's threads: {e}"));
     let per_chunk = 65_536usize.min(((32usize << 20) / (4 * d.max(1))).max(1024));
     let mut found = Found::default();
     let mut stopped = false;
     let present = {
         let (seg_part, _) = map.split_at_mut(seg_len);
-        let r = model.model.reencoder(&ids, seg_part).unwrap_or_else(|e| error!("proven: {e}"));
+        let r = model.model.reencoder(&ids, seg_part).unwrap_or_else(|e| error!("calipers: {e}"));
         let r = std::thread::scope(|s| {
-            type Encoding<'a> = (proven::Reencoder<'a>, std::io::Result<()>, Vec<f32>);
+            type Encoding<'a> = (calipers::Reencoder<'a>, std::io::Result<()>, Vec<f32>);
             let mut busy: Option<std::thread::ScopedJoinHandle<'_, Encoding<'_>>> = None;
             let mut idle = Some(r);
             let mut done = 0u64;
@@ -1603,8 +1603,8 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
                 found.secs[0] += clock.elapsed().as_secs_f64();
                 let clock = std::time::Instant::now();
                 if let Some(h) = busy.take() {
-                    let (back, res, floats) = h.join().unwrap_or_else(|_| error!("proven: a rebuild's encoding thread failed"));
-                    res.unwrap_or_else(|e| error!("proven: could not encode the rows again: {e}"));
+                    let (back, res, floats) = h.join().unwrap_or_else(|_| error!("calipers: a rebuild's encoding thread failed"));
+                    res.unwrap_or_else(|e| error!("calipers: could not encode the rows again: {e}"));
                     idle = Some(back);
                     spare.push(floats);
                 }
@@ -1625,8 +1625,8 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
             }
             let clock = std::time::Instant::now();
             if let Some(h) = busy.take() {
-                let (back, res, _) = h.join().unwrap_or_else(|_| error!("proven: a rebuild's encoding thread failed"));
-                res.unwrap_or_else(|e| error!("proven: could not encode the rows again: {e}"));
+                let (back, res, _) = h.join().unwrap_or_else(|_| error!("calipers: a rebuild's encoding thread failed"));
+                res.unwrap_or_else(|e| error!("calipers: could not encode the rows again: {e}"));
                 idle = Some(back);
             }
             found.secs[1] += clock.elapsed().as_secs_f64();
@@ -1637,13 +1637,13 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
         }
         let present = r.present().to_vec();
         let clock = std::time::Instant::now();
-        pool.install(|| r.finish()).unwrap_or_else(|e| error!("proven: could not encode the rows again: {e}"));
+        pool.install(|| r.finish()).unwrap_or_else(|e| error!("calipers: could not encode the rows again: {e}"));
         found.secs[2] = clock.elapsed().as_secs_f64();
         present
     };
     let clock = std::time::Instant::now();
     watch.stop_if_failed(&tmp);
-    map.flush().unwrap_or_else(|e| error!("proven: could not write a rebuild's file: {e}"));
+    map.flush().unwrap_or_else(|e| error!("calipers: could not write a rebuild's file: {e}"));
     watch.stop_if_failed(&tmp);
     found.secs[2] += clock.elapsed().as_secs_f64();
     drop(map);
@@ -1702,7 +1702,7 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
             match once::write_cache(&now, &from, Some(&keep), &records, &fin) {
                 Ok(_) => return Ok((fin, r)),
                 Err(e) => {
-                    log!("proven: could not write a rebuilt cache to {}: {e}", fin.display());
+                    log!("calipers: could not write a rebuilt cache to {}: {e}", fin.display());
                     let stop = store::source_damaged(&e); // (the same bytes in any directory)
                     last = Some(e);
                     if stop {
@@ -1714,7 +1714,7 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
         }
         Err(last.unwrap_or_else(|| std::io::Error::other("no cache directory")))
     });
-    let (file, file_root) = written.unwrap_or_else(|e| error!("proven: could not write the rebuilt cache: {e}"));
+    let (file, file_root) = written.unwrap_or_else(|e| error!("calipers: could not write the rebuilt cache: {e}"));
     found.secs[3] = clock.elapsed().as_secs_f64();
     let file = std::cell::RefCell::new(Some(file));
     // SAFETY: as above.
@@ -1731,13 +1731,13 @@ unsafe fn rebuild(t: &Shared, i: usize, oid: pg_sys::Oid, generation: u64) -> Ou
                 match once::publish_rebuilt(index, &now, file.borrow_mut().take().expect("the rebuilt cache"), &file_root) {
                     Ok(path) => {
                         have(index, &now);
-                        log!("proven: published {} (fold {})", path.display(), now.fold());
+                        log!("calipers: published {} (fold {})", path.display(), now.fold());
                         // The caches of files that are gone: on a standby, nothing else removes
                         // those of the files a REINDEX replaced, which may be as large as this one.
                         store::sweep_this_database();
                         Ok(kept)
                     }
-                    Err(e) => error!("proven: could not publish the rebuilt cache: {e}"),
+                    Err(e) => error!("calipers: could not publish the rebuilt cache: {e}"),
                 }
             };
             pg_sys::UnlockPage(index, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
@@ -1822,7 +1822,7 @@ unsafe fn read_chunk(oid: pg_sys::Oid, ids: &[u64], hashes: &[u64], group: &[u32
                     }
                     let buf = pg_sys::read_stream_next_buffer(stream, std::ptr::null_mut());
                     if buf == pg_sys::InvalidBuffer as pg_sys::Buffer || pg_sys::BufferGetBlockNumber(buf) != block {
-                        error!("proven: a rebuild's read of the table did not get block {block}");
+                        error!("calipers: a rebuild's read of the table did not get block {block}");
                     }
                     pinned = Some((block, buf));
                     buf
@@ -1887,7 +1887,7 @@ unsafe fn read_chunk(oid: pg_sys::Oid, ids: &[u64], hashes: &[u64], group: &[u32
                             if let Some(v) = vs.get(k.min(vs.len().saturating_sub(1))).filter(|v| v.len() == d) {
                                 // (the first few only: the count is in the rebuild's last message)
                                 if found.mismatched < 10 {
-                                    warning!("proven: the row at ({block},{offset}) of the table has not the vector its index entry was made from (the index and the table disagree: corruption, a bug, or an index expression that is not immutable); its visible version's vector is indexed in this node's cache, so exact answers stay exact (check the table with amcheck, and REINDEX the index)");
+                                    warning!("calipers: the row at ({block},{offset}) of the table has not the vector its index entry was made from (the index and the table disagree: corruption, a bug, or an index expression that is not immutable); its visible version's vector is indexed in this node's cache, so exact answers stay exact (check the table with amcheck, and REINDEX the index)");
                                 }
                                 got = Some(v.clone());
                                 found.mismatched += 1;

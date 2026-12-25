@@ -208,7 +208,7 @@ impl Watch {
     /// An ERROR if a write faulted: the writer stops, and its file goes with the unwinding.
     pub(crate) fn stop_if_failed(&self, file: &std::path::Path) {
         if self.0.is_some_and(|i| FAILED[i].load(Ordering::Acquire)) {
-            pgrx::error!("proven: could not write cache file {}: a write or read through the file's map failed (SIGBUS: the file system gave a page no room, as a full copy-on-write file system can, could not read it, or the file was cut short)", file.display());
+            pgrx::error!("calipers: could not write cache file {}: a write or read through the file's map failed (SIGBUS: the file system gave a page no room, as a full copy-on-write file system can, could not read it, or the file was cut short)", file.display());
         }
     }
 }

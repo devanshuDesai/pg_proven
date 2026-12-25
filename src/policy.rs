@@ -1,4 +1,4 @@
-//! Row-level security policies that a proven index can answer itself.
+//! Row-level security policies that a calipers index can answer itself.
 //!
 //! A membership policy is often written as `tenant_id IN (SELECT tenant_id FROM members WHERE
 //! member = current_user)`, or as `EXISTS (SELECT 1 FROM members m WHERE m.tenant_id =
@@ -11,7 +11,7 @@
 //! filter column it holds: it searches only the tenants' rows, and knows their share.
 //!
 //! Before Postgres plans a query, this rewrites the first two forms into the third, in the
-//! policies (`securityQuals`) of each table that has a proven index holding the policy's column.
+//! policies (`securityQuals`) of each table that has a calipers index holding the policy's column.
 //! The forms are equal: `x IN (subquery)` and `x = ANY (ARRAY(subquery))` give the same true,
 //! false or null for every row (both are false for no rows, null for no match where a value or
 //! x is null). `EXISTS` is never null where the `= ANY` form can be, so it is rewritten only where
@@ -22,7 +22,7 @@
 //! on the rows of the row's own tenant, so it must not apply a function that is not leakproof to
 //! their columns (such a function, `used / lim`, can raise an error on another tenant's row). The
 //! `= ANY` is hashed where its operator has a hash function, so where no index takes it, as a
-//! filter it costs one lookup a row, as the hashed subquery did. `proven.rewrite_policies = off`
+//! filter it costs one lookup a row, as the hashed subquery did. `calipers.rewrite_policies = off`
 //! turns this off; changing it makes the backend's saved plans again, as `DISCARD PLANS` does.
 
 use pgrx::prelude::*;
@@ -63,7 +63,7 @@ static LOADED_IN_XACT: AtomicBool = AtomicBool::new(false);
 /// Installs the planner hook (from `_PG_init`); the previous hook is kept and called.
 ///
 /// Without `shared_preload_libraries` or `session_preload_libraries`, a backend loads the library
-/// when it first needs it, most often while Postgres plans a query that uses a proven index. The
+/// when it first needs it, most often while Postgres plans a query that uses a calipers index. The
 /// hook then misses that plan, and the plans the backend saved before. In a cold connection, the
 /// first `ORDER BY rank_ix` search (`skip_rank_sort`) sorted every row of the table. So the saved
 /// plans are made again at their next use, as after `DISCARD PLANS`, and the executor applies the
@@ -151,13 +151,13 @@ unsafe extern "C-unwind" fn planner(parse: *mut pg_sys::Query, query_string: *co
 /// In `SELECT ... ORDER BY embedding <=> $1 LIMIT k` the plan keeps the ORDER BY expression as a
 /// hidden column of the scan's rows, which nothing above the LIMIT reads: Postgres only drops it
 /// from the result. The scan still computes it for each row it returns, from the table's row, so a
-/// vector kept out of line (TOAST) is read again. A proven scan hands out lower bounds, and the
+/// vector kept out of line (TOAST) is read again. A calipers scan hands out lower bounds, and the
 /// executor has already computed each row's distance, from the same row, to put the rows in order.
-/// Where the plan is a LIMIT straight over a proven index scan, and a hidden column of the result
+/// Where the plan is a LIMIT straight over a calipers index scan, and a hidden column of the result
 /// is the scan's ORDER BY expression and no other column of the result reads it, the scan returns
 /// a null there instead. A LIMIT ... WITH TIES compares those columns, and a Merge Append, a Gather
 /// Merge or a sort above the scan reads them: no such plan is changed. EXPLAIN VERBOSE shows the
-/// null. `proven.skip_unread_distance = off` turns this off.
+/// null. `calipers.skip_unread_distance = off` turns this off.
 unsafe fn skip_unread_distance(stmt: *mut pg_sys::PlannedStmt) {
     // SAFETY: the plan the planner just made, not yet used or saved by anyone.
     unsafe {
@@ -177,7 +177,7 @@ unsafe fn skip_unread_distance(stmt: *mut pg_sys::PlannedStmt) {
         if order.len() != 1 {
             return;
         }
-        let am = pg_sys::get_index_am_oid(c"proven".as_ptr(), true);
+        let am = pg_sys::get_index_am_oid(c"calipers".as_ptr(), true);
         if am == pg_sys::InvalidOid || pg_sys::get_rel_relam((*scan).indexid) != am {
             return;
         }
@@ -216,7 +216,7 @@ unsafe fn skip_unread_distance(stmt: *mut pg_sys::PlannedStmt) {
 /// order it reads them, and numbers them in that order: with no PARTITION BY, `row_number()` goes
 /// up by one each row, and `rank()` and `dense_rank()` never go down. A sort under a LIMIT whose
 /// first key is such a number from the window directly below it, ascending, is then taken out of
-/// the plan, where that window reads a proven index scan: the LIMIT reaches the scan, which hands
+/// the plan, where that window reads a calipers index scan: the LIMIT reaches the scan, which hands
 /// out only the rows it takes. For `rank()` and `dense_rank()` the number must be the sort's only
 /// key (rows of equal rank keep the order they came in, as a sort may give them, so where rows of
 /// equal rank cross the LIMIT, the rows kept may be others than the sort kept: SQL leaves their
@@ -225,11 +225,11 @@ unsafe fn skip_unread_distance(stmt: *mut pg_sys::PlannedStmt) {
 /// scrollable cursor is not changed. Without the sort, a cursor declared with neither SCROLL nor
 /// NO SCROLL can no longer fetch backward: Postgres allows that only where the plan can, as the
 /// manual says. Each rescan of the LIMIT (under a nested loop) searches again, where the sort read
-/// its rows again. `proven.skip_rank_sort = off` turns this off.
+/// its rows again. `calipers.skip_rank_sort = off` turns this off.
 unsafe fn skip_rank_sort(stmt: *mut pg_sys::PlannedStmt) {
     // SAFETY: the plan the planner just made, not yet used or saved by anyone.
     unsafe {
-        let am = pg_sys::get_index_am_oid(c"proven".as_ptr(), true);
+        let am = pg_sys::get_index_am_oid(c"calipers".as_ptr(), true);
         if am == pg_sys::InvalidOid {
             return;
         }
@@ -271,7 +271,7 @@ unsafe fn unsorted(plan: *mut pg_sys::Plan, am: pg_sys::Oid, depth: usize) -> *m
             }
             pg_sys::NodeTag::T_Limit if rank_sort((*plan).lefttree, am) => {
                 if pg_sys::message_level_is_interesting(pg_sys::DEBUG1 as c_int) {
-                    debug1!("proven: the sort on the window's row numbers is taken out of the plan");
+                    debug1!("calipers: the sort on the window's row numbers is taken out of the plan");
                 }
                 (*plan).lefttree = (*(*plan).lefttree).lefttree;
             }
@@ -282,7 +282,7 @@ unsafe fn unsorted(plan: *mut pg_sys::Plan, am: pg_sys::Oid, depth: usize) -> *m
 }
 
 /// Is `sort` a sort that changes no order: its first key a row number (or its only key a rank) of
-/// the window directly below it, ascending, with no PARTITION BY, over a proven index scan? (See
+/// the window directly below it, ascending, with no PARTITION BY, over a calipers index scan? (See
 /// `skip_rank_sort`.)
 unsafe fn rank_sort(sort: *mut pg_sys::Plan, am: pg_sys::Oid) -> bool {
     // SAFETY: a node of the plan just made, or null.
@@ -335,7 +335,7 @@ unsafe fn rank_sort(sort: *mut pg_sys::Plan, am: pg_sys::Oid) -> bool {
     }
 }
 
-/// The assign hook of `proven.rewrite_policies`: a saved plan (a prepared statement's, PL/pgSQL's)
+/// The assign hook of `calipers.rewrite_policies`: a saved plan (a prepared statement's, PL/pgSQL's)
 /// was made with or without the rewrite, so when the setting changes they are made again, as
 /// after `DISCARD PLANS`. (Postgres calls the hook before it stores the new value.)
 #[pg_guard]
@@ -346,7 +346,7 @@ pub(crate) unsafe extern "C-unwind" fn rewrite_policies_assign(newval: bool, _ex
     }
 }
 
-/// The assign hook of `proven.skip_rank_sort`: as `rewrite_policies_assign`.
+/// The assign hook of `calipers.skip_rank_sort`: as `rewrite_policies_assign`.
 #[pg_guard]
 pub(crate) unsafe extern "C-unwind" fn skip_rank_sort_assign(newval: bool, _extra: *mut std::ffi::c_void) {
     if newval != SKIP_RANK_SORT.get() {
@@ -355,7 +355,7 @@ pub(crate) unsafe extern "C-unwind" fn skip_rank_sort_assign(newval: bool, _extr
     }
 }
 
-/// The assign hook of `proven.skip_unread_distance`: as `rewrite_policies_assign`.
+/// The assign hook of `calipers.skip_unread_distance`: as `rewrite_policies_assign`.
 #[pg_guard]
 pub(crate) unsafe extern "C-unwind" fn skip_unread_distance_assign(newval: bool, _extra: *mut std::ffi::c_void) {
     if newval != SKIP_UNREAD_DISTANCE.get() {
@@ -411,11 +411,11 @@ unsafe fn rewrite_query(query: *mut pg_sys::Query, depth: usize) {
 struct Table {
     rti: i32,
     relid: pg_sys::Oid,
-    columns: Option<Vec<i16>>, // the filter columns of the table's proven indexes, once asked
+    columns: Option<Vec<i16>>, // the filter columns of the table's calipers indexes, once asked
 }
 
 impl Table {
-    /// Whether a proven index on the table holds column `attno` as a filter column.
+    /// Whether a calipers index on the table holds column `attno` as a filter column.
     unsafe fn filters_on(&mut self, attno: i16) -> bool {
         if attno <= 0 {
             return false;
@@ -424,7 +424,7 @@ impl Table {
         // SAFETY: the parser has locked the table; its indexes are locked as the planner will.
         let columns = self.columns.get_or_insert_with(|| unsafe {
             let mut columns = Vec::new();
-            let am = pg_sys::get_index_am_oid(c"proven".as_ptr(), true);
+            let am = pg_sys::get_index_am_oid(c"calipers".as_ptr(), true);
             if am == pg_sys::InvalidOid {
                 return columns;
             }

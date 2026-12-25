@@ -86,6 +86,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
 
 [[package]]
+name = "calipers"
+version = "0.1.0"
+source = "git+https://github.com/devanshuDesai/proven?rev=b60eb584f63af8e8e2d7650cdfe496cc1b3d40ac#b60eb584f63af8e8e2d7650cdfe496cc1b3d40ac"
+dependencies = [
+ "faer",
+ "rayon",
+]
+
+[[package]]
 name = "cc"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -942,14 +951,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
-name = "pg_proven"
-version = "0.4.0"
+name = "pg_calipers"
+version = "0.5.0"
 dependencies = [
+ "calipers",
  "libc",
  "memmap2",
  "pgrx",
  "pgrx-tests",
- "proven",
  "rayon",
 ]
 
@@ -1114,15 +1123,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "proven"
-version = "0.1.0"
-source = "git+https://github.com/devanshuDesai/proven?rev=fe61cd2b538ab2bfd0d7904b642644e345484f5b#fe61cd2b538ab2bfd0d7904b642644e345484f5b"
-dependencies = [
- "faer",
- "rayon",
 ]
 
 [[package]]

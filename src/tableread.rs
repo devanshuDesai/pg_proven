@@ -6,7 +6,7 @@
 //! Index Scan, and in all three a fleet's dashboards showed only slow queries. Each plan and scan
 //! that meets this notes the index here: the reason, when it was first met (since the index last
 //! answered from itself), when last, and how often. A scan that answers from the index clears it.
-//! `proven_table_reads` lists the current database's. The table is shared memory, gone with a
+//! `calipers_table_reads` lists the current database's. The table is shared memory, gone with a
 //! restart, and best effort: two backends may count apart, and with more than `SLOTS` such indexes
 //! at once (or more than `PROBE` whose slots collide) the one noted longest ago gives way.
 
@@ -15,7 +15,7 @@ use std::cell::Cell;
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 
-const NAME: &CStr = c"pg_proven table reads 1";
+const NAME: &CStr = c"pg_calipers table reads 1";
 const SLOTS: usize = 1024;
 /// The slots an index may take, from the one its key hashes to.
 const PROBE: usize = 8;
@@ -143,9 +143,9 @@ pub(crate) fn clear(index: pg_sys::Oid) {
     }
 }
 
-/// The current database's indexes whose scans read the table: `proven_table_reads` shows them.
+/// The current database's indexes whose scans read the table: `calipers_table_reads` shows them.
 #[pg_extern(volatile, parallel_safe)]
-fn proven_table_reads_info() -> TableIterator<'static, (name!(index, pg_sys::Oid), name!(reason, String), name!(since, Option<pgrx::datum::TimestampWithTimeZone>), name!(last, Option<pgrx::datum::TimestampWithTimeZone>), name!(times, i64))> {
+fn calipers_table_reads_info() -> TableIterator<'static, (name!(index, pg_sys::Oid), name!(reason, String), name!(since, Option<pgrx::datum::TimestampWithTimeZone>), name!(last, Option<pgrx::datum::TimestampWithTimeZone>), name!(times, i64))> {
     let mut rows = Vec::new();
     if let Some(t) = shared() {
         // SAFETY: this backend's database.
@@ -179,13 +179,13 @@ fn proven_table_reads_info() -> TableIterator<'static, (name!(index, pg_sys::Oid
 
 extension_sql!(
     r#"
--- The current database's proven indexes that do not answer from themselves on this node (no cache
+-- The current database's calipers indexes that do not answer from themselves on this node (no cache
 -- yet, or too many rows kept as vectors): why, since when (first met since the index last answered
 -- from itself), when last, and how often a plan or scan met it.
-CREATE VIEW proven_table_reads AS
-SELECT r.index::pg_catalog.regclass AS index, r.reason, r.since, r.last, r.times FROM @extschema@.proven_table_reads_info() r;
-GRANT SELECT ON proven_table_reads TO pg_monitor;
+CREATE VIEW calipers_table_reads AS
+SELECT r.index::pg_catalog.regclass AS index, r.reason, r.since, r.last, r.times FROM @extschema@.calipers_table_reads_info() r;
+GRANT SELECT ON calipers_table_reads TO pg_monitor;
 "#,
-    name = "proven_table_reads_view",
-    requires = [proven_table_reads_info]
+    name = "calipers_table_reads_view",
+    requires = [calipers_table_reads_info]
 );

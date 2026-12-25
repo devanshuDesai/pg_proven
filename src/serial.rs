@@ -1,4 +1,4 @@
-//! Serializable transactions: what a scan of a proven index locks, and what an insert checks.
+//! Serializable transactions: what a scan of a calipers index locks, and what an insert checks.
 //!
 //! Postgres finds the conflicts between serializable transactions through predicate locks: a scan
 //! locks what it read (SIREAD), and a write checks for such locks on what it changes. An access
@@ -7,7 +7,7 @@
 //! scan beside it: on a table that is searched and written at once, most serializable transactions
 //! fail and are retried.
 //!
-//! proven locks less. A search of some lists under no filter locks the lists its answer depends on
+//! calipers locks less. A search of some lists under no filter locks the lists its answer depends on
 //! (`Scratch::lists_used`: those it read, and those it passed over because they held no row), and
 //! one target more, `ELSEWHERE`, for a row farther from the mean than the rows it read (every bound
 //! owes something to the farthest row). Postgres takes a lock of the whole relation in place of a
@@ -50,7 +50,7 @@
 use crate::store;
 use pgrx::prelude::*;
 use pgrx::PgSqlErrorCode;
-use proven::Segment;
+use calipers::Segment;
 
 /// Is the transaction serializable (and so taking predicate locks)?
 pub(crate) fn serializable() -> bool {
@@ -204,7 +204,7 @@ impl Reads {
         let name = unsafe { std::ffi::CStr::from_ptr((*(*self.index).rd_rel).relname.data.as_ptr()) }.to_string_lossy().into_owned();
         pg_sys::panic::ErrorReport::new(
             PgSqlErrorCode::ERRCODE_WARNING,
-            format!("proven: a serializable search of index \"{name}\" locks the whole index: it needs more page locks than the {} that max_pred_locks_per_relation allows a transaction", page_locks_allowed()),
+            format!("calipers: a serializable search of index \"{name}\" locks the whole index: it needs more page locks than the {} that max_pred_locks_per_relation allows a transaction", page_locks_allowed()),
             pgrx::function_name!(),
         )
         .set_detail("Every insert into the index then conflicts with the transaction, as with an index that takes no predicate locks of its own. Given once in a session.")
@@ -381,7 +381,7 @@ impl Reads {
                     ERROR,
                     PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
                     "could not serialize access due to read/write dependencies among transactions",
-                    "proven: the index was rebuilt while a serializable scan read it. The transaction might succeed if retried."
+                    "calipers: the index was rebuilt while a serializable scan read it. The transaction might succeed if retried."
                 );
             };
             // (a record's list and length follow its ctid, NULL bits and filter values)
@@ -407,16 +407,16 @@ impl Reads {
     }
 }
 
-/// For tests: while the file `proven_pause_serial` is in the data directory, a serializable scan
+/// For tests: while the file `calipers_pause_serial` is in the data directory, a serializable scan
 /// waits after a search, before it locks what the search read (the window `settle` closes).
 unsafe fn pause() {
     // SAFETY: the data directory's path, set at startup.
     let dir = unsafe { std::ffi::CStr::from_ptr(pg_sys::DataDir) }.to_string_lossy().into_owned();
-    let path = std::path::Path::new(&dir).join("proven_pause_serial");
+    let path = std::path::Path::new(&dir).join("calipers_pause_serial");
     if !path.exists() {
         return;
     }
-    log!("proven: a serializable scan pauses before it locks what it read");
+    log!("calipers: a serializable scan pauses before it locks what it read");
     while path.exists() {
         // SAFETY: the backend's latch.
         unsafe {

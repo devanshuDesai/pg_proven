@@ -8,16 +8,16 @@
 //! A table in shared memory (the DSM registry, so `shared_preload_libraries` is not needed) holds
 //! a slot per fold under way, one per index per node. The worker connects to the index's
 //! database as the bootstrap superuser; a fold runs no user code (it reads the index's pages and
-//! its cache, and writes the cache and the pages), as `proven_fold` and vacuum's fold do. It opens
+//! its cache, and writes the cache and the pages), as `calipers_fold` and vacuum's fold do. It opens
 //! the index with RowExclusiveLock, takes the fold lock (waiting for a vacuum's fold, say),
 //! reads the metapage again, and folds if the rows unfolded are still at the line.
 //!
-//! The insert folds itself, as before, when `proven.background_fold` is off, for an index of a
+//! The insert folds itself, as before, when `calipers.background_fold` is off, for an index of a
 //! temporary table (only its own backend can read it), when no worker can
 //! start (max_worker_processes), when the last worker for the index failed in the last minute
 //! (so its ERROR reaches a client), and when the rows unfolded reach four times the line (a worker
 //! that cannot keep up, or waits for a lock held by the inserting transaction): then it waits for
-//! the fold lock. At most `proven.max_fold_workers` folds run in workers at once (they share
+//! the fold lock. At most `calipers.max_fold_workers` folds run in workers at once (they share
 //! `max_worker_processes` with parallel query and replication); an index that finds them all busy
 //! waits for the next insert past the line, or for four times the line.
 //!
@@ -38,7 +38,7 @@ pub(crate) static BACKGROUND_FOLD: GucSetting<bool> = GucSetting::<bool>::new(tr
 pub(crate) static MAX_FOLD_WORKERS: GucSetting<i32> = GucSetting::<i32>::new(2);
 
 const SLOTS: usize = 64;
-const NAME: &std::ffi::CStr = c"pg_proven folds 2";
+const NAME: &std::ffi::CStr = c"pg_calipers folds 2";
 
 // A slot's states.
 const FREE: u32 = 0;
@@ -195,10 +195,10 @@ pub(crate) unsafe fn request(index: pg_sys::Relation, grow: Option<usize>) -> bo
         None => false,
         Some(None) => true,
         Some(Some(i)) => {
-            let worker = pgrx::bgworkers::BackgroundWorkerBuilder::new(&format!("proven fold of index {oid}"))
-                .set_type("proven fold")
-                .set_library("pg_proven")
-                .set_function("proven_fold_main")
+            let worker = pgrx::bgworkers::BackgroundWorkerBuilder::new(&format!("calipers fold of index {oid}"))
+                .set_type("calipers fold")
+                .set_library("pg_calipers")
+                .set_function("calipers_fold_main")
                 .set_argument(Some(pg_sys::Datum::from(i)))
                 .enable_spi_access()
                 .set_start_time(pgrx::bgworkers::BgWorkerStartTime::ConsistentState)
@@ -216,7 +216,7 @@ pub(crate) unsafe fn request(index: pg_sys::Relation, grow: Option<usize>) -> bo
 /// The fold worker's entry point: `arg` is its slot.
 #[pg_guard]
 #[no_mangle]
-pub extern "C-unwind" fn proven_fold_main(arg: pg_sys::Datum) {
+pub extern "C-unwind" fn calipers_fold_main(arg: pg_sys::Datum) {
     let i = arg.value();
     let Some(t) = shared() else { return };
     // SAFETY: a background worker's start. Registered once in this process, before the slot is
@@ -259,7 +259,7 @@ pub extern "C-unwind" fn proven_fold_main(arg: pg_sys::Datum) {
         let mut folded = None;
         if !rel.is_null() {
             if (*(*rel).rd_rel).relkind == pg_sys::RELKIND_INDEX as std::ffi::c_char
-                && (*(*rel).rd_rel).relam == pg_sys::get_index_am_oid(c"proven".as_ptr(), true)
+                && (*(*rel).rd_rel).relam == pg_sys::get_index_am_oid(c"calipers".as_ptr(), true)
             {
                 // (held: a vacuum, an insert or another worker is folding, and folds what is there)
                 if pg_sys::ConditionalLockPage(rel, 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) {
@@ -288,10 +288,10 @@ pub extern "C-unwind" fn proven_fold_main(arg: pg_sys::Datum) {
         folded
     };
     if let Some(rows) = folded {
-        debug1!("proven: a background worker folded {rows} rows into index {oid}'s cache in {:.1} s", t0.elapsed().as_secs_f64());
+        debug1!("calipers: a background worker folded {rows} rows into index {oid}'s cache in {:.1} s", t0.elapsed().as_secs_f64());
     }
     if let Some((true, rows)) = grown {
-        debug1!("proven: a background worker made index {oid} a segment of its {rows} rows in {:.1} s", t0.elapsed().as_secs_f64());
+        debug1!("calipers: a background worker made index {oid} a segment of its {rows} rows in {:.1} s", t0.elapsed().as_secs_f64());
     }
     locked(t, || {
         let s = &t.slots[i];

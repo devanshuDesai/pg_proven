@@ -1,13 +1,13 @@
-"""Differential SQL fuzzer for pg_proven: each query runs once on the proven index and once as the
+"""Differential SQL fuzzer for pg_calipers: each query runs once on the calipers index and once as the
 oracle (enable_indexscan, enable_bitmapscan and enable_indexonlyscan off, so a sequential scan and a
 sort) in the same snapshot, and the answers are compared.
 
-- Exact mode (no proven.recall, no proven.probes; also proven.recall = 1): the same rows. Distances
+- Exact mode (no calipers.recall, no calipers.probes; also calipers.recall = 1): the same rows. Distances
   are compared rank by rank (the same operator computes both, so equal values compare equal; NaN
   equals NaN); rows strictly nearer than the last returned distance must be the same ids (with
   OFFSET, strictly between the first and the last distance); ORDER BY distance, id and WITH TIES
   answers are fully determined and must match exactly. Row counts must be equal.
-- Approximate mode (proven.recall = 0.9, or proven.probes small): every returned row is visible,
+- Approximate mode (calipers.recall = 0.9, or calipers.probes small): every returned row is visible,
   passes the WHERE (checked again by id) with the distance returned, appears once, rows come in
   ascending distance order, the i-th distance is at least the oracle's i-th, and the row count
   equals the oracle's. Recall is reported, never failed on.
@@ -15,7 +15,7 @@ sort) in the same snapshot, and the answers are compared.
   assertion failure or a PANIC in server.log.
 - Forms with no ORDER BY by distance (`filter_only`: the count and sum of ids WHERE the filter; `filter_dml`: a
   DELETE by it, in a savepoint rolled back): the same count and sum in every mode. Postgres 18 runs them through
-  the proven bitmap when enable_seqscan is off (round 23, once.py X42); otherwise their plan has no proven scan
+  the calipers bitmap when enable_seqscan is off (round 23, once.py X42); otherwise their plan has no calipers scan
   and the check is skipped.
 
 Allowances (README): rows with a NULL vector and, under cosine, a zero vector (NaN distance) are not
@@ -57,7 +57,7 @@ import psycopg  # noqa: E402
 PORT = 28998
 DB = "fuzz"
 IDX = "t_idx"
-DEFAULT_OUT = Path(os.environ.get("FUZZ_OUT", "/tmp/pg_proven-fuzz/out"))
+DEFAULT_OUT = Path(os.environ.get("FUZZ_OUT", "/tmp/pg_calipers-fuzz/out"))
 OPS = {"l2": "<->", "cos": "<=>", "ip": "<#>"}
 OPCLS = {"l2": "l2", "cos": "cosine", "ip": "ip"}
 ISO = {"rc": "READ COMMITTED", "rr": "REPEATABLE READ", "ser": "SERIALIZABLE"}
@@ -112,8 +112,8 @@ def plan_nodes(plan):
         stack.extend(n.get("Plans", []))
 
 
-def uses_proven(plan):
-    """'ordered' for a proven index scan, 'bitmap' for a proven bitmap index scan, else None."""
+def uses_calipers(plan):
+    """'ordered' for a calipers index scan, 'bitmap' for a calipers bitmap index scan, else None."""
     kinds = {n.get("Node Type") for n in plan_nodes(plan) if n.get("Index Name") == IDX}
     if kinds & {"Index Scan", "Index Only Scan"}:
         return "ordered"
@@ -126,7 +126,7 @@ def plan_summary(plan):
     return " > ".join(f"{n.get('Node Type')}{'(' + n['Index Name'] + ')' if n.get('Index Name') else ''}" for n in plan_nodes(plan))[:200]
 
 
-def mentions_proven(plan):
+def mentions_calipers(plan):
     return any(n.get("Index Name") == IDX for n in plan_nodes(plan))
 
 
@@ -310,7 +310,7 @@ def index_sql(P, opts=None):
     cols = "".join(f", {c}" for c in P["filters"])
     w = f" WITH ({', '.join(f'{a} = {b}' for a, b in opts.items())})" if opts else ""
     pred = f" WHERE {P['partial']}" if P["partial"] else ""
-    return f"CREATE INDEX {IDX} ON t USING proven ({key} {P['ktyp']}_{'set_' if P.get('sets') else ''}{OPCLS[P['metric']]}_ops{cols}){w}{pred}"
+    return f"CREATE INDEX {IDX} ON t USING calipers ({key} {P['ktyp']}_{'set_' if P.get('sets') else ''}{OPCLS[P['metric']]}_ops{cols}){w}{pred}"
 
 
 def schema_sql(P):
@@ -398,21 +398,21 @@ def mode_sets(mode):
     """mode: dict(name=exact|exact_r1|recall|probes, probes=, hedge=, tail=, k=)"""
     s = []
     if mode["name"] == "exact_r1":
-        s.append("SET LOCAL proven.recall = 1")
+        s.append("SET LOCAL calipers.recall = 1")
     elif mode["name"] == "recall":
-        s.append(f"SET LOCAL proven.recall = {mode.get('recall', 0.9)}")
+        s.append(f"SET LOCAL calipers.recall = {mode.get('recall', 0.9)}")
     elif mode["name"] == "probes":
-        s.append(f"SET LOCAL proven.probes = {mode['probes']}")
+        s.append(f"SET LOCAL calipers.probes = {mode['probes']}")
         if mode.get("hedge") is not None:
-            s.append(f"SET LOCAL proven.hedge = {mode['hedge']}")
+            s.append(f"SET LOCAL calipers.hedge = {mode['hedge']}")
         if mode.get("tail") is not None:
-            s.append(f"SET LOCAL proven.tail = {mode['tail']}")
+            s.append(f"SET LOCAL calipers.tail = {mode['tail']}")
     if mode.get("k"):
-        s.append(f"SET LOCAL proven.k = {mode['k']}")
+        s.append(f"SET LOCAL calipers.k = {mode['k']}")
     if mode.get("depth"):
-        s.append(f"SET LOCAL proven.maxsim_depth = {mode['depth']}")
+        s.append(f"SET LOCAL calipers.maxsim_depth = {mode['depth']}")
     if mode.get("budget") or mode.get("streams"):
-        s.append(f"SET LOCAL proven.inject_fault = 'maxsim_{'budget' if mode.get('budget') else 'streams'}'")
+        s.append(f"SET LOCAL calipers.inject_fault = 'maxsim_{'budget' if mode.get('budget') else 'streams'}'")
     if mode.get("noseq"):
         s.append("SET LOCAL enable_seqscan = off")
     return s
@@ -652,12 +652,12 @@ def judge(idx, ora, recheck, spec, exact):
 
 def make_node(preload=False):
     node = Node("fuzz", PORT)
-    node.init(conf="proven.replaced_cache_keep = 0\nlog_min_messages = warning\n", preload=preload)
+    node.init(conf="calipers.replaced_cache_keep = 0\nlog_min_messages = warning\n", preload=preload)
     node.start()
     with psycopg.connect(f"host=localhost port={PORT} user=bench dbname=postgres", autocommit=True) as c:
         c.execute(f"CREATE DATABASE {DB}")
     with psycopg.connect(f"host=localhost port={PORT} user=bench dbname={DB}", autocommit=True) as c:
-        for e in ("vector", "pg_proven", "dblink"):
+        for e in ("vector", "pg_calipers", "dblink"):
             c.execute(f"CREATE EXTENSION IF NOT EXISTS {e}")
         for f in FUNCS:
             c.execute(f)
@@ -687,14 +687,14 @@ def known_class(spec, mode, r):
         return "A2 (allowed, README) cosine query norm outside [1e-15, 1e15]: the index scan raises, the sequential scan answers"
     if (errs and all("index returned tuples in wrong order" in e for e in errs)
             and mode.get("name") == "probes" and mode.get("tail") == 1):
-        return "K3 proven.probes with proven.tail = 1: index returned tuples in wrong order"
+        return "K3 calipers.probes with calipers.tail = 1: index returned tuples in wrong order"
 
     def short(e):
         # (an approximate scan under LIMIT ... WITH TIES that leaves out a row is the same loss of recall)
         m = re.match(r"row count (\d+), oracle (\d+)", e) or re.match(r"WITH TIES: (\d+) rows, fewer than min\(n, oracle's held rows\) = (\d+)", e)
         return bool(m) and int(m.group(1)) < int(m.group(2))
     if mode.get("depth") and errs and all(short(e) for e in errs):
-        return "K5 (allowed, README) proven.maxsim_depth stops a MaxSim scan's streams early: fewer rows than qualify"
+        return "K5 (allowed, README) calipers.maxsim_depth stops a MaxSim scan's streams early: fewer rows than qualify"
     if not is_exact(mode) and not r.get("bitmap") and errs and all(short(e) for e in errs):
         if (spec["form"] == "cursor" and not spec["cursor"]["limit"]) or spec["form"] == "order_id":
             return "K1 no LIMIT reaches an approximate scan (cursor, Incremental Sort): fewer rows than qualify"
@@ -848,7 +848,7 @@ class Case:
         if kind == "analyze":
             return ["ANALYZE t"]
         if kind == "fold":
-            return [f"SELECT proven_fold('{IDX}'::regclass)"]
+            return [f"SELECT calipers_fold('{IDX}'::regclass)"]
         if kind == "reindex":
             return [rng.choice([f"REINDEX INDEX {IDX}", f"REINDEX INDEX CONCURRENTLY {IDX}", "VACUUM FULL t"])]
         if kind == "rollback":
@@ -1155,7 +1155,7 @@ class Case:
                 rows = self.q(self.A, st["sql"])
                 if role in ("explain", "oexplain"):
                     plan = rows[0][0]
-                    kind = uses_proven(plan) if role == "explain" else None
+                    kind = uses_calipers(plan) if role == "explain" else None
                     if kind == "bitmap":
                         out["bitmap"][st["j"]] = True
                     if role == "explain" and not kind:
@@ -1164,8 +1164,8 @@ class Case:
                         else:
                             self.safe_rollback()
                             return [{"status": "skip", "j": 0, "plan": plan_summary(plan)}]
-                    if role == "oexplain" and mentions_proven(plan):
-                        raise RuntimeError("the oracle's plan uses the proven index: " + json.dumps(plan)[:500])
+                    if role == "oexplain" and mentions_calipers(plan):
+                        raise RuntimeError("the oracle's plan uses the calipers index: " + json.dumps(plan)[:500])
                 elif role in ("index", "oracle"):
                     out[role][st["j"]] = [tuple(r) for r in rows]
                 elif role == "fetch":
@@ -1239,7 +1239,7 @@ class Case:
                 ora = [(i, d) for i, d, _ in ora]
             ids = sorted({i for i, _ in idx})
             rc = {i: d for i, d in self.q(self.A, recheck_sql(self.P, sub, q, ids))} if ids else {}
-            # (a proven bitmap scan under a sort: the answer is exact in every mode. Not for a statement
+            # (a calipers bitmap scan under a sort: the answer is exact in every mode. Not for a statement
             # prepared in auto mode: its EXPLAIN is the plan cache's fifth call and its run the sixth,
             # where Postgres first weighs the generic plan, so the run can take another plan than the
             # EXPLAIN showed: seed 6 judged two ordered approximate scans by the exact rule)
@@ -1454,7 +1454,7 @@ class Run:
                 info["log_alarm"] = bad[:20]
                 self.failures.append({"seed": cseed, "kind": "server log", "errors": bad[:20]})
                 print("SERVER LOG ALARM", bad[:20], flush=True)
-            warns = [ln for ln in new.splitlines() if "WARNING" in ln and "proven" in ln.lower()]
+            warns = [ln for ln in new.splitlines() if "WARNING" in ln and "calipers" in ln.lower()]
             if warns:
                 info["warnings"] = warns[:10]
             self.save()
@@ -1486,7 +1486,7 @@ def replay(P, steps, final, verbose=False):
         c.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
         c.execute(f"CREATE DATABASE {DB}")
     with connect() as c:
-        for e in ("vector", "pg_proven", "dblink"):
+        for e in ("vector", "pg_calipers", "dblink"):
             c.execute(f"CREATE EXTENSION IF NOT EXISTS {e}")
         for f in FUNCS:
             c.execute(f)
@@ -1511,8 +1511,8 @@ def failing(results, j):
 
 def reproducer_sql(P, steps, final, result):
     """A psql script from an empty database: the steps, with B's and W's statements through dblink."""
-    out = ["-- pg_proven fuzz reproducer (psql -X -f this.sql, on a database with vector, pg_proven and dblink installed)",
-           "CREATE EXTENSION IF NOT EXISTS vector;", "CREATE EXTENSION IF NOT EXISTS pg_proven;"]
+    out = ["-- pg_calipers fuzz reproducer (psql -X -f this.sql, on a database with vector, pg_calipers and dblink installed)",
+           "CREATE EXTENSION IF NOT EXISTS vector;", "CREATE EXTENSION IF NOT EXISTS pg_calipers;"]
     # (W also for writes inside a cursor's fetches, in an earlier check or the last: seed 244511042's
     # reproducer had a cursor step with writes, and no connection for them)
     uses = {st["c"] for st in steps if "c" in st} | ({"W"} if any(s["q"]["form"] == "cursor" and s["q"]["cursor"]["writes"]
@@ -1706,7 +1706,7 @@ def report(out, md):
     runs = [json.loads(p.read_text()) for p in sorted(out.glob("run-*.json"))]
     agg = defaultdict(lambda: defaultdict(float))
     qk, known = defaultdict(int), defaultdict(int)
-    lines = ["# pg_proven differential fuzz: run summary", "", "## Runs"]
+    lines = ["# pg_calipers differential fuzz: run summary", "", "## Runs"]
     for r in runs:
         for key, st in r["stats"].items():
             for a_, b_ in st.items():
@@ -1720,7 +1720,7 @@ def report(out, md):
                      f"(case seeds {cs[0]['seed'] if cs else '-'} to {cs[-1]['seed'] if cs else '-'}), {len(r['failures'])} failures saved")
     lines += ["", "## Checks per form and mode", "",
               "A check is one generated query (a LATERAL, prepared or cursor check makes several comparisons). "
-              "'+bitmap' rows are checks whose plan used a proven bitmap scan under a sort (judged exactly).", "",
+              "'+bitmap' rows are checks whose plan used a calipers bitmap scan under a sort (judged exactly).", "",
               "| form | mode | checks | comparisons | skipped (plan) | both errored | failures (known classes) | mean recall |", "|---|---|---|---|---|---|---|---|"]
     tot = defaultdict(float)
     for key in sorted(agg):
@@ -1741,7 +1741,7 @@ def report(out, md):
             per[(form.replace("+bitmap", ""), mode)][0] += st["recall_sum"]
             per[(form.replace("+bitmap", ""), mode)][1] += st["recall_n"]
     lines += ["", "## Mean recall per form (approximate modes; tie-aware: rows at most the true k-th distance)", "",
-              "| form | proven.recall (0.9 or 0.5) | proven.probes (1 to 8) |", "|---|---|---|"]
+              "| form | calipers.recall (0.9 or 0.5) | calipers.probes (1 to 8) |", "|---|---|---|"]
     for form in sorted({f for f, _ in per}):
         cells = []
         for mode in ("recall", "probes"):
