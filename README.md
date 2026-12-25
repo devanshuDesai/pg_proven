@@ -29,7 +29,7 @@ answers. pgvector computes cosine distance from float4 sums of squares, which lo
 near those lengths, and the index's bounds would not hold against them.) Measurements, and what it
 does worse than other indexes, are in the benchmark repository's [`research/vec/REPORT.md`](https://github.com/devanshuDesai/open-search-bench/blob/main/research/vec/REPORT.md).
 
-**This extension was named pg_proven until version 0.4.0**, and its kernel `proven`. The versions 0.1.0 to 0.3.2 that this file names, and
+**This extension was named pg_proven until version 0.5.0**, and its kernel `proven`. The versions 0.1.0 to 0.4.0 that this file names, and
 the benchmark repository's records, are of that name. [From pg_proven](#from-pg_proven) tells how to move.
 
 ```sql
@@ -83,7 +83,7 @@ pgvector's distance functions; a library upgraded without `ALTER EXTENSION vecto
 indexes built before an upgrade, are not checked, so run `calipers_verify` on each index after
 upgrading pgvector), and
 cargo-pgrx 0.20.1. It builds and runs
-on Postgres 17 too (`--features pg17`). The code of 0.4.0 passed the whole `tests/once.py` with
+on Postgres 17 too (`--features pg17`). The code of 0.5.0, which is that of 0.4.0 under the new name, passed the whole `tests/once.py` with
 pgvector 0.8.7: 361 checks on 18.7, and 360 on 17.12, where X68 is skipped (it tests a hook that only 18 has). The last whole run with pgvector 1.0.0 was 0.3.1's, on 18.7.
 On 17 the planner never takes a scan with only filter-column quals (Postgres 18 counts disabled
 plan nodes before cost; 17 does not), so the tests that read the cache through one check only the
@@ -2555,11 +2555,11 @@ On Postgres 18, `SELECT version FROM pg_get_loaded_modules() WHERE module_name =
 it (`LOAD 'pg_calipers'`). `tools/calipers_migrate.py` compares it with the catalog's and stops if the library is the older one. Postgres 17 tells no version: there the
 tool stops at a library from before 0.3.1, and warns if the server preloads a library whose file was replaced after the server started.
 
-0.4.0 is the first version named pg_calipers, so no earlier one updates to it.
+0.5.0 is the first version named pg_calipers, so no earlier one updates to it.
 
 ### From pg_proven
 
-The extension was named pg_proven up to 0.3.2. Postgres cannot rename an extension, so pg_calipers is installed as a new one, and each index is built
+The extension was named pg_proven up to 0.4.0. Postgres cannot rename an extension, so pg_calipers is installed as a new one, and each index is built
 again. The table's rows and pgvector's columns stay as they are. Install the package on every server, standbys first.
 
 **1. Change the names.** `proven` becomes `calipers` in all of them: `USING proven`, the settings (`proven.recall` is now `calipers.recall`), the
