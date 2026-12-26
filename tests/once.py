@@ -4186,14 +4186,15 @@ def t_a10_recalibrated():
 def t_a11_recalibrate_limits():
     """A11: the worker measures a rebuilt index's recall table as Postgres runs index expressions in maintenance, and
     with nothing held. Three tables of a role that cannot log in, each with an index of 10,000 rows and 10,000 more
-    rows (twice its build, calipers.reindex_growth 2), and calipers.recalibrate_timeout 6 s. Each index's calibrate_with
+    rows (twice its build, calipers.reindex_growth 2), and calipers.recalibrate_timeout 20 s. Each index's calibrate_with
     query does what the worker must not let it: w's calls a function that inserts a row (the owner's own call by hand
-    does insert it), t's a function that sets the session's role, s's sleeps 10 s. After each rebuild the
+    does insert it), t's a function that sets the session's role, s's sleeps 40 s. After each rebuild the
     measurement stops, for a read-only transaction, a security-restricted operation and the timeout, and the log
     says so with a warning; nothing was inserted, and the index keeps the build's table (no stored one). t is
     folded while s's worker sleeps, and is rebuilt before s's measurement stops: the worker let go of its slot
-    first. Exact answers match the sequential scan."""
-    p = Node("pri", 28998).init(conf="calipers.reindex_growth = 0\ncalipers.recalibrate_timeout = '6s'").start()
+    first. (A rebuild takes 4 to 6 s here, so a timeout of 6 s was too close on a busy machine.) Exact answers match the
+    sequential scan."""
+    p = Node("pri", 28998).init(conf="calipers.reindex_growth = 0\ncalipers.recalibrate_timeout = '20s'").start()
     extensions(p)
     p.sql("CREATE ROLE app NOLOGIN")
     vectors = cohere(20_000)
@@ -4206,7 +4207,7 @@ def t_a11_recalibrate_limits():
         p.sql(f"ALTER {o} OWNER TO app")
     sources = {"w": "SELECT embedding FROM public.samples WHERE public.note()",
                "t": "SELECT embedding FROM public.samples WHERE public.become()",
-               "s": "SELECT embedding FROM public.samples, pg_catalog.pg_sleep(10)"}
+               "s": "SELECT embedding FROM public.samples, pg_catalog.pg_sleep(40)"}
     for table, source in sources.items():
         load(p, table=table, n=10_000, vectors=vectors[:10_000])
         p.sql(f"ALTER TABLE {table} OWNER TO app")
