@@ -433,8 +433,7 @@ pub extern "C-unwind" fn calipers_preload_check(arg: pg_sys::Datum) {
                 }
                 let (mut started, mut read, mut forwarded) = (0, 0, 0);
                 if pg_sys::RelationGetNumberOfBlocksInFork(rel, pg_sys::ForkNumber::MAIN_FORKNUM) == 0 {
-                    // (not built yet: CREATE INDEX CONCURRENTLY between its first two transactions,
-                    // or replaying them. Its metapage would be read past the file's end.)
+                    // (no pages: its metapage would be read past the file's end)
                 } else if !crate::rebuild::cache_ready(rel) {
                     started += 1;
                 } else {
@@ -497,12 +496,17 @@ pub extern "C-unwind" fn calipers_preload_check(arg: pg_sys::Datum) {
     }
 }
 
-/// The calipers indexes of this worker's database (in a transaction).
+/// The calipers indexes of this worker's database whose build has committed (in a transaction). Until
+/// then `indisready` is false: CREATE or REINDEX INDEX CONCURRENTLY at work, or what is left of one
+/// that failed or that a crash cut short. No query and no insert uses such an index, and its pages
+/// hold anything after a crash (they are in the WAL only once the build ends): a check that had its
+/// cache made read a torn one, an ERROR in the log (JOURNAL P164). It is set by the transaction that
+/// ends the build, so a standby's next check, 30 s later at most, finds the index.
 fn calipers_oids() -> Vec<i64> {
     // (a read-only query: a standby assigns no transaction id; every name in pg_catalog, so that
     // nothing of the database's owner's is run as the superuser this worker is)
     Spi::connect(|c| {
-        c.select("SELECT pg_catalog.array_agg(c.oid::pg_catalog.int8) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_am a ON a.oid OPERATOR(pg_catalog.=) c.relam WHERE a.amname OPERATOR(pg_catalog.=) 'calipers'::pg_catalog.name AND c.relkind OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\"", None, &[])
+        c.select("SELECT pg_catalog.array_agg(c.oid::pg_catalog.int8) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_am a ON a.oid OPERATOR(pg_catalog.=) c.relam JOIN pg_catalog.pg_index x ON x.indexrelid OPERATOR(pg_catalog.=) c.oid WHERE x.indisready AND a.amname OPERATOR(pg_catalog.=) 'calipers'::pg_catalog.name AND c.relkind OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\"", None, &[])
             .and_then(|t| t.first().get_one::<Vec<i64>>())
     })
     .ok()

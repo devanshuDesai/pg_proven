@@ -4186,14 +4186,15 @@ def t_a10_recalibrated():
 def t_a11_recalibrate_limits():
     """A11: the worker measures a rebuilt index's recall table as Postgres runs index expressions in maintenance, and
     with nothing held. Three tables of a role that cannot log in, each with an index of 10,000 rows and 10,000 more
-    rows (twice its build, calipers.reindex_growth 2), and calipers.recalibrate_timeout 6 s. Each index's calibrate_with
+    rows (twice its build, calipers.reindex_growth 2), and calipers.recalibrate_timeout 20 s. Each index's calibrate_with
     query does what the worker must not let it: w's calls a function that inserts a row (the owner's own call by hand
-    does insert it), t's a function that sets the session's role, s's sleeps 10 s. After each rebuild the
+    does insert it), t's a function that sets the session's role, s's sleeps 40 s. After each rebuild the
     measurement stops, for a read-only transaction, a security-restricted operation and the timeout, and the log
     says so with a warning; nothing was inserted, and the index keeps the build's table (no stored one). t is
     folded while s's worker sleeps, and is rebuilt before s's measurement stops: the worker let go of its slot
-    first. Exact answers match the sequential scan."""
-    p = Node("pri", 28998).init(conf="calipers.reindex_growth = 0\ncalipers.recalibrate_timeout = '6s'").start()
+    first. (A rebuild takes 4 to 6 s here, so a timeout of 6 s was too close on a busy machine.) Exact answers match the
+    sequential scan."""
+    p = Node("pri", 28998).init(conf="calipers.reindex_growth = 0\ncalipers.recalibrate_timeout = '20s'").start()
     extensions(p)
     p.sql("CREATE ROLE app NOLOGIN")
     vectors = cohere(20_000)
@@ -4206,7 +4207,7 @@ def t_a11_recalibrate_limits():
         p.sql(f"ALTER {o} OWNER TO app")
     sources = {"w": "SELECT embedding FROM public.samples WHERE public.note()",
                "t": "SELECT embedding FROM public.samples WHERE public.become()",
-               "s": "SELECT embedding FROM public.samples, pg_catalog.pg_sleep(10)"}
+               "s": "SELECT embedding FROM public.samples, pg_catalog.pg_sleep(40)"}
     for table, source in sources.items():
         load(p, table=table, n=10_000, vectors=vectors[:10_000])
         p.sql(f"ALTER TABLE {table} OWNER TO app")
@@ -11381,6 +11382,44 @@ def t_x65_preload_other_tablespace():
     record("X65: the preload launcher checks a database made in another tablespace, as one under base/ (round 27, A2)",
            bool(in_ts) and bool(in_base) and bad == 0,
            f"database {ts} (tablespace own): noted {bool(in_ts)}; database {base} (base/): noted {bool(in_base)}; within {took:.1f} s; {bad} of 10 differ")
+
+
+def t_x94_preload_skips_unbuilt():
+    """X94: a power cut during REINDEX CONCURRENTLY (open-search-bench JOURNAL P164). It leaves an index whose build
+    never committed (pg_index.indisready false), whose pages may be torn, as for every index type. After the
+    restart the preload check had its cache made too: a rebuild worker read a torn page, and the log held "ERROR:
+    invalid page in block N". Nothing uses such an index, so the check now passes it over. Here: two indexes, one
+    marked as such a build leaves it, with a page overwritten; no caches; a restart. The other's cache is made and
+    its answers are exact, the log has no ERROR, no rebuild of the first is started, and DROP INDEX removes it."""
+    n = Node("pl94", 28994).init(conf="calipers.preload = on", preload=True).start()
+    try:
+        extensions(n)
+        load(n, n=5_000, d=32)
+        n.sql("CREATE INDEX items_ix ON items USING calipers (embedding halfvec_cosine_ops)")
+        n.sql("CREATE INDEX left_ix ON items USING calipers (embedding halfvec_cosine_ops)")
+        left, file, blocks = n.sql("SELECT 'left_ix'::regclass::oid::int8, pg_relation_filepath('left_ix'), pg_relation_size('left_ix') / 8192")[0]
+        good, db = n.one("SELECT 'items_ix'::regclass::oid::int8"), n.one("SELECT oid::int8 FROM pg_database WHERE datname = 'postgres'")
+        n.sql("UPDATE pg_index SET indisready = false, indisvalid = false WHERE indexrelid = 'left_ix'::regclass")
+        n.stop()
+        with open(n.dir / file, "r+b") as f:  # every page but the first, so that whatever a rebuild reads is torn
+            for b in range(1, blocks):
+                f.seek(b * 8192 + 4096)
+                f.write(b"\xa5" * 64)
+        shutil.rmtree(n.dir / "pg_calipers")
+        at = len(n.log())
+        n.start()
+        made = n.wait_log(f"made the cache of index {good} again", timeout=60, after=at)
+        n.wait_log(f"index(es) of database {db} are read and noted", timeout=20, after=at)
+        time.sleep(4)  # (the checks 1 and 3 s after the start too)
+        bad, _ = exact(n, d=32, nq=10, plan="index")
+        n.sql("DROP INDEX left_ix")
+        log = n.log()[at:]
+        errors = [x for x in log.splitlines() if "ERROR" in x]
+    finally:
+        n.destroy()
+    record("X94: the preload check passes over an index whose concurrent build never committed (a power cut's torn pages)",
+           made and bad == 0 and not errors and f"cache of index {left}" not in log,
+           f"{blocks} blocks torn; the good index's cache made {made}, {bad} of 10 differ; ERRORs {len(errors)} {errors[:1]}; the left index named {f'cache of index {left}' in log}")
 
 
 def t_x66_preload_checks_governed():

@@ -84,7 +84,7 @@ indexes built before an upgrade, are not checked, so run `calipers_verify` on ea
 upgrading pgvector), and
 cargo-pgrx 0.20.1. It builds and runs
 on Postgres 17 too (`--features pg17`). The code of 0.5.0, which is that of 0.4.0 under the new name, passed the whole `tests/once.py` with
-pgvector 0.8.7: 361 checks on 18.7, and 360 on 17.12, where X68 is skipped (it tests a hook that only 18 has). The last whole run with pgvector 1.0.0 was 0.3.1's, on 18.7.
+pgvector 0.8.7: 361 checks on 18.7, and 360 on 17.12, where X68 is skipped (it tests a hook that only 18 has). With pgvector 1.0.0 on 18.7 the 361 checks passed too.
 On 17 the planner never takes a scan with only filter-column quals (Postgres 18 counts disabled
 plan nodes before cost; 17 does not), so the tests that read the cache through one check only the
 answers there:
@@ -405,12 +405,15 @@ result is the same as before. Rows at an equal distance can come in another orde
   left out. Then, under the index's fold lock, it reads the dead-row bits again (a row that vacuum
   marked meanwhile, whose ctid may since hold another row, is left out too) and the rows inserted
   since the build, and publishes the cache; with every built row and no fold since the build, it
-  is the build's file byte for byte. That holds across CPUs for one build of the library: the
-  kernel's arithmetic (a fused multiply-add or not) is fixed when the library is compiled, not by
-  the CPU it runs on, and its AVX-512, AVX2 and plain paths add in the same order, so a standby on
-  another x86 CPU makes the same bytes. A library compiled with other target features (say
-  `-C target-cpu=native`, which turns on FMA) can round some rows' codes differently; a node's
-  bounds come from the codes and error terms it stores, so they would still hold (not tested). A row none of whose versions has the vector its hash names
+  is the build's file byte for byte. That also holds on another x86 CPU if it has AVX2 and FMA (Intel
+  since Haswell, AMD since Zen): the kernel takes AVX-512 or AVX2 when it runs, and both add in the
+  same order. On an older x86 CPU a product and a sum round twice where FMA rounds once, so a code
+  that lies halfway between two values can go the other way. That was 1 of 400,000 Cohere rows
+  (768 dimensions) and 185 of 400,000 GloVe rows (200 dimensions), one code in each. The file there
+  is as good: a node's bounds come from the codes and error terms it stores, and exact searches
+  gave the same rows. We tested this with an index moved between this CPU and one whose AVX-512, or
+  AVX, F16C and FMA, were hidden from Postgres, in both directions and on a standby (`lab/vec/cpus.py`
+  in open-search-bench). A row none of whose versions has the vector its hash names
   (the table and the index disagree) is logged as a WARNING, and its visible version is indexed.
   On 100,000 Cohere rows (halfvec(768)) a rebuild took 2.7 s, on 50,000 `vector(1536)` rows kept
   in TOAST 3.5 s. On 1,000,000 Cohere rows with 4 cores it takes 11.2 to 12.5 s with the table in
@@ -1748,7 +1751,9 @@ result is the same as before. Rows at an equal distance can come in another orde
   rows their filter drops (JOURNAL P140). Since then a filter that keeps few rows can make them
   cost more, and the plan cache keeps the generic plan: so for `id < $2` at 1% and 5% of an
   analyzed table of 8,000 rows, where it found 0.998 to 1.000 at targets of 0.9 to 0.99, in 1.0
-  to 1.3 times the time (JOURNAL P147). A plan forced generic (`plan_cache_mode = force_generic_plan`, or a
+  to 1.3 times the time (JOURNAL P147). With `price < $2` at 0.1% to 100% of 8,000 to 1,000,000 Cohere rows (halfvec(768)), and the LIMIT
+  (10 or 100) as a number or, up to 200,000 rows, as `$3`, it kept the plans for the values in 98 of 100
+  cells, and in the other two both plans were the same sequential scan (JOURNAL P164). A plan forced generic (`plan_cache_mode = force_generic_plan`, or a
   generic plan its caller asks for: `EXPLAIN (GENERIC_PLAN)`, SPI's CURSOR_OPT_GENERIC_PLAN) has no
   plans for values to fall back on. It is priced at a tenth of the share the planner guessed,
   unless a B-tree or hash index on the column serves that qual as an equality (`category = $1`,
@@ -2388,7 +2393,7 @@ output folder).
   such a filter's rows from the planner's guess at the share it keeps, and with `LIMIT $1` (as many
   drivers bind it) does not price them at all; so it may keep the calipers scan where plans for the
   values would not (round 30, A4; by the red team's estimate from X69's times, about 134 ms against
-  56 ms there). Pricing it as if the filter kept one row would make the generic plan a sequential
+  56 ms there). We looked for this in 100 cells, 30 of them with a bound LIMIT, and did not find it (JOURNAL P164). Pricing it as if the filter kept one row would make the generic plan a sequential
   scan for every value, also for values where the calipers scan is many times faster, so it is left so.
   The price also errs for an approximate search, toward other plans (it is priced as an exact one,
   with the search of every list); for a `vector` column with no declared dimensions, priced at 768
