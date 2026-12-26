@@ -11384,6 +11384,44 @@ def t_x65_preload_other_tablespace():
            f"database {ts} (tablespace own): noted {bool(in_ts)}; database {base} (base/): noted {bool(in_base)}; within {took:.1f} s; {bad} of 10 differ")
 
 
+def t_x94_preload_skips_unbuilt():
+    """X94: a power cut during REINDEX CONCURRENTLY (open-search-bench JOURNAL P164). It leaves an index whose build
+    never committed (pg_index.indisready false), whose pages may be torn, as for every index type. After the
+    restart the preload check had its cache made too: a rebuild worker read a torn page, and the log held "ERROR:
+    invalid page in block N". Nothing uses such an index, so the check now passes it over. Here: two indexes, one
+    marked as such a build leaves it, with a page overwritten; no caches; a restart. The other's cache is made and
+    its answers are exact, the log has no ERROR, no rebuild of the first is started, and DROP INDEX removes it."""
+    n = Node("pl94", 28994).init(conf="calipers.preload = on", preload=True).start()
+    try:
+        extensions(n)
+        load(n, n=5_000, d=32)
+        n.sql("CREATE INDEX items_ix ON items USING calipers (embedding halfvec_cosine_ops)")
+        n.sql("CREATE INDEX left_ix ON items USING calipers (embedding halfvec_cosine_ops)")
+        left, file, blocks = n.sql("SELECT 'left_ix'::regclass::oid::int8, pg_relation_filepath('left_ix'), pg_relation_size('left_ix') / 8192")[0]
+        good, db = n.one("SELECT 'items_ix'::regclass::oid::int8"), n.one("SELECT oid::int8 FROM pg_database WHERE datname = 'postgres'")
+        n.sql("UPDATE pg_index SET indisready = false, indisvalid = false WHERE indexrelid = 'left_ix'::regclass")
+        n.stop()
+        with open(n.dir / file, "r+b") as f:  # every page but the first, so that whatever a rebuild reads is torn
+            for b in range(1, blocks):
+                f.seek(b * 8192 + 4096)
+                f.write(b"\xa5" * 64)
+        shutil.rmtree(n.dir / "pg_calipers")
+        at = len(n.log())
+        n.start()
+        made = n.wait_log(f"made the cache of index {good} again", timeout=60, after=at)
+        n.wait_log(f"index(es) of database {db} are read and noted", timeout=20, after=at)
+        time.sleep(4)  # (the checks 1 and 3 s after the start too)
+        bad, _ = exact(n, d=32, nq=10, plan="index")
+        n.sql("DROP INDEX left_ix")
+        log = n.log()[at:]
+        errors = [x for x in log.splitlines() if "ERROR" in x]
+    finally:
+        n.destroy()
+    record("X94: the preload check passes over an index whose concurrent build never committed (a power cut's torn pages)",
+           made and bad == 0 and not errors and f"cache of index {left}" not in log,
+           f"{blocks} blocks torn; the good index's cache made {made}, {bad} of 10 differ; ERRORs {len(errors)} {errors[:1]}; the left index named {f'cache of index {left}' in log}")
+
+
 def t_x66_preload_checks_governed():
     """X66: round 27, A3, and its note on databases that allow no connections. The preload launcher started a check
     of a database whenever its directory's modification time changed, which a temporary table's files change: a
